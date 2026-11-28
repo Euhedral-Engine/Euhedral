@@ -500,7 +500,7 @@ mod tests {
 
     #[test]
     fn the_key_names_the_split_count_the_planner_launches_for_each_cache_format() {
-        // Pointers only name addresses: the planner does not read or write them.
+        // SAFETY: the planner only puts these addresses into launch arguments; it never reads or writes them.
         let address = |value: u64| unsafe { DevicePtr::from_raw(value) };
         let planned = |format: CacheFormat, rows: u32, start: u64| {
             let shape = CausalShape {
