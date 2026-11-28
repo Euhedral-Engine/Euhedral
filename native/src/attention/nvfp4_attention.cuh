@@ -325,16 +325,27 @@ EUHEDRAL_ATTENTION_DECODE(euhedral_attention_decode_bf16, Bf16Kv)
 EUHEDRAL_ATTENTION_DECODE_ROWS(euhedral_attention_decode_nvfp4_rows, Nvfp4Kv)
 EUHEDRAL_ATTENTION_DECODE_ROWS(euhedral_attention_decode_bf16_rows, Bf16Kv)
 
-// Merge for the row twins: each row with its own split count (32-key splits from `from` keys, else 48).
-// Grid: queryHeads x rows.
+// The key splits of a verified row over `length` keys (from the GQA twin's switch): 32-key splits, at most 64 (the
+// partials a row holds) and, when `ctas` is not 0, at most ctas / keyHeads (at least 1), so that a grid of keyHeads x
+// splits CTAs fits `ctas` CTAs. `ctas` 0 is the one-row kernel's own count. Requires keyHeads > 0.
+static __device__ __forceinline__ unsigned int attention_verify_splits(
+        unsigned int length, unsigned int keyHeads, unsigned int ctas) {
+    unsigned int most = 64u;
+    if (ctas != 0u) most = min(most, max(1u, ctas / keyHeads));
+    return min(most, (length + 31u) / 32u);
+}
+
+// Merge for the row twins: each row with its own split count (attention_verify_splits from `from` keys, else 48-key
+// splits, at most 64). Grid: queryHeads x rows.
 #define EUHEDRAL_ATTENTION_MERGE_ROWS(name, Kv)                                                                \
     extern "C" __global__ __launch_bounds__(128) void name(const __nv_bfloat16* gateValue, __nv_bfloat16* output,  \
             const float* partial, unsigned int queryHeads, unsigned int keyHeads,                                  \
-            const unsigned long long* position, unsigned long long rowStride, unsigned int from) {                 \
+            const unsigned long long* position, unsigned long long rowStride, unsigned int from,                   \
+            unsigned int ctas) {                                                                                   \
         euhedral_pdl_begin();                                                                                      \
         const unsigned int row = blockIdx.y;                                                                       \
         const unsigned int length = (unsigned int)*position + row + 1u;                                            \
-        unsigned int splits = length >= from ? (length + 31u) / 32u : (length + 47u) / 48u;                       \
+        unsigned int splits = length >= from ? attention_verify_splits(length, keyHeads, ctas) : (length + 47u) / 48u; \
         if (splits > 64u) splits = 64u;                                                                            \
         const unsigned long long width = (unsigned long long)(queryHeads + keyHeads) * 256u;                       \
         attention_merge_head<Kv>(blockIdx.x, gateValue + row * width,                                              \

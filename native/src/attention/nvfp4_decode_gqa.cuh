@@ -336,22 +336,19 @@ static __device__ __forceinline__ void decode_block(unsigned block,
         }
     }
 }
-// The split count of one-row GQA decode over `length` keys.
-static __device__ __forceinline__ unsigned split_count(unsigned length) {
-    const unsigned splits = (length + 31u) / 32u;
-    return splits > 64u ? 64u : splits;
-}
 // The first verified row the fused kernel serves: rows from it on have at least `from` keys and the last row's split
-// count and span. `length` is row 0's key count. Returns `rows` when no row qualifies.
-static __device__ __forceinline__ unsigned first_fused_row(unsigned length, unsigned rows, unsigned from) {
+// count and span (attention_verify_splits under `ctas`). `length` is row 0's key count. Returns `rows` when no row
+// qualifies.
+static __device__ __forceinline__ unsigned first_fused_row(
+        unsigned length, unsigned rows, unsigned from, unsigned keyHeads, unsigned ctas) {
     const unsigned last = length + rows - 1u;
     if (last < from) return rows;
-    const unsigned splits = split_count(last), span = split_span(last, splits);
+    const unsigned splits = attention_verify_splits(last, keyHeads, ctas), span = split_span(last, splits);
     unsigned first = rows - 1u;
     while (first > 0) {
         const unsigned previous = length + first - 1u;
         if (previous < from) break;
-        const unsigned s = split_count(previous);
+        const unsigned s = attention_verify_splits(previous, keyHeads, ctas);
         if (s != splits || split_span(previous, s) != span) break;
         first--;
     }
@@ -376,21 +373,22 @@ EUHEDRAL_ATTENTION_DECODE_GQA(euhedral_attention_decode_gqa_bf16, Bf16Kv)
 
 // Row-exact multi-row twin for speculative verification: blockIdx.y is the verified row, which attends
 // the keys up to start + row exactly as the one-row launch above at that position would (same split
-// count and block partition); rows below `from` keys are left to the per-head decode twin, and with `fused` set the rows
-// the fused kernel serves (gqa_decode::first_fused_row on) are left to it. Each row writes its own partials (rowStride
-// floats apart). Grid: keyHeads * (largest split count) x rows.
+// count and block partition when `ctas` is 0; otherwise the split count of attention_verify_splits under `ctas`); rows
+// below `from` keys are left to the per-head decode twin, and with `fused` set the rows the fused kernel serves
+// (gqa_decode::first_fused_row on) are left to it. Each row writes its own partials (rowStride floats apart).
+// Grid: keyHeads * (largest split count) x rows.
 #define EUHEDRAL_ATTENTION_DECODE_GQA_ROWS(name, Kv)                                                           \
     extern "C" __global__ __launch_bounds__(96) void name(const __nv_bfloat16* queryKey,                           \
             const unsigned char* const* keyPages, const unsigned char* const* valuePages, unsigned int queryHeads, \
             unsigned int keyHeads, const unsigned long long* position, float* partial,                             \
-            unsigned long long rowStride, unsigned int from, unsigned int fused) {                                 \
+            unsigned long long rowStride, unsigned int from, unsigned int fused, unsigned int ctas) {              \
         euhedral_pdl_begin();                                                                                      \
         const unsigned row = blockIdx.y;                                                                           \
         const unsigned length = (unsigned)*position + row + 1u;                                                    \
         if (length < from) return;                                                                                 \
-        if (fused && row >= gqa_decode::first_fused_row((unsigned)*position + 1u, gridDim.y, from)) return;        \
-        unsigned splits = (length + 31u) / 32u;                                                                    \
-        if (splits > 64u) splits = 64u;                                                                            \
+        if (fused && row >= gqa_decode::first_fused_row((unsigned)*position + 1u, gridDim.y, from, keyHeads, ctas)) \
+            return;                                                                                                \
+        const unsigned splits = attention_verify_splits(length, keyHeads, ctas);                                  \
         if (blockIdx.x >= keyHeads * splits) return;                                                               \
         gqa_decode::decode_block<Kv>(blockIdx.x,                                                                   \
                 queryKey + (unsigned long long)row * (queryHeads + keyHeads) * 256u, keyPages, valuePages,         \

@@ -373,6 +373,8 @@ impl Quantum {
                 start,
                 rows,
                 group,
+                self.config.num_key_value_heads as u64,
+                self.lanes.kernels().dispatch().sm_count,
                 &self.lanes.kernels().dispatch().fused_verify_from,
             ),
             reserved_host_pages: keyed_host_pages(source, host_pages(KvSource::Base), host_pages(KvSource::Mtp)),

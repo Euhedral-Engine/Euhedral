@@ -102,6 +102,33 @@ pub const FUSED_ROWS: usize = 9;
 pub const DEFAULT_FUSED_VERIFY_FROM: [u32; FUSED_ROWS] =
     [u32::MAX, u32::MAX, 49152, 16384, 4096, 2048, 16384, 16384, 12288];
 
+/// The most key splits a verified row holds partials for (`query_heads * 64 * 258` floats per row).
+pub const MAX_VERIFY_SPLITS: u32 = 64;
+
+/// The CTAs one wave of the fused verifier kernel for `tiles` mma tiles holds on `sm_count` streaming multiprocessors:
+/// the kernels of up to four tiles are built for two resident CTAs per multiprocessor, the others for one. Zero for
+/// `sm_count` 0 (no device information).
+pub const fn verify_ctas(sm_count: u32, tiles: u32) -> u32 {
+    sm_count.saturating_mul(if tiles <= 4 { 2 } else { 1 })
+}
+
+/// The key splits of the GQA verifier kernels (the row twin, the fused kernel and the merge) for a row of `keys` keys
+/// on a grid of `key_heads` KV heads: 32-key splits, at most [`MAX_VERIFY_SPLITS`] and, when `ctas` is not 0, at most
+/// `ctas / key_heads` (at least 1), so that the grid fits one wave of `ctas` CTAs. `ctas` 0 is the one-row decode's
+/// count. The kernels compute the same count from the row's length (`attention_verify_splits`).
+pub const fn verify_splits(keys: u32, key_heads: u32, ctas: u32) -> u32 {
+    let mut most = MAX_VERIFY_SPLITS;
+    if ctas != 0 && key_heads != 0 {
+        let wave = ctas / key_heads;
+        let wave = if wave == 0 { 1 } else { wave };
+        if wave < most {
+            most = wave;
+        }
+    }
+    let wanted = keys.div_ceil(32);
+    if wanted < most { wanted } else { most }
+}
+
 fn fused_from_keys(table: &[u32; FUSED_ROWS], rows: u32) -> u32 {
     table.get(rows as usize).copied().unwrap_or(u32::MAX)
 }
@@ -291,24 +318,28 @@ pub fn plan_causal(
     format: CacheFormat,
     shape: &CausalShape,
     modes: Modes,
+    sm_count: u32,
     sink: &mut impl FnMut(Launch),
 ) -> Result<(), PlanError> {
-    plan_causal_with(format, shape, modes, &DEFAULT_FUSED_VERIFY_FROM, sink)
+    plan_causal_with(format, shape, modes, &DEFAULT_FUSED_VERIFY_FROM, sm_count, sink)
 }
 
 /// [`plan_causal`] with `fused_from`, the fewest keys at which the fused verifier kernel serves each count of verified
-/// rows (`kernels.fused-verify-from`); the default table is [`DEFAULT_FUSED_VERIFY_FROM`].
+/// rows (`kernels.fused-verify-from`); the default table is [`DEFAULT_FUSED_VERIFY_FROM`]. `sm_count` is the device's
+/// streaming multiprocessors, which size the key splits of the NVFP4 verifier rows from 2048 keys ([`verify_splits`]);
+/// 0 keeps the one-row decode's split count.
 pub fn plan_causal_with(
     format: CacheFormat,
     shape: &CausalShape,
     modes: Modes,
     fused_from: &[u32; FUSED_ROWS],
+    sm_count: u32,
     sink: &mut impl FnMut(Launch),
 ) -> Result<(), PlanError> {
     if shape.position.is_null() {
         return Err(PlanError::InvalidArgument);
     }
-    plan_causal_at(format.kernels(), shape, 0, modes, fused_from, sink)
+    plan_causal_at(format.kernels(), shape, 0, modes, fused_from, sm_count, sink)
 }
 
 fn plan_causal_at(
@@ -317,6 +348,7 @@ fn plan_causal_at(
     position_offset: u64,
     modes: Modes,
     fused_from: &[u32; FUSED_ROWS],
+    sm_count: u32,
     sink: &mut impl FnMut(Launch),
 ) -> Result<(), PlanError> {
     let s = shape;
@@ -339,7 +371,7 @@ fn plan_causal_at(
         && position_offset == 0
         && !modes.exact_numerics
     {
-        plan_row_twins(kernels, s, fused_from, sink);
+        plan_row_twins(kernels, s, fused_from, sm_count, sink);
         return Ok(());
     }
     // row-exact: one-row decode per row, pointers advanced by the row's byte widths.
@@ -361,6 +393,7 @@ fn plan_causal_at(
                 position_offset.wrapping_add(u64::from(row)),
                 modes,
                 fused_from,
+                sm_count,
                 sink,
             )?;
         }
@@ -393,7 +426,13 @@ fn plan_causal_at(
 
 /// Row j is one-row decode at position `start + j`, all rows in one launch each for
 /// decode, the fused verifier, GQA decode and merge.
-fn plan_row_twins(kernels: &Kernels, s: &CausalShape, fused_from: &[u32; FUSED_ROWS], sink: &mut impl FnMut(Launch)) {
+fn plan_row_twins(
+    kernels: &Kernels,
+    s: &CausalShape,
+    fused_from: &[u32; FUSED_ROWS],
+    sm_count: u32,
+    sink: &mut impl FnMut(Launch),
+) {
     let rows = s.rows;
     let (query_heads, key_heads) = (s.query_heads, s.key_heads);
     let group = query_heads / key_heads;
@@ -401,6 +440,12 @@ fn plan_row_twins(kernels: &Kernels, s: &CausalShape, fused_from: &[u32; FUSED_R
     let first = (s.start as u32).wrapping_add(1);
     let last = (s.start as u32).wrapping_add(rows);
     let row_stride = u64::from(query_heads) * 64 * 258;
+    // the GQA verifier kernels fill one wave of the device (NVFP4 only; the other cache keeps the one-row split count).
+    let ctas = if kernels.fused.is_some() {
+        verify_ctas(sm_count, (rows.wrapping_mul(group).wrapping_add(7) / 8).max(2))
+    } else {
+        0
+    };
     if first < from {
         let below = if last < from { last } else { from - 1 };
         let splits = (below.wrapping_add(47) / 48).min(64);
@@ -423,9 +468,9 @@ fn plan_row_twins(kernels: &Kernels, s: &CausalShape, fused_from: &[u32; FUSED_R
         ));
     }
     if last >= from {
-        let splits = (last.wrapping_add(31) / 32).min(64);
         // the fused kernel serves the rows that share the last row's split partition.
         let tiles = (rows.wrapping_mul(group).wrapping_add(7) / 8).max(2);
+        let splits = verify_splits(last, key_heads, ctas);
         let fused_kernel = match kernels.fused {
             Some(fused) if tiles <= 6 && last >= fused_from_keys(fused_from, rows) => Some(fused[(tiles - 2) as usize]),
             _ => None,
@@ -441,7 +486,8 @@ fn plan_row_twins(kernels: &Kernels, s: &CausalShape, fused_from: &[u32; FUSED_R
                 .pointer(s.scratch)
                 .u64(row_stride)
                 .u32(rows)
-                .u32(from);
+                .u32(from)
+                .u32(ctas);
             let grid = key_heads.wrapping_mul(splits);
             sink(launch(
                 kernel,
@@ -461,7 +507,8 @@ fn plan_row_twins(kernels: &Kernels, s: &CausalShape, fused_from: &[u32; FUSED_R
             .pointer(s.scratch)
             .u64(row_stride)
             .u32(from)
-            .u32(u32::from(fused_kernel.is_some()));
+            .u32(u32::from(fused_kernel.is_some()))
+            .u32(ctas);
         sink(launch(
             kernels.decode_gqa_rows,
             [key_heads.wrapping_mul(splits), rows, 1],
@@ -478,7 +525,8 @@ fn plan_row_twins(kernels: &Kernels, s: &CausalShape, fused_from: &[u32; FUSED_R
         .u32(key_heads)
         .pointer(s.position)
         .u64(row_stride)
-        .u32(from);
+        .u32(from)
+        .u32(ctas);
     sink(launch(kernels.merge_rows, [query_heads, rows, 1], 128, 0, args));
 }
 
@@ -614,7 +662,7 @@ mod tests {
 
     fn causal(format: CacheFormat, s: &CausalShape, modes: Modes) -> Result<Vec<Launch>, PlanError> {
         let mut out = Vec::new();
-        plan_causal(format, s, modes, &mut |launch| out.push(launch))?;
+        plan_causal(format, s, modes, 0, &mut |launch| out.push(launch))?;
         Ok(out)
     }
 
@@ -901,9 +949,9 @@ mod tests {
             [QK, KEYS, VALUES, 24, 4, POSITION, SCRATCH, stride, 2048]
         );
         assert_eq!(sizes(&plan[0]), [8, 8, 8, 4, 4, 8, 8, 8, 4]);
-        // gate, output, scratch, query_heads, key_heads, position, row_stride, from.
-        assert_eq!(words(&plan[1]), [GATE, OUT, SCRATCH, 24, 4, POSITION, stride, 2048]);
-        assert_eq!(sizes(&plan[1]), [8, 8, 8, 4, 4, 8, 8, 4]);
+        // gate, output, scratch, query_heads, key_heads, position, row_stride, from, ctas.
+        assert_eq!(words(&plan[1]), [GATE, OUT, SCRATCH, 24, 4, POSITION, stride, 2048, 0]);
+        assert_eq!(sizes(&plan[1]), [8, 8, 8, 4, 4, 8, 8, 4, 4]);
         assert_eq!(plan[1].block, [128, 1, 1]);
     }
 
@@ -949,12 +997,12 @@ mod tests {
         assert_eq!(plan[1].grid, [4 * 64, 4, 1]);
         assert_eq!(plan[1].block, [96, 1, 1]);
         let stride = 24u64 * 64 * 258;
-        // ..., row_stride, from, fused (0).
+        // ..., row_stride, from, fused (0), ctas.
         assert_eq!(
             words(&plan[1]),
-            [QK, KEYS, VALUES, 24, 4, POSITION, SCRATCH, stride, 2048, 0]
+            [QK, KEYS, VALUES, 24, 4, POSITION, SCRATCH, stride, 2048, 0, 0]
         );
-        assert_eq!(sizes(&plan[1]), [8, 8, 8, 4, 4, 8, 8, 8, 4, 4]);
+        assert_eq!(sizes(&plan[1]), [8, 8, 8, 4, 4, 8, 8, 8, 4, 4, 4]);
         assert_eq!(plan[2].grid, [24, 4, 1]);
         // Starting at 2047: first 2048 is not below from, so no per-head part.
         let at = nvfp4(&shape(2, 2047), RELAXED);
@@ -995,6 +1043,39 @@ mod tests {
     }
 
     #[test]
+    fn verifier_grids_fill_one_wave_of_the_device() {
+        let grids = |sm_count: u32, rows: u32, start: u64| {
+            let mut out = Vec::new();
+            plan_causal(CacheFormat::Nvfp4, &shape(rows, start), RELAXED, sm_count, &mut |l| {
+                out.push(l)
+            })
+            .unwrap();
+            out.iter().map(|l| l.grid[0]).collect::<Vec<_>>()
+        };
+        // Seven rows (6 mma tiles, one CTA per multiprocessor) on 170 multiprocessors: 42 splits over 4 key heads.
+        assert_eq!(grids(170, 7, 32_000)[0], 4 * 42);
+        // Three rows (3 tiles, two CTAs per multiprocessor): the 64-split cap.
+        assert_eq!(grids(170, 3, 32_000)[0], 4 * 64);
+        // No device information, or a device of one multiprocessor, and the shortest context.
+        assert_eq!(grids(0, 7, 32_000)[0], 4 * 64);
+        assert_eq!(grids(1, 7, 32_000)[0], 4);
+        assert_eq!(grids(170, 7, 2100)[0], 4 * 42);
+    }
+
+    #[test]
+    fn verifier_splits_are_bounded_by_the_keys_the_wave_and_the_scratch() {
+        assert_eq!(verify_splits(100, 4, 0), 4);
+        assert_eq!(verify_splits(1 << 20, 4, 0), MAX_VERIFY_SPLITS);
+        assert_eq!(verify_splits(1 << 20, 4, 170), 42);
+        assert_eq!(verify_splits(1 << 20, 4, 340), 64);
+        assert_eq!(verify_splits(1 << 20, 8, 4), 1);
+        assert_eq!(verify_splits(1 << 20, 0, 170), MAX_VERIFY_SPLITS);
+        assert_eq!(verify_ctas(0, 6), 0);
+        assert_eq!(verify_ctas(170, 6), 170);
+        assert_eq!(verify_ctas(170, 4), 340);
+    }
+
+    #[test]
     fn a_configured_fused_table_moves_where_the_fused_kernel_starts() {
         // Rows 4, group 6: the default starts the fused kernel at 4096 keys. A table that starts it at 2048 chooses it at
         // 3000 keys, and one that never starts it keeps the row twins at 5000. (The fused kernel serves only the keys
@@ -1002,7 +1083,10 @@ mod tests {
         let fused = |table: &[u32; FUSED_ROWS], last: u64| {
             let s = shape(4, last - 4);
             let mut out = Vec::new();
-            plan_causal_with(CacheFormat::Nvfp4, &s, RELAXED, table, &mut |launch| out.push(launch)).unwrap();
+            plan_causal_with(CacheFormat::Nvfp4, &s, RELAXED, table, 0, &mut |launch| {
+                out.push(launch)
+            })
+            .unwrap();
             out.iter().any(|l| l.kernel.name().contains("fused"))
         };
         let mut early = DEFAULT_FUSED_VERIFY_FROM;
@@ -1038,15 +1122,15 @@ mod tests {
         assert_eq!(plan[1].shared_bytes, 43744);
         assert!(plan[1].programmatic);
         let stride = 24u64 * 64 * 258;
-        // ..., row_stride, rows, from.
+        // ..., row_stride, rows, from, ctas.
         assert_eq!(
             words(&plan[1]),
-            [QK, KEYS, VALUES, 24, 4, POSITION, SCRATCH, stride, 5, 2048]
+            [QK, KEYS, VALUES, 24, 4, POSITION, SCRATCH, stride, 5, 2048, 0]
         );
-        assert_eq!(sizes(&plan[1]), [8, 8, 8, 4, 4, 8, 8, 8, 4, 4]);
+        assert_eq!(sizes(&plan[1]), [8, 8, 8, 4, 4, 8, 8, 8, 4, 4, 4]);
         // The GQA twin follows with fused = 1.
         assert_eq!(plan[2].grid, [4 * 64, 5, 1]);
-        assert_eq!(*plan[2].args.words().last().unwrap(), 1);
+        assert_eq!(plan[2].args.words()[plan[2].args.words().len() - 2], 1);
     }
 
     #[test]
@@ -1188,7 +1272,7 @@ mod tests {
         assert_eq!(plan[4].args.words()[10], 2);
         // The last launch of the large count is the last row's merge.
         let mut last = None;
-        plan_causal(CacheFormat::Nvfp4, &shape(1000, 10), both, &mut |l| last = Some(l)).unwrap();
+        plan_causal(CacheFormat::Nvfp4, &shape(1000, 10), both, 0, &mut |l| last = Some(l)).unwrap();
         assert_eq!(last.unwrap().kernel.name(), "euhedral_attention_merge_nvfp4");
     }
 
@@ -1209,7 +1293,7 @@ mod tests {
         let mut s = shape(2, 10);
         s.scratch = DevicePtr::NULL;
         let mut count = 0;
-        let result = plan_causal(CacheFormat::Nvfp4, &s, ROW_EXACT, &mut |_| count += 1);
+        let result = plan_causal(CacheFormat::Nvfp4, &s, ROW_EXACT, 0, &mut |_| count += 1);
         assert_eq!(result, Err(PlanError::InvalidArgument));
         assert_eq!(count, 0);
     }
