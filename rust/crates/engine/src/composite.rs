@@ -10,7 +10,7 @@ use euhedral_inference_edrl::{TensorEntry, TensorTable, WeightFormat};
 
 use crate::error::{EngineError, PlanError};
 use crate::generation::MAX_VERIFIED;
-use crate::model::{TRELLIS_COMPANIONS, companion_name, is_companion, trellis_logical};
+use crate::model::{Speculation, TRELLIS_COMPANIONS, companion_name, is_companion, trellis_logical};
 use crate::residency::planner::{Placement, Tier};
 
 /// The objects the choosable projections are named under.
@@ -98,6 +98,18 @@ pub(crate) fn composed_depth(
         )));
     }
     Ok(Some(depth))
+}
+
+/// Refuses a composite that gives an MTP draft depth to a model that drafts with DFlash2: the depth would be
+/// ignored.
+pub(crate) fn refuse_depth_for_dflash2(speculation: Speculation, composite: &Composite) -> Result<(), EngineError> {
+    match (composite.draft_depth, speculation) {
+        (Some(depth), Speculation::Dflash2) => Err(invalid(format!(
+            "the composite's draft depth {depth} is an MTP setting, and this model drafts with DFlash2; remove it or \
+             set speculation.mode to mtp"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Refuses a plan that holds an object a replacement supplies on the disk tier, which reads the base's file only.
@@ -455,6 +467,23 @@ mod tests {
         assert!(composed_depth(None, &half, &depth(Some(3))).is_err());
         let head_only = table([entry_named("text/draft_head"), norm(4096)]);
         assert!(composed_depth(None, &head_only, &depth(Some(3))).is_err());
+    }
+
+    #[test]
+    fn a_composite_depth_is_refused_when_the_model_drafts_with_dflash2() {
+        let with = Composite {
+            draft_depth: Some(3),
+            ..Composite::default()
+        };
+        let refusal = refuse_depth_for_dflash2(Speculation::Dflash2, &with)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("draft depth 3") && refusal.contains("DFlash2"),
+            "{refusal}"
+        );
+        refuse_depth_for_dflash2(Speculation::Mtp, &with).unwrap();
+        refuse_depth_for_dflash2(Speculation::Dflash2, &Composite::default()).unwrap();
     }
 
     #[test]

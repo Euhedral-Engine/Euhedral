@@ -24,7 +24,6 @@ use euhedral_memory::{
 };
 
 use crate::error::{HostFigures, PlanError};
-use crate::generation::MAX_VERIFIED;
 use crate::model::{
     ArtifactProfile, LayerIndex, MTP_ATTENTION_PACK, MTP_PACK_HALVES, ModelConfig, Role, Speculation, object_key,
     trellis_logical, validate_inventory,
@@ -188,7 +187,7 @@ pub struct ResidencyPlan {
     pub rows: WorkspaceRows,
     /// What the projections and the drafter make of the artifact.
     pub profile: ArtifactProfile,
-    /// Drafts per verification (0 without a drafter), at most [`crate::generation::MAX_VERIFIED`]: what every size of the plan's
+    /// Drafts per verification (0 without a drafter), at most `MAX_VERIFIED`: what every size of the plan's
     /// verification state is computed from.
     pub draft_depth: usize,
     /// Rows of one step of a teacher-forced run that takes several rows at a time, which every sequence is sized to
@@ -437,14 +436,6 @@ pub fn plan_closest(
     validate_inventory(config, table)?;
     let profile = ArtifactProfile::of(table, config)?.under(settings.speculation.mode, &settings.model.artifact)?;
     let draft_depth = profile.speculative_depth()?;
-    if let Some(stored) = profile
-        .draft_depth
-        .filter(|stored| profile.speculation == Speculation::Mtp && usize::from(*stored) > draft_depth)
-    {
-        log::info!(
-            "the artifact stores an MTP draft depth of {stored}; one verification checks at most {MAX_VERIFIED} drafts, so the plan uses {draft_depth}"
-        );
-    }
     let context = settings.context;
     let max_tokens = u64::from(context.max_tokens);
     if max_tokens == 0 {

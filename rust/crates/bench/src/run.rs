@@ -200,6 +200,8 @@ pub fn snapshot(options: &Options, runtime: &EngineRuntime) -> Value {
             "planContextTokens": plan.max_context_tokens,
             "artifact": artifact,
             "speculation": options.speculation.label(),
+            "drafter": plan.drafts_with().name(),
+            "draftDepth": plan.draft_depth,
             "prefixCacheBytes": plan.prefix_cache_bytes,
             "kvDeviceTokens": plan.kv_device_tokens,
             "kvHostTokens": plan.kv_host_tokens,

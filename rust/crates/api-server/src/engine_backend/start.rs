@@ -127,7 +127,7 @@ impl Engine for RuntimeEngine {
         EngineReport {
             artifact: self.artifact.clone(),
             family: family_name(ModelFamily::DenseV2).to_owned(),
-            speculation: if depth > 0 { "mtp" } else { "none" }.to_owned(),
+            speculation: runtime.plan().drafts_with().name().to_owned(),
             speculative_depth: depth,
             workers: runtime.lattice().active_workers(),
             allocated_device_bytes: runtime.report().allocated_bytes,

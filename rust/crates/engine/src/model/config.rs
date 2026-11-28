@@ -209,6 +209,17 @@ pub struct ArtifactProfile {
     pub has_dflash2: bool,
 }
 
+impl Speculation {
+    /// The drafter's name as the settings and the reports spell it: `none`, `mtp` or `dflash2`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Speculation::None => "none",
+            Speculation::Mtp => "mtp",
+            Speculation::Dflash2 => "dflash2",
+        }
+    }
+}
+
 impl ArtifactProfile {
     /// Reads the profile from the text layers' projections and from the presence of the MTP layer and draft head
     /// (`ArtifactProfile.of`). The BF16 projections are ignored when any other quantization is present, since the
@@ -293,13 +304,20 @@ impl ArtifactProfile {
                 speculation: Speculation::Mtp,
                 ..self
             }),
-            SpeculationMode::Mtp => Err(missing("mtp", "an MTP layer and draft head")),
+            SpeculationMode::Mtp => Err(missing("mtp", "MTP layer and draft head")),
             SpeculationMode::Dflash2 if self.has_dflash2 => Ok(Self {
                 speculation: Speculation::Dflash2,
                 ..self
             }),
-            SpeculationMode::Dflash2 => Err(missing("dflash2", "a DFlash2 drafter")),
+            SpeculationMode::Dflash2 => Err(missing("dflash2", "DFlash2 drafter")),
         }
+    }
+
+    /// The stored MTP depth and the depth the plan uses, when the stored one is above [`MAX_VERIFIED`] and so is
+    /// capped; `None` otherwise.
+    pub fn capped_depth(&self) -> Option<(u8, usize)> {
+        let stored = self.draft_depth.filter(|_| self.speculation == Speculation::Mtp)?;
+        (usize::from(stored) > MAX_VERIFIED).then_some((stored, MAX_VERIFIED))
     }
 
     /// The attention cache format a sequence takes unless the settings select one: BF16 for the unquantized model,

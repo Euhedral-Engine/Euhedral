@@ -219,7 +219,7 @@ pub fn evaluate(scenario: &Scenario, recorder: &Recorder, is_eos: impl Fn(u32) -
     let decode_quanta: Vec<&QuantumRecord> = recorder.quanta.iter().filter(|q| q.phase == Phase::Decode).collect();
 
     // Tokens 2..N come from decode; with speculative steps, the tokens the steps committed.
-    let mut sampled = tokens.len().saturating_sub(1);
+    let sampled = tokens.len().saturating_sub(1);
     let decode_end = last;
     let mut decode_quanta_sum = (sampled > 0 && !decode_quanta.is_empty()).then(|| {
         decode_quanta
@@ -266,7 +266,6 @@ pub fn evaluate(scenario: &Scenario, recorder: &Recorder, is_eos: impl Fn(u32) -
                 })
                 .collect(),
         });
-        sampled = committed;
         decode_quanta_sum = Some(verify);
     }
 

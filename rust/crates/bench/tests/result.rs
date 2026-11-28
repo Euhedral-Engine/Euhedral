@@ -385,7 +385,9 @@ fn speculative_steps_fill_the_block_and_set_the_window() {
     assert_eq!(speculative.mean_accepted_per_verification, 1.0);
     assert_eq!(speculative.verify_nanos, ms(14));
     assert_eq!(speculative.draft_nanos, ms(6));
-    assert_eq!(outcome.work.decode_sampled_tokens, Some(4));
+    // Every token after the first is decoded, whichever step found it; the window runs from the first to the last.
+    assert_eq!(outcome.work.decode_sampled_tokens, Some(8));
+    assert_eq!(outcome.timings.unwrap().decode, Some(ms(80)));
     assert_eq!(outcome.timings.unwrap().decode_quanta_sum, Some(ms(14)));
 
     // Without steps the block is null.
