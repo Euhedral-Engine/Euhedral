@@ -206,8 +206,8 @@ fn decode_qualified(rows: u32, in_features: u32, out_features: u32) -> bool {
     rows <= 8 * DECODE_GROUPS_MAX && in_features.is_multiple_of(128) && out_features.is_multiple_of(16)
 }
 
-/// The decode tile of a shape: the 4-warp 32-row tile (`true`) above 5120 inputs when the outputs allow it, else the
-/// 8-warp 16-row tile.
+/// The decode tile of a shape: the 4-warp tile (`true`) above 5120 inputs when the outputs are whole 32s, else the
+/// 8-warp tile. Both own 16 output rows per CTA; the tile fixes the order in which a row's K is summed.
 pub fn decode_tile(in_features: u32, out_features: u32) -> bool {
     in_features > 5120 && out_features.is_multiple_of(32)
 }
@@ -318,11 +318,8 @@ struct Pointers {
 
 fn decode_launch(rows: u32, in_features: u32, out_features: u32, layout: Nvfp4Layout, at: &Pointers) -> Launch {
     let tile = decode_tile(in_features, out_features);
-    let (grid, block) = if tile {
-        (out_features / 32, 128)
-    } else {
-        (out_features / 16, 256)
-    };
+    let block = if tile { 128 } else { 256 };
+    let grid = out_features / 16;
     let args = Arguments::new()
         .pointer(at.input)
         .pointer(at.weights)

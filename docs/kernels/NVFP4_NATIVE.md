@@ -194,7 +194,7 @@ One to eight BF16 token rows run `nvfp4::decode_rows<M>` (`native/src/nvfp4/nvfp
 - A token row's result never depends on the other columns, so every row of an M-row call is bit for bit the one-row call:
   row exactness holds by construction, at every M, with no per-row FMA sequence.
 - Warps split K into 128-value chunks (chunk c on warp c mod W) and sum in warp order. The tile is a function of the shape
-  (`decode_tile`): `_w8` (16 rows per CTA, 8 warps) for K up to 5120, `_w4` (32 rows per CTA, 4 warps) above. One-row and
+  (`decode_tile`): `_w8` (16 rows per CTA, 8 warps) for K up to 5120, `_w4` (16 rows per CTA, 4 warps) above. One-row and
   multi-row calls on a tensor therefore share their summation order.
 - Teacher-forced on the SD4 artifact (`euhedral-bench dump`, 2048 tokens after 512) the mean NLL is 2.2286
   nats; the FP32 FMA GEMV (rejected below) measured 2.2281 on the same tokens (paired dNLL +0.0005 ± 0.0022, KL 0.0036).

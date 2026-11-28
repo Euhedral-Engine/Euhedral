@@ -280,15 +280,15 @@ fn nvfp4_launch_shapes_follow_the_route_of_the_shape() {
     };
     assert_eq!(
         record(1, PLAIN),
-        ["euhedral_nvfp4_decode_rows1_w4 grid=160,1,1 block=128,1,1 smem=0"]
+        ["euhedral_nvfp4_decode_rows1_w4 grid=320,1,1 block=128,1,1 smem=0"]
     );
     assert_eq!(
         record(5, PLAIN),
-        ["euhedral_nvfp4_decode_rows5_w4 grid=160,1,1 block=128,1,1 smem=0"]
+        ["euhedral_nvfp4_decode_rows5_w4 grid=320,1,1 block=128,1,1 smem=0"]
     );
     assert_eq!(
         record(20, VERIFY),
-        ["euhedral_nvfp4_decode_groups3_w4 grid=160,1,1 block=128,1,1 smem=0"]
+        ["euhedral_nvfp4_decode_groups3_w4 grid=320,1,1 block=128,1,1 smem=0"]
     );
     if rig.library.nvfp4_native_available() {
         // The K split aims at two blocks per multiprocessor of the device over the 80 column tiles of the 5120 rows

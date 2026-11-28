@@ -77,14 +77,27 @@ def sd4_tensor(rng, rows, k):
 
 
 # Decode tiles (nvfp4/kernels.cu): output rows per CTA and threads per CTA.
-TILES = {"w8": (16, 256), "w4": (32, 128)}
+TILES = {"w8": (16, 256), "w4": (16, 128)}
+
+
+# The 4-warp decode tile with 32 output rows per CTA, which production no longer launches: the rows per CTA must not
+# change a bit of the result.
+PROBES = b"""
+#include "nvfp4/kernels.cu"
+#include "reference/kernels.cu"
+extern "C" __global__ __launch_bounds__(128) void probe_decode_rows4_w4_32(
+        const unsigned short* input, const unsigned char* weights, unsigned short* output,
+        unsigned int in_features, unsigned int out_features) {
+    nvfp4::decode_rows<4, false, 2, 4>(input, weights, output, in_features, out_features);
+}
+"""
 
 
 @unittest.skipIf(UNAVAILABLE is not None, UNAVAILABLE or "")
 class Nvfp4KernelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.gpu = Gpu(b'#include "nvfp4/kernels.cu"\n#include "reference/kernels.cu"\n')
+        cls.gpu = Gpu(PROBES)
         cls.rng = np.random.default_rng(0xF4)
 
     @classmethod
@@ -119,6 +132,14 @@ class Nvfp4KernelTest(unittest.TestCase):
                     x = bf16(self.rng.standard_normal((1, k)).astype(np.float32))
                     expected = (x.astype(np.float64) @ dense.astype(np.float64).T)
                     self.assert_close(self.decode(tile, x, weights, n), expected, np.abs(expected).max())
+
+    def test_rows_per_cta_do_not_change_the_bits_of_the_four_warp_tile(self):
+        for k, n in ((5248, 64), (6144, 96), (17408, 64)):
+            with self.subTest(k=k, n=n):
+                weights, _ = tensor(self.rng, n, k)
+                x = bf16(self.rng.standard_normal((4, k)).astype(np.float32))
+                wide = self.run_kernel("probe_decode_rows4_w4_32", n // 32, x, weights, n, [C.c_uint(k), C.c_uint(n)], 4)
+                self.assert_bitwise(self.decode("w4", x, weights, n), wide)
 
     def test_multi_row_decode_is_bitwise_one_row_decode(self):
         for tile in TILES:

@@ -70,11 +70,11 @@ fn decode_tile_choice() {
     assert!(decode_tile(5248, 64));
     assert!(!decode_tile(5248, 48));
     assert!(!decode_tile(4096, 64));
-    // Grid out / 32 and 128 threads, or out / 16 and 256.
+    // Grid out / 16, with 128 threads or 256.
     let wide = linear(1, 5248, 64);
     let wide = only(&wide);
     assert_eq!(wide.kernel.name(), "euhedral_nvfp4_decode_rows1_w4");
-    assert_eq!((wide.grid, wide.block, wide.shared_bytes), ([2, 1, 1], [128, 1, 1], 0));
+    assert_eq!((wide.grid, wide.block, wide.shared_bytes), ([4, 1, 1], [128, 1, 1], 0));
     let narrow = linear(1, 5248, 48);
     let narrow = only(&narrow);
     assert_eq!(narrow.kernel.name(), "euhedral_nvfp4_decode_rows1_w8");
@@ -122,7 +122,7 @@ fn row_edges_of_the_decode_kernels() {
     let plan = plan_linear(&operands(20, 5248, 64, Nvfp4Layout::Sd4), false).unwrap();
     let launch = only(&plan);
     assert_eq!(launch.kernel.name(), "euhedral_nvfp4_decode_groups3_w4_sd4");
-    assert_eq!((launch.grid, launch.block), ([2, 1, 1], [128, 1, 1]));
+    assert_eq!((launch.grid, launch.block), ([4, 1, 1], [128, 1, 1]));
 }
 
 #[test]
