@@ -419,10 +419,10 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                             results.append(self.gpu.download(scratch, m * stride * 4))
                         self.assertEqual(results[0], results[1])
 
-    def test_verifier_rows_under_any_split_policy_match_one_row_decode_within_tolerance(self):
+    def test_verifier_rows_under_any_split_policy_equal_one_row_decode_bitwise(self):
         """The verifier rows (per-head twin below 2048 keys, the fused kernel or the GQA twin from 2048, the row merge)
-        under a split count bounded by `ctas` equal the one-row decode at each row's position up to the reduction
-        order: one page, partial pages, a split-span change inside the rows, one split and the 64-split cap."""
+        under a split count bounded by `ctas` equal, bit for bit, the one-row decode at each row's position under the
+        same bound: one page, partial pages, a split-span change inside the rows, one split and the 64-split cap."""
         query_heads, heads = 24, 4
         rng = np.random.default_rng(0x51a7)
         stride = query_heads * 64 * 258
@@ -469,7 +469,7 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                         for r in range(m):
                             length = start + r + 1
                             gqa = length >= 2048
-                            splits = min(64, (length + 31) // 32 if gqa else (length + 47) // 48)
+                            splits = verify_splits(length, heads, ctas) if gqa else min(64, (length + 47) // 48)
                             rqk = self.owned(scope, self.gpu.upload(qk[r].tobytes()))
                             rgate = self.owned(scope, self.gpu.upload(gate[r].tobytes()))
                             out = self.owned(scope, self.gpu.zeros(row_bytes, 0x5A))
@@ -482,15 +482,8 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                                 self.gpu.launch('euhedral_attention_decode_nvfp4', query_heads * splits, args, block=128)
                             self.gpu.launch('euhedral_attention_merge_nvfp4', query_heads,
                                             [P(rgate), P(out), P(one), U(query_heads), U(heads), U(splits)], block=128)
-                            actual = (np.frombuffer(rows[r * row_bytes:(r + 1) * row_bytes], np.uint16)
-                                      .astype(np.uint32) << 16).view(np.float32)
-                            expected = (np.frombuffer(self.gpu.download(out, row_bytes), np.uint16)
-                                        .astype(np.uint32) << 16).view(np.float32)
-                            self.assertTrue(np.isfinite(actual).all(), f"row {r}")
-                            bound = 2 ** -7 * np.abs(expected) + 2 ** -9 * np.abs(expected).max()
-                            self.assertTrue((np.abs(actual - expected) <= bound).all(),
-                                            f"row {r} at length {length}: largest difference "
-                                            f"{np.abs(actual - expected).max()} of {np.abs(expected).max()}")
+                            self.assertEqual(rows[r * row_bytes:(r + 1) * row_bytes], self.gpu.download(out, row_bytes),
+                                             f"row {r} at length {length}")
 
     def test_gqa_decode_warp_specialized_equals_single_warp_reference_bitwise(self):
         """The three-warp GQA decode kernels and the batched merge equal, bit for bit, the single-warp kernels and the

@@ -34,8 +34,7 @@ pub enum PlanError {
 /// The launch modes: row-exact execution and exact numerics (`row_exact`, `exact_numerics`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modes {
-    /// Every row computes as a one-row launch would, except that the NVFP4 verifier rows from 2048 keys split their keys
-    /// by the device's wave (`attention::verify_splits`) and so reduce in another fp32 order.
+    /// Every row computes as a one-row launch would.
     pub row_exact: bool,
     /// The key-ordered softmax sum and the per-element decode kernel.
     pub exact_numerics: bool,

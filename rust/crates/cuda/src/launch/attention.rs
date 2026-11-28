@@ -105,17 +105,18 @@ pub const DEFAULT_FUSED_VERIFY_FROM: [u32; FUSED_ROWS] =
 /// The most key splits a verified row holds partials for (`query_heads * 64 * 258` floats per row).
 pub const MAX_VERIFY_SPLITS: u32 = 64;
 
-/// The CTAs one wave of the fused verifier kernel for `tiles` mma tiles holds on `sm_count` streaming multiprocessors:
-/// the kernels of up to four tiles are built for two resident CTAs per multiprocessor, the others for one. Zero for
-/// `sm_count` 0 (no device information).
-pub const fn verify_ctas(sm_count: u32, tiles: u32) -> u32 {
-    sm_count.saturating_mul(if tiles <= 4 { 2 } else { 1 })
+/// The CTAs of one wave of the device, the bound of the key splits of every NVFP4 GQA decode launch (the one-row
+/// kernel, the row twin, the fused verifier and their merges): one per streaming multiprocessor, the most the fused
+/// kernels of five and six mma tiles hold. Zero for `sm_count` 0 (no device information).
+pub const fn verify_ctas(sm_count: u32) -> u32 {
+    sm_count
 }
 
-/// The key splits of the GQA verifier kernels (the row twin, the fused kernel and the merge) for a row of `keys` keys
+/// The key splits of the NVFP4 GQA decode kernels (one-row, row twin, fused kernel and merge) for a row of `keys` keys
 /// on a grid of `key_heads` KV heads: 32-key splits, at most [`MAX_VERIFY_SPLITS`] and, when `ctas` is not 0, at most
-/// `ctas / key_heads` (at least 1), so that the grid fits one wave of `ctas` CTAs. `ctas` 0 is the one-row decode's
-/// count. The kernels compute the same count from the row's length (`attention_verify_splits`).
+/// `ctas / key_heads` (at least 1), so that the grid fits one wave of `ctas` CTAs. One row at a position and a
+/// verified row at the same position take the same count, so they reduce in the same order. The kernels compute the
+/// same count from the row's length (`attention_verify_splits`).
 pub const fn verify_splits(keys: u32, key_heads: u32, ctas: u32) -> u32 {
     let mut most = MAX_VERIFY_SPLITS;
     if ctas != 0 && key_heads != 0 {
@@ -127,6 +128,16 @@ pub const fn verify_splits(keys: u32, key_heads: u32, ctas: u32) -> u32 {
     }
     let wanted = keys.div_ceil(32);
     if wanted < most { wanted } else { most }
+}
+
+/// The CTA bound of the GQA decode launches over `kernels`' cache: one wave of the device for NVFP4, none (64 splits)
+/// for the other cache.
+fn decode_ctas(kernels: &Kernels, sm_count: u32) -> u32 {
+    if kernels.fused.is_some() {
+        verify_ctas(sm_count)
+    } else {
+        0
+    }
 }
 
 fn fused_from_keys(table: &[u32; FUSED_ROWS], rows: u32) -> u32 {
@@ -326,8 +337,8 @@ pub fn plan_causal(
 
 /// [`plan_causal`] with `fused_from`, the fewest keys at which the fused verifier kernel serves each count of verified
 /// rows (`kernels.fused-verify-from`); the default table is [`DEFAULT_FUSED_VERIFY_FROM`]. `sm_count` is the device's
-/// streaming multiprocessors, which size the key splits of the NVFP4 verifier rows from 2048 keys ([`verify_splits`]);
-/// 0 keeps the one-row decode's split count.
+/// streaming multiprocessors, which size the key splits of the NVFP4 GQA decode from 2048 keys ([`verify_splits`]);
+/// 0 keeps 64 splits.
 pub fn plan_causal_with(
     format: CacheFormat,
     shape: &CausalShape,
@@ -419,7 +430,7 @@ fn plan_causal_at(
     if rows > 1 {
         plan_prefill(kernels, s, grid as u32, modes.exact_numerics, sink);
     } else {
-        plan_decode(kernels, s, position_offset, modes.exact_numerics, sink);
+        plan_decode(kernels, s, position_offset, modes.exact_numerics, sm_count, sink);
     }
     Ok(())
 }
@@ -440,12 +451,7 @@ fn plan_row_twins(
     let first = (s.start as u32).wrapping_add(1);
     let last = (s.start as u32).wrapping_add(rows);
     let row_stride = u64::from(query_heads) * 64 * 258;
-    // the GQA verifier kernels fill one wave of the device (NVFP4 only; the other cache keeps the one-row split count).
-    let ctas = if kernels.fused.is_some() {
-        verify_ctas(sm_count, (rows.wrapping_mul(group).wrapping_add(7) / 8).max(2))
-    } else {
-        0
-    };
+    let ctas = decode_ctas(kernels, sm_count);
     if first < from {
         let below = if last < from { last } else { from - 1 };
         let splits = (below.wrapping_add(47) / 48).min(64);
@@ -564,7 +570,14 @@ fn plan_prefill(kernels: &Kernels, s: &CausalShape, grid: u32, exact: bool, sink
 }
 
 /// One row, the decode kernel then the merge.
-fn plan_decode(kernels: &Kernels, s: &CausalShape, position_offset: u64, exact: bool, sink: &mut impl FnMut(Launch)) {
+fn plan_decode(
+    kernels: &Kernels,
+    s: &CausalShape,
+    position_offset: u64,
+    exact: bool,
+    sm_count: u32,
+    sink: &mut impl FnMut(Launch),
+) {
     // each CTA scans about 48 keys.
     let length = (s.start as u32).wrapping_add(1);
     // The sums are u64, so the count does not wrap near u32::MAX keys.
@@ -575,7 +588,7 @@ fn plan_decode(kernels: &Kernels, s: &CausalShape, position_offset: u64, exact: 
     // relaxed numerics from 2048 keys: one three-warp tensor-core CTA per (KV head, 32-key split).
     let group = s.query_heads / s.key_heads;
     if !exact && length >= 2048 && group <= 8 {
-        splits = (u64::from(length) + 31).div_euclid(32).min(64) as u32;
+        splits = verify_splits(length, s.key_heads, decode_ctas(kernels, sm_count));
         decode = kernels.decode_gqa;
         grid = s.key_heads.wrapping_mul(splits);
         block = 96;
@@ -1043,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn verifier_grids_fill_one_wave_of_the_device() {
+    fn gqa_decode_grids_fill_one_wave_of_the_device() {
         let grids = |sm_count: u32, rows: u32, start: u64| {
             let mut out = Vec::new();
             plan_causal(CacheFormat::Nvfp4, &shape(rows, start), RELAXED, sm_count, &mut |l| {
@@ -1052,14 +1065,21 @@ mod tests {
             .unwrap();
             out.iter().map(|l| l.grid[0]).collect::<Vec<_>>()
         };
-        // Seven rows (6 mma tiles, one CTA per multiprocessor) on 170 multiprocessors: 42 splits over 4 key heads.
+        // 170 multiprocessors over 4 key heads: 42 splits for every row count.
         assert_eq!(grids(170, 7, 32_000)[0], 4 * 42);
-        // Three rows (3 tiles, two CTAs per multiprocessor): the 64-split cap.
-        assert_eq!(grids(170, 3, 32_000)[0], 4 * 64);
+        assert_eq!(grids(170, 3, 32_000)[0], 4 * 42);
         // No device information, or a device of one multiprocessor, and the shortest context.
         assert_eq!(grids(0, 7, 32_000)[0], 4 * 64);
         assert_eq!(grids(1, 7, 32_000)[0], 4);
         assert_eq!(grids(170, 7, 2100)[0], 4 * 42);
+        // One row at the same length takes the same split count: decode grid and merge argument.
+        assert_eq!(grids(170, 1, 31_999)[0], 4 * 42);
+        let mut one = Vec::new();
+        plan_causal(CacheFormat::Nvfp4, &shape(1, 31_999), RELAXED, 170, &mut |l| {
+            one.push(l)
+        })
+        .unwrap();
+        assert_eq!(*one[1].args.words().last().unwrap(), 42);
     }
 
     #[test]
@@ -1070,9 +1090,8 @@ mod tests {
         assert_eq!(verify_splits(1 << 20, 4, 340), 64);
         assert_eq!(verify_splits(1 << 20, 8, 4), 1);
         assert_eq!(verify_splits(1 << 20, 0, 170), MAX_VERIFY_SPLITS);
-        assert_eq!(verify_ctas(0, 6), 0);
-        assert_eq!(verify_ctas(170, 6), 170);
-        assert_eq!(verify_ctas(170, 4), 340);
+        assert_eq!(verify_ctas(0), 0);
+        assert_eq!(verify_ctas(170), 170);
     }
 
     #[test]

@@ -203,7 +203,7 @@ pub fn split_geometry(
     };
     let tiles = (rows * group).div_ceil(8).max(2);
     let above = if last >= from {
-        let ctas = verify_ctas(sm_count, u32::try_from(tiles).unwrap_or(u32::MAX));
+        let ctas = verify_ctas(sm_count);
         let keys = u32::try_from(last).unwrap_or(u32::MAX);
         u64::from(verify_splits(keys, u32::try_from(key_heads).unwrap_or(u32::MAX), ctas))
     } else {
@@ -468,10 +468,10 @@ mod tests {
         let geometry = |start, rows, sm_count| {
             split_geometry(start, rows, GROUP, KEY_HEADS, sm_count, &DEFAULT_FUSED_VERIFY_FROM) & 0xff
         };
-        // 7 rows of 6 heads are 6 mma tiles, one CTA per multiprocessor: 170 / 4 key heads.
+        // One wave of 170 multiprocessors over 4 key heads, whatever the rows (one row included).
         assert_eq!(geometry(4000, 7, 170), 42);
-        // 4 rows are 3 tiles, two CTAs per multiprocessor: 340 / 4 reaches the 64 cap.
-        assert_eq!(geometry(4000, 4, 170), 64);
+        assert_eq!(geometry(4000, 4, 170), 42);
+        assert_eq!(geometry(4000, 1, 170), 42);
         // Short rows keep one split per 32 keys, and no device information keeps the cap.
         assert_eq!(geometry(2100, 7, 170), 42);
         assert_eq!(geometry(2049, 7, 8), 2);
