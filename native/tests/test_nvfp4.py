@@ -77,27 +77,14 @@ def sd4_tensor(rng, rows, k):
 
 
 # Decode tiles (nvfp4/kernels.cu): output rows per CTA and threads per CTA.
-TILES = {"w8": (16, 256), "w4": (16, 128)}
-
-
-# The 4-warp decode tile with 32 output rows per CTA, which production no longer launches: the rows per CTA must not
-# change a bit of the result.
-PROBES = b"""
-#include "nvfp4/kernels.cu"
-#include "reference/kernels.cu"
-extern "C" __global__ __launch_bounds__(128) void probe_decode_rows4_w4_32(
-        const unsigned short* input, const unsigned char* weights, unsigned short* output,
-        unsigned int in_features, unsigned int out_features) {
-    nvfp4::decode_rows<4, false, 2, 4>(input, weights, output, in_features, out_features);
-}
-"""
+TILES = {"w8": (16, 256), "w4": (16, 128), "w4r2": (32, 128)}
 
 
 @unittest.skipIf(UNAVAILABLE is not None, UNAVAILABLE or "")
 class Nvfp4KernelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.gpu = Gpu(PROBES)
+        cls.gpu = Gpu(b'#include "nvfp4/kernels.cu"\n#include "reference/kernels.cu"\n')
         cls.rng = np.random.default_rng(0xF4)
 
     @classmethod
@@ -118,7 +105,7 @@ class Nvfp4KernelTest(unittest.TestCase):
         self.assertTrue((error <= bound).all(), f"max error {error.max()} at {np.unravel_index(error.argmax(), error.shape)}")
 
     def decode(self, tile, x, weights, n, suffix=""):
-        """Decode kernel of `tile` (w8: 16 rows per CTA, 8 warps; w4: 32 rows per CTA, 4 warps) on x's rows."""
+        """Decode kernel of `tile` (w8: 16 rows per CTA, 8 warps; w4: 16 rows, 4 warps; w4r2: 32 rows, 4 warps) on x's rows."""
         rows, k = x.shape
         per_cta, block = TILES[tile]
         return self.run_kernel(f"euhedral_nvfp4_decode_rows{rows}_{tile}{suffix}", n // per_cta, x, weights, n,
@@ -135,11 +122,15 @@ class Nvfp4KernelTest(unittest.TestCase):
 
     def test_rows_per_cta_do_not_change_the_bits_of_the_four_warp_tile(self):
         for k, n in ((5248, 64), (6144, 96), (17408, 64)):
-            with self.subTest(k=k, n=n):
-                weights, _ = tensor(self.rng, n, k)
-                x = bf16(self.rng.standard_normal((4, k)).astype(np.float32))
-                wide = self.run_kernel("probe_decode_rows4_w4_32", n // 32, x, weights, n, [C.c_uint(k), C.c_uint(n)], 4)
-                self.assert_bitwise(self.decode("w4", x, weights, n), wide)
+            weights, _ = tensor(self.rng, n, k)
+            for rows in (1, 4, 8):
+                with self.subTest(kernel="decode", k=k, rows=rows):
+                    x = bf16(self.rng.standard_normal((rows, k)).astype(np.float32))
+                    self.assert_bitwise(self.decode("w4", x, weights, n), self.decode("w4r2", x, weights, n))
+            for rows in (9, 24):
+                with self.subTest(kernel="groups", k=k, rows=rows):
+                    x = bf16(self.rng.standard_normal((rows, k)).astype(np.float32))
+                    self.assert_bitwise(self.decode_groups("w4", x, weights, n), self.decode_groups("w4r2", x, weights, n))
 
     def test_multi_row_decode_is_bitwise_one_row_decode(self):
         # 640 inputs: fewer chunks than warps; 5376: chunks that do not divide into the warps' loads in flight.

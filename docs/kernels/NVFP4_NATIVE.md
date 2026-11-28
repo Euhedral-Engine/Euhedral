@@ -194,7 +194,9 @@ One to eight BF16 token rows run `nvfp4::decode_rows<M>` (`native/src/nvfp4/nvfp
 - A token row's result never depends on the other columns, so every row of an M-row call is bit for bit the one-row call:
   row exactness holds by construction, at every M, with no per-row FMA sequence.
 - Warps split K into 128-value chunks (chunk c on warp c mod W) and sum in warp order. The tile is a function of the shape
-  (`decode_tile`): `_w8` (16 rows per CTA, 8 warps) for K up to 5120, `_w4` (16 rows per CTA, 4 warps) above. One-row and
+  (`decode_tile`): `_w8` (16 rows per CTA, 8 warps) for K up to 5120, `_w4` (16 rows per CTA, 4 warps) above, or
+  `_w4r2` (the same tile with 32 rows per CTA) where 32-row CTAs still number at least two per multiprocessor
+  (`decode_rows_per_cta`). One-row and
   multi-row calls on a tensor therefore share their summation order.
 - Teacher-forced on the SD4 artifact (`euhedral-bench dump`, 2048 tokens after 512) the mean NLL is 2.2286
   nats; the FP32 FMA GEMV (rejected below) measured 2.2281 on the same tokens (paired dNLL +0.0005 ± 0.0022, KL 0.0036).
@@ -218,7 +220,9 @@ the native skinny kernel at 8 rows and 3-6 us faster from 2 to 7, so everything 
   launches): 16 rows x 4 warps (320 / 320 CTAs, the shipped `_w4`) 32.5 / 34.5 and 12.8 / 13.6; 32 x 4 44.6 / 47.8 and
   16.6 / 17.8 (160 / 160 CTAs, fewer than one per SM); 16 x 8 30.5 / 31.8 and 12.1 / 12.6, which splits K eight ways and so
   changes the summation order; 32 x 8 32.8 / 33.5; 64-row tiles and 2 or 32 warps are slower. The 16 x 4 tile keeps the 32 x 4
-  tile's per-row sums bit for bit. Past one row the `_w4` loop keeps two chunks of loads in flight per warp (7 rows 40.3 to
+  tile's per-row sums bit for bit, so the planner picks between them from the multiprocessor count (32 x 4 only on a
+  card of 80 or fewer for the 5120 outputs; unmeasured, this card has 170). Past one row the `_w4` loop keeps two chunks
+  of loads in flight per warp (7 rows 40.3 to
   34.5 on down; at one row the unpipelined loop is fastest). gate_up (K = 5120): 32 x 8 120.2 / 120.5 and 32 x 4 125.1 / 125.2
   against 115.0 / 120.6 for 16 x 8. Short K needs more warps per output row to keep loads in flight.
 - **The decode kernels beyond 8 rows** (prefill quanta of 9 to 64 rows): T groups of 8 token rows as the N columns of MMAs
