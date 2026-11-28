@@ -3,10 +3,11 @@
 // Fused verifier rows: one CTA per (KV head, key split) serves every verified row's query-head group at once, so each
 // 16-key tile of the cache is loaded and expanded once for all rows instead of once per row. Column c of the NT mma
 // tiles (8 columns each) is row first + c / G, query head c % G of the KV head's group. Each column is computed by the
-// same operations in the same order as the one-row GQA kernel (gqa_decode::decode_block) at that row's length, so the
-// partials are bit for bit those of the row twin: the rows served here share the one-row split partition (split count
-// and span), so their tiles start at the same keys, and a column's keys past its row's end are masked; a tile wholly
-// past a row's end leaves that row's state unchanged (scale exp(0) = 1, zero probabilities against finite values).
+// same operations in the same order as the one-row GQA kernel (gqa_decode::decode_block) at that row's length and
+// split partition, so the partials are bit for bit those of the row twin: the rows served here share the last row's
+// split partition (split count and span), so their tiles start at the same keys, and a column's keys past its row's
+// end are masked; a tile wholly past a row's end leaves that row's state unchanged (scale exp(0) = 1, zero
+// probabilities against finite values).
 //
 // Warps: NT score warps (one mma tile of queries each, the QK chain over the shared raw K tile), one loader warp (the
 // raw K and V tiles by a cp.async ring of Stages<Kv>::kCount tiles, V expanded once to FP16 rows), NT consumer warps
@@ -253,20 +254,20 @@ static __device__ __forceinline__ void fused_block(unsigned char* shared, const 
 }
 }  // namespace gqa_fused
 
-// Fused verifier rows (above): grid keyHeads * (the last row's split count), (2 NT + 1) * 32 threads,
-// gqa_fused::Layout<NT, Kv>::kBytes of dynamic shared memory. Serves rows first_fused_row(...) on; the row twin below
+// Fused verifier rows (above): grid keyHeads * (the last row's split count, attention_verify_splits under `ctas`),
+// (2 NT + 1) * 32 threads, gqa_fused::Layout<NT, Kv>::kBytes of dynamic shared memory. Serves rows first_fused_row(...) on; the row twin below
 // takes the rest (its `fused` argument set).
 #define EUHEDRAL_ATTENTION_DECODE_GQA_FUSED(name, Kv, NT)                                                         \
     extern "C" __global__ __launch_bounds__((2 * NT + 1) * 32, NT <= 4 ? 2 : 1) void name(const __nv_bfloat16* queryKey,           \
             const unsigned char* const* keyPages, const unsigned char* const* valuePages, unsigned int queryHeads, \
             unsigned int keyHeads, const unsigned long long* position, float* partial,                             \
-            unsigned long long rowStride, unsigned int rows, unsigned int from) {                                  \
+            unsigned long long rowStride, unsigned int rows, unsigned int from, unsigned int ctas) {               \
         extern __shared__ __align__(16) unsigned char shared[];                                                    \
         euhedral_pdl_begin();                                                                                      \
         const unsigned length = (unsigned)*position + 1u;                                                          \
-        const unsigned first = gqa_decode::first_fused_row(length, rows, from);                                     \
+        const unsigned first = gqa_decode::first_fused_row(length, rows, from, keyHeads, ctas);                     \
         if (first >= rows || (rows - first) * (queryHeads / keyHeads) > 8u * NT) return;                           \
-        const unsigned splits = gqa_decode::split_count(length + rows - 1u);                                        \
+        const unsigned splits = attention_verify_splits(length + rows - 1u, keyHeads, ctas);                        \
         if (blockIdx.x >= keyHeads * splits) return;                                                               \
         gqa_fused::fused_block<NT, Kv>(shared, queryKey, keyPages, valuePages, queryHeads, keyHeads, length, rows, \
                 first, partial, rowStride, splits);                                                                \

@@ -38,6 +38,12 @@ if np is not None:
                    for j in range(256)] for i in range(256)])
 
 
+def verify_splits(keys, heads, ctas):
+    """attention_verify_splits: 32-key splits, at most 64 and, with `ctas`, at most one wave of ctas // heads."""
+    most = 64 if ctas == 0 else min(64, max(1, ctas // heads))
+    return min(most, (keys + 31) // 32)
+
+
 def bf16(values):
     bits = np.asarray(values, dtype=np.float32).view(np.uint32)
     rounded = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
@@ -343,10 +349,10 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                             self.gpu.launch('euhedral_attention_decode_gqa_nvfp4_rows',
                                             (heads * min(64, (last + 31) // 32), m),
                                             [P(dqk), P(keys), P(values), U(query_heads), U(heads), P(dstart),
-                                             P(scratch), P(stride), U(2048), U(0)], block=96)
+                                             P(scratch), P(stride), U(2048), U(0), U(0)], block=96)
                         self.gpu.launch('euhedral_attention_merge_nvfp4_rows', (query_heads, m),
                                         [P(dgate), P(together), P(scratch), U(query_heads), U(heads), P(dstart),
-                                         P(stride), U(2048)], block=128)
+                                         P(stride), U(2048), U(0)], block=128)
                         rows = self.gpu.download(together, m * query_heads * 256 * 2)
                         row_bytes = query_heads * 256 * 2
                         for r in range(m):
@@ -385,14 +391,14 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                     raw[:, 128:] = (rng.integers(0x28, 0x48, (PAGE_TOKENS * heads, 16)) if realistic
                                     else rng.integers(0, 0x7f, (PAGE_TOKENS * heads, 16)))
                     self.gpu.htod(page, C.create_string_buffer(raw.tobytes(), raw.nbytes), raw.nbytes)
-                for m in (2, 3, 4, 5, 6, 8):
-                    with self.subTest(start=start, rows=m):
+                for m, ctas in [(m, ctas) for m in (2, 3, 4, 5, 6, 8) for ctas in (0, 170, 340, 20)]:
+                    with self.subTest(start=start, rows=m, ctas=ctas):
                         width = (query_heads + heads) * 256
                         qk, _ = bf16(rng.standard_normal((m, width)).astype(np.float32))
                         dqk = self.owned(scope, self.gpu.upload(qk.tobytes()))
                         dstart = self.position(scope, start)
                         last = start + m
-                        splits = min(64, (last + 31) // 32)
+                        splits = verify_splits(last, heads, ctas)
                         tiles = (m * (query_heads // heads) + 7) // 8
                         results = []
                         for fused in (False, True):
@@ -405,13 +411,79 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                             if fused:
                                 self.gpu.launch(f'euhedral_attention_decode_gqa_nvfp4_fused{tiles}', heads * splits,
                                                 [P(dqk), P(keys), P(values), U(query_heads), U(heads), P(dstart),
-                                                 P(scratch), P(stride), U(m), U(2048)],
+                                                 P(scratch), P(stride), U(m), U(2048), U(ctas)],
                                                 block=32 * (2 * tiles + 1), shared=fused_shared(tiles))
                             self.gpu.launch('euhedral_attention_decode_gqa_nvfp4_rows', (heads * splits, m),
                                             [P(dqk), P(keys), P(values), U(query_heads), U(heads), P(dstart),
-                                             P(scratch), P(stride), U(2048), U(1 if fused else 0)], block=96)
+                                             P(scratch), P(stride), U(2048), U(1 if fused else 0), U(ctas)], block=96)
                             results.append(self.gpu.download(scratch, m * stride * 4))
                         self.assertEqual(results[0], results[1])
+
+    def test_verifier_rows_under_any_split_policy_equal_one_row_decode_bitwise(self):
+        """The verifier rows (per-head twin below 2048 keys, the fused kernel or the GQA twin from 2048, the row merge)
+        under a split count bounded by `ctas` equal, bit for bit, the one-row decode at each row's position under the
+        same bound: one page, partial pages, a split-span change inside the rows, one split and the 64-split cap."""
+        query_heads, heads = 24, 4
+        rng = np.random.default_rng(0x51a7)
+        stride = query_heads * 64 * 258
+        row_bytes = query_heads * 256 * 2
+        for start in (40, 253, 2042, 3000, 8189, 33000):
+            tokens = start + 8
+            with contextlib.ExitStack() as scope:
+                keys, key_pages = self.paged(scope, tokens, heads)
+                values, value_pages = self.paged(scope, tokens, heads)
+                for page in key_pages + value_pages:
+                    raw = rng.integers(0, 256, (PAGE_TOKENS * heads, ROW_BYTES), dtype=np.uint8)
+                    raw[:, 128:] = rng.integers(0x28, 0x48, (PAGE_TOKENS * heads, 16), dtype=np.uint8)
+                    self.gpu.htod(page, C.create_string_buffer(raw.tobytes(), raw.nbytes), raw.nbytes)
+                for m, ctas in [(m, ctas) for m in (2, 7) for ctas in (0, 170, 340, 20, 4)]:
+                    with self.subTest(start=start, rows=m, ctas=ctas):
+                        width = (query_heads + heads) * 256
+                        qk, _ = bf16(rng.standard_normal((m, width)).astype(np.float32))
+                        gate, _ = bf16(rng.standard_normal((m, width)).astype(np.float32))
+                        dqk = self.owned(scope, self.gpu.upload(qk.tobytes()))
+                        dgate = self.owned(scope, self.gpu.upload(gate.tobytes()))
+                        scratch = self.owned(scope, self.gpu.zeros(m * stride * 4))
+                        together = self.owned(scope, self.gpu.zeros(m * row_bytes, 0xA5))
+                        dstart = self.position(scope, start)
+                        last = start + m
+                        tiles = (m * (query_heads // heads) + 7) // 8
+                        if start + 1 < 2048:
+                            self.gpu.launch('euhedral_attention_decode_nvfp4_rows',
+                                            (query_heads * min(64, (min(last, 2047) + 47) // 48), m),
+                                            [P(dqk), P(keys), P(values), U(query_heads), U(heads), P(dstart),
+                                             P(scratch), P(stride), U(2048)], block=128)
+                        if last >= 2048:
+                            splits = verify_splits(last, heads, ctas)
+                            self.gpu.launch(f'euhedral_attention_decode_gqa_nvfp4_fused{max(tiles, 2)}', heads * splits,
+                                            [P(dqk), P(keys), P(values), U(query_heads), U(heads), P(dstart),
+                                             P(scratch), P(stride), U(m), U(2048), U(ctas)],
+                                            block=32 * (2 * max(tiles, 2) + 1), shared=fused_shared(max(tiles, 2)))
+                            self.gpu.launch('euhedral_attention_decode_gqa_nvfp4_rows', (heads * splits, m),
+                                            [P(dqk), P(keys), P(values), U(query_heads), U(heads), P(dstart),
+                                             P(scratch), P(stride), U(2048), U(1), U(ctas)], block=96)
+                        self.gpu.launch('euhedral_attention_merge_nvfp4_rows', (query_heads, m),
+                                        [P(dgate), P(together), P(scratch), U(query_heads), U(heads), P(dstart),
+                                         P(stride), U(2048), U(ctas)], block=128)
+                        rows = self.gpu.download(together, m * row_bytes)
+                        for r in range(m):
+                            length = start + r + 1
+                            gqa = length >= 2048
+                            splits = verify_splits(length, heads, ctas) if gqa else min(64, (length + 47) // 48)
+                            rqk = self.owned(scope, self.gpu.upload(qk[r].tobytes()))
+                            rgate = self.owned(scope, self.gpu.upload(gate[r].tobytes()))
+                            out = self.owned(scope, self.gpu.zeros(row_bytes, 0x5A))
+                            one = self.owned(scope, self.gpu.zeros(stride * 4))
+                            args = [P(rqk), P(rgate), P(keys), P(values), P(out), U(1), U(query_heads), U(heads),
+                                    U(256), P(dstart), P(r), P(one), U(splits)]
+                            if gqa:
+                                self.gpu.launch('euhedral_attention_decode_gqa_nvfp4', heads * splits, args, block=96)
+                            else:
+                                self.gpu.launch('euhedral_attention_decode_nvfp4', query_heads * splits, args, block=128)
+                            self.gpu.launch('euhedral_attention_merge_nvfp4', query_heads,
+                                            [P(rgate), P(out), P(one), U(query_heads), U(heads), U(splits)], block=128)
+                            self.assertEqual(rows[r * row_bytes:(r + 1) * row_bytes], self.gpu.download(out, row_bytes),
+                                             f"row {r} at length {length}")
 
     def test_gqa_decode_warp_specialized_equals_single_warp_reference_bitwise(self):
         """The three-warp GQA decode kernels and the batched merge equal, bit for bit, the single-warp kernels and the
@@ -432,7 +504,7 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                                     else rng.integers(0, 0x7f, (PAGE_TOKENS * heads, 16)))
                     self.gpu.htod(page, C.create_string_buffer(raw.tobytes(), raw.nbytes), raw.nbytes)
                 width = (query_heads + heads) * 256
-                for rows in (1, 3):
+                for rows, ctas in [(1, 0), (3, 0), (3, 170), (3, 40), (3, 3)]:
                     start = length - 1
                     qk, _ = bf16(rng.standard_normal((rows, width)).astype(np.float32))
                     gate, _ = bf16(rng.standard_normal((rows, width)).astype(np.float32))
@@ -453,16 +525,17 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                         else:
                             first = max(0, length - rows)
                             dfirst = self.position(scope, first)
-                            splits = min(64, (length + 31) // 32)
+                            splits = verify_splits(length, heads, ctas)
                             self.gpu.launch('euhedral_attention_decode_gqa_nvfp4_rows' + suffix, (heads * splits, rows),
                                             [P(dqk), P(keys), P(values), U(query_heads), U(heads), P(dfirst), P(scratch),
-                                             P(stride), U(0), U(0)], block=decode_block)
+                                             P(stride), U(0)] + ([U(0)] if not suffix else []) + [U(ctas)],
+                                            block=decode_block)
                             self.gpu.launch('euhedral_attention_merge_nvfp4_rows' + kernel_suffix, (query_heads, rows),
-                                            [P(dgate), P(out), P(scratch), U(query_heads), U(heads), P(dfirst), P(stride), U(0)])
+                                            [P(dgate), P(out), P(scratch), U(query_heads), U(heads), P(dfirst), P(stride), U(0), U(ctas)])
                             used = rows * stride * 4
                         results.append((self.gpu.download(scratch, used), self.gpu.download(out, rows * query_heads * 512)))
-                    self.assertEqual(results[0][0], results[1][0], f"partials, rows {rows}")
-                    self.assertEqual(results[0][1], results[1][1], f"merged output, rows {rows}")
+                    self.assertEqual(results[0][0], results[1][0], f"partials, rows {rows}, ctas {ctas}")
+                    self.assertEqual(results[0][1], results[1][1], f"merged output, rows {rows}, ctas {ctas}")
 
     def test_fa2_prefill_warp_specialized_equals_single_role_reference_bitwise(self):
         """The producer/consumer FlashAttention-2 prefill kernel equals, bit for bit, the single-role kernel it replaced

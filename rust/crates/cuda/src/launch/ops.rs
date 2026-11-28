@@ -19,6 +19,7 @@ use euhedral_gpu::{Args, GpuError, LaneEnqueue, LaneStream, Launch as GpuLaunch,
 use euhedral_graph::Marker;
 
 use crate::error::{CudaError, check};
+use crate::launch::Dispatch;
 use crate::launch::attention::{
     AppendShape, CacheFormat, CausalShape, RopeShape, plan_causal_with, plan_kv_append, plan_qk_norm_rope,
 };
@@ -242,9 +243,15 @@ where
 
     fn causal(&mut self, call: &'static str, format: CacheFormat, shape: CausalShape) -> Result<(), CudaError> {
         let modes = self.modes;
-        let fused_from = self.table.dispatch().fused_verify_from;
+        let Dispatch {
+            fused_verify_from,
+            sm_count,
+            ..
+        } = *self.table.dispatch();
         self.planned(call, |sink| {
-            plan_causal_with(format, &shape, modes, &fused_from, &mut |launch| sink(launch))
+            plan_causal_with(format, &shape, modes, &fused_verify_from, sm_count, &mut |launch| {
+                sink(launch)
+            })
         })
     }
 }
