@@ -142,8 +142,9 @@ class Nvfp4KernelTest(unittest.TestCase):
                 self.assert_bitwise(self.decode("w4", x, weights, n), wide)
 
     def test_multi_row_decode_is_bitwise_one_row_decode(self):
+        # 640 inputs: fewer chunks than warps; 5376: chunks that do not divide into the warps' loads in flight.
         for tile in TILES:
-            for k, n in ((5120, 64), (17408, 32)):
+            for k, n in ((640, 64), (5120, 64), (5376, 64), (17408, 32)):
                 weights, _ = tensor(self.rng, n, k)
                 for rows in range(2, 9):
                     with self.subTest(tile=tile, k=k, rows=rows):
