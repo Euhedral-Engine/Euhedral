@@ -1375,6 +1375,7 @@ fn build_composite(
         loading.elapsed().as_secs_f64()
     );
 
+    let machine = startup::read_machine();
     // The lanes open at the plan: their width and rings follow the model and the sequences it resolves ([`Core::open_lanes`]).
     lattice
         .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)

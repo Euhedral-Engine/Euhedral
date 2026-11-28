@@ -1,4 +1,4 @@
-//! The server's life: start the backend, serve the API, wait for the request to stop, stop in order, and say which
+//! The server's life: bind the address, start the backend, serve the API, wait for the request to stop, stop in order, and say which
 //! exit code the process ends with.
 //!
 //! The functions here are the whole of `main` apart from the process's edge (arguments, the logger, the signals): the
@@ -161,6 +161,17 @@ fn bind_report(host: IpAddr, port: u16, error: &io::Error) -> String {
     }
 }
 
+/// The report of a server that could not start serving on the address it bound: the failing step's own message.
+fn serve_report(host: IpAddr, port: u16, error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::AddrInUse {
+        return bind_report(host, port, error);
+    }
+    failure_report(
+        &format!("Web server failed to start serving on {host}:{port}:\n\n    {error}"),
+        &format!("Correct what the message names. {SETTINGS_HELP}"),
+    )
+}
+
 /// The limits of the server the settings state, with the windows of a stop. `server.shutdown-timeout` is not among
 /// them: it bounds the backend's own shutdown.
 pub fn limits(settings: &Settings, windows: StopWindows) -> Limits {
@@ -194,10 +205,13 @@ pub fn signal_name(code: u8) -> String {
     }
 }
 
-/// Listens on `host` and `port`, on that address only. The unspecified IPv6 address `::` is every interface: both
-/// families on one socket where the host has IPv6, else IPv4.
-fn listen(host: IpAddr, port: u16) -> io::Result<TcpListener> {
-    let bind = |address: IpAddr| -> io::Result<TcpListener> {
+/// Binds `host` and `port`, on that address only, without listening: a connection is refused until [`listen`] runs.
+/// The unspecified IPv6 address `::` is every interface: both families on one socket where the host has IPv6, else
+/// IPv4. Fails for an address the machine does not own and for one that is already listened on. Two sockets of this
+/// server that are bound and not yet listening do not exclude each other on Linux (`SO_REUSEADDR`): that case fails
+/// at [`listen`].
+fn bind(host: IpAddr, port: u16) -> io::Result<Socket> {
+    let bind_one = |address: IpAddr| -> io::Result<Socket> {
         let domain = if address.is_ipv6() { Domain::IPV6 } else { Domain::IPV4 };
         let socket = Socket::new(domain, Type::STREAM, None)?;
         if address.is_ipv6() && address.is_unspecified() {
@@ -207,23 +221,28 @@ fn listen(host: IpAddr, port: u16) -> io::Result<TcpListener> {
         #[cfg(unix)]
         socket.set_reuse_address(true)?;
         socket.bind(&SocketAddr::new(address, port).into())?;
-        socket.listen(1024)?;
-        Ok(socket.into())
+        Ok(socket)
     };
     if host != IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
-        return bind(host);
+        return bind_one(host);
     }
     // Windows lets a dual-stack socket take a port another program holds on IPv4 only, so the IPv4 side is tried first
     // (and released at once): the start fails with the same address-in-use error as elsewhere.
     #[cfg(windows)]
-    drop(bind(IpAddr::V4(Ipv4Addr::UNSPECIFIED))?);
-    match bind(host) {
+    drop(bind_one(IpAddr::V4(Ipv4Addr::UNSPECIFIED))?);
+    match bind_one(host) {
         Err(error) if error.kind() != io::ErrorKind::AddrInUse => {
             log::info!("listening on IPv6 is not possible ({error}): IPv4 only");
-            bind(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            bind_one(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         }
         other => other,
     }
+}
+
+/// Starts listening on a socket [`bind`] bound: connections queue from here on.
+fn listen(socket: Socket) -> io::Result<TcpListener> {
+    socket.listen(1024)?;
+    Ok(socket.into())
 }
 
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
@@ -234,8 +253,8 @@ pub fn mark_process_start() {
     PROCESS_START.get_or_init(Instant::now);
 }
 
-/// Listens on `settings.server.host` and `settings.server.port` (that address only), then starts the backend with
-/// `start_backend`, serves the API on the listener, calls `wait_for_stop` with the address the server listens on and,
+/// Binds `settings.server.host` and `settings.server.port` (that address only; connections are refused while the
+/// backend loads), then starts the backend with `start_backend`, listens, serves the API on the socket, calls `wait_for_stop` with the address the server listens on and,
 /// when it returns, stops in order (see the crate documentation). Returns the process's exit
 /// code: what `wait_for_stop` returned after a stop, [`EXIT_START_FAILED`] when the address could not be listened on or
 /// the backend did not start (the report is on the error stream).
@@ -262,8 +281,8 @@ pub fn serve_waiting(
 ) -> u8 {
     let host = settings.server.host;
     let port = settings.server.port;
-    let listener = match listen(host, port) {
-        Ok(listener) => listener,
+    let socket = match bind(host, port) {
+        Ok(socket) => socket,
         Err(error) => {
             say(&bind_report(host, port, &error));
             return EXIT_START_FAILED;
@@ -293,10 +312,11 @@ pub fn serve_waiting(
     };
     let patience = windows.drain.saturating_add(windows.shutdown);
     let timeout = settings.server.shutdown_timeout;
-    let server = match start_on(&lattice, config, listener) {
+    let started = listen(socket).and_then(|listener| start_on(&lattice, config, listener));
+    let server = match started {
         Ok(server) => server,
         Err(error) => {
-            say(&bind_report(host, port, &error));
+            say(&serve_report(host, port, &error));
             stop_backend(shutdown, timeout);
             return EXIT_START_FAILED;
         }
@@ -372,7 +392,7 @@ mod tests {
     #[test]
     fn the_listener_binds_the_configured_address_only() -> io::Result<()> {
         let host = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let bound = listen(host, 0)?.local_addr()?;
+        let bound = listen(bind(host, 0)?)?.local_addr()?;
         assert_eq!(bound.ip(), host);
         assert_ne!(bound.port(), 0);
         Ok(())
@@ -382,6 +402,6 @@ mod tests {
     fn a_host_that_cannot_be_bound_is_an_error_not_a_fallback() {
         // 192.0.2.0/24 is reserved for documentation: no interface owns it.
         let unowned = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        assert!(listen(unowned, 0).is_err());
+        assert!(bind(unowned, 0).is_err());
     }
 }

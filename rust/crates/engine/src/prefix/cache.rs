@@ -100,17 +100,17 @@ pub enum OpenError {
     SlotBytes { arena: u64, layout: u64 },
     #[error("the checkpoint interval must be a positive multiple of the chunk")]
     Interval,
-    /// The arena cannot hold the largest node a request captures, in base state: a node spans up to the interval and
-    /// does not start at 0, which takes the most slots.
-    #[error("the largest checkpoint takes {needed} slots and the arena has {slots}")]
+    /// The arena cannot hold a node of one interval, in base state, that does not start at 0 (the most slots a
+    /// node of one interval takes). A node that spans more intervals, after a skipped capture, takes more.
+    #[error("a checkpoint of one interval takes {needed} slots and the arena has {slots}")]
     BaseCapacity { needed: usize, slots: u32 },
     #[error("the requests' checkpoints hold {kind:?} state, which the layout has no room for")]
     NoState { kind: Speculation },
-    /// The arena cannot hold the largest node a request captures, with the draft state the requests store
+    /// The arena cannot hold a node of one interval with the draft state the requests store
     /// (`CacheParts::drafting`).
     /// The cache asks for room only for state its requests will store: an engine whose requests never draft opens with
     /// `drafting` unset and is sized for base state alone.
-    #[error("the largest checkpoint, which holds {kind:?} state, takes {needed} slots and the arena has {slots}")]
+    #[error("a checkpoint of one interval, which holds {kind:?} state, takes {needed} slots and the arena has {slots}")]
     Capacity {
         kind: Speculation,
         needed: usize,
@@ -283,7 +283,7 @@ impl PrefixCache {
         if interval == 0 || chunk == 0 || !interval.is_multiple_of(chunk) {
             return Err(OpenError::Interval);
         }
-        // Refuses an arena that cannot hold the largest node a request captures.
+        // Refuses an arena that cannot hold a node of one interval.
         let base = layout.slots(interval, 2 * interval, None);
         if base > arena.capacity() as usize {
             return Err(OpenError::BaseCapacity {
