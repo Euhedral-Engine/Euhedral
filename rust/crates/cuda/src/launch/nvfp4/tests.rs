@@ -27,7 +27,12 @@ fn operands(rows: u32, in_features: u32, out_features: u32, layout: Nvfp4Layout)
 }
 
 fn linear(rows: u32, in_features: u32, out_features: u32) -> Nvfp4Plan {
-    plan_linear(&operands(rows, in_features, out_features, Nvfp4Layout::Plain), false).unwrap()
+    plan_linear(
+        &operands(rows, in_features, out_features, Nvfp4Layout::Plain),
+        false,
+        TARGET_CTAS,
+    )
+    .unwrap()
 }
 
 fn native(rows: u32, in_features: u32, out_features: u32, layout: Nvfp4Layout) -> Nvfp4Plan {
@@ -65,16 +70,16 @@ fn layout_from_the_byte_size() {
 #[test]
 fn decode_tile_choice() {
     // decode_tile: the 4-warp tile above 5120 inputs with whole 32 outputs.
-    assert!(!decode_tile(5120, 5120));
-    assert!(decode_tile(5121, 32));
-    assert!(decode_tile(5248, 64));
-    assert!(!decode_tile(5248, 48));
-    assert!(!decode_tile(4096, 64));
-    // Grid out / 32 and 128 threads, or out / 16 and 256.
+    assert_eq!(decode_tile(5120, 5120, TARGET_CTAS), DecodeTile::Warps8);
+    assert_eq!(decode_tile(5121, 32, 1), DecodeTile::Warps4Rows32);
+    assert_eq!(decode_tile(5248, 64, TARGET_CTAS), DecodeTile::Warps4Rows16);
+    assert_eq!(decode_tile(5248, 48, TARGET_CTAS), DecodeTile::Warps8);
+    assert_eq!(decode_tile(4096, 64, TARGET_CTAS), DecodeTile::Warps8);
+    // Grid out / 16, with 128 threads or 256.
     let wide = linear(1, 5248, 64);
     let wide = only(&wide);
     assert_eq!(wide.kernel.name(), "euhedral_nvfp4_decode_rows1_w4");
-    assert_eq!((wide.grid, wide.block, wide.shared_bytes), ([2, 1, 1], [128, 1, 1], 0));
+    assert_eq!((wide.grid, wide.block, wide.shared_bytes), ([4, 1, 1], [128, 1, 1], 0));
     let narrow = linear(1, 5248, 48);
     let narrow = only(&narrow);
     assert_eq!(narrow.kernel.name(), "euhedral_nvfp4_decode_rows1_w8");
@@ -83,6 +88,44 @@ fn decode_tile_choice() {
     let plain = only(&plain);
     assert_eq!(plain.kernel.name(), "euhedral_nvfp4_decode_rows4_w8");
     assert_eq!((plain.grid, plain.block), ([320, 1, 1], [256, 1, 1]));
+}
+
+#[test]
+fn the_four_warp_tile_takes_32_rows_per_cta_only_where_that_still_fills_the_device() {
+    // 5120 outputs: 160 CTAs of 32 rows, 320 of 16. 32 rows per CTA while 160 >= two CTAs per multiprocessor.
+    for (sm_count, kernel, grid) in [
+        (170, "euhedral_nvfp4_decode_rows1_w4", 320),
+        (81, "euhedral_nvfp4_decode_rows1_w4", 320),
+        (80, "euhedral_nvfp4_decode_rows1_w4r2", 160),
+        (40, "euhedral_nvfp4_decode_rows1_w4r2", 160),
+    ] {
+        let plan = plan_linear(
+            &operands(1, 17408, 5120, Nvfp4Layout::Plain),
+            false,
+            skinny_target_ctas(sm_count),
+        )
+        .unwrap();
+        let launch = only(&plan);
+        assert_eq!(launch.kernel.name(), kernel, "{sm_count} multiprocessors");
+        assert_eq!(
+            (launch.grid, launch.block),
+            ([grid, 1, 1], [128, 1, 1]),
+            "{sm_count} multiprocessors"
+        );
+    }
+    // The grouped kernels and the SD4 layout follow the same choice.
+    let plan = plan_linear(
+        &operands(20, 17408, 5120, Nvfp4Layout::Sd4),
+        false,
+        skinny_target_ctas(40),
+    )
+    .unwrap();
+    assert_eq!(only(&plan).kernel.name(), "euhedral_nvfp4_decode_groups3_w4r2_sd4");
+    // The 8-warp tile and outputs that are not whole 32s never take 32 rows per CTA.
+    assert_eq!(decode_tile(5120, 5120, 1).rows_per_cta(), 16);
+    assert_eq!(decode_tile(5248, 48, 1).rows_per_cta(), 16);
+    assert_eq!(decode_tile(5248, 64, 2).rows_per_cta(), 32);
+    assert_eq!(decode_tile(5248, 64, 3).rows_per_cta(), 16);
 }
 
 #[test]
@@ -119,17 +162,17 @@ fn row_edges_of_the_decode_kernels() {
     assert_eq!(grouped.args.words(), [INPUT, WEIGHTS, OUTPUT, 128, 16, 9]);
     assert_eq!(grouped.args.sizes(), [8, 8, 8, 4, 4, 4]);
     // The SD4 twins and the wide tile.
-    let plan = plan_linear(&operands(20, 5248, 64, Nvfp4Layout::Sd4), false).unwrap();
+    let plan = plan_linear(&operands(20, 5248, 64, Nvfp4Layout::Sd4), false, TARGET_CTAS).unwrap();
     let launch = only(&plan);
     assert_eq!(launch.kernel.name(), "euhedral_nvfp4_decode_groups3_w4_sd4");
-    assert_eq!((launch.grid, launch.block), ([2, 1, 1], [128, 1, 1]));
+    assert_eq!((launch.grid, launch.block), ([4, 1, 1], [128, 1, 1]));
 }
 
 #[test]
 fn reference_selection() {
     // Exact numerics, an input width that is not a multiple of 128, an output count that is not a multiple of
     // 16: the reference, grid rows * out, 128 threads, arguments rows, in, out.
-    let exact = plan_linear(&operands(1, 128, 16, Nvfp4Layout::Plain), true).unwrap();
+    let exact = plan_linear(&operands(1, 128, 16, Nvfp4Layout::Plain), true, TARGET_CTAS).unwrap();
     let launch = only(&exact);
     assert_eq!(launch.kernel.name(), "euhedral_nvfp4_reference");
     assert_eq!(
@@ -143,7 +186,7 @@ fn reference_selection() {
     assert_eq!(only(&narrow).grid, [32, 1, 1]);
     let odd = linear(2, 128, 24);
     assert_eq!(only(&odd).grid, [48, 1, 1]);
-    let sd4 = plan_linear(&operands(40, 128, 16, Nvfp4Layout::Sd4), false).unwrap();
+    let sd4 = plan_linear(&operands(40, 128, 16, Nvfp4Layout::Sd4), false, TARGET_CTAS).unwrap();
     assert_eq!(only(&sd4).kernel.name(), "euhedral_nvfp4_reference_sd4");
     // The grid is capped at 2^31 - 1: 200 million rows of 16 outputs is 3.2 billion.
     let big = linear(200_000_000, 128, 16);
@@ -153,11 +196,11 @@ fn reference_selection() {
 #[test]
 fn refusals_before_any_launch() {
     let good = operands(1, 128, 16, Nvfp4Layout::Plain);
-    assert!(plan_linear(&good, false).is_ok());
+    assert!(plan_linear(&good, false, TARGET_CTAS).is_ok());
     let refused = |change: &dyn Fn(&mut Nvfp4Operands)| {
         let mut changed = good;
         change(&mut changed);
-        plan_linear(&changed, false).unwrap_err()
+        plan_linear(&changed, false, TARGET_CTAS).unwrap_err()
     };
     assert_eq!(refused(&|o| o.input = DevicePtr::NULL), PlanError::InvalidArgument);
     assert_eq!(refused(&|o| o.rows = 0), PlanError::InvalidArgument);
@@ -166,7 +209,10 @@ fn refusals_before_any_launch() {
     assert_eq!(refused(&|o| o.weights = at(WEIGHTS + 4)), PlanError::InvalidArgument);
     // 48 inputs: a valid size for the shape, but not a multiple of 32.
     let narrow = operands(1, 48, 16, Nvfp4Layout::Plain);
-    assert_eq!(plan_linear(&narrow, false).unwrap_err(), PlanError::InvalidArgument);
+    assert_eq!(
+        plan_linear(&narrow, false, TARGET_CTAS).unwrap_err(),
+        PlanError::InvalidArgument
+    );
 }
 
 #[test]

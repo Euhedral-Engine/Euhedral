@@ -118,7 +118,8 @@ impl Nvfp4Plan {
     }
 }
 
-// The decode kernels by [layout][tile][rows - 1] and [layout][tile][groups - 2]; tile 0 is `_w8`, 1 is `_w4`.
+// The decode kernels by [layout][tile][rows - 1] and [layout][tile][groups - 2]; tile 0 is `_w8`, 1 is `_w4` (16 rows per
+// CTA), 2 is `_w4r2` (32 rows per CTA).
 macro_rules! rows_kernels {
     ($tile:literal, $suffix:literal) => {
         [
@@ -144,14 +145,30 @@ macro_rules! groups_kernels {
     };
 }
 
-const DECODE_ROWS: [[[KernelId; 8]; 2]; 2] = [
-    [rows_kernels!("w8", ""), rows_kernels!("w4", "")],
-    [rows_kernels!("w8", "_sd4"), rows_kernels!("w4", "_sd4")],
+const DECODE_ROWS: [[[KernelId; 8]; 3]; 2] = [
+    [
+        rows_kernels!("w8", ""),
+        rows_kernels!("w4", ""),
+        rows_kernels!("w4r2", ""),
+    ],
+    [
+        rows_kernels!("w8", "_sd4"),
+        rows_kernels!("w4", "_sd4"),
+        rows_kernels!("w4r2", "_sd4"),
+    ],
 ];
 
-const DECODE_GROUPS: [[[KernelId; 3]; 2]; 2] = [
-    [groups_kernels!("w8", ""), groups_kernels!("w4", "")],
-    [groups_kernels!("w8", "_sd4"), groups_kernels!("w4", "_sd4")],
+const DECODE_GROUPS: [[[KernelId; 3]; 3]; 2] = [
+    [
+        groups_kernels!("w8", ""),
+        groups_kernels!("w4", ""),
+        groups_kernels!("w4r2", ""),
+    ],
+    [
+        groups_kernels!("w8", "_sd4"),
+        groups_kernels!("w4", "_sd4"),
+        groups_kernels!("w4r2", "_sd4"),
+    ],
 ];
 
 const REFERENCE: [KernelId; 2] = [
@@ -206,10 +223,56 @@ fn decode_qualified(rows: u32, in_features: u32, out_features: u32) -> bool {
     rows <= 8 * DECODE_GROUPS_MAX && in_features.is_multiple_of(128) && out_features.is_multiple_of(16)
 }
 
-/// The decode tile of a shape: the 4-warp 32-row tile (`true`) above 5120 inputs when the outputs allow it, else the
-/// 8-warp 16-row tile.
-pub fn decode_tile(in_features: u32, out_features: u32) -> bool {
-    in_features > 5120 && out_features.is_multiple_of(32)
+/// The decode kernel family of a shape. Each variant carries its block size, its output rows per CTA and its column
+/// of the kernel tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeTile {
+    /// The 8-warp tile: 256 threads, 16 output rows per CTA.
+    Warps8,
+    /// The 4-warp tile: 128 threads, 16 output rows per CTA.
+    Warps4Rows16,
+    /// The 4-warp tile: 128 threads, 32 output rows per CTA.
+    Warps4Rows32,
+}
+
+impl DecodeTile {
+    /// Threads per CTA.
+    pub const fn block(self) -> u32 {
+        match self {
+            DecodeTile::Warps8 => 256,
+            DecodeTile::Warps4Rows16 | DecodeTile::Warps4Rows32 => 128,
+        }
+    }
+
+    /// Output rows per CTA.
+    pub const fn rows_per_cta(self) -> u32 {
+        match self {
+            DecodeTile::Warps8 | DecodeTile::Warps4Rows16 => 16,
+            DecodeTile::Warps4Rows32 => 32,
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            DecodeTile::Warps8 => 0,
+            DecodeTile::Warps4Rows16 => 1,
+            DecodeTile::Warps4Rows32 => 2,
+        }
+    }
+}
+
+/// The decode tile of a shape. The 4-warp tile applies above 5120 inputs when the outputs are whole 32s, and takes
+/// 32 output rows per CTA when `target_ctas` ([`skinny_target_ctas`]) CTAs of that size still cover the outputs,
+/// else 16; otherwise the 8-warp tile takes 16. The tile fixes the order in which a row's K is summed; its rows per
+/// CTA do not change a bit of the result.
+pub fn decode_tile(in_features: u32, out_features: u32, target_ctas: u64) -> DecodeTile {
+    if in_features <= 5120 || !out_features.is_multiple_of(32) {
+        DecodeTile::Warps8
+    } else if u64::from(out_features / 32) >= target_ctas {
+        DecodeTile::Warps4Rows32
+    } else {
+        DecodeTile::Warps4Rows16
+    }
 }
 
 /// Whether the skinny kernels take the shape.
@@ -316,13 +379,18 @@ struct Pointers {
     scratch: DevicePtr,
 }
 
-fn decode_launch(rows: u32, in_features: u32, out_features: u32, layout: Nvfp4Layout, at: &Pointers) -> Launch {
-    let tile = decode_tile(in_features, out_features);
-    let (grid, block) = if tile {
-        (out_features / 32, 128)
-    } else {
-        (out_features / 16, 256)
-    };
+fn decode_launch(
+    rows: u32,
+    in_features: u32,
+    out_features: u32,
+    layout: Nvfp4Layout,
+    target_ctas: u64,
+    at: &Pointers,
+) -> Launch {
+    let tile = decode_tile(in_features, out_features, target_ctas);
+    let kernels = tile.index();
+    let block = tile.block();
+    let grid = out_features / tile.rows_per_cta();
     let args = Arguments::new()
         .pointer(at.input)
         .pointer(at.weights)
@@ -331,10 +399,10 @@ fn decode_launch(rows: u32, in_features: u32, out_features: u32, layout: Nvfp4La
         .u32(out_features);
     if rows > DECODE_MAX_ROWS {
         // Groups of 8 rows, the rows as a last argument.
-        let kernel = DECODE_GROUPS[layout.index()][tile as usize][(rows.div_ceil(8) - 2) as usize];
+        let kernel = DECODE_GROUPS[layout.index()][kernels][(rows.div_ceil(8) - 2) as usize];
         Launch::new(kernel, [grid, 1, 1], [block, 1, 1], 0, args.u32(rows))
     } else {
-        let kernel = DECODE_ROWS[layout.index()][tile as usize][rows as usize - 1];
+        let kernel = DECODE_ROWS[layout.index()][kernels][rows as usize - 1];
         Launch::new(kernel, [grid, 1, 1], [block, 1, 1], 0, args)
     }
 }
@@ -502,7 +570,8 @@ fn prepare(operands: &Nvfp4Operands) -> Result<Nvfp4Layout, PlanError> {
 
 /// The launch of `linear_nvfp4_bf16`: 1 to 8 rows on the decode kernels, 9
 /// to 32 on their grouped twins, and under exact numerics or for a shape they do not take, the scalar reference.
-pub fn plan_linear(operands: &Nvfp4Operands, exact_numerics: bool) -> Result<Nvfp4Plan, PlanError> {
+/// `target_ctas` is [`skinny_target_ctas`] of the device; it picks the rows per CTA of the 4-warp tile.
+pub fn plan_linear(operands: &Nvfp4Operands, exact_numerics: bool, target_ctas: u64) -> Result<Nvfp4Plan, PlanError> {
     let layout = prepare(operands)?;
     let Nvfp4Operands {
         input,
@@ -522,7 +591,7 @@ pub fn plan_linear(operands: &Nvfp4Operands, exact_numerics: bool) -> Result<Nvf
     let launch = if exact_numerics || !decode_qualified(rows, in_features, out_features) {
         reference_launch(rows, in_features, out_features, layout, &at)
     } else {
-        decode_launch(rows, in_features, out_features, layout, &at)
+        decode_launch(rows, in_features, out_features, layout, target_ctas, &at)
     };
     Ok(Nvfp4Plan::single(launch))
 }
@@ -600,12 +669,22 @@ impl Nvfp4Route {
             scratch: DevicePtr::NULL,
         };
         let plan = match self {
-            Nvfp4Route::DecodeRows { rows: count } => {
-                Nvfp4Plan::single(decode_launch(count, in_features, out_features, layout, &at))
-            }
-            Nvfp4Route::DecodeGroups { groups } => {
-                Nvfp4Plan::single(decode_launch(groups * 8, in_features, out_features, layout, &at))
-            }
+            Nvfp4Route::DecodeRows { rows: count } => Nvfp4Plan::single(decode_launch(
+                count,
+                in_features,
+                out_features,
+                layout,
+                target_ctas,
+                &at,
+            )),
+            Nvfp4Route::DecodeGroups { groups } => Nvfp4Plan::single(decode_launch(
+                groups * 8,
+                in_features,
+                out_features,
+                layout,
+                target_ctas,
+                &at,
+            )),
             Nvfp4Route::Reference => Nvfp4Plan::single(reference_launch(rows, in_features, out_features, layout, &at)),
             Nvfp4Route::Native { .. } => native_launches(rows, in_features, out_features, layout, target_ctas, &at),
         };

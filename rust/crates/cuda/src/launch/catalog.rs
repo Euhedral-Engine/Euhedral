@@ -239,7 +239,7 @@ const QWEN4_TABLE_LEN: usize = 36;
 /// reads each entry's size as one word.
 const DFLASH_ATTENTION_SHARED_BYTES: u32 = 32 * 276 * 4 + 2 * 32 * 280 * 2 + 16 * 136 * 2 + 64 * 4;
 
-const SPECS: [KernelSpec; 203] = [
+const SPECS: [KernelSpec; 225] = [
     spec(
         Family::LinearTable,
         "euhedral_trellis_prepass",
@@ -804,6 +804,83 @@ const SPECS: [KernelSpec; 203] = [
     ),
     spec(
         Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows1_w4r2",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows2_w4r2",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows3_w4r2",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows4_w4r2",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows5_w4r2",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows6_w4r2",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows7_w4r2",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows8_w4r2",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_groups2_w4r2",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_groups3_w4r2",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_groups4_w4r2",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
         "euhedral_nvfp4_decode_rows1_w8_sd4",
         Module::Nvfp4,
         0,
@@ -952,6 +1029,83 @@ const SPECS: [KernelSpec; 203] = [
     spec(
         Family::Nvfp4,
         "euhedral_nvfp4_decode_groups4_w4_sd4",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows1_w4r2_sd4",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows2_w4r2_sd4",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows3_w4r2_sd4",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows4_w4r2_sd4",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows5_w4r2_sd4",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows6_w4r2_sd4",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows7_w4r2_sd4",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_rows8_w4r2_sd4",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_groups2_w4r2_sd4",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_groups3_w4r2_sd4",
+        Module::Nvfp4,
+        0,
+        true,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4_decode_groups4_w4r2_sd4",
         Module::Nvfp4,
         0,
         true,
@@ -1430,7 +1584,7 @@ mod tests {
         registered.insert("euhedral_rms_norm_bf16".to_string());
         // Rows 1 to 8 and groups 2 to 4, every layout and tile.
         for layout in ["", "_sd4"] {
-            for tile in ["w8", "w4"] {
+            for tile in ["w8", "w4", "w4r2"] {
                 for rows in 1..=8 {
                     registered.insert(format!("euhedral_nvfp4_decode_rows{rows}_{tile}{layout}"));
                 }

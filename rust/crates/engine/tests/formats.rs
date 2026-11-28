@@ -401,10 +401,15 @@ mod formats {
             lines(Nvfp4Route::DecodeRows { rows: 4 }, 4, 5120, 248320, false),
             ["euhedral_nvfp4_decode_rows4_w8 grid=15520,1,1 block=256,1,1 smem=0"]
         );
-        // Above 5120 inputs, and an output count of whole 32s, the 32-row tile with 4 warps.
+        // Above 5120 inputs, and an output count of whole 32s, the 4-warp tile: 32 rows per CTA on the 70-multiprocessor
+        // reference device (160 CTAs, over its 140), 16 on a device whose two CTAs per multiprocessor outnumber them.
         assert_eq!(
             lines(Nvfp4Route::DecodeRows { rows: 1 }, 1, 17408, 5120, true),
-            ["euhedral_nvfp4_decode_rows1_w4_sd4 grid=160,1,1 block=128,1,1 smem=0"]
+            ["euhedral_nvfp4_decode_rows1_w4r2_sd4 grid=160,1,1 block=128,1,1 smem=0"]
+        );
+        assert_eq!(
+            Nvfp4Route::DecodeRows { rows: 1 }.lines(1, 17408, 5120, true, skinny_target_ctas(170)),
+            ["euhedral_nvfp4_decode_rows1_w4_sd4 grid=320,1,1 block=128,1,1 smem=0"]
         );
         assert_eq!(
             lines(Nvfp4Route::DecodeGroups { groups: 3 }, 20, 5120, 5120, false),
