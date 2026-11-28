@@ -223,21 +223,55 @@ fn decode_qualified(rows: u32, in_features: u32, out_features: u32) -> bool {
     rows <= 8 * DECODE_GROUPS_MAX && in_features.is_multiple_of(128) && out_features.is_multiple_of(16)
 }
 
-/// The decode tile of a shape: the 4-warp tile (`true`) above 5120 inputs when the outputs are whole 32s, else the
-/// 8-warp tile. The tile fixes the order in which a row's K is summed; outputs that are not whole 32s keep the 8-warp
-/// tile's order, as they did when the 4-warp tile owned 32 output rows.
-pub fn decode_tile(in_features: u32, out_features: u32) -> bool {
-    in_features > 5120 && out_features.is_multiple_of(32)
+/// The decode kernel family of a shape. Each variant carries its block size, its output rows per CTA and its column
+/// of the kernel tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeTile {
+    /// The 8-warp tile: 256 threads, 16 output rows per CTA.
+    Warps8,
+    /// The 4-warp tile: 128 threads, 16 output rows per CTA.
+    Warps4Rows16,
+    /// The 4-warp tile: 128 threads, 32 output rows per CTA.
+    Warps4Rows32,
 }
 
-/// Output rows per CTA of a decode tile: 16, except for the 4-warp tile once 32 rows per CTA still give every
-/// multiprocessor `target_ctas` ([`skinny_target_ctas`]) CTAs of the output, where the CTAs stop being the limit and
-/// halving them halves the activation reads. The rows per CTA do not change a bit of the result.
-pub fn decode_rows_per_cta(tile: bool, out_features: u32, target_ctas: u64) -> u32 {
-    if tile && out_features.is_multiple_of(32) && u64::from(out_features / 32) >= target_ctas {
-        32
+impl DecodeTile {
+    /// Threads per CTA.
+    pub const fn block(self) -> u32 {
+        match self {
+            DecodeTile::Warps8 => 256,
+            DecodeTile::Warps4Rows16 | DecodeTile::Warps4Rows32 => 128,
+        }
+    }
+
+    /// Output rows per CTA.
+    pub const fn rows_per_cta(self) -> u32 {
+        match self {
+            DecodeTile::Warps8 | DecodeTile::Warps4Rows16 => 16,
+            DecodeTile::Warps4Rows32 => 32,
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            DecodeTile::Warps8 => 0,
+            DecodeTile::Warps4Rows16 => 1,
+            DecodeTile::Warps4Rows32 => 2,
+        }
+    }
+}
+
+/// The decode tile of a shape. The 4-warp tile applies above 5120 inputs when the outputs are whole 32s, and takes
+/// 32 output rows per CTA when `target_ctas` ([`skinny_target_ctas`]) CTAs of that size still cover the outputs,
+/// else 16; otherwise the 8-warp tile takes 16. The tile fixes the order in which a row's K is summed; its rows per
+/// CTA do not change a bit of the result.
+pub fn decode_tile(in_features: u32, out_features: u32, target_ctas: u64) -> DecodeTile {
+    if in_features <= 5120 || !out_features.is_multiple_of(32) {
+        DecodeTile::Warps8
+    } else if u64::from(out_features / 32) >= target_ctas {
+        DecodeTile::Warps4Rows32
     } else {
-        16
+        DecodeTile::Warps4Rows16
     }
 }
 
@@ -353,11 +387,10 @@ fn decode_launch(
     target_ctas: u64,
     at: &Pointers,
 ) -> Launch {
-    let tile = decode_tile(in_features, out_features);
-    let per_cta = decode_rows_per_cta(tile, out_features, target_ctas);
-    let kernels = tile as usize + (per_cta == 32) as usize;
-    let block = if tile { 128 } else { 256 };
-    let grid = out_features / per_cta;
+    let tile = decode_tile(in_features, out_features, target_ctas);
+    let kernels = tile.index();
+    let block = tile.block();
+    let grid = out_features / tile.rows_per_cta();
     let args = Arguments::new()
         .pointer(at.input)
         .pointer(at.weights)

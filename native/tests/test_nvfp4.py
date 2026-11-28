@@ -43,7 +43,12 @@ def from_bf16_bytes(data, shape):
 
 def tensor(rng, rows, k):
     """(NVFP4 tensor bytes, dequantized float32 weights [rows, k])."""
-    weights = (rng.standard_normal((rows, k)) * rng.uniform(0.01, 1.0, (rows, 1))).astype(np.float32)
+    return quantize_tensor((rng.standard_normal((rows, k)) * rng.uniform(0.01, 1.0, (rows, 1))).astype(np.float32))
+
+
+def quantize_tensor(weights):
+    """(NVFP4 tensor bytes, dequantized float32 weights) of float32 weights [rows, k]."""
+    rows, k = weights.shape
     global_scale = converter.nvfp4_global_scale(float(np.abs(weights).max()))
     packed, scales = converter.quantize_nvfp4_rows(weights, global_scale)
     scale_offset, global_offset, size = converter.nvfp4_offsets((rows, k))
@@ -74,6 +79,25 @@ def sd4_tensor(rng, rows, k):
     plain[scale_offset:scale_offset + scales.nbytes] = scales.tobytes()
     plain[global_offset:global_offset + 4] = np.float32(global_scale).astype("<f4").tobytes()
     return bytes(sd4), bytes(plain)
+
+
+def subtest_rng(*key):
+    """A generator fixed by the subtest's own key, so the subtest draws the same inputs in any test order."""
+    return np.random.default_rng([0xF4, *key])
+
+
+def cancelling_case(rng, rows, n, k):
+    """(NVFP4 tensor bytes, bf16 activations) whose dot products cancel to a residual of order one. The first 512
+    inputs of a row repeat their weights 256 later and negate their activations, so those terms sum to zero; the
+    activations there span 2**0 to 2**12, so the rounding of the warps' partial sums, which depends on their order,
+    is large against the bf16 result."""
+    weights = (rng.standard_normal((n, k)) * rng.uniform(0.01, 1.0, (n, 1))).astype(np.float32)
+    weights[:, 256:512] = weights[:, :256]
+    tensor_bytes, _ = quantize_tensor(weights)
+    x = rng.standard_normal((rows, k)).astype(np.float32)
+    x[:, :256] *= np.exp2(rng.integers(0, 13, (rows, 256))).astype(np.float32)
+    x[:, 256:512] = -x[:, :256]
+    return tensor_bytes, bf16(x)
 
 
 # Decode tiles (nvfp4/kernels.cu): output rows per CTA and threads per CTA.
@@ -122,14 +146,13 @@ class Nvfp4KernelTest(unittest.TestCase):
 
     def test_rows_per_cta_do_not_change_the_bits_of_the_four_warp_tile(self):
         for k, n in ((5248, 64), (6144, 96), (17408, 64)):
-            weights, _ = tensor(self.rng, n, k)
             for rows in (1, 4, 8):
                 with self.subTest(kernel="decode", k=k, rows=rows):
-                    x = bf16(self.rng.standard_normal((rows, k)).astype(np.float32))
+                    weights, x = cancelling_case(subtest_rng(k, n, rows, 0), rows, n, k)
                     self.assert_bitwise(self.decode("w4", x, weights, n), self.decode("w4r2", x, weights, n))
             for rows in (9, 24):
                 with self.subTest(kernel="groups", k=k, rows=rows):
-                    x = bf16(self.rng.standard_normal((rows, k)).astype(np.float32))
+                    weights, x = cancelling_case(subtest_rng(k, n, rows, 1), rows, n, k)
                     self.assert_bitwise(self.decode_groups("w4", x, weights, n), self.decode_groups("w4r2", x, weights, n))
 
     def test_multi_row_decode_is_bitwise_one_row_decode(self):

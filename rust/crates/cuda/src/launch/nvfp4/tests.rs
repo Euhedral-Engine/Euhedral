@@ -70,11 +70,11 @@ fn layout_from_the_byte_size() {
 #[test]
 fn decode_tile_choice() {
     // decode_tile: the 4-warp tile above 5120 inputs with whole 32 outputs.
-    assert!(!decode_tile(5120, 5120));
-    assert!(decode_tile(5121, 32));
-    assert!(decode_tile(5248, 64));
-    assert!(!decode_tile(5248, 48));
-    assert!(!decode_tile(4096, 64));
+    assert_eq!(decode_tile(5120, 5120, TARGET_CTAS), DecodeTile::Warps8);
+    assert_eq!(decode_tile(5121, 32, 1), DecodeTile::Warps4Rows32);
+    assert_eq!(decode_tile(5248, 64, TARGET_CTAS), DecodeTile::Warps4Rows16);
+    assert_eq!(decode_tile(5248, 48, TARGET_CTAS), DecodeTile::Warps8);
+    assert_eq!(decode_tile(4096, 64, TARGET_CTAS), DecodeTile::Warps8);
     // Grid out / 16, with 128 threads or 256.
     let wide = linear(1, 5248, 64);
     let wide = only(&wide);
@@ -122,10 +122,10 @@ fn the_four_warp_tile_takes_32_rows_per_cta_only_where_that_still_fills_the_devi
     .unwrap();
     assert_eq!(only(&plan).kernel.name(), "euhedral_nvfp4_decode_groups3_w4r2_sd4");
     // The 8-warp tile and outputs that are not whole 32s never take 32 rows per CTA.
-    assert_eq!(decode_rows_per_cta(false, 5120, 1), 16);
-    assert_eq!(decode_rows_per_cta(true, 48, 1), 16);
-    assert_eq!(decode_rows_per_cta(true, 64, 2), 32);
-    assert_eq!(decode_rows_per_cta(true, 64, 3), 16);
+    assert_eq!(decode_tile(5120, 5120, 1).rows_per_cta(), 16);
+    assert_eq!(decode_tile(5248, 48, 1).rows_per_cta(), 16);
+    assert_eq!(decode_tile(5248, 64, 2).rows_per_cta(), 32);
+    assert_eq!(decode_tile(5248, 64, 3).rows_per_cta(), 16);
 }
 
 #[test]
