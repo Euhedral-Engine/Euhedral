@@ -58,7 +58,7 @@ See [Docker deployment](DEPLOYMENT.md) for both formats and the cutover checks.
 | `kernels.rms-norm-decode-slices` | auto | Slices of the output pass of a one-row RMS norm (a decode step). `auto` is 40 on every card, the value chosen with the sliced kernel; 1 to 65535, and the output is the same for any count, so try other values on another card. |
 | `kernels.fused-verify-from` | auto | The fewest keys at which the fused verifier kernel serves each of 0 to 8 verified rows, as nine comma-separated whole numbers or `never`. `auto` is `never,never,49152,16384,4096,2048,16384,16384,12288`, measured on an RTX 5070 Ti. The fused kernel serves only from 2048 keys, so entries below 2048 have no effect. |
 | `kernels.trellis.*` | 512, auto, 64, 128 | Trellis kernel thresholds ([TRELLIS.md](quantization/TRELLIS.md#speed)): `tensor-core-max-tokens`, `target-blocks` (auto = 8 per streaming multiprocessor), `whole-k-min-tokens`, `wide-block-min-tokens`. |
-| `server.host` | `"::"` | The IP address to listen on, only that address; `::` is every interface (both families where the host has IPv6, else IPv4), `127.0.0.1` accepts local connections only. Quote `::` in YAML (`host: "::"`): unquoted it is a parse error. The container health check connects to the host (127.0.0.1 for `::` and `0.0.0.0`). A value that is not an IP address stops the server at start. |
+| `server.host` | `"::"` | The IP address to listen on, only that address; `::` is every interface (both families where the host has IPv6, else IPv4), `127.0.0.1` accepts local connections only. Quote `::` in YAML (`host: "::"`): unquoted it is a parse error. An IPv4-mapped address (`::ffff:127.0.0.1`) is read as the IPv4 address. The container health check connects to the host (127.0.0.1 for `::` and `0.0.0.0`). A value that is not an IP address stops the server at start. |
 | `server.shutdown-timeout` | 10s | How long closing the engine waits for its workers to stop. |
 | `server.requests.default-max-tokens` | 4096 | Completion length when a request sets none. |
 | `server.requests.max-queued` | 16 | Requests waiting while every generation slot is busy; more are refused with 503. |
@@ -169,10 +169,8 @@ default plus `io_uring_setup`, `io_uring_enter` and `io_uring_register` also wor
 
 The image holds the linux-x64 server bundle (`cargo xtask bundle --product linux-x64`, see `rust/README.md`) under
 `/opt/euhedral`: `bin/euhedral-server` is the entry point and finds `lib/` beside it. Settings are given as `--config <mounted file>`, or variables (`docker run -e`, `--env-file`). The distroless base has no shell
-or curl, so the health check is `bin/euhedral-health-probe`, which asks `GET /health` of `127.0.0.1` on
-`EUHEDRAL_SERVER_PORT`, else `PORT`, else 1738, allows two seconds each to connect, to send the request and to read the answer, and exits 1 unless the answer is `200`. A
-server that listens on another port through a settings file needs the same port in one of those variables for the
-check to follow it.
+or curl, so the health check is `bin/euhedral-health-probe`, which asks `GET /health` of the server's `server.host` (127.0.0.1 for `::` and `0.0.0.0`) on `server.port`, read as the server reads them: from the file named by `--config` (an argument of the probe) or `EUHEDRAL_CONFIG`, then `EUHEDRAL_SERVER_HOST`, `EUHEDRAL_SERVER_PORT` and `PORT`, else 1738. It allows two seconds each to connect, to send the request and to read the answer, and exits 1 unless the answer is `200`. A
+server started with `--config <file>` on the container's command line needs the same file named in `EUHEDRAL_CONFIG` for the check to follow it.
 
 ## Shutting down
 

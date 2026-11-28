@@ -1,48 +1,37 @@
 //! `euhedral-health-probe`: the container's health check. The image has no shell and no curl, so the check is this
 //! binary: it asks `GET /health` of the server on this machine and exits 0 on `200`, else 1.
 //!
-//! The port is `EUHEDRAL_SERVER_PORT`, else `PORT`, else 1738, the variables and the default the server reads. The host is `EUHEDRAL_SERVER_HOST`, else every interface; the probe connects to that address, or to 127.0.0.1
-//! when the server listens on every interface (`::` or `0.0.0.0`). Connecting,
-//! writing and reading each give up after two seconds.
+//! The address is what the server reads from the same settings: `server.host` and `server.port` from the file named by
+//! `--config` (an argument of the probe) or `EUHEDRAL_CONFIG`, then the environment (`EUHEDRAL_SERVER_HOST`,
+//! `EUHEDRAL_SERVER_PORT`, `PORT`), else every interface on 1738. The probe connects to that address, or to 127.0.0.1
+//! when the server listens on every interface (`::` or `0.0.0.0`). Connecting, writing and reading each give up after
+//! two seconds.
 
-use std::env::var;
+use std::env::args_os;
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use euhedral_inference_settings::{load_for_tool, process_env};
+
 use euhedral_inference_server::say;
 
-/// The port the server listens on when nothing sets it.
-const DEFAULT_PORT: u16 = 1738;
 /// The bound on connecting, on writing the request and on reading the answer.
 const TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The port the variables name: `server_port`, else `port`, else the default.
-fn port_from(server_port: Option<String>, port: Option<String>) -> Result<u16, String> {
-    let Some(text) = server_port.or(port) else {
-        return Ok(DEFAULT_PORT);
-    };
-    text.trim()
-        .parse()
-        .map_err(|_| format!("the port {text:?} is not a port number"))
-}
-
-/// The address the probe connects to: the one `server_host` names, or 127.0.0.1 when it is unset or names every
-/// interface (the unspecified address of either family).
-fn host_from(server_host: Option<String>) -> Result<IpAddr, String> {
-    let Some(text) = server_host else {
-        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    };
-    let host: IpAddr = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("the host {text:?} is not an IP address"))?;
-    Ok(if host.is_unspecified() {
+/// The address the probe connects to: the `server.host` and `server.port` that `args` and `env` give, with 127.0.0.1
+/// for a host that names every interface (the unspecified address of either family).
+fn address_from(args: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Result<SocketAddr, String> {
+    let settings = load_for_tool(args, env).map_err(|errors| errors.to_string())?;
+    let host = settings.server.host;
+    let host = if host.is_unspecified() {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     } else {
         host
-    })
+    };
+    Ok(SocketAddr::new(host, settings.server.port))
 }
 
 /// Asks `GET /health` of `address`; `Ok` only for a `200` answer.
@@ -76,10 +65,8 @@ fn check(address: SocketAddr, timeout: Duration) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let result = host_from(var("EUHEDRAL_SERVER_HOST").ok()).and_then(|host| {
-        let port = port_from(var("EUHEDRAL_SERVER_PORT").ok(), var("PORT").ok())?;
-        check(SocketAddr::new(host, port), TIMEOUT)
-    });
+    let args: Vec<OsString> = args_os().skip(1).collect();
+    let result = address_from(&args, &process_env).and_then(|address| check(address, TIMEOUT));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -151,26 +138,46 @@ mod tests {
         assert!(error.contains("cannot read"), "{error}");
     }
 
-    #[test]
-    fn the_probe_connects_to_the_configured_host_and_to_loopback_for_every_interface() {
-        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        assert_eq!(host_from(None), Ok(loopback));
-        assert_eq!(host_from(Some("::".into())), Ok(loopback));
-        assert_eq!(host_from(Some("0.0.0.0".into())), Ok(loopback));
-        assert_eq!(host_from(Some("::1".into())), Ok("::1".parse().expect("address")));
-        assert_eq!(
-            host_from(Some(" 10.1.2.3 ".into())),
-            Ok("10.1.2.3".parse().expect("address"))
-        );
-        assert!(host_from(Some("localhost".into())).is_err());
+    /// The environment that has only the variables `pairs` name.
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |name| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
+    }
+
+    fn address_with_file(yaml: &str, pairs: &'static [(&'static str, &'static str)]) -> Result<SocketAddr, String> {
+        let dir = tempfile::tempdir().expect("directory");
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, yaml).expect("write");
+        let args = [OsString::from("--config"), file.into_os_string()];
+        address_from(&args, &env_of(pairs))
     }
 
     #[test]
-    fn the_port_comes_from_the_server_variable_then_port_then_the_default() {
-        assert_eq!(port_from(Some("2000".into()), Some("3000".into())), Ok(2000));
-        assert_eq!(port_from(None, Some("3000".into())), Ok(3000));
-        assert_eq!(port_from(None, None), Ok(1738));
-        assert!(port_from(Some("x".into()), None).is_err());
-        assert!(port_from(Some("70000".into()), None).is_err());
+    fn a_host_and_port_set_only_in_the_file_are_the_probed_address() {
+        let address = address_with_file("server:\n  host: 10.1.2.3\n  port: 2000\n", &[]).expect("address");
+        assert_eq!(address, "10.1.2.3:2000".parse().expect("address"));
+    }
+
+    #[test]
+    fn the_environment_overrides_the_file_and_port_is_read() {
+        let address = address_with_file(
+            "server:\n  host: 10.1.2.3\n  port: 2000\n",
+            &[("EUHEDRAL_SERVER_HOST", "::1"), ("PORT", "3000")],
+        )
+        .expect("address");
+        assert_eq!(address, "[::1]:3000".parse().expect("address"));
+    }
+
+    #[test]
+    fn every_interface_is_probed_on_loopback_and_nothing_set_is_the_default_port() {
+        let empty = env_of(&[]);
+        assert_eq!(address_from(&[], &empty), Ok("127.0.0.1:1738".parse().expect("address")));
+        let any = env_of(&[("EUHEDRAL_SERVER_HOST", "0.0.0.0")]);
+        assert_eq!(address_from(&[], &any), Ok("127.0.0.1:1738".parse().expect("address")));
+    }
+
+    #[test]
+    fn a_host_that_is_not_an_address_is_refused() {
+        let error = address_from(&[], &env_of(&[("EUHEDRAL_SERVER_HOST", "localhost")])).expect_err("refused");
+        assert!(error.contains("server.host"), "{error}");
     }
 }

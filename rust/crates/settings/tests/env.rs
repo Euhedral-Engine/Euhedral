@@ -256,6 +256,8 @@ fn the_host_is_an_ip_address_and_defaults_to_every_interface() {
     );
     let loopback = load_with(MODEL, &[("EUHEDRAL_SERVER_HOST", "127.0.0.1")]).unwrap();
     assert_eq!(loopback.server.host, "127.0.0.1".parse::<IpAddr>().unwrap());
+    let mapped = load_with(MODEL, &[("EUHEDRAL_SERVER_HOST", "::ffff:127.0.0.1")]).unwrap();
+    assert_eq!(mapped.server.host, "127.0.0.1".parse::<IpAddr>().unwrap());
     let v6 = load_with(MODEL, &[("EUHEDRAL_SERVER_HOST", "::1")]).unwrap();
     assert_eq!(v6.server.host, "::1".parse::<IpAddr>().unwrap());
 }

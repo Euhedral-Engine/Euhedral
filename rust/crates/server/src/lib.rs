@@ -234,10 +234,11 @@ pub fn mark_process_start() {
     PROCESS_START.get_or_init(Instant::now);
 }
 
-/// Starts the backend with `start`, serves the API on `settings.server.host` and `settings.server.port` (that address only), calls `wait_for_stop` with the address
-/// the server listens on and, when it returns, stops in order (see the crate documentation). Returns the process's exit
-/// code: what `wait_for_stop` returned after a stop, [`EXIT_START_FAILED`] when the backend or the server did not start
-/// (the report is on the error stream).
+/// Listens on `settings.server.host` and `settings.server.port` (that address only), then starts the backend with
+/// `start_backend`, serves the API on the listener, calls `wait_for_stop` with the address the server listens on and,
+/// when it returns, stops in order (see the crate documentation). Returns the process's exit
+/// code: what `wait_for_stop` returned after a stop, [`EXIT_START_FAILED`] when the address could not be listened on or
+/// the backend did not start (the report is on the error stream).
 ///
 /// `wait_for_stop` is where the caller installs its signals and blocks until the first one; it returns the exit code
 /// of that stop (128 plus the signal's number).
@@ -259,6 +260,15 @@ pub fn serve_waiting(
     start_backend: impl FnOnce(&Settings) -> Result<Started, StartError>,
     wait_for_stop: impl FnOnce(SocketAddr) -> u8,
 ) -> u8 {
+    let host = settings.server.host;
+    let port = settings.server.port;
+    let listener = match listen(host, port) {
+        Ok(listener) => listener,
+        Err(error) => {
+            say(&bind_report(host, port, &error));
+            return EXIT_START_FAILED;
+        }
+    };
     let started = match start_backend(settings) {
         Ok(started) => started,
         Err(error) => {
@@ -271,8 +281,6 @@ pub fn serve_waiting(
         backend,
         shutdown,
     } = started;
-    let host = settings.server.host;
-    let port = settings.server.port;
     let model = backend.model_id().to_owned();
     let config = ApiConfig {
         address: SocketAddr::new(host, port),
@@ -285,8 +293,7 @@ pub fn serve_waiting(
     };
     let patience = windows.drain.saturating_add(windows.shutdown);
     let timeout = settings.server.shutdown_timeout;
-    let started = listen(host, port).and_then(|listener| start_on(&lattice, config, listener));
-    let server = match started {
+    let server = match start_on(&lattice, config, listener) {
         Ok(server) => server,
         Err(error) => {
             say(&bind_report(host, port, &error));
