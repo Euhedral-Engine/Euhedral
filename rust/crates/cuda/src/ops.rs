@@ -309,8 +309,9 @@ pub trait KernelOps {
         kernel_size: u32,
     ) -> Result<(), CudaError>;
     /// `gdn_convolution_bf16` that also records into `record` the state it reads and the inputs it consumes (the
-    /// value rows of `value_z`, at their offsets in it), so that a replay can run them again. The record's buffers
-    /// are all set, do not overlap the inputs or the state and hold the rows.
+    /// value rows of `value_z`, at their offsets in it), so that a replay can run them again. `record` is all set or
+    /// `NONE` (the planner refuses a partial record); a set record's buffers do not overlap the inputs or the state
+    /// and hold `rows` rows.
     fn gdn_convolution_recording_bf16(
         &mut self,
         query_key: DevicePtr,
@@ -340,8 +341,8 @@ pub trait KernelOps {
         output_scale: f32,
     ) -> Result<(), CudaError>;
     /// `gdn_recurrence_bf16` that also records into `record` the state it reads and the alpha and beta rows it
-    /// consumes, so that a replay can run them again. The record's buffers are all set, do not overlap the inputs
-    /// or the state and hold the rows.
+    /// consumes, so that a replay can run them again. `record` is all set or `NONE` (the planner refuses a partial
+    /// record); a set record's buffers do not overlap the inputs or the state and hold `rows` rows.
     fn gdn_recurrence_recording_bf16(
         &mut self,
         convolved: DevicePtr,
