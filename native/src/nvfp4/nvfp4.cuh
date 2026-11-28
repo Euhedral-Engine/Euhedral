@@ -93,7 +93,10 @@ static __device__ __forceinline__ float scale(const float* table, unsigned int b
 // Groups: G groups of 8 token rows (up to 8 G rows, `rows` of them real) share each weight fragment's
 // dequantization, one MMA per group; token row 8 k + g is column g of group k's MMA, so it is computed exactly as
 // in the one-row call. Batched verification runs several sequences' rows in one launch this way.
-template <int G, bool kSd4, int R, int W>
+// Depth D: 0 loads a chunk and accumulates it; D > 0 keeps the operands of D chunks per warp in registers, and
+// requests chunk c + D W as chunk c is accumulated. Every depth issues the same arithmetic in the same order, so
+// the results are bit for bit the same.
+template <int G, bool kSd4, int R, int W, int D = 0>
 static __device__ __forceinline__ void decode_row_groups(
         const unsigned short* input, const unsigned char* weights, unsigned short* output,
         unsigned int in_features, unsigned int out_features, unsigned int rows) {
@@ -118,10 +121,14 @@ static __device__ __forceinline__ void decode_row_groups(
         #pragma unroll
         for (int k = 0; k < G; k++) acc[r][k][0] = acc[r][k][1] = acc[r][k][2] = acc[r][k][3] = 0.0f;
     euhedral_pdl_begin();
-    #pragma unroll 2
-    for (unsigned int c = warp; c < chunks; c += (unsigned int)W) {
-        const unsigned int k0 = c * 128u + 32u * q;
+    // One chunk's operands of this lane: the weight codes and scale bits of its 16 * R rows and the activations.
+    struct Stage {
+        uint4 cg[R], ch[R];
+        unsigned int sg[R], sh[R];
         unsigned int xs[G][16];
+    };
+    const auto load = [&](Stage& s, unsigned int c) {
+        const unsigned int k0 = c * 128u + 32u * q;
         #pragma unroll
         for (int k = 0; k < G; k++) {
             const unsigned int token = 8u * k + g;
@@ -129,27 +136,34 @@ static __device__ __forceinline__ void decode_row_groups(
             #pragma unroll
             for (int i = 0; i < 4; i++) {
                 const uint4 v = token < rows ? reinterpret_cast<const uint4*>(x + k0)[i] : make_uint4(0, 0, 0, 0);
-                xs[k][4 * i] = v.x;
-                xs[k][4 * i + 1] = v.y;
-                xs[k][4 * i + 2] = v.z;
-                xs[k][4 * i + 3] = v.w;
+                s.xs[k][4 * i] = v.x;
+                s.xs[k][4 * i + 1] = v.y;
+                s.xs[k][4 * i + 2] = v.z;
+                s.xs[k][4 * i + 3] = v.w;
             }
         }
         #pragma unroll
         for (int r = 0; r < R; r++) {
             const unsigned int rg = row0 + 16u * r + g, rh = rg + 8u;
-            const uint4 cg = *reinterpret_cast<const uint4*>(w.codes + (unsigned long long)rg * w.row_bytes + k0 / 2u);
-            const uint4 ch = *reinterpret_cast<const uint4*>(w.codes + (unsigned long long)rh * w.row_bytes + k0 / 2u);
-            const unsigned int sg = w.scale_bits(rg, k0 / 32u), sh = w.scale_bits(rh, k0 / 32u);
-            const unsigned int wg[4] = {cg.x, cg.y, cg.z, cg.w}, wh[4] = {ch.x, ch.y, ch.z, ch.w};
+            s.cg[r] = *reinterpret_cast<const uint4*>(w.codes + (unsigned long long)rg * w.row_bytes + k0 / 2u);
+            s.ch[r] = *reinterpret_cast<const uint4*>(w.codes + (unsigned long long)rh * w.row_bytes + k0 / 2u);
+            s.sg[r] = w.scale_bits(rg, k0 / 32u);
+            s.sh[r] = w.scale_bits(rh, k0 / 32u);
+        }
+    };
+    const auto accumulate = [&](const Stage& s) {
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            const unsigned int wg[4] = {s.cg[r].x, s.cg[r].y, s.cg[r].z, s.cg[r].w};
+            const unsigned int wh[4] = {s.ch[r].x, s.ch[r].y, s.ch[r].z, s.ch[r].w};
             #pragma unroll
             for (int half = 0; half < 2; half++) {
-                const float fg = scale<kSd4>(scale_table, sg, half), fh = scale<kSd4>(scale_table, sh, half);
+                const float fg = scale<kSd4>(scale_table, s.sg[r], half), fh = scale<kSd4>(scale_table, s.sh[r], half);
                 const __nv_bfloat162 bg = __floats2bfloat162_rn(fg, fg), bh = __floats2bfloat162_rn(fh, fh);
                 #pragma unroll
-                for (int s = half * 4; s < half * 4 + 4; s++) {
-                    const unsigned int word_g = wg[s >> 1], word_h = wh[s >> 1];
-                    const unsigned int shift = (s & 1) * 16u;
+                for (int t = half * 4; t < half * 4 + 4; t++) {
+                    const unsigned int word_g = wg[t >> 1], word_h = wh[t >> 1];
+                    const unsigned int shift = (t & 1) * 16u;
                     unsigned int pg0 = pair_table[(word_g >> shift) & 0xffu], pg1 = pair_table[(word_g >> (shift + 8u)) & 0xffu];
                     unsigned int ph0 = pair_table[(word_h >> shift) & 0xffu], ph1 = pair_table[(word_h >> (shift + 8u)) & 0xffu];
                     __nv_bfloat162 vg0 = __hmul2(*reinterpret_cast<__nv_bfloat162*>(&pg0), bg);
@@ -164,7 +178,31 @@ static __device__ __forceinline__ void decode_row_groups(
                                 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                                 "{%0,%1,%2,%3};\n"
                                 : "+f"(acc[r][k][0]), "+f"(acc[r][k][1]), "+f"(acc[r][k][2]), "+f"(acc[r][k][3])
-                                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(xs[k][2 * s]), "r"(xs[k][2 * s + 1]));
+                                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(s.xs[k][2 * t]), "r"(s.xs[k][2 * t + 1]));
+                }
+            }
+        }
+    };
+    if (D == 0) {
+        #pragma unroll 2
+        for (unsigned int c = warp; c < chunks; c += (unsigned int)W) {
+            Stage s;
+            load(s, c);
+            accumulate(s);
+        }
+    } else {
+        // D chunks of loads in flight per warp: chunk c + D W is requested as chunk c is accumulated.
+        Stage ahead[D > 0 ? D : 1];
+        #pragma unroll
+        for (int j = 0; j < D; j++)
+            if (warp + j * W < chunks) load(ahead[j], warp + j * W);
+        for (unsigned int i = 0; warp + i * W < chunks; i += D) {
+            #pragma unroll
+            for (int j = 0; j < D; j++) {
+                const unsigned int c = warp + (i + j) * W;
+                if (c < chunks) {
+                    accumulate(ahead[j]);
+                    if (c + D * W < chunks) load(ahead[j], c + D * W);
                 }
             }
         }
@@ -188,11 +226,16 @@ static __device__ __forceinline__ void decode_row_groups(
     }
 }
 
+// Chunks in flight per warp of the 4-warp tile for M token rows: one row is fastest unpipelined, more rows need the
+// loads ahead of the arithmetic.
+template <int M>
+static constexpr int w4_depth = M == 1 ? 0 : 2;
+
 // 1 to 8 token rows: one group.
-template <int M, bool kSd4, int R, int W>
+template <int M, bool kSd4, int R, int W, int D = 0>
 static __device__ __forceinline__ void decode_rows(
         const unsigned short* input, const unsigned char* weights, unsigned short* output,
         unsigned int in_features, unsigned int out_features) {
-    decode_row_groups<1, kSd4, R, W>(input, weights, output, in_features, out_features, (unsigned int)M);
+    decode_row_groups<1, kSd4, R, W, D>(input, weights, output, in_features, out_features, (unsigned int)M);
 }
 }  // namespace nvfp4

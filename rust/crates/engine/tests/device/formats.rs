@@ -27,7 +27,7 @@
 use crate::common;
 use crate::linear_gpu;
 
-use euhedral_inference_cuda::launch::nvfp4::skinny_target_ctas;
+use euhedral_inference_cuda::launch::nvfp4::{DecodeTile, decode_tile, skinny_target_ctas};
 use euhedral_inference_cuda::launch::q3::P2E2_EXPAND_LIMIT;
 use euhedral_inference_cuda::{DeviceBuffer, HostWeightsArena};
 use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
@@ -278,24 +278,32 @@ fn nvfp4_launch_shapes_follow_the_route_of_the_shape() {
         rig.linear(&nvfp4, &down, &x, 0, 17408, 5120, rows, mode);
         ShapeRecorder::take()
     };
+    // The decode tile of the shape, and so its rows per CTA, depends on the device's multiprocessor count.
+    let sm_count = rig.library.device().sm_count;
+    let tile = decode_tile(17408, 5120, skinny_target_ctas(sm_count));
+    let suffix = match tile {
+        DecodeTile::Warps8 => "w8",
+        DecodeTile::Warps4Rows16 => "w4",
+        DecodeTile::Warps4Rows32 => "w4r2",
+    };
+    let grid = 5120 / tile.rows_per_cta();
+    let line = |kernel: String| format!("{kernel} grid={grid},1,1 block={},1,1 smem=0", tile.block());
     assert_eq!(
         record(1, PLAIN),
-        ["euhedral_nvfp4_decode_rows1_w4 grid=160,1,1 block=128,1,1 smem=0"]
+        [line(format!("euhedral_nvfp4_decode_rows1_{suffix}"))]
     );
     assert_eq!(
         record(5, PLAIN),
-        ["euhedral_nvfp4_decode_rows5_w4 grid=160,1,1 block=128,1,1 smem=0"]
+        [line(format!("euhedral_nvfp4_decode_rows5_{suffix}"))]
     );
     assert_eq!(
         record(20, VERIFY),
-        ["euhedral_nvfp4_decode_groups3_w4 grid=160,1,1 block=128,1,1 smem=0"]
+        [line(format!("euhedral_nvfp4_decode_groups3_{suffix}"))]
     );
     if rig.library.nvfp4_native_available() {
         // The K split aims at two blocks per multiprocessor of the device over the 80 column tiles of the 5120 rows
         // (`skinny_splits`), at most half the 68 K tiles of 256.
-        let splits = skinny_target_ctas(rig.library.device().sm_count)
-            .div_ceil(80)
-            .clamp(1, 34);
+        let splits = skinny_target_ctas(sm_count).div_ceil(80).clamp(1, 34);
         assert_eq!(
             record(12, PLAIN),
             [

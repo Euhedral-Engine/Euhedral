@@ -98,25 +98,14 @@ impl Launch for Linear {
             return Ok(());
         }
         let rows = self.covered(quantum);
-        let mode = LinearMode {
-            row_exact: quantum.mode.row_exact,
-            prefill: quantum.kind == QuantumKind::Prefill,
-        };
+        let mode = mode_of(quantum);
         let needed = self.format.scratch_bytes(&self.weight, rows, mode);
-        let scratch = match self.scratch_region.and_then(|region| quantum.workspace.scratch(region)) {
-            Some(buffer) if buffer.bytes() >= needed => ScratchRegion {
-                ptr: buffer.ptr(),
-                bytes: buffer.bytes(),
-            },
-            _ if needed == 0 => ScratchRegion::NONE,
-            found => {
-                return Err(fatal(format!(
-                    "{} needs {needed} scratch bytes for {rows} rows but the region holds {}",
-                    self.weight.name,
-                    found.map_or(0, |buffer| buffer.bytes())
-                )));
-            }
-        };
+        let scratch = scratch_of(
+            scratch_region_of(quantum, self.scratch_region),
+            needed,
+            &self.weight.name,
+            rows,
+        )?;
         if let Some(swiglu) = self.swiglu
             && self
                 .format
@@ -158,4 +147,86 @@ impl Launch for Linear {
     }
 }
 
+/// The mode a format runs a linear of `quantum` in: row-exact for a verification, prefill for a prompt's chunks.
+pub(super) fn mode_of(quantum: &Quantum) -> LinearMode {
+    LinearMode {
+        row_exact: quantum.mode.row_exact,
+        prefill: quantum.kind == QuantumKind::Prefill,
+    }
+}
+
+/// The workspace region `region` of `quantum` as a [`ScratchRegion`], or `None` when there is no such region.
+pub(super) fn scratch_region_of(quantum: &Quantum, region: Option<usize>) -> Option<ScratchRegion> {
+    region
+        .and_then(|region| quantum.workspace.scratch(region))
+        .map(|buffer| ScratchRegion {
+            ptr: buffer.ptr(),
+            bytes: buffer.bytes(),
+        })
+}
+
+/// The scratch a linear of `weight` over `rows` rows takes from `region`, the region the stage found, when it needs
+/// `needed` bytes. Returns `region` when it holds at least `needed` bytes, and [`ScratchRegion::NONE`] when nothing is
+/// needed. Refuses an absent region or one smaller than `needed`, naming both sizes.
+pub(super) fn scratch_of(
+    region: Option<ScratchRegion>,
+    needed: usize,
+    weight: &str,
+    rows: usize,
+) -> Result<ScratchRegion, StageError> {
+    match region {
+        Some(region) if region.bytes >= needed => Ok(region),
+        _ if needed == 0 => Ok(ScratchRegion::NONE),
+        found => Err(fatal(format!(
+            "{weight} needs {needed} scratch bytes for {rows} rows but the region holds {}",
+            found.map_or(0, |region| region.bytes)
+        ))),
+    }
+}
+
 eager!(Linear);
+
+#[cfg(test)]
+mod tests {
+    use euhedral_inference_cuda::DevicePtr;
+
+    use super::*;
+
+    /// A region of 1024 bytes at the device address 4096.
+    fn region() -> ScratchRegion {
+        ScratchRegion {
+            ptr: DevicePtr::NULL.offset(4096),
+            bytes: 1024,
+        }
+    }
+
+    fn refusal(result: Result<ScratchRegion, StageError>) -> String {
+        match result {
+            Err(StageError::Fatal(message)) => message,
+            other => panic!("expected a fatal refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_region_holding_the_needed_bytes_is_taken_whole() {
+        assert_eq!(scratch_of(Some(region()), 512, "w", 512), Ok(region()));
+        assert_eq!(scratch_of(Some(region()), 1024, "w", 512), Ok(region()));
+    }
+
+    #[test]
+    fn a_linear_that_needs_nothing_takes_no_scratch() {
+        assert_eq!(scratch_of(None, 0, "w", 512), Ok(ScratchRegion::NONE));
+    }
+
+    #[test]
+    fn a_region_smaller_than_the_need_is_refused_with_both_sizes() {
+        let message = refusal(scratch_of(Some(region()), 2048, "w", 512));
+        assert!(message.contains("2048") && message.contains("1024"), "{message}");
+    }
+
+    #[test]
+    fn an_absent_region_is_refused_for_a_linear_that_needs_scratch_with_both_sizes() {
+        let message = refusal(scratch_of(None, 2048, "w", 512));
+        assert!(message.contains("2048") && message.contains("holds 0"), "{message}");
+    }
+}
