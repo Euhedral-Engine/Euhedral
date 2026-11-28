@@ -372,8 +372,8 @@ EUHEDRAL_ATTENTION_DECODE_GQA(euhedral_attention_decode_gqa_nvfp4, Nvfp4Kv)
 EUHEDRAL_ATTENTION_DECODE_GQA(euhedral_attention_decode_gqa_bf16, Bf16Kv)
 
 // Row-exact multi-row twin for speculative verification: blockIdx.y is the verified row, which attends
-// the keys up to start + row exactly as the one-row launch above at that position would (same split
-// count and block partition when `ctas` is 0; otherwise the split count of attention_verify_splits under `ctas`); rows
+// the keys up to start + row exactly as the one-row launch above at that position would (the split count is the
+// one-row decode's count at that length under the same `ctas`, with the same block partition); rows
 // below `from` keys are left to the per-head decode twin, and with `fused` set the rows the fused kernel serves
 // (gqa_decode::first_fused_row on) are left to it. Each row writes its own partials (rowStride floats apart).
 // Grid: keyHeads * (largest split count) x rows.

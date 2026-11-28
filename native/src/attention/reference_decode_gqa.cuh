@@ -153,8 +153,8 @@ extern "C" __global__ __launch_bounds__(32) void euhedral_attention_decode_gqa_n
 }
 
 // Row-exact multi-row twin for speculative verification: blockIdx.y is the verified row, which attends
-// the keys up to start + row exactly as the one-row launch above at that position would (same split
-// count and block partition when `ctas` is 0, else the split count of attention_verify_splits under `ctas`); rows
+// the keys up to start + row exactly as the one-row launch above at that position would (the split count is the
+// one-row decode's count at that length under the same `ctas`, with the same block partition); rows
 // below `from` keys are left to the per-head decode twin. Each row writes its own partials (rowStride floats
 // apart). Grid: keyHeads * (largest split count) x rows.
 extern "C" __global__ __launch_bounds__(32) void euhedral_attention_decode_gqa_nvfp4_rows_reference(

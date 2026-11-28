@@ -8,7 +8,7 @@
 
 use euhedral_hashing::hasher_api::hash_bytes_with_seed;
 use euhedral_inference_cuda::AllocationId;
-use euhedral_inference_cuda::launch::attention::{FUSED_ROWS, verify_ctas, verify_splits};
+use euhedral_inference_cuda::launch::attention::{FUSED_ROWS, verify_splits};
 
 use crate::plan::View;
 use crate::stages::QuantumKind;
@@ -203,9 +203,12 @@ pub fn split_geometry(
     };
     let tiles = (rows * group).div_ceil(8).max(2);
     let above = if last >= from {
-        let ctas = verify_ctas(sm_count);
         let keys = u32::try_from(last).unwrap_or(u32::MAX);
-        u64::from(verify_splits(keys, u32::try_from(key_heads).unwrap_or(u32::MAX), ctas))
+        u64::from(verify_splits(
+            keys,
+            u32::try_from(key_heads).unwrap_or(u32::MAX),
+            sm_count,
+        ))
     } else {
         0
     };

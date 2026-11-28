@@ -327,7 +327,7 @@ EUHEDRAL_ATTENTION_DECODE_ROWS(euhedral_attention_decode_bf16_rows, Bf16Kv)
 
 // The key splits of a verified row over `length` keys (from the GQA twin's switch): 32-key splits, at most 64 (the
 // partials a row holds) and, when `ctas` is not 0, at most ctas / keyHeads (at least 1), so that a grid of keyHeads x
-// splits CTAs fits `ctas` CTAs. `ctas` 0 is the one-row kernel's own count. Requires keyHeads > 0.
+// splits CTAs fits `ctas` CTAs. Requires keyHeads > 0.
 static __device__ __forceinline__ unsigned int attention_verify_splits(
         unsigned int length, unsigned int keyHeads, unsigned int ctas) {
     unsigned int most = 64u;
