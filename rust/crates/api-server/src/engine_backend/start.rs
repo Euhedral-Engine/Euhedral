@@ -17,7 +17,7 @@ use euhedral_inference_engine::flash::serve::FlashRuntime;
 use euhedral_inference_engine::flash::start::{ModelFamily, family_at as family_of_file, family_name};
 use euhedral_inference_engine::flash::startup::{FlashModel, FlashReady, start as start_flash};
 use euhedral_inference_engine::generation::{
-    AdmissionError, CancelHandle, GenerationRequest as EngineRequest, MAX_VERIFIED, Speculation,
+    AdmissionError, CancelHandle, GenerationRequest as EngineRequest, Speculation,
 };
 use euhedral_inference_engine::prefix::PrefixCacheStats;
 use euhedral_inference_engine::runtime::{EngineRuntime, ReadyHandoff, RuntimeOwner};
@@ -122,7 +122,7 @@ impl Engine for RuntimeEngine {
         let Some(runtime) = self.runtime() else {
             return EngineReport::default();
         };
-        let depth = runtime.plan().draft_depth.min(MAX_VERIFIED);
+        let depth = runtime.plan().draft_depth;
         let pool = runtime.pinned_pool().gauges();
         EngineReport {
             artifact: self.artifact.clone(),

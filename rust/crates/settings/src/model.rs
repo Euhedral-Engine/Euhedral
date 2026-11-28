@@ -227,9 +227,14 @@ impl Default for PrefixCacheSettings {
 /// Whether the load drafts tokens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpeculationMode {
-    /// Drafts as the artifact's draft layer allows.
+    /// Drafts with the drafter the artifact carries; DFlash2 when it carries one, else MTP.
     #[default]
     Artifact,
+    /// Drafts with the MTP layer and draft head; the load is refused when the artifact lacks them, and a DFlash2
+    /// drafter the artifact also carries is not loaded.
+    Mtp,
+    /// Drafts with the DFlash2 drafter; the load is refused when the artifact lacks it.
+    Dflash2,
     /// Never drafts: the load takes no draft layer, draft head or draft state.
     None,
 }

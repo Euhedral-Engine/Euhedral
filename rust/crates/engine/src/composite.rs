@@ -6,9 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::path::PathBuf;
 
-use euhedral_inference_edrl::{MAX_DRAFT_DEPTH, TensorEntry, TensorTable, WeightFormat};
+use euhedral_inference_edrl::{TensorEntry, TensorTable, WeightFormat};
 
 use crate::error::{EngineError, PlanError};
+use crate::generation::MAX_VERIFIED;
 use crate::model::{TRELLIS_COMPANIONS, companion_name, is_companion, trellis_logical};
 use crate::residency::planner::{Placement, Tier};
 
@@ -74,8 +75,8 @@ fn features(entry: &TensorEntry) -> Option<(u64, u64)> {
 }
 
 /// The MTP draft depth the composite model runs with: the composite's when it gives one, else the `stored` depth of
-/// the base. A depth outside `1..=MAX_DRAFT_DEPTH`, or one for a model with no MTP layer and draft head in `table`, is
-/// refused.
+/// the base. A depth outside `1..=MAX_VERIFIED` (the most drafts one verification checks), or one for a model with
+/// no MTP layer and draft head in `table`, is refused.
 pub(crate) fn composed_depth(
     stored: Option<u8>,
     table: &TensorTable,
@@ -84,9 +85,9 @@ pub(crate) fn composed_depth(
     let Some(depth) = composite.draft_depth else {
         return Ok(stored);
     };
-    if !(1..=MAX_DRAFT_DEPTH).contains(&depth) {
+    if !(1..=MAX_VERIFIED).contains(&usize::from(depth)) {
         return Err(invalid(format!(
-            "the composite's draft depth {depth} is outside 1 to {MAX_DRAFT_DEPTH}"
+            "the composite's draft depth {depth} is outside 1 to {MAX_VERIFIED}"
         )));
     }
     let has = |prefix: &str| table.entries().iter().any(|entry| entry.name().starts_with(prefix));
@@ -437,14 +438,14 @@ mod tests {
         assert_eq!(composed_depth(Some(2), &with_mtp, &depth(Some(4))).unwrap(), Some(4));
         assert_eq!(composed_depth(None, &with_mtp, &depth(Some(1))).unwrap(), Some(1));
         assert_eq!(
-            composed_depth(None, &with_mtp, &depth(Some(MAX_DRAFT_DEPTH))).unwrap(),
-            Some(MAX_DRAFT_DEPTH)
+            composed_depth(None, &with_mtp, &depth(Some(MAX_VERIFIED as u8))).unwrap(),
+            Some(7)
         );
         let zero = composed_depth(None, &with_mtp, &depth(Some(0)))
             .unwrap_err()
             .to_string();
         assert!(zero.contains("depth 0"), "{zero}");
-        let over = composed_depth(None, &with_mtp, &depth(Some(MAX_DRAFT_DEPTH + 1)))
+        let over = composed_depth(None, &with_mtp, &depth(Some(MAX_VERIFIED as u8 + 1)))
             .unwrap_err()
             .to_string();
         assert!(over.contains("outside"), "{over}");

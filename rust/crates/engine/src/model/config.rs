@@ -1,11 +1,13 @@
 //! The model's dimensions, from the artifact's metadata, and the profile its tensors give it.
 
+use std::path::Path;
+
 use euhedral_inference_edrl::{LayerType, ModelMetadata, TensorTable, WeightFormat, WeightLayout};
 use euhedral_inference_settings::{KvFormat, SpeculationMode};
 
 use crate::error::PlanError;
+use crate::generation::MAX_VERIFIED;
 use crate::model::dflash2::Dflash2Config;
-use crate::residency::planner::MAX_VERIFIED;
 
 /// What a decoder layer mixes tokens with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +203,10 @@ pub struct ArtifactProfile {
     pub compressed: bool,
     pub speculation: Speculation,
     pub draft_depth: Option<u8>,
+    /// Whether the artifact holds the MTP layer and the draft head.
+    pub has_mtp: bool,
+    /// Whether the artifact holds the DFlash2 drafter's objects.
+    pub has_dflash2: bool,
 }
 
 impl ArtifactProfile {
@@ -233,9 +239,10 @@ impl ArtifactProfile {
         }
         let (format, layout) =
             probe.ok_or_else(|| PlanError::Inventory("the artifact has no text layer FFN projection".to_string()))?;
+        let has_mtp = mtp && draft_head;
         let speculation = if dflash2 {
             Speculation::Dflash2
-        } else if mtp && draft_head {
+        } else if has_mtp {
             Speculation::Mtp
         } else {
             Speculation::None
@@ -246,6 +253,8 @@ impl ArtifactProfile {
                 compressed: false,
                 speculation,
                 draft_depth: config.draft_depth,
+                has_mtp,
+                has_dflash2: dflash2,
             });
         }
         let (quantization, compressed) = registered(format, layout).ok_or_else(|| {
@@ -258,19 +267,38 @@ impl ArtifactProfile {
             compressed,
             speculation,
             draft_depth: config.draft_depth,
+            has_mtp,
+            has_dflash2: dflash2,
         })
     }
 
-    /// The profile as the settings' speculation mode leaves it: `none` drops the drafter, so the depth is 0 and no
-    /// draft tensor is uploaded, whatever the artifact stores; `artifact` leaves the profile as read.
-    pub fn under(self, mode: SpeculationMode) -> Self {
+    /// The profile as the settings' speculation mode leaves it: `artifact` leaves the profile as read; `none` drops
+    /// the drafter, so the depth is 0 and no draft tensor is uploaded, whatever the artifact stores; `mtp` and
+    /// `dflash2` select that drafter, and the other one's objects are not uploaded. Refuses `mtp` or `dflash2` when
+    /// the artifact at `artifact` lacks that drafter.
+    pub fn under(self, mode: SpeculationMode, artifact: &Path) -> Result<Self, PlanError> {
+        let missing = |value: &'static str, drafter: &'static str| PlanError::Drafter {
+            value,
+            drafter,
+            artifact: artifact.to_path_buf(),
+        };
         match mode {
-            SpeculationMode::Artifact => self,
-            SpeculationMode::None => Self {
+            SpeculationMode::Artifact => Ok(self),
+            SpeculationMode::None => Ok(Self {
                 speculation: Speculation::None,
                 draft_depth: None,
                 ..self
-            },
+            }),
+            SpeculationMode::Mtp if self.has_mtp => Ok(Self {
+                speculation: Speculation::Mtp,
+                ..self
+            }),
+            SpeculationMode::Mtp => Err(missing("mtp", "an MTP layer and draft head")),
+            SpeculationMode::Dflash2 if self.has_dflash2 => Ok(Self {
+                speculation: Speculation::Dflash2,
+                ..self
+            }),
+            SpeculationMode::Dflash2 => Err(missing("dflash2", "a DFlash2 drafter")),
         }
     }
 
@@ -293,7 +321,7 @@ impl ArtifactProfile {
             Speculation::None => Ok(0),
             Speculation::Dflash2 => Ok(6),
             Speculation::Mtp => match (self.draft_depth, self.quantization) {
-                (Some(depth), _) => Ok(usize::from(depth).min(MAX_VERIFIED as usize)),
+                (Some(depth), _) => Ok(usize::from(depth).min(MAX_VERIFIED)),
                 (None, Quantization::Mixed) => Err(PlanError::Inventory(
                     "a mixed artifact stores no MTP draft depth (a composite can supply one)".to_string(),
                 )),

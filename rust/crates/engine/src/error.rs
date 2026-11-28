@@ -1,7 +1,7 @@
 //! The errors of the engine: what stopped a startup, and why a plan was refused.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use euhedral_inference_cuda::CudaError;
@@ -81,6 +81,14 @@ pub enum PlanError {
     /// The artifact's tensors are not the model's inventory.
     #[error("the artifact does not hold the model: {0}")]
     Inventory(String),
+
+    /// `speculation.mode` selects a drafter the artifact does not hold.
+    #[error("speculation.mode is {value}, but the artifact {} holds no {drafter}", .artifact.display())]
+    Drafter {
+        value: &'static str,
+        drafter: &'static str,
+        artifact: PathBuf,
+    },
 
     /// The model does not fit the device even with the weights it can offload in host memory or in the artifact file:
     /// what stays on the device (the weights that cannot leave, the staging ring, the cache and the working memory)

@@ -417,8 +417,10 @@ fn kv_format(text: &str) -> Result<KvFormat, String> {
 fn speculation_mode(text: &str) -> Result<SpeculationMode, String> {
     match text.to_ascii_lowercase().as_str() {
         "artifact" => Ok(SpeculationMode::Artifact),
+        "mtp" => Ok(SpeculationMode::Mtp),
+        "dflash2" => Ok(SpeculationMode::Dflash2),
         "none" => Ok(SpeculationMode::None),
-        _ => Err(format!("must be artifact or none: {text}")),
+        _ => Err(format!("must be artifact, mtp, dflash2 or none: {text}")),
     }
 }
 
