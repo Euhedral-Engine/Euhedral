@@ -121,7 +121,7 @@ pub fn resolve_sequences(
     if requested >= 1 {
         return Ok(requested);
     }
-    let profile = ArtifactProfile::of(table, config)?.under(settings.speculation.mode);
+    let profile = ArtifactProfile::of(table, config)?.under(settings.speculation.mode, &settings.model.artifact)?;
     if profile.speculation == Speculation::Dflash2 {
         return Ok(1);
     }

@@ -369,7 +369,7 @@ fn a_tool_that_serves_no_model_loads_without_the_model_keys() {
 }
 
 #[test]
-fn speculation_mode_reads_artifact_or_none_and_refuses_anything_else() {
+fn speculation_mode_reads_its_four_values_and_refuses_anything_else() {
     assert_eq!(load(MODEL).unwrap().speculation.mode, SpeculationMode::Artifact);
     assert_eq!(
         load(&format!("{MODEL}speculation:\n  mode: none\n"))
@@ -378,5 +378,14 @@ fn speculation_mode_reads_artifact_or_none_and_refuses_anything_else() {
             .mode,
         SpeculationMode::None
     );
-    assert!(problems(&format!("{MODEL}speculation:\n  mode: mtp\n"))[0].contains("artifact or none"));
+    for (text, mode) in [("mtp", SpeculationMode::Mtp), ("dflash2", SpeculationMode::Dflash2)] {
+        assert_eq!(
+            load(&format!("{MODEL}speculation:\n  mode: {text}\n"))
+                .unwrap()
+                .speculation
+                .mode,
+            mode
+        );
+    }
+    assert!(problems(&format!("{MODEL}speculation:\n  mode: eagle\n"))[0].contains("artifact, mtp, dflash2 or none"));
 }

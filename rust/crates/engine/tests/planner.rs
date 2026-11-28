@@ -16,8 +16,10 @@
     reason = "a test file: a failed unwrap is the failure"
 )]
 
+use std::path::Path;
+
 use euhedral_inference_cuda::launch::nvfp4::{nvfp4_native_scratch_bytes, skinny_target_ctas};
-use euhedral_inference_edrl::WeightFormat;
+use euhedral_inference_edrl::{TensorTable, WeightFormat};
 use euhedral_inference_engine::error::PlanError;
 use euhedral_inference_engine::model::{ArtifactProfile, Quantization, Speculation};
 use euhedral_inference_engine::residency::footprint;
@@ -569,12 +571,15 @@ fn an_artifact_with_heads_and_no_stored_depth_loads_with_none_and_is_refused_wit
         compressed: false,
         speculation: Speculation::Mtp,
         draft_depth: None,
+        has_mtp: true,
+        has_dflash2: false,
     };
     assert!(matches!(mixed.speculative_depth(), Err(PlanError::Inventory(_))));
-    let none = mixed.under(SpeculationMode::None);
+    let artifact = Path::new("model.edrl");
+    let none = mixed.under(SpeculationMode::None, artifact).unwrap();
     assert_eq!(none.speculative_depth().unwrap(), 0);
     assert!(!none.uploads("mtp/layer/mlp/down") && !none.uploads("text/draft_head"));
-    assert_eq!(mixed.under(SpeculationMode::Artifact), mixed);
+    assert_eq!(mixed.under(SpeculationMode::Artifact, artifact).unwrap(), mixed);
 }
 
 #[test]
@@ -1024,4 +1029,136 @@ fn a_stored_draft_depth_within_what_drafting_uses_is_unchanged() {
         assert_eq!(plan.verified_rows(), 1 + u64::from(depth));
     }
     assert!(plan_of_depth(3, 2).workspace_bytes < plan_of_depth(7, 2).workspace_bytes);
+}
+
+fn is_mtp_object(name: &str) -> bool {
+    name.starts_with("mtp/") || name.starts_with("text/draft_head")
+}
+
+/// The four object sets a drafter choice meets: MTP only, DFlash2 only, both, neither.
+fn drafter_sets() -> [(&'static str, TensorTable); 4] {
+    [
+        ("mtp", rco_table()),
+        ("dflash2", dflash2_table_without(true, is_mtp_object)),
+        ("both", dflash2_table_without(true, |_| false)),
+        ("neither", rco_table_without(is_mtp_object)),
+    ]
+}
+
+#[test]
+fn the_speculation_mode_chooses_the_drafter_the_artifact_holds_or_is_refused() {
+    use Speculation::{Dflash2, Mtp, None as NoDrafter};
+    use SpeculationMode as Mode;
+    let config = dflash2_config();
+    let artifact = Path::new("both.edrl");
+    // Per set: the choice under artifact, mtp and dflash2 (`None` is a refusal).
+    let expected = [
+        ("mtp", [Some(Mtp), Some(Mtp), None]),
+        ("dflash2", [Some(Dflash2), None, Some(Dflash2)]),
+        ("both", [Some(Dflash2), Some(Mtp), Some(Dflash2)]),
+        ("neither", [Some(NoDrafter), None, None]),
+    ];
+    for ((name, table), (named, choices)) in drafter_sets().iter().zip(expected) {
+        assert_eq!(*name, named);
+        for (mode, choice) in [Mode::Artifact, Mode::Mtp, Mode::Dflash2].into_iter().zip(choices) {
+            let profile = ArtifactProfile::of(table, &config).unwrap().under(mode, artifact);
+            match (profile, choice) {
+                (Ok(profile), Some(speculation)) => assert_eq!(profile.speculation, speculation, "{name} {mode:?}"),
+                (Err(PlanError::Drafter { artifact: file, .. }), None) => assert_eq!(file, artifact, "{name}"),
+                (other, choice) => panic!("{name} {mode:?}: {other:?}, expected {choice:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_drafter_choice_names_the_setting_the_value_and_the_file() {
+    let config = dflash2_config();
+    let table = rco_table();
+    let refusal = ArtifactProfile::of(&table, &config)
+        .unwrap()
+        .under(SpeculationMode::Dflash2, Path::new("only-mtp.edrl"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("speculation.mode") && refusal.contains("dflash2") && refusal.contains("only-mtp.edrl"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn choosing_mtp_on_an_artifact_with_both_plans_no_dflash2_object() {
+    let config = dflash2_config();
+    let table = dflash2_table_without(true, |_| false);
+    let mut mtp = settings(8192);
+    mtp.speculation.mode = SpeculationMode::Mtp;
+    let plan = plan_with(&config, &table, &mtp, inputs(64 * GIB)).unwrap();
+    assert_eq!(plan.profile.speculation, Speculation::Mtp);
+    assert_eq!(plan.draft_depth, 4);
+    assert!(names_a_draft_object(&plan));
+    assert!(plan.device.iter().all(|placed| !placed.name.starts_with("dflash2/")));
+    let mut dflash2 = settings(8192);
+    dflash2.speculation.mode = SpeculationMode::Dflash2;
+    let plan = plan_with(&config, &table, &dflash2, inputs(64 * GIB)).unwrap();
+    assert!(plan.placement("dflash2/fc").is_some());
+    assert!(plan.device.iter().all(|placed| !is_mtp_object(&placed.name)));
+}
+
+#[test]
+fn the_planner_refuses_a_drafter_the_artifact_lacks() {
+    let mut dflash2 = settings(8192);
+    dflash2.speculation.mode = SpeculationMode::Dflash2;
+    let error = plan_with(&config(), &rco_table(), &dflash2, inputs(64 * GIB)).unwrap_err();
+    assert!(
+        matches!(error, PlanError::Drafter { value: "dflash2", .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_drafter_is_named_as_the_settings_and_reports_spell_it() {
+    assert_eq!(
+        [Speculation::None, Speculation::Mtp, Speculation::Dflash2].map(Speculation::name),
+        ["none", "mtp", "dflash2"]
+    );
+}
+
+#[test]
+fn a_stored_depth_above_the_verified_most_is_reported_as_capped_for_mtp_only() {
+    let profile = |depth: u8, speculation| ArtifactProfile {
+        quantization: Quantization::Nvfp4,
+        compressed: false,
+        speculation,
+        draft_depth: Some(depth),
+        has_mtp: true,
+        has_dflash2: false,
+    };
+    assert_eq!(profile(9, Speculation::Mtp).capped_depth(), Some((9, 7)));
+    assert_eq!(profile(7, Speculation::Mtp).capped_depth(), None);
+    assert_eq!(profile(9, Speculation::None).capped_depth(), None);
+}
+
+#[test]
+fn a_refusal_names_the_drafter_without_a_stray_article() {
+    let refusal = ArtifactProfile::of(&rco_table(), &config())
+        .unwrap()
+        .under(SpeculationMode::Dflash2, Path::new("m.edrl"))
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.ends_with("holds no DFlash2 drafter"), "{refusal}");
+}
+
+#[test]
+fn the_plan_names_the_drafter_its_requests_draft_with() {
+    let table = dflash2_table_without(true, |_| false);
+    let named = |mode| {
+        let mut chosen = settings(8192);
+        chosen.speculation.mode = mode;
+        let plan = plan_with(&dflash2_config(), &table, &chosen, inputs(64 * GIB)).unwrap();
+        plan.drafts_with().name()
+    };
+    assert_eq!(named(SpeculationMode::Mtp), "mtp");
+    assert_eq!(named(SpeculationMode::Dflash2), "dflash2");
+    assert_eq!(named(SpeculationMode::Artifact), "dflash2");
+    assert_eq!(named(SpeculationMode::None), "none");
 }

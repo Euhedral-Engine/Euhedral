@@ -75,9 +75,6 @@ pub const ARENA_ALIGNMENT: u64 = 256;
 /// The logits of the workspace hold at least this many rows.
 const DRAFT_LOGITS_ROWS: u64 = footprint::DRAFT_TWIN_ROWS;
 
-/// The most drafts one verification checks.
-pub const MAX_VERIFIED: u64 = 7;
-
 /// Where an object's bytes come from in the artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlacementSource {
@@ -190,7 +187,7 @@ pub struct ResidencyPlan {
     pub rows: WorkspaceRows,
     /// What the projections and the drafter make of the artifact.
     pub profile: ArtifactProfile,
-    /// Drafts per verification (0 without a drafter), at most [`MAX_VERIFIED`]: what every size of the plan's
+    /// Drafts per verification (0 without a drafter), at most `MAX_VERIFIED`: what every size of the plan's
     /// verification state is computed from.
     pub draft_depth: usize,
     /// Rows of one step of a teacher-forced run that takes several rows at a time, which every sequence is sized to
@@ -437,7 +434,7 @@ pub fn plan_closest(
 ) -> Result<(ResidencyPlan, Option<PlanError>), PlanError> {
     config.check_supported()?;
     validate_inventory(config, table)?;
-    let profile = ArtifactProfile::of(table, config)?.under(settings.speculation.mode);
+    let profile = ArtifactProfile::of(table, config)?.under(settings.speculation.mode, &settings.model.artifact)?;
     let draft_depth = profile.speculative_depth()?;
     let context = settings.context;
     let max_tokens = u64::from(context.max_tokens);

@@ -36,15 +36,17 @@ use euhedral_io::{IoBuf, IoDone, OpenSpec, OwnedFile};
 use euhedral_memory::Claim;
 
 use crate::artifact_guard::{ArtifactGuard, GuardError, admit_held};
-use crate::composite::{Composed, Composite, compose, composed_depth, refuse_replaced_on_disk};
+use crate::composite::{
+    Composed, Composite, compose, composed_depth, refuse_depth_for_dflash2, refuse_replaced_on_disk,
+};
 use crate::error::{EngineError, PlanError};
 use crate::frames::{Kind, step};
 use crate::generation::{Generation, Generations};
 use crate::handoff::Handoff;
 use crate::model::dflash2::{CONFIG_OBJECT, Dflash2Config};
 use crate::model::{
-    LayerIndex, MTP_ATTENTION_PACK, ModelConfig, Residence, Role, Speculation, TrellisParts, WeightRef, Weights,
-    companion_name, trellis_logical, validate_base_inventory, validate_inventory,
+    ArtifactProfile, LayerIndex, MTP_ATTENTION_PACK, ModelConfig, Residence, Role, Speculation, TrellisParts,
+    WeightRef, Weights, companion_name, trellis_logical, validate_base_inventory, validate_inventory,
 };
 use crate::plan::Plan;
 use crate::residency::accounting::{Consumer, PlanReservation};
@@ -267,6 +269,8 @@ struct Artifact {
     source_of: HashMap<String, usize>,
     table: TensorTable,
     config: ModelConfig,
+    /// The drafter the load drafts with, as `speculation.mode` and the artifact decide.
+    speculation: Speculation,
 }
 
 /// Reads `range` of `file`; `next` gets the bytes (all of them) or the failure, in a frame of its own.
@@ -550,9 +554,19 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
         config.draft_depth = composed_depth(config.draft_depth, &table, &startup.composite)?;
         config.check_supported()?;
         validate_base_inventory(&config, &table)?;
-        Ok::<_, EngineError>((table, config, source_of))
+        let settings = &startup.core.settings;
+        let profile =
+            ArtifactProfile::of(&table, &config)?.under(settings.speculation.mode, &settings.model.artifact)?;
+        refuse_depth_for_dflash2(profile.speculation, &startup.composite)?;
+        if let Some((stored, used)) = profile.capped_depth() {
+            log::info!(
+                "the artifact stores an MTP draft depth of {stored}; one verification checks at most {used} drafts, so \
+                 the model uses {used}"
+            );
+        }
+        Ok::<_, EngineError>((table, config, source_of, profile.speculation))
     })();
-    let (table, config, source_of) = match parsed {
+    let (table, config, source_of, speculation) = match parsed {
         Ok(parsed) => parsed,
         Err(error) => return startup.fail(error),
     };
@@ -588,6 +602,7 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
         source_of,
         table,
         config,
+        speculation,
     };
     if objects.is_empty() && drafter.is_none() {
         return startup.then(host, move |startup| plan(startup, artifact, HashMap::new()));
@@ -772,7 +787,7 @@ pub(crate) fn device_inputs(core: &Core) -> Result<PlanInputs, EngineError> {
 /// again ([`lane_sizing`]).
 fn open_lanes(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u32]>>, first: usize) {
     let core = Arc::clone(&startup.core);
-    let compute = Plan::lane_width(artifact.config.dflash2.is_some());
+    let compute = Plan::lane_width(artifact.speculation == Speculation::Dflash2);
     let sized = core.open_lanes(first, compute).and_then(|()| {
         let inputs = device_inputs(&core)?;
         let sizing = lane_sizing(core.settings.batching.max_sequences, first, || {

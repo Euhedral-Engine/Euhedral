@@ -103,17 +103,21 @@ pub struct Work {
 }
 
 /// Speculative decoding: verifications, `accepted_drafts[a]` = verifications that accepted `a` drafts, the tokens they
-/// committed, and the time spent verifying and drafting (ns).
+/// committed, the drafted and accepted tokens, and the time spent verifying and drafting (ns).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Speculative {
     pub verifications: usize,
     pub accepted_drafts: Vec<u64>,
     pub committed_tokens: usize,
+    /// Drafted tokens the verifications checked.
+    pub drafted_tokens: usize,
+    /// Drafted tokens they accepted.
+    pub accepted_tokens: usize,
+    /// `accepted_tokens` over `verifications`.
+    pub mean_accepted_per_verification: f64,
     pub verify_nanos: i64,
     pub draft_nanos: i64,
-    pub rejections_in_shortlist: usize,
-    pub rejections_outside_shortlist: usize,
     pub draft_phases: BTreeMap<String, DraftPhase>,
 }
 
