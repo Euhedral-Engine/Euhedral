@@ -120,6 +120,7 @@ static __device__ __forceinline__ void decode_row_groups(
     for (int r = 0; r < R; r++)
         #pragma unroll
         for (int k = 0; k < G; k++) acc[r][k][0] = acc[r][k][1] = acc[r][k][2] = acc[r][k][3] = 0.0f;
+    euhedral_pdl_begin();
     // One chunk's operands of this lane: the weight codes and scale bits of its 16 * R rows and the activations.
     struct Stage {
         uint4 cg[R], ch[R];
@@ -182,7 +183,6 @@ static __device__ __forceinline__ void decode_row_groups(
             }
         }
     };
-    euhedral_pdl_begin();
     if (D == 0) {
         #pragma unroll 2
         for (unsigned int c = warp; c < chunks; c += (unsigned int)W) {
@@ -225,6 +225,11 @@ static __device__ __forceinline__ void decode_row_groups(
         q3::write_bf16(output + (unsigned long long)t * out_features, 0, row0 + r, out_features, sum * w.global);
     }
 }
+
+// Chunks in flight per warp of the 4-warp tile for M token rows: one row is fastest unpipelined, more rows need the
+// loads ahead of the arithmetic.
+template <int M>
+static constexpr int w4_depth = M == 1 ? 0 : 2;
 
 // 1 to 8 token rows: one group.
 template <int M, bool kSd4, int R, int W, int D = 0>

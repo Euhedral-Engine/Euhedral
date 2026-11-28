@@ -7,9 +7,6 @@
 // by shape: _w8 (16 rows per CTA, 8 warps) for in_features up to 5120, _w4 (16 rows per CTA, 4 warps) above. _w4r2 is
 // the _w4 tile with 32 rows per CTA (half the CTAs, for devices with few multiprocessors); a row's result is the same
 // bit for bit in both.
-// Chunks in flight per warp of the _w4 tile (nvfp4.cuh depth): one row is fastest unpipelined, more rows need the loads
-// ahead of the arithmetic.
-#define EUHEDRAL_NVFP4_W4_DEPTH(M) ((M) == 1 ? 0 : 2)
 #define EUHEDRAL_NVFP4_DECODE_ROWS(M)                                                                       \
     extern "C" __global__ __launch_bounds__(256) void euhedral_nvfp4_decode_rows##M##_w8(                   \
             const unsigned short* input, const unsigned char* weights, unsigned short* output,              \
@@ -24,13 +21,13 @@
     extern "C" __global__ __launch_bounds__(128) void euhedral_nvfp4_decode_rows##M##_w4(                   \
             const unsigned short* input, const unsigned char* weights, unsigned short* output,              \
             unsigned int in_features, unsigned int out_features) {                                          \
-        nvfp4::decode_rows<M, false, 1, 4, EUHEDRAL_NVFP4_W4_DEPTH(M)>(                                     \
+        nvfp4::decode_rows<M, false, 1, 4, nvfp4::w4_depth<M>>(                                             \
                 input, weights, output, in_features, out_features);                                         \
     }                                                                                                       \
     extern "C" __global__ __launch_bounds__(128) void euhedral_nvfp4_decode_rows##M##_w4_sd4(               \
             const unsigned short* input, const unsigned char* weights, unsigned short* output,              \
             unsigned int in_features, unsigned int out_features) {                                          \
-        nvfp4::decode_rows<M, true, 1, 4, EUHEDRAL_NVFP4_W4_DEPTH(M)>(                                      \
+        nvfp4::decode_rows<M, true, 1, 4, nvfp4::w4_depth<M>>(                                              \
                 input, weights, output, in_features, out_features);                                         \
     }                                                                                                       \
     extern "C" __global__ __launch_bounds__(128) void euhedral_nvfp4_decode_rows##M##_w4r2(                 \
