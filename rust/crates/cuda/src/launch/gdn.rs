@@ -89,6 +89,30 @@ pub struct ConvolutionShape {
     pub value_width: u32,
     pub convolution_width: u32,
     pub kernel_size: u32,
+    /// Where the kernel records the state it reads and the inputs it consumes, or [`ConvolutionRecord::NONE`].
+    pub record: ConvolutionRecord,
+}
+
+/// The buffers a convolution launch records its state and inputs into, for a replay: all null or all set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConvolutionRecord {
+    pub state: DevicePtr,
+    pub query_key: DevicePtr,
+    pub value_z: DevicePtr,
+}
+
+impl ConvolutionRecord {
+    /// No recording.
+    pub const NONE: ConvolutionRecord = ConvolutionRecord {
+        state: DevicePtr::NULL,
+        query_key: DevicePtr::NULL,
+        value_z: DevicePtr::NULL,
+    };
+
+    fn partial(&self) -> bool {
+        let set = [self.state, self.query_key, self.value_z].map(|pointer| !pointer.is_null());
+        set.contains(&true) && set.contains(&false)
+    }
 }
 
 /// One launch of (channels / 128, rows / 32) blocks.
@@ -106,6 +130,7 @@ pub fn plan_convolution(shape: &ConvolutionShape, sink: &mut impl FnMut(Launch))
         || s.convolution_width != s.query_key_width.wrapping_add(s.value_width)
         || s.kernel_size < 2
         || s.kernel_size > 32
+        || s.record.partial()
     {
         return Err(PlanError::InvalidArgument);
     }
@@ -119,7 +144,10 @@ pub fn plan_convolution(shape: &ConvolutionShape, sink: &mut impl FnMut(Launch))
         .u32(s.query_key_width)
         .u32(s.value_width)
         .u32(s.convolution_width)
-        .u32(s.kernel_size);
+        .u32(s.kernel_size)
+        .pointer(s.record.state)
+        .pointer(s.record.query_key)
+        .pointer(s.record.value_z);
     // 32-row blocks (QWEN_GDN_CONV_ROWS), 128 channels per block; u32 arithmetic.
     let grid = [
         s.convolution_width.wrapping_add(127) / 128,
@@ -144,6 +172,30 @@ pub struct RecurrenceShape {
     pub key_head_dim: u32,
     pub value_head_dim: u32,
     pub output_scale: f32,
+    /// Where the kernel records the state it reads and the control rows it consumes, or [`RecurrenceRecord::NONE`].
+    pub record: RecurrenceRecord,
+}
+
+/// The buffers a recurrence launch records its state and control rows into, for a replay: all null or all set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecurrenceRecord {
+    pub state: DevicePtr,
+    pub alpha: DevicePtr,
+    pub beta: DevicePtr,
+}
+
+impl RecurrenceRecord {
+    /// No recording.
+    pub const NONE: RecurrenceRecord = RecurrenceRecord {
+        state: DevicePtr::NULL,
+        alpha: DevicePtr::NULL,
+        beta: DevicePtr::NULL,
+    };
+
+    fn partial(&self) -> bool {
+        let set = [self.state, self.alpha, self.beta].map(|pointer| !pointer.is_null());
+        set.contains(&true) && set.contains(&false)
+    }
 }
 
 /// One launch of `value_heads * 128 / 8` blocks of 32
@@ -164,6 +216,7 @@ pub fn plan_recurrence(shape: &RecurrenceShape, modes: Modes, sink: &mut impl Fn
         || s.value_head_dim != 128
         || !s.output_scale.is_finite()
         || s.output_scale <= 0.0
+        || s.record.partial()
     {
         return Err(PlanError::InvalidArgument);
     }
@@ -182,7 +235,10 @@ pub fn plan_recurrence(shape: &RecurrenceShape, modes: Modes, sink: &mut impl Fn
         .u32(s.value_heads)
         .u32(s.key_head_dim)
         .u32(s.value_head_dim)
-        .f32(s.output_scale);
+        .f32(s.output_scale)
+        .pointer(s.record.state)
+        .pointer(s.record.alpha)
+        .pointer(s.record.beta);
     let aligned = (s.convolved.get() | s.recurrent_state.get()) & 15 == 0;
     let kernel = if !modes.exact_numerics && aligned && s.rows > 1 && !modes.row_exact {
         RECURRENCE_C8
@@ -383,6 +439,7 @@ mod tests {
             value_width: value,
             convolution_width: qk.wrapping_add(value),
             kernel_size: 4,
+            record: ConvolutionRecord::NONE,
         }
     }
 
@@ -429,12 +486,47 @@ mod tests {
             assert!(launch.programmatic);
         }
         let (_, launches) = plan_conv(&conv(7, 2048, 6144));
-        // five pointers, rows, the three widths, the kernel size.
+        // five pointers, rows, the three widths, the kernel size, the three record pointers.
         assert_eq!(
             launches[0].args.words(),
-            &[0x100, 0x200, 0x300, 0x400, 0x500, 7, 2048, 6144, 8192, 4]
+            &[0x100, 0x200, 0x300, 0x400, 0x500, 7, 2048, 6144, 8192, 4, 0, 0, 0]
         );
-        assert_eq!(launches[0].args.sizes(), &[8, 8, 8, 8, 8, 4, 4, 4, 4, 4]);
+        assert_eq!(launches[0].args.sizes(), &[8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 8, 8, 8]);
+    }
+
+    #[test]
+    fn convolution_records_all_three_buffers_or_none() {
+        let record = ConvolutionRecord {
+            state: ptr(0x600),
+            query_key: ptr(0x700),
+            value_z: ptr(0x800),
+        };
+        let (result, launches) = plan_conv(&ConvolutionShape {
+            record,
+            ..conv(7, 2048, 6144)
+        });
+        let launch = one(result, launches);
+        assert_eq!(launch.args.words()[10..], [0x600, 0x700, 0x800]);
+        for partial in [
+            ConvolutionRecord {
+                state: DevicePtr::NULL,
+                ..record
+            },
+            ConvolutionRecord {
+                query_key: DevicePtr::NULL,
+                ..record
+            },
+            ConvolutionRecord {
+                value_z: DevicePtr::NULL,
+                ..record
+            },
+        ] {
+            let (result, launches) = plan_conv(&ConvolutionShape {
+                record: partial,
+                ..conv(7, 2048, 6144)
+            });
+            assert_eq!((result, launches.len()), (Err(PlanError::InvalidArgument), 0));
+        }
     }
 
     #[test]
@@ -530,6 +622,7 @@ mod tests {
             key_head_dim: 128,
             value_head_dim: 128,
             output_scale: 0.088_388_35,
+            record: RecurrenceRecord::NONE,
         }
     }
 
@@ -578,19 +671,65 @@ mod tests {
     }
 
     #[test]
+    fn recurrence_records_all_three_buffers_or_none() {
+        let record = RecurrenceRecord {
+            state: ptr(0x6000),
+            alpha: ptr(0x7000),
+            beta: ptr(0x8000),
+        };
+        for rows in [1, 2] {
+            let (result, launches) = plan_rec(
+                &RecurrenceShape {
+                    record,
+                    ..recurrence(rows)
+                },
+                false,
+                false,
+            );
+            let launch = one(result, launches);
+            assert_eq!(launch.args.words()[11..], [0x6000, 0x7000, 0x8000]);
+        }
+        for partial in [
+            RecurrenceRecord {
+                state: DevicePtr::NULL,
+                ..record
+            },
+            RecurrenceRecord {
+                alpha: DevicePtr::NULL,
+                ..record
+            },
+            RecurrenceRecord {
+                beta: DevicePtr::NULL,
+                ..record
+            },
+        ] {
+            let (result, launches) = plan_rec(
+                &RecurrenceShape {
+                    record: partial,
+                    ..recurrence(2)
+                },
+                false,
+                false,
+            );
+            assert_eq!((result, launches.len()), (Err(PlanError::InvalidArgument), 0));
+        }
+    }
+
+    #[test]
     fn recurrence_grid_arguments_and_errors() {
         let (result, launches) = plan_rec(&recurrence(2), false, false);
         let launch = one(result, launches);
         // 48 * 128 / 8 = 768 blocks of 32 threads.
         assert_eq!((launch.grid, launch.block), ([768, 1, 1], [32, 1, 1]));
         assert!(launch.programmatic);
-        // five pointers, five u32, the output scale's bits.
+        // five pointers, five u32, the output scale's bits, the three record pointers.
         assert_eq!(
             launch.args.words()[..10],
             [0x1000, 0x2008, 0x3008, 0x4000, 0x5008, 2, 16, 48, 128, 128]
         );
-        assert_eq!(launch.args.sizes(), &[8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4]);
+        assert_eq!(launch.args.sizes(), &[8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 8, 8, 8]);
         assert_eq!(launch.args.words()[10], u64::from(0.088_388_35f32.to_bits()));
+        assert_eq!(launch.args.words()[11..], [0, 0, 0]);
         assert_eq!(launch.args.f32_at(10), Some(0.088_388_35));
         // The warp kernel has the same grid and arguments.
         let (_, warp) = plan_rec(&recurrence(1), false, false);

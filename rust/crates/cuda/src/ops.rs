@@ -17,6 +17,7 @@
 use euhedral_graph::Marker;
 
 use crate::error::CudaError;
+use crate::launch::gdn::{ConvolutionRecord, RecurrenceRecord};
 use crate::memory::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
 
 /// How a quantum launches.
@@ -307,6 +308,23 @@ pub trait KernelOps {
         convolution_width: u32,
         kernel_size: u32,
     ) -> Result<(), CudaError>;
+    /// `gdn_convolution_bf16` that also records into `record` the state it reads and the inputs it consumes (the
+    /// value rows of `value_z`, at their offsets in it), so that a replay can run them again. The record's buffers
+    /// are all set, do not overlap the inputs or the state and hold the rows.
+    fn gdn_convolution_recording_bf16(
+        &mut self,
+        query_key: DevicePtr,
+        value_z: DevicePtr,
+        convolution_weights: DevicePtr,
+        convolution_state: DevicePtr,
+        output: DevicePtr,
+        rows: u32,
+        query_key_width: u32,
+        value_width: u32,
+        convolution_width: u32,
+        kernel_size: u32,
+        record: ConvolutionRecord,
+    ) -> Result<(), CudaError>;
     fn gdn_recurrence_bf16(
         &mut self,
         convolved: DevicePtr,
@@ -320,6 +338,24 @@ pub trait KernelOps {
         key_head_dim: u32,
         value_head_dim: u32,
         output_scale: f32,
+    ) -> Result<(), CudaError>;
+    /// `gdn_recurrence_bf16` that also records into `record` the state it reads and the alpha and beta rows it
+    /// consumes, so that a replay can run them again. The record's buffers are all set, do not overlap the inputs
+    /// or the state and hold the rows.
+    fn gdn_recurrence_recording_bf16(
+        &mut self,
+        convolved: DevicePtr,
+        alpha: DevicePtr,
+        beta: DevicePtr,
+        recurrent_state: DevicePtr,
+        output: DevicePtr,
+        rows: u32,
+        key_heads: u32,
+        value_heads: u32,
+        key_head_dim: u32,
+        value_head_dim: u32,
+        output_scale: f32,
+        record: RecurrenceRecord,
     ) -> Result<(), CudaError>;
     fn gdn_gated_rms_norm_bf16(
         &mut self,
