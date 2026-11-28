@@ -4,7 +4,8 @@
 //! that is less, less room for the operating system: `memory.host-margin`, by default 10% and never closer than 4 GiB
 //! to exhaustion. The margin covers the runtime's own use too, so no separate runtime reserve is taken.
 //! `memory.host-limit` states the budget instead, in bytes, and is respected as stated: it may be smaller than the
-//! automatic one (0 means no RAM tier) or larger. When the machine's memory is unknown and nothing is stated, the
+//! automatic one (0 means no RAM tier). A stated figure larger than what the machine can spare is refused
+//! (`refuse_beyond_available`), not clamped. When the machine's memory is unknown and nothing is stated, the
 //! budget is unknown and allows no spill. Reading the files these numbers come from is the startup's work
 //! (`startup`): this module parses their text and does the arithmetic.
 
@@ -97,6 +98,21 @@ impl HostBudget {
             BudgetSource::Automatic => Some(self.pinnable_bytes.min(self.resident_bytes)),
             BudgetSource::Unknown => None,
         }
+    }
+}
+
+/// Refuses a `stated` figure of `setting` (a key such as `memory.host-limit`) that is larger than `available`, what
+/// the machine can spare now (the least of `MemAvailable` and the cgroup headroom). The error names the setting, the
+/// stated bytes and the headroom. Nothing is refused when `available` is unknown.
+pub fn refuse_beyond_available(setting: &str, stated: u64, available: Option<u64>) -> Result<(), String> {
+    match available {
+        Some(headroom) if stated > headroom => Err(format!(
+            "{setting} is {stated} bytes ({} MiB), more than the {headroom} bytes ({} MiB) this machine can spare now: \
+             lower it, or free memory or raise the container's memory limit",
+            stated >> 20,
+            headroom >> 20
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -227,6 +243,24 @@ mod tests {
             Some(8 * GIB),
             "a stated budget needs no figure from the machine"
         );
+    }
+
+    #[test]
+    fn a_stated_figure_above_the_headroom_is_refused_naming_the_setting_and_both_values() {
+        let error = refuse_beyond_available("memory.host-limit", 24 * GIB, Some(16 * GIB)).expect_err("refused");
+        assert!(error.contains("memory.host-limit"), "{error}");
+        assert!(error.contains(&(24 * GIB).to_string()), "{error}");
+        assert!(error.contains(&(16 * GIB).to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_stated_figure_up_to_the_headroom_or_with_no_known_headroom_is_admitted() {
+        assert_eq!(
+            refuse_beyond_available("memory.host-limit", 16 * GIB, Some(16 * GIB)),
+            Ok(())
+        );
+        assert_eq!(refuse_beyond_available("memory.host-limit", 0, Some(16 * GIB)), Ok(()));
+        assert_eq!(refuse_beyond_available("memory.host-limit", 200 * GIB, None), Ok(()));
     }
 
     #[test]

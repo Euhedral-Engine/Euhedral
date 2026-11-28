@@ -806,10 +806,7 @@ fn an_arena_that_holds_one_chunk_but_not_an_interval_node_does_not_open() {
 #[test]
 fn a_cache_whose_arena_cannot_hold_the_largest_mtp_checkpoint_does_not_open_when_requests_draft_with_it() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let (base, needed) = (
-        largest(&layout, None),
-        largest(&layout, Some(Speculation::Mtp)),
-    );
+    let (base, needed) = (largest(&layout, None), largest(&layout, Some(Speculation::Mtp)));
     assert!(needed > base, "the MTP state takes slots of its own");
     let short = needed as u32 - 1;
     let refused = PrefixCacheHandle::open(parts_with(&layout, short, Some(Speculation::Mtp)), inline()).err();
