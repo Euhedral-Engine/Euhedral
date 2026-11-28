@@ -182,8 +182,8 @@ row accepted slightly less). Speculative decode on it equals greedy bitwise.
 
 ## Draft-head economics
 
-Every rejected draft is classified by whether the base token it should have been is in the shortlist
-(`rejectionsInShortlist` / `rejectionsOutsideShortlist`). Outside the shortlist:
+Every rejected draft was classified, in the measurements below, by whether the base token it should have been is in
+the shortlist (the bench results no longer carry this split). Outside the shortlist:
 - Q3: 2.9% of rejections;
 - NVFP4: 3.4-8.3% by context.
 

@@ -11,7 +11,8 @@ mod common;
 
 use std::cell::Cell;
 use std::fs::write;
-use std::net::TcpListener;
+use std::io;
+use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::spawn;
@@ -156,10 +157,65 @@ fn a_backend_that_does_not_start_is_a_failed_start_and_nothing_waits_for_a_stop(
 }
 
 #[test]
-fn a_port_in_use_is_a_failed_start_and_the_backend_is_shut_down() {
+fn a_port_in_use_is_a_failed_start_before_the_backend_loads() {
     let taken = TcpListener::bind("0.0.0.0:0").expect("a listener");
     let mut settings = settings();
     settings.server.port = taken.local_addr().expect("an address").port();
+    let loaded = Rc::new(Cell::new(false));
+    let seen = loaded.clone();
+    let code = serve(
+        &settings,
+        StopWindows::default(),
+        move |settings| {
+            seen.set(true);
+            start(settings)
+        },
+        |_| panic!("nothing is serving"),
+    );
+    assert_eq!(code, EXIT_START_FAILED);
+    assert!(
+        !loaded.get(),
+        "the backend was loaded for an address that cannot be bound"
+    );
+}
+
+#[test]
+fn a_connection_during_the_backend_load_is_refused_and_the_server_then_serves_on_that_address() {
+    // A free port, read from a listener that is dropped: the load closure needs the address before `serve` returns it.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("a listener")
+        .local_addr()
+        .expect("an address")
+        .port();
+    let mut settings = settings();
+    settings.server.host = "127.0.0.1".parse().expect("an address");
+    settings.server.port = port;
+    let refused = Rc::new(Cell::new(false));
+    let seen = refused.clone();
+    let code = serve(
+        &settings,
+        StopWindows::default(),
+        move |settings| {
+            let attempt = TcpStream::connect(("127.0.0.1", port));
+            seen.set(attempt.is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused));
+            start(settings)
+        },
+        |addr| {
+            assert_eq!(status(&exchange(addr, "GET", "/health", None)), 200);
+            EXIT_SIGTERM
+        },
+    );
+    assert_eq!(code, EXIT_SIGTERM);
+    assert!(
+        refused.get(),
+        "the server accepted a connection while the backend loaded"
+    );
+}
+
+#[test]
+fn a_server_that_cannot_start_serving_shuts_the_backend_down() {
+    let mut settings = settings();
+    settings.sampling.top_p = 0.0;
     let closed = Rc::new(Cell::new(false));
     let seen = closed.clone();
     let code = serve(

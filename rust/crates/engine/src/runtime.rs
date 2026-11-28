@@ -121,7 +121,7 @@ pub fn resolve_sequences(
     if requested >= 1 {
         return Ok(requested);
     }
-    let profile = ArtifactProfile::of(table, config)?.under(settings.speculation.mode);
+    let profile = ArtifactProfile::of(table, config)?.under(settings.speculation.mode, &settings.model.artifact)?;
     if profile.speculation == Speculation::Dflash2 {
         return Ok(1);
     }
@@ -1345,6 +1345,8 @@ fn build_composite(
     let guards = hold_artifacts(&settings.model.artifact, composite)?;
     // Before anything is opened: a stated count the passes cannot hold is refused.
     check_stated_sequences(&settings.batching)?;
+    let machine = startup::read_machine();
+    startup::check_host_limits(settings, &machine).map_err(EngineError::Runtime)?;
     let library = CudaLibrary::load(library_path)?;
     let runtime = |what: &str, error: &dyn fmt::Display| EngineError::Runtime(format!("{what}: {error}"));
 

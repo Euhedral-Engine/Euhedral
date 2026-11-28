@@ -11,7 +11,7 @@
 //! - `decode`: **the first token found to the last token found.** Excludes the first token (it comes from prefill) and
 //!   everything after the last token (the engine ends a request when its last token is found; it runs no commit-only
 //!   quantum). Rate: tokens 2..N over this window, so a window of `n - 1` intervals carries `n - 1` tokens. With
-//!   speculative steps the window runs from the first token to the last step's retirement and the numerator is the
+//!   speculative steps the window runs from the first token to the last token and the numerator is the
 //!   tokens the steps committed.
 //! - `decodeQuantaSum`: the sampling decode quanta's admission-to-retirement times summed. This engine keeps two quanta
 //!   in flight, so the sum can exceed `decode`; it is the latency of the quanta, not the window. With steps: the
@@ -22,6 +22,8 @@
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+use euhedral_inference_engine::generation::Verification;
 
 use crate::config::{Scenario, ScenarioKind};
 use crate::result::{DraftPhase, FAILED, INELIGIBLE, SUCCESS, Speculative, Throughput, Timings, Work, output_sha256};
@@ -78,16 +80,32 @@ pub struct QuantumRecord {
 }
 
 /// One speculative verification step.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step {
-    pub start: Instant,
-    pub executed: Instant,
+    /// Drafts the verification checked.
+    pub drafted: usize,
+    /// Drafts it accepted, 0 to `drafted`.
+    pub accepted: usize,
     /// Tokens the step committed.
     pub outputs: usize,
-    /// Drafts it accepted.
-    pub accepted: usize,
-    /// Why it rejected a draft: 0 the base token was in the draft head's shortlist, 1 it was not, -1 no rejection.
-    pub rejection: i32,
+    /// The verification's own time (ns).
+    pub verify_nanos: i64,
+    /// The step's catch-up and drafting time before the verification (ns).
+    pub draft_nanos: i64,
+}
+
+impl From<Verification> for Step {
+    /// The step an engine verification reports; a time beyond `i64::MAX` ns saturates.
+    fn from(event: Verification) -> Step {
+        let nanos = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        Step {
+            drafted: event.drafted,
+            accepted: event.accepted,
+            outputs: event.committed,
+            verify_nanos: nanos(event.verify_nanos),
+            draft_nanos: nanos(event.draft_nanos),
+        }
+    }
 }
 
 /// How the request ended.
@@ -201,8 +219,8 @@ pub fn evaluate(scenario: &Scenario, recorder: &Recorder, is_eos: impl Fn(u32) -
     let decode_quanta: Vec<&QuantumRecord> = recorder.quanta.iter().filter(|q| q.phase == Phase::Decode).collect();
 
     // Tokens 2..N come from decode; with speculative steps, the tokens the steps committed.
-    let mut sampled = tokens.len().saturating_sub(1);
-    let mut decode_end = last;
+    let sampled = tokens.len().saturating_sub(1);
+    let decode_end = last;
     let mut decode_quanta_sum = (sampled > 0 && !decode_quanta.is_empty()).then(|| {
         decode_quanta
             .iter()
@@ -214,29 +232,26 @@ pub fn evaluate(scenario: &Scenario, recorder: &Recorder, is_eos: impl Fn(u32) -
     if !recorder.steps.is_empty() {
         let steps = &recorder.steps;
         let mut histogram = [0u64; 8];
-        let (mut committed, mut verify, mut draft) = (0usize, 0i64, 0i64);
-        let (mut in_shortlist, mut outside_shortlist) = (0, 0);
-        for (index, step) in steps.iter().enumerate() {
+        let (mut committed, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
+        let (mut verify, mut draft) = (0i64, 0i64);
+        for step in steps {
             histogram[step.accepted.min(7)] += 1;
             committed += step.outputs;
-            match step.rejection {
-                0 => in_shortlist += 1,
-                1 => outside_shortlist += 1,
-                _ => {}
-            }
-            verify += nanos(step.start, step.executed);
-            let before = index.checked_sub(1).map(|previous| steps[previous].executed).or(first);
-            draft += before.map_or(0, |before| nanos(before, step.start));
+            drafted += step.drafted;
+            accepted += step.accepted;
+            verify = verify.saturating_add(step.verify_nanos);
+            draft = draft.saturating_add(step.draft_nanos);
         }
         let depth = histogram.iter().rposition(|count| *count > 0).unwrap_or(0);
         speculative = Some(Speculative {
             verifications: steps.len(),
             accepted_drafts: histogram[..(depth + 1).max(4)].to_vec(),
             committed_tokens: committed,
+            drafted_tokens: drafted,
+            accepted_tokens: accepted,
+            mean_accepted_per_verification: accepted as f64 / steps.len() as f64,
             verify_nanos: verify,
             draft_nanos: draft,
-            rejections_in_shortlist: in_shortlist,
-            rejections_outside_shortlist: outside_shortlist,
             draft_phases: recorder
                 .draft_phases
                 .iter()
@@ -251,8 +266,6 @@ pub fn evaluate(scenario: &Scenario, recorder: &Recorder, is_eos: impl Fn(u32) -
                 })
                 .collect(),
         });
-        sampled = committed;
-        decode_end = steps.last().map(|step| step.executed);
         decode_quanta_sum = Some(verify);
     }
 

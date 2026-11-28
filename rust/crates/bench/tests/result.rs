@@ -21,6 +21,7 @@ use euhedral_inference_bench::result::{
     DraftPhase, Fork, GpuMemory, Provenance, ResultWriter, Row, SUCCESS, ScenarioRecord, Speculative, Throughput,
     Timings, Work, civil, iso_instant, output_sha256, summary,
 };
+use euhedral_inference_engine::generation::Verification;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -108,10 +109,11 @@ fn a_row_carries_every_field_the_comparison_tool_reads() {
         verifications: 3,
         accepted_drafts: vec![1, 0, 2, 0],
         committed_tokens: 7,
+        drafted_tokens: 12,
+        accepted_tokens: 4,
+        mean_accepted_per_verification: 4.0 / 3.0,
         verify_nanos: 300,
         draft_nanos: 120,
-        rejections_in_shortlist: 1,
-        rejections_outside_shortlist: 0,
         draft_phases: BTreeMap::from([("catchup".to_string(), DraftPhase { quanta: 3, nanos: 90 })]),
     };
     for row in [sample_row(None), sample_row(Some(speculative))] {
@@ -354,24 +356,23 @@ fn a_restored_prefix_is_not_prefilled_and_is_reported() {
 fn speculative_steps_fill_the_block_and_set_the_window() {
     let scenario = Scenario::new(ScenarioKind::SustainedDecode, 512, 9).unwrap();
     let (mut recorder, _) = generation(9, Duration::from_millis(10), Duration::ZERO);
-    let first = recorder.tokens[0].1;
-    let ms = Duration::from_millis;
-    // Step 1 starts 4 ms after the first token and takes 6 ms; it accepts 2 drafts and commits 3 tokens. Step 2 starts
-    // 2 ms later, takes 8 ms, accepts 0 (the base token was in the shortlist) and commits 1.
+    let ms = |millis: i64| millis * 1_000_000;
+    // Step 1 drafts 4 and accepts 2, so it commits 3 tokens; it spends 4 ms before the verification and 6 ms in it.
+    // Step 2 drafts 4 and accepts none, so it commits 1; it spends 2 ms and 8 ms.
     recorder.steps = vec![
         Step {
-            start: first + ms(4),
-            executed: first + ms(10),
-            outputs: 3,
+            drafted: 4,
             accepted: 2,
-            rejection: -1,
+            outputs: 3,
+            verify_nanos: ms(6),
+            draft_nanos: ms(4),
         },
         Step {
-            start: first + ms(12),
-            executed: first + ms(20),
-            outputs: 1,
+            drafted: 4,
             accepted: 0,
-            rejection: 0,
+            outputs: 1,
+            verify_nanos: ms(8),
+            draft_nanos: ms(2),
         },
     ];
     let outcome = evaluate(&scenario, &recorder, |_| false);
@@ -379,18 +380,15 @@ fn speculative_steps_fill_the_block_and_set_the_window() {
     assert_eq!(speculative.verifications, 2);
     assert_eq!(speculative.accepted_drafts, vec![1, 0, 1, 0]);
     assert_eq!(speculative.committed_tokens, 4);
-    assert_eq!(speculative.verify_nanos, 14_000_000);
-    assert_eq!(speculative.draft_nanos, 6_000_000);
-    assert_eq!(
-        (
-            speculative.rejections_in_shortlist,
-            speculative.rejections_outside_shortlist
-        ),
-        (1, 0)
-    );
-    assert_eq!(outcome.work.decode_sampled_tokens, Some(4));
-    assert_eq!(outcome.timings.unwrap().decode, Some(20_000_000));
-    assert_eq!(outcome.timings.unwrap().decode_quanta_sum, Some(14_000_000));
+    assert_eq!(speculative.drafted_tokens, 8);
+    assert_eq!(speculative.accepted_tokens, 2);
+    assert_eq!(speculative.mean_accepted_per_verification, 1.0);
+    assert_eq!(speculative.verify_nanos, ms(14));
+    assert_eq!(speculative.draft_nanos, ms(6));
+    // Every token after the first is decoded, whichever step found it; the window runs from the first to the last.
+    assert_eq!(outcome.work.decode_sampled_tokens, Some(8));
+    assert_eq!(outcome.timings.unwrap().decode, Some(ms(80)));
+    assert_eq!(outcome.timings.unwrap().decode_quanta_sum, Some(ms(14)));
 
     // Without steps the block is null.
     let (plain, _) = generation(9, Duration::from_millis(10), Duration::ZERO);
@@ -489,5 +487,26 @@ fn only_a_prefix_scenario_counts_a_restore_as_part_of_the_prompt() {
     assert_eq!(
         evaluate(&first, &recorder, |_| false).reason.as_deref(),
         Some("incomplete_prefill")
+    );
+}
+
+#[test]
+fn a_verification_event_becomes_the_step_it_reports() {
+    let step = Step::from(Verification {
+        accepted: 3,
+        drafted: 5,
+        committed: 4,
+        verify_nanos: 7,
+        draft_nanos: u64::MAX,
+    });
+    assert_eq!(
+        step,
+        Step {
+            drafted: 5,
+            accepted: 3,
+            outputs: 4,
+            verify_nanos: 7,
+            draft_nanos: i64::MAX,
+        }
     );
 }

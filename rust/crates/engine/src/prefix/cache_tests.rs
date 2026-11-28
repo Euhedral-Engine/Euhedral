@@ -419,9 +419,9 @@ fn a_second_checkpoint_extends_the_first() {
 #[test]
 fn a_checkpoint_larger_than_the_arena_is_skipped_and_counted() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let rig = Rig::new(layout.slots(0, CHUNK, None) as u32);
-    let source = Device::new(FORMAT, 1024);
-    let captured = rig.capture(&source, &tokens(0, 1100), rig.cache.root(), 1024, None);
+    let rig = Rig::new(largest(&layout, None) as u32);
+    let source = Device::new(FORMAT, u64::from(2 * INTERVAL));
+    let captured = rig.capture(&source, &tokens(0, 2100), rig.cache.root(), 2 * INTERVAL, None);
     assert_eq!(answer(&captured), rig.cache.root(), "the cursor stays where it was");
     assert_eq!(rig.queued(), 0);
     let stats = rig.stats();
@@ -431,8 +431,10 @@ fn a_checkpoint_larger_than_the_arena_is_skipped_and_counted() {
 #[test]
 fn a_full_arena_evicts_the_least_recently_used_checkpoint() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let one = layout.slots(0, CHUNK, None) as u32;
-    let rig = Rig::new(2 * one);
+    // Room for two chunk-long checkpoints and not three, and for the largest node so that the cache opens.
+    let chunk = layout.slots(0, CHUNK, None);
+    let rig = Rig::new(largest(&layout, None).max(2 * chunk) as u32);
+    assert!(rig.layout.slots(0, CHUNK, None) * 3 > largest(&layout, None).max(2 * chunk));
     let source = Device::new(FORMAT, 1024);
     let (a, b, c): (Vec<u32>, Vec<u32>, Vec<u32>) = (tokens(0, 600), tokens(1000, 600), tokens(2000, 600));
     for prompt in [&a, &b] {
@@ -452,7 +454,7 @@ fn a_full_arena_evicts_the_least_recently_used_checkpoint() {
 #[test]
 fn a_pinned_checkpoint_is_not_evicted_and_a_released_one_is() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let one = layout.slots(0, CHUNK, None) as u32;
+    let one = largest(&layout, None) as u32;
     let rig = Rig::new(one);
     let source = Device::new(FORMAT, 1024);
     let (a, b) = (tokens(0, 600), tokens(1000, 600));
@@ -519,7 +521,7 @@ fn a_capture_past_the_rows_the_sequence_holds_is_not_taken() {
 #[test]
 fn a_cancel_before_the_copies_unpins_without_an_error_or_a_job() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let rig = Rig::new(layout.slots(0, CHUNK, None) as u32);
+    let rig = Rig::new(largest(&layout, None) as u32);
     let source = Device::new(FORMAT, 1024);
     let (a, b) = (tokens(0, 600), tokens(1000, 600));
     let first = rig.capture(&source, &a, rig.cache.root(), CHUNK, None);
@@ -537,7 +539,7 @@ fn a_cancel_before_the_copies_unpins_without_an_error_or_a_job() {
 #[test]
 fn a_cancel_while_the_copies_run_unpins_and_is_not_counted_as_a_restore() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let rig = Rig::new(layout.slots(0, CHUNK, None) as u32);
+    let rig = Rig::new(largest(&layout, None) as u32);
     let source = Device::new(FORMAT, 1024);
     let (a, b) = (tokens(0, 600), tokens(1000, 600));
     let first = rig.capture(&source, &a, rig.cache.root(), CHUNK, None);
@@ -559,7 +561,7 @@ fn a_cancel_while_the_copies_run_unpins_and_is_not_counted_as_a_restore() {
 #[test]
 fn a_restore_whose_copy_fails_unpins_and_answers() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let rig = Rig::new(layout.slots(0, CHUNK, None) as u32);
+    let rig = Rig::new(largest(&layout, None) as u32);
     let source = Device::new(FORMAT, 1024);
     let (a, b) = (tokens(0, 600), tokens(1000, 600));
     let first = rig.capture(&source, &a, rig.cache.root(), CHUNK, None);
@@ -625,7 +627,7 @@ fn a_job_dropped_without_running_ends_the_request_as_a_failure() {
 #[test]
 fn a_hit_that_is_dropped_unpins() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let rig = Rig::new(layout.slots(0, CHUNK, None) as u32);
+    let rig = Rig::new(largest(&layout, None) as u32);
     let source = Device::new(FORMAT, 1024);
     let first = rig.capture(&source, &tokens(0, 600), rig.cache.root(), CHUNK, None);
     rig.run_all(&source);
@@ -747,6 +749,11 @@ fn a_cache_over_the_wrong_slot_size_or_an_off_grid_interval_does_not_open() {
     assert!(PrefixCacheHandle::open(parts(layout.slot_bytes(), 0), inline()).is_err());
 }
 
+/// Slots of the largest node a request captures: the least an arena can have and open.
+fn largest(layout: &CheckpointLayout, speculation: Option<Speculation>) -> usize {
+    layout.slots(INTERVAL, 2 * INTERVAL, speculation)
+}
+
 /// Parts over `layout` with an arena of `slots` slots and `drafting` state in the checkpoints.
 fn parts_with(layout: &CheckpointLayout, slots: u32, drafting: Option<Speculation>) -> CacheParts {
     CacheParts {
@@ -765,9 +772,9 @@ fn parts_with(layout: &CheckpointLayout, slots: u32, drafting: Option<Speculatio
 }
 
 #[test]
-fn a_cache_whose_arena_cannot_hold_one_base_checkpoint_does_not_open() {
+fn a_cache_whose_arena_cannot_hold_the_largest_base_checkpoint_does_not_open() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let needed = layout.slots(0, CHUNK, None);
+    let needed = largest(&layout, None);
     let short = needed as u32 - 1;
     let refused = PrefixCacheHandle::open(parts_with(&layout, short, None), inline()).err();
     assert_eq!(refused, Some(OpenError::BaseCapacity { needed, slots: short }));
@@ -780,12 +787,26 @@ fn a_cache_whose_arena_cannot_hold_one_base_checkpoint_does_not_open() {
 }
 
 #[test]
-fn a_cache_whose_arena_cannot_hold_one_mtp_checkpoint_does_not_open_when_requests_draft_with_it() {
+fn an_arena_that_holds_one_chunk_but_not_an_interval_node_does_not_open() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let (base, needed) = (
-        layout.slots(0, CHUNK, None),
-        layout.slots(0, CHUNK, Some(Speculation::Mtp)),
+    let chunk = layout.slots(0, CHUNK, None);
+    let needed = largest(&layout, None);
+    assert!(needed > chunk, "an interval node takes more slots than a chunk's");
+    let refused = PrefixCacheHandle::open(parts_with(&layout, chunk as u32, None), inline()).err();
+    assert_eq!(
+        refused,
+        Some(OpenError::BaseCapacity {
+            needed,
+            slots: chunk as u32
+        })
     );
+    assert!(PrefixCacheHandle::open(parts_with(&layout, needed as u32, None), inline()).is_ok());
+}
+
+#[test]
+fn a_cache_whose_arena_cannot_hold_the_largest_mtp_checkpoint_does_not_open_when_requests_draft_with_it() {
+    let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
+    let (base, needed) = (largest(&layout, None), largest(&layout, Some(Speculation::Mtp)));
     assert!(needed > base, "the MTP state takes slots of its own");
     let short = needed as u32 - 1;
     let refused = PrefixCacheHandle::open(parts_with(&layout, short, Some(Speculation::Mtp)), inline()).err();
@@ -819,12 +840,12 @@ fn a_cache_for_requests_that_draft_with_state_the_layout_lacks_does_not_open() {
 }
 
 #[test]
-fn a_cache_whose_arena_cannot_hold_one_drafting_checkpoint_does_not_open() {
+fn a_cache_whose_arena_cannot_hold_the_largest_drafting_checkpoint_does_not_open() {
     let layout = CheckpointLayout::new(&compact(), FORMAT)
         .expect("layout")
         .with_drafter(&drafter(3, 2000))
         .expect("a drafter");
-    let needed = layout.slots(0, CHUNK, Some(Speculation::Dflash2));
+    let needed = largest(&layout, Some(Speculation::Dflash2));
     let short = needed as u32 - 1;
     let refused = PrefixCacheHandle::open(parts_with(&layout, short, Some(Speculation::Dflash2)), inline()).err();
     assert_eq!(
@@ -912,7 +933,7 @@ fn a_request_without_speculation_restores_a_speculative_node_without_its_draft_s
 #[test]
 fn a_restore_into_pages_that_are_not_reserved_is_refused_without_a_job() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let rig = Rig::new(layout.slots(0, CHUNK, None) as u32);
+    let rig = Rig::new(largest(&layout, None) as u32);
     let source = Device::new(FORMAT, 1024);
     let prompt = tokens(0, 600);
     let first = rig.capture(&source, &prompt, rig.cache.root(), CHUNK, None);
@@ -970,7 +991,7 @@ fn a_restore_that_fails_sets_the_requests_kill_flag_before_it_answers() {
 #[test]
 fn a_restores_match_stays_pinned_until_its_job_ended() {
     let layout = CheckpointLayout::new(&compact(), FORMAT).expect("layout");
-    let rig = Rig::new(layout.slots(0, CHUNK, None) as u32);
+    let rig = Rig::new(largest(&layout, None) as u32);
     let source = Device::new(FORMAT, 1024);
     let (a, b) = (tokens(0, 600), tokens(1000, 600));
     let first = rig.capture(&source, &a, rig.cache.root(), CHUNK, None);

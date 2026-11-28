@@ -242,14 +242,19 @@ below is illustrative; its values are not a measurement.
               "decodeQuantaSum": 0, "finalCommit": 0, "timeToLastToken": 0, "endToEnd": 0, "prefixRestore": null},
   "throughput": {"prefillTokensPerSecond": 0.0, "decodeTokensPerSecond": 0.0, "endToEndOutputTokensPerSecond": 0.0},
   "engine": {"schemaVersion": 4, "configuration": {"workerProcessorIds": [0, 1], "maxContextTokens": 32768,
-             "artifact": "qwen3_8_27b_q3.edrl", "speculativeDepth": 2, "prefixCacheBytes": 0},
+             "artifact": "qwen3_8_27b_q3.edrl", "drafter": "mtp", "draftDepth": 2, "prefixCacheBytes": 0},
              "workerCoreIds": [0], "model": {}, "generation": {}, "runtime": {}},
   "gpuMemory": {"beforeFreeBytes": 0, "afterFreeBytes": 0, "totalBytes": 0}
 }
 ```
 
+A row of a speculative run carries `work.speculative`: `verifications`, `acceptedDrafts` (verifications by the drafts
+they accepted), `committedTokens`, `draftedTokens` (drafts the verifications checked), `acceptedTokens` (drafts they
+accepted), `meanAcceptedPerVerification` (`acceptedTokens / verifications`), `verifyNanos` and `draftNanos`. It is null
+for a run that did not speculate.
+
 `engine` is the engine's run snapshot: configuration (worker processors, context
-capacity, artifact name, and the speculative depth the engine selected), worker cores, model
+capacity, artifact name, and the drafter and the draft depth the engine selected), worker cores, model
 identity and dimensions, generation settings, and the engine, operating system and native library identity. Values the runtime
 does not expose, such as the CUDA runtime version, are `"unavailable"`. `gpuMemory` is null unless
 `gpuMemory` is enabled; it is device-wide, so it includes other processes.
