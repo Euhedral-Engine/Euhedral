@@ -18,7 +18,7 @@ pub struct GdnSpeculative {
     pub convolution_checkpoint: DeviceBuffer,
     /// BF16 query and key rows of the verified rows.
     pub query_key_rows: DeviceBuffer,
-    /// BF16 value and z rows.
+    /// BF16 value rows, laid out as the value-and-z rows they come from; the z half is not recorded.
     pub value_z_rows: DeviceBuffer,
     /// FP32 alpha rows, one value per value head.
     pub alpha_rows: DeviceBuffer,

@@ -199,8 +199,8 @@ impl RecurrenceRecord {
 }
 
 /// One launch of `value_heads * 128 / 8` blocks of 32
-/// threads. The column-owned kernel (c8) runs for two or more rows, not row-exact, not exact, when the convolved and
-/// state pointers are 16-byte aligned (`gdn_recurrence_bf16`); the warp kernel runs otherwise.
+/// threads. The column-owned kernel (c8) runs for two or more rows, not row-exact, not exact, when the convolved,
+/// state and recorded-state pointers are 16-byte aligned (`gdn_recurrence_bf16`); the warp kernel runs otherwise.
 pub fn plan_recurrence(shape: &RecurrenceShape, modes: Modes, sink: &mut impl FnMut(Launch)) -> Result<(), PlanError> {
     let s = shape;
     if s.convolved.is_null()
@@ -239,7 +239,7 @@ pub fn plan_recurrence(shape: &RecurrenceShape, modes: Modes, sink: &mut impl Fn
         .pointer(s.record.state)
         .pointer(s.record.alpha)
         .pointer(s.record.beta);
-    let aligned = (s.convolved.get() | s.recurrent_state.get()) & 15 == 0;
+    let aligned = (s.convolved.get() | s.recurrent_state.get() | s.record.state.get()) & 15 == 0;
     let kernel = if !modes.exact_numerics && aligned && s.rows > 1 && !modes.row_exact {
         RECURRENCE_C8
     } else {
@@ -657,6 +657,21 @@ mod tests {
         assert_eq!(kernel_of(&recurrence(2), false, true), WARP);
         let shape = RecurrenceShape {
             convolved: ptr(0x1008),
+            ..recurrence(2)
+        };
+        assert_eq!(kernel_of(&shape, false, false), WARP);
+        let record = |state| RecurrenceRecord {
+            state: ptr(state),
+            alpha: ptr(0x7000),
+            beta: ptr(0x8000),
+        };
+        let shape = RecurrenceShape {
+            record: record(0x6000),
+            ..recurrence(2)
+        };
+        assert_eq!(kernel_of(&shape, false, false), C8);
+        let shape = RecurrenceShape {
+            record: record(0x6008),
             ..recurrence(2)
         };
         assert_eq!(kernel_of(&shape, false, false), WARP);
