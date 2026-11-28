@@ -199,23 +199,28 @@ One to eight BF16 token rows run `nvfp4::decode_rows<M>` (`native/src/nvfp4/nvfp
 - Teacher-forced on the SD4 artifact (`euhedral-bench dump`, 2048 tokens after 512) the mean NLL is 2.2286
   nats; the FP32 FMA GEMV (rejected below) measured 2.2281 on the same tokens (paired dNLL +0.0005 ± 0.0022, KL 0.0036).
 
-**Operator times** (us; SD4, random weights rotated past L2, CUDA events, 30 launches):
+**Operator times** (us; SD4, random weights rotated past L2, CUDA events; down and GDN output 100 launches on the shipped
+`_w4` tile, the others from an earlier 30-launch run):
 
 | Shape (K -> N) | M = 1 | 2 | 4 | 6 | 7 | 8 |
 |---|---|---|---|---|---|---|
-| down (17408 -> 5120) | 64.1 | 63.6 | 64.3 | 65.3 | 67.2 | 71.0 |
+| down (17408 -> 5120) | 32.5 | 33.4 | 33.7 | 34.3 | 34.4 | 34.8 |
 | gate_up (5120 -> 34816) | 115.0 | | | | | 120.6 |
 | query_key (5120 -> 7168) | 26.5 | | | | | 28.7 |
-| GDN output (6144 -> 5120) | 24.5 | 24.6 | 24.8 | 25.3 | 25.4 | 25.0 |
+| GDN output (6144 -> 5120) | 12.8 | 13.2 | 13.5 | 13.5 | 13.6 | 13.9 |
 | LM head (5120 -> 248320) | 794.7 | | | | | 844.8 |
 
-Eight rows cost at most 9% more than one. Through the host entry point (synchronous calls) the decode kernels are as fast as
+Eight rows cost at most 9% more than one (down 7%). Through the host entry point (synchronous calls) the decode kernels are as fast as
 the native skinny kernel at 8 rows and 3-6 us faster from 2 to 7, so everything up to 8 rows stays on them.
 
 **Rejected decode variants** (same harness; us at 1 / 8 rows):
-- **Other tiles.** down (K = 17408): 16 rows x 4 warps 71.9 / 105.3, 32 x 8 64.5 / 86.4, 64 x 8 85.2 / 104.3, 64 x 4 71.5 / 106.4,
-  against 63.9 / 71.2 for 32 x 4; gate_up (K = 5120): 32 x 8 120.2 / 120.5 and 32 x 4 125.1 / 125.2 against 115.0 / 120.6 for
-  16 x 8. Short K needs more warps per output row to keep loads in flight; long K amortizes more rows per CTA.
+- **Other tiles.** down (K = 17408) and GDN output (K = 6144), us at 1 / 7 rows (170-SM card, weights rotated past L2, 100
+  launches): 16 rows x 4 warps (320 / 320 CTAs, the shipped `_w4`) 32.5 / 34.5 and 12.8 / 13.6; 32 x 4 44.6 / 47.8 and
+  16.6 / 17.8 (160 / 160 CTAs, fewer than one per SM); 16 x 8 30.5 / 31.8 and 12.1 / 12.6, which splits K eight ways and so
+  changes the summation order; 32 x 8 32.8 / 33.5; 64-row tiles and 2 or 32 warps are slower. The 16 x 4 tile keeps the 32 x 4
+  tile's per-row sums bit for bit. Past one row the `_w4` loop keeps two chunks of loads in flight per warp (7 rows 40.3 to
+  34.5 on down; at one row the unpipelined loop is fastest). gate_up (K = 5120): 32 x 8 120.2 / 120.5 and 32 x 4 125.1 / 125.2
+  against 115.0 / 120.6 for 16 x 8. Short K needs more warps per output row to keep loads in flight.
 - **The decode kernels beyond 8 rows** (prefill quanta of 9 to 64 rows): T groups of 8 token rows as the N columns of MMAs
   that share each decoded weight fragment, rows bit for bit one-row decode. us at 12 / 16 rows, best tile (64 output rows, 8
   warps): down 90.6 / 93.1, gate_up 132.6 / 138.0, query_key 32.8 / 34.2, against the native skinny route's 76.3 / 76.8,
