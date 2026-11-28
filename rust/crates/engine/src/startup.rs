@@ -91,6 +91,21 @@ pub(crate) struct Machine {
     pub(crate) total: Option<u64>,
 }
 
+/// Refuses a stated `memory.host-limit` or `memory.host-weights-limit` larger than what the machine can spare
+/// (`Machine::available`, when known), with an error that names the setting and both values.
+pub(crate) fn check_host_limits(settings: &Settings, machine: &Machine) -> Result<(), String> {
+    let memory = &settings.memory;
+    for (setting, limit) in [
+        ("memory.host-limit", memory.host_limit.value()),
+        ("memory.host-weights-limit", memory.host_weights_limit.value()),
+    ] {
+        if let Some(limit) = limit {
+            budget::refuse_beyond_available(setting, limit.bytes(), machine.available)?;
+        }
+    }
+    Ok(())
+}
+
 /// The pinned host memory the load may use: `memory.host-weights-limit`, else the host budget (`memory.host-limit`
 /// as stated, else what the machine can spare less `memory.host-margin`). `None` when the machine does not report what
 /// it can spare and neither limit is set: nothing may spill to the host then. The runtime reserve is 0: the margin
@@ -1677,6 +1692,32 @@ mod tests {
             host_pinned_bytes(&settings, &machine),
             Some(99 * GIB),
             "the margin is passed through"
+        );
+    }
+
+    #[test]
+    fn a_stated_host_limit_above_the_machine_headroom_is_refused_for_either_setting() {
+        use euhedral_inference_settings::{Auto, ByteSize, ModelSettings};
+        const GIB: u64 = 1 << 30;
+        let machine = Machine {
+            available: Some(16 * GIB),
+            total: None,
+        };
+        let mut settings = Settings::with_model(ModelSettings::default());
+        assert_eq!(check_host_limits(&settings, &machine), Ok(()));
+        settings.memory.host_limit = Auto::Value(ByteSize::gib(16));
+        assert_eq!(check_host_limits(&settings, &machine), Ok(()));
+        settings.memory.host_limit = Auto::Value(ByteSize::gib(17));
+        let error = check_host_limits(&settings, &machine).expect_err("refused");
+        assert!(error.contains("memory.host-limit"), "{error}");
+        settings.memory.host_limit = Auto::Auto;
+        settings.memory.host_weights_limit = Auto::Value(ByteSize::gib(24));
+        let error = check_host_limits(&settings, &machine).expect_err("refused");
+        assert!(error.contains("memory.host-weights-limit"), "{error}");
+        assert_eq!(
+            check_host_limits(&settings, &Machine::default()),
+            Ok(()),
+            "no headroom known"
         );
     }
 

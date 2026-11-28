@@ -349,8 +349,11 @@ fn int<T: TryFrom<i64>>(text: &str, min: i64, max: i64) -> Result<T, String> {
     T::try_from(value).map_err(|_| range())
 }
 
+/// The IP address `text` names; an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is the IPv4 address it maps, so that
+/// every platform binds the same family.
 fn address(text: &str) -> Result<IpAddr, String> {
-    text.parse().map_err(|_| format!("not an IP address: {text}"))
+    let host: IpAddr = text.parse().map_err(|_| format!("not an IP address: {text}"))?;
+    Ok(host.to_canonical())
 }
 
 fn decimal(text: &str) -> Result<f32, String> {
