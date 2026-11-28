@@ -8,7 +8,7 @@
 
 use euhedral_hashing::hasher_api::hash_bytes_with_seed;
 use euhedral_inference_cuda::AllocationId;
-use euhedral_inference_cuda::launch::attention::{FUSED_ROWS, verify_splits};
+use euhedral_inference_cuda::launch::attention::{CacheFormat, FUSED_ROWS, decode_ctas, verify_splits};
 
 use crate::plan::View;
 use crate::stages::QuantumKind;
@@ -190,6 +190,7 @@ pub fn split_geometry(
     rows: u64,
     group: u64,
     key_heads: u64,
+    format: CacheFormat,
     sm_count: u32,
     fused_from_keys: &[u32; FUSED_ROWS],
 ) -> u64 {
@@ -204,11 +205,8 @@ pub fn split_geometry(
     let tiles = (rows * group).div_ceil(8).max(2);
     let above = if last >= from {
         let keys = u32::try_from(last).unwrap_or(u32::MAX);
-        u64::from(verify_splits(
-            keys,
-            u32::try_from(key_heads).unwrap_or(u32::MAX),
-            sm_count,
-        ))
+        let ctas = decode_ctas(format, sm_count);
+        u64::from(verify_splits(keys, u32::try_from(key_heads).unwrap_or(u32::MAX), ctas))
     } else {
         0
     };
@@ -220,7 +218,7 @@ pub fn split_geometry(
 /// with no such attention (the drafter's context and block, a model with no attention layers), whose launches bake no key
 /// count, so its position must not re-key it.
 pub fn keyed_split_geometry(
-    attends_cache: bool,
+    format: Option<CacheFormat>,
     start: u64,
     rows: u64,
     group: u64,
@@ -228,8 +226,8 @@ pub fn keyed_split_geometry(
     sm_count: u32,
     fused_from_keys: &[u32; FUSED_ROWS],
 ) -> u64 {
-    if attends_cache {
-        split_geometry(start, rows, group, key_heads, sm_count, fused_from_keys)
+    if let Some(format) = format {
+        split_geometry(start, rows, group, key_heads, format, sm_count, fused_from_keys)
     } else {
         0
     }
@@ -243,12 +241,22 @@ pub(crate) fn trimmed(replay: &[u32]) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
-    use euhedral_inference_cuda::launch::attention::DEFAULT_FUSED_VERIFY_FROM;
+    use euhedral_inference_cuda::DevicePtr;
+    use euhedral_inference_cuda::launch::Modes;
+    use euhedral_inference_cuda::launch::attention::{CausalShape, DEFAULT_FUSED_VERIFY_FROM, plan_causal};
 
     use super::*;
 
     fn default_geometry(start: u64, rows: u64, group: u64) -> u64 {
-        split_geometry(start, rows, group, KEY_HEADS, 0, &DEFAULT_FUSED_VERIFY_FROM)
+        split_geometry(
+            start,
+            rows,
+            group,
+            KEY_HEADS,
+            CacheFormat::Nvfp4,
+            0,
+            &DEFAULT_FUSED_VERIFY_FROM,
+        )
     }
 
     #[test]
@@ -258,8 +266,9 @@ mod tests {
         early[4] = 2048;
         let mut never = DEFAULT_FUSED_VERIFY_FROM;
         never[4] = u32::MAX;
-        let fused =
-            |table: &[u32; FUSED_ROWS], last: u64| split_geometry(last - 4, 4, GROUP, KEY_HEADS, 0, table) >> 16 == 1;
+        let fused = |table: &[u32; FUSED_ROWS], last: u64| {
+            split_geometry(last - 4, 4, GROUP, KEY_HEADS, CacheFormat::Nvfp4, 0, table) >> 16 == 1
+        };
         assert!(!fused(&DEFAULT_FUSED_VERIFY_FROM, 3000));
         assert!(fused(&early, 3000));
         assert!(!fused(&early, 2047));
@@ -469,7 +478,15 @@ mod tests {
     #[test]
     fn the_key_names_the_split_count_one_wave_of_the_device_holds() {
         let geometry = |start, rows, sm_count| {
-            split_geometry(start, rows, GROUP, KEY_HEADS, sm_count, &DEFAULT_FUSED_VERIFY_FROM) & 0xff
+            split_geometry(
+                start,
+                rows,
+                GROUP,
+                KEY_HEADS,
+                CacheFormat::Nvfp4,
+                sm_count,
+                &DEFAULT_FUSED_VERIFY_FROM,
+            ) & 0xff
         };
         // One wave of 170 multiprocessors over 4 key heads, whatever the rows (one row included).
         assert_eq!(geometry(4000, 7, 170), 42);
@@ -482,19 +499,73 @@ mod tests {
     }
 
     #[test]
+    fn the_key_names_the_split_count_the_planner_launches_for_each_cache_format() {
+        // Pointers only name addresses: the planner does not read or write them.
+        let address = |value: u64| unsafe { DevicePtr::from_raw(value) };
+        let planned = |format: CacheFormat, rows: u32, start: u64| {
+            let shape = CausalShape {
+                query_key: address(0x1000),
+                gate: address(0x2000),
+                keys: address(0x3000),
+                values: address(0x4000),
+                output: address(0x5000),
+                scratch: address(0x6000),
+                position: address(0x7000),
+                rows,
+                query_heads: GROUP as u32 * KEY_HEADS as u32,
+                key_heads: KEY_HEADS as u32,
+                head_dim: 256,
+                cache_length: 100_000,
+                start,
+            };
+            let mut launches = Vec::new();
+            plan_causal(
+                format,
+                &shape,
+                Modes {
+                    row_exact: false,
+                    exact_numerics: false,
+                },
+                170,
+                &mut |launch| launches.push(launch),
+            )
+            .unwrap();
+            let gqa = launches
+                .iter()
+                .find(|launch| launch.kernel.name().contains("gqa"))
+                .unwrap();
+            u64::from(gqa.grid[0]) / KEY_HEADS
+        };
+        for format in [CacheFormat::Nvfp4, CacheFormat::Bf16] {
+            for rows in [1, 3] {
+                let key = split_geometry(4000, rows, GROUP, KEY_HEADS, format, 170, &DEFAULT_FUSED_VERIFY_FROM) & 0xff;
+                assert_eq!(key, planned(format, rows as u32, 4000), "{format:?}, {rows} rows");
+            }
+        }
+    }
+
+    #[test]
     fn a_quantum_with_no_cache_attention_is_keyed_the_same_at_every_position() {
         for rows in [1, 8] {
-            let wanted = keyed_split_geometry(false, 0, rows, GROUP, KEY_HEADS, 0, &DEFAULT_FUSED_VERIFY_FROM);
+            let wanted = keyed_split_geometry(None, 0, rows, GROUP, KEY_HEADS, 0, &DEFAULT_FUSED_VERIFY_FROM);
             for start in [1, 47, 48, 2047, 9000, 131_000] {
                 assert_eq!(
-                    keyed_split_geometry(false, start, rows, GROUP, KEY_HEADS, 0, &DEFAULT_FUSED_VERIFY_FROM),
+                    keyed_split_geometry(None, start, rows, GROUP, KEY_HEADS, 0, &DEFAULT_FUSED_VERIFY_FROM),
                     wanted,
                     "{rows} rows at {start}"
                 );
             }
         }
         assert_eq!(
-            keyed_split_geometry(true, 100, 1, GROUP, KEY_HEADS, 0, &DEFAULT_FUSED_VERIFY_FROM),
+            keyed_split_geometry(
+                Some(CacheFormat::Nvfp4),
+                100,
+                1,
+                GROUP,
+                KEY_HEADS,
+                0,
+                &DEFAULT_FUSED_VERIFY_FROM
+            ),
             default_geometry(100, 1, GROUP)
         );
     }
