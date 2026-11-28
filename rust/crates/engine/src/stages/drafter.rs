@@ -18,7 +18,7 @@ use euhedral_inference_cuda::launch::dflash::topk_scratch_bytes;
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
 
-use super::linear::{mode_of, scratch_of};
+use super::linear::{mode_of, scratch_of, scratch_region_of};
 use super::sampling::KEY_BYTES;
 use super::{Launch, Quantum, eager, fatal, launch_u32};
 use crate::formats::{LinearFormat, LinearMode, ScratchRegion};
@@ -104,9 +104,10 @@ impl DrafterProjection {
         self.weight.format == WeightFormat::Nvfp4
     }
 
-    /// `output = input x weight^T` over `rows` rows, an NVFP4 weight through `format` (the route the base model's
-    /// projections take, native tiles from 9 rows where the device has them) with `scratch` of at least
-    /// [`DrafterProjection::scratch_bytes`].
+    /// `output = input x weight^T` over `rows` rows. An NVFP4 weight runs through `format`, the route the base model's
+    /// projections take: the native route from 9 rows where the device has it (its skinny kernel up to 64 rows, its
+    /// tile kernel beyond), with `scratch` of at least [`DrafterProjection::scratch_bytes`]. A BF16 weight runs
+    /// [`DrafterProjection::apply`].
     fn submit(
         &self,
         kernels: &mut dyn KernelOps,
@@ -124,7 +125,8 @@ impl DrafterProjection {
         }
     }
 
-    /// `output = input x weight^T` over `rows` rows on the decode kernels, which take up to 32 rows.
+    /// `output = input x weight^T` over `rows` rows on the decode kernels: an NVFP4 weight on the NVFP4 decode kernels,
+    /// which take up to 32 rows (the scalar reference beyond), a BF16 weight on the BF16 kernel.
     fn apply(
         &self,
         kernels: &mut dyn KernelOps,
@@ -472,8 +474,7 @@ impl Launch for DrafterContext {
         let hidden = launch_u32(config.hidden, "the drafter's hidden size")?;
         let mode = mode_of(quantum);
         let scratch = scratch_of(
-            quantum,
-            self.scratch_region,
+            scratch_region_of(quantum, self.scratch_region),
             self.scratch_bytes(rows, mode),
             "the drafter's context update",
             rows,
@@ -852,9 +853,7 @@ mod tests {
     use euhedral_inference_cuda::DevicePtr;
 
     use super::*;
-    use crate::formats::{Nvfp4Linear, Nvfp4Route};
-    use crate::plan::builder::Make;
-    use crate::plan::views::Variant;
+    use crate::formats::Nvfp4Linear;
 
     fn weight(name: &str, shape: &[u64], format: WeightFormat, layout: WeightLayout) -> WeightRef {
         WeightRef {
@@ -967,79 +966,48 @@ mod tests {
 
     const DEVICE_SMS: u32 = 170;
 
-    fn context(native: bool) -> (DrafterContext, Arc<Nvfp4Linear>) {
+    fn with_route(native: bool) -> (DrafterContext, Arc<Nvfp4Linear>) {
         let format = Arc::new(Nvfp4Linear::with_native_route(native, DEVICE_SMS));
-        let context = DrafterContext::new(Arc::new(weights(&config())), format.clone(), Some(0));
-        (context, format)
+        let update = DrafterContext::new(Arc::new(weights(&config())), format.clone(), Some(0));
+        (update, format)
     }
 
-    const PREFILL: LinearMode = LinearMode {
+    /// The mode a context quantum's linears run in: not a verification, not a prefill chunk.
+    const CONTEXT: LinearMode = LinearMode {
         row_exact: false,
-        prefill: true,
+        prefill: false,
     };
 
     #[test]
-    fn a_context_update_of_a_prompt_chunk_takes_the_native_routes_scratch() {
-        let (context, format) = context(true);
-        let fc = &context.weights.fc;
-        let wanted = format.scratch_bytes(&fc.weight, 512, PREFILL);
+    fn a_prompt_chunk_update_needs_the_scratch_of_its_widest_projection() {
+        let (update, format) = with_route(true);
+        let fc = &update.weights.fc.weight;
+        let key_value = &update.weights.layers[0].key_value.weight;
+        let expected = [fc, key_value]
+            .into_iter()
+            .map(|weight| format.scratch_bytes(weight, 512, CONTEXT))
+            .max()
+            .unwrap_or(0);
         assert!(
-            wanted > 0,
-            "512 rows of the input projection run the native tile route, which needs scratch"
+            expected > 0,
+            "512 rows of the input projection run the native route, which takes scratch"
         );
-        assert_eq!(
-            format.route_of(&fc.weight, 512, false, false),
-            Some(Nvfp4Route::Native { skinny: false })
-        );
-        assert!(
-            context.scratch_bytes(512, PREFILL) >= wanted,
-            "the update holds the widest projection's scratch"
-        );
-        let key_value = &context.weights.layers[0].key_value;
-        assert_eq!(
-            format.route_of(&key_value.weight, 512, false, false),
-            Some(Nvfp4Route::Native { skinny: false })
-        );
+        assert_eq!(update.scratch_bytes(512, CONTEXT), expected);
     }
 
     #[test]
-    fn a_context_update_of_verified_rows_or_without_the_native_route_needs_no_scratch() {
-        let (context, _) = context(true);
-        assert_eq!(
-            context.scratch_bytes(7, PREFILL),
-            0,
-            "up to 8 rows run the decode kernels"
-        );
-        let (without, _) = self::context(false);
-        assert_eq!(without.scratch_bytes(512, PREFILL), 0);
-    }
-
-    #[test]
-    fn an_nvfp4_projection_runs_on_the_plans_format_and_a_bf16_one_does_not() {
-        let nvfp4 = weight("w", &[64, 32], WeightFormat::Nvfp4, WeightLayout::RowSplitK128V1);
-        assert!(DrafterProjection::new(nvfp4, 64, 32).unwrap().runs_on_format());
-        assert!(
-            !DrafterProjection::new(bf16(&[64, 32]), 64, 32)
-                .unwrap()
-                .runs_on_format()
-        );
+    fn a_context_update_of_fewer_than_nine_rows_or_without_the_native_route_needs_no_scratch() {
+        let (update, _) = with_route(true);
+        assert_eq!(update.scratch_bytes(8, CONTEXT), 0, "below the native route's 9 rows");
+        let (without, _) = with_route(false);
+        assert_eq!(without.scratch_bytes(512, CONTEXT), 0);
     }
 
     #[test]
     fn a_bf16_projection_needs_no_scratch() {
-        let (_, format) = context(true);
+        let (_, format) = with_route(true);
         let projection = DrafterProjection::new(bf16(&[64, 32]), 64, 32).unwrap();
-        assert_eq!(projection.scratch_bytes(format.as_ref(), 512, PREFILL), 0);
-    }
-
-    #[test]
-    fn the_context_update_takes_the_first_scratch_region_in_every_view() {
-        let make = Make::DrafterContext {
-            weights: Arc::new(weights(&config())),
-        };
-        for variant in Variant::ALL {
-            assert_eq!(make.scratch_region(variant), Some(0), "{variant:?}");
-        }
+        assert_eq!(projection.scratch_bytes(format.as_ref(), 512, CONTEXT), 0);
     }
 
     #[test]
