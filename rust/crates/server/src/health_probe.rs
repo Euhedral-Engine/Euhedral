@@ -80,6 +80,7 @@ fn main() -> ExitCode {
 #[allow(clippy::expect_used, reason = "test fixture: a failed setup fails the test")]
 mod tests {
     use super::*;
+    use std::fs::write;
     use std::net::TcpListener;
     use std::thread::{JoinHandle, spawn};
 
@@ -140,13 +141,18 @@ mod tests {
 
     /// The environment that has only the variables `pairs` name.
     fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
-        move |name| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        }
     }
 
     fn address_with_file(yaml: &str, pairs: &'static [(&'static str, &'static str)]) -> Result<SocketAddr, String> {
         let dir = tempfile::tempdir().expect("directory");
         let file = dir.path().join("config.yaml");
-        std::fs::write(&file, yaml).expect("write");
+        write(&file, yaml).expect("write");
         let args = [OsString::from("--config"), file.into_os_string()];
         address_from(&args, &env_of(pairs))
     }
@@ -170,7 +176,10 @@ mod tests {
     #[test]
     fn every_interface_is_probed_on_loopback_and_nothing_set_is_the_default_port() {
         let empty = env_of(&[]);
-        assert_eq!(address_from(&[], &empty), Ok("127.0.0.1:1738".parse().expect("address")));
+        assert_eq!(
+            address_from(&[], &empty),
+            Ok("127.0.0.1:1738".parse().expect("address"))
+        );
         let any = env_of(&[("EUHEDRAL_SERVER_HOST", "0.0.0.0")]);
         assert_eq!(address_from(&[], &any), Ok("127.0.0.1:1738".parse().expect("address")));
     }

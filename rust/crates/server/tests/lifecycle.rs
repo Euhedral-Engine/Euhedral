@@ -156,28 +156,26 @@ fn a_backend_that_does_not_start_is_a_failed_start_and_nothing_waits_for_a_stop(
 }
 
 #[test]
-fn a_port_in_use_is_a_failed_start_and_the_backend_is_shut_down() {
+fn a_port_in_use_is_a_failed_start_before_the_backend_loads() {
     let taken = TcpListener::bind("0.0.0.0:0").expect("a listener");
     let mut settings = settings();
     settings.server.port = taken.local_addr().expect("an address").port();
-    let closed = Rc::new(Cell::new(false));
-    let seen = closed.clone();
+    let loaded = Rc::new(Cell::new(false));
+    let seen = loaded.clone();
     let code = serve(
         &settings,
         StopWindows::default(),
         move |settings| {
-            let mut started = start(settings)?;
-            let shutdown = started.shutdown;
-            started.shutdown = Box::new(move |timeout| {
-                seen.set(true);
-                shutdown(timeout)
-            });
-            Ok(started)
+            seen.set(true);
+            start(settings)
         },
         |_| panic!("nothing is serving"),
     );
     assert_eq!(code, EXIT_START_FAILED);
-    assert!(closed.get(), "the backend was left running");
+    assert!(
+        !loaded.get(),
+        "the backend was loaded for an address that cannot be bound"
+    );
 }
 
 #[test]
