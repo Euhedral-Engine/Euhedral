@@ -98,25 +98,9 @@ impl Launch for Linear {
             return Ok(());
         }
         let rows = self.covered(quantum);
-        let mode = LinearMode {
-            row_exact: quantum.mode.row_exact,
-            prefill: quantum.kind == QuantumKind::Prefill,
-        };
+        let mode = mode_of(quantum);
         let needed = self.format.scratch_bytes(&self.weight, rows, mode);
-        let scratch = match self.scratch_region.and_then(|region| quantum.workspace.scratch(region)) {
-            Some(buffer) if buffer.bytes() >= needed => ScratchRegion {
-                ptr: buffer.ptr(),
-                bytes: buffer.bytes(),
-            },
-            _ if needed == 0 => ScratchRegion::NONE,
-            found => {
-                return Err(fatal(format!(
-                    "{} needs {needed} scratch bytes for {rows} rows but the region holds {}",
-                    self.weight.name,
-                    found.map_or(0, |buffer| buffer.bytes())
-                )));
-            }
-        };
+        let scratch = scratch_of(quantum, self.scratch_region, needed, &self.weight.name, rows)?;
         if let Some(swiglu) = self.swiglu
             && self
                 .format
@@ -155,6 +139,37 @@ impl Launch for Linear {
                 .map_err(fatal),
             None => Ok(()),
         }
+    }
+}
+
+/// The mode a format runs a linear of `quantum` in: row-exact for a verification, prefill for a prompt's chunks.
+pub(super) fn mode_of(quantum: &Quantum) -> LinearMode {
+    LinearMode {
+        row_exact: quantum.mode.row_exact,
+        prefill: quantum.kind == QuantumKind::Prefill,
+    }
+}
+
+/// The scratch of region `region` of `quantum`'s workspace for a linear of `weight` over `rows` rows that needs
+/// `needed` bytes of it. Refuses a region that is absent or smaller than `needed`; a linear that needs nothing takes
+/// none.
+pub(super) fn scratch_of(
+    quantum: &Quantum,
+    region: Option<usize>,
+    needed: usize,
+    weight: &str,
+    rows: usize,
+) -> Result<ScratchRegion, StageError> {
+    match region.and_then(|region| quantum.workspace.scratch(region)) {
+        Some(buffer) if buffer.bytes() >= needed => Ok(ScratchRegion {
+            ptr: buffer.ptr(),
+            bytes: buffer.bytes(),
+        }),
+        _ if needed == 0 => Ok(ScratchRegion::NONE),
+        found => Err(fatal(format!(
+            "{weight} needs {needed} scratch bytes for {rows} rows but the region holds {}",
+            found.map_or(0, |buffer| buffer.bytes())
+        ))),
     }
 }
 

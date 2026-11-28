@@ -9,6 +9,8 @@
 //! The drafter's intermediates live in the workspace's slots, carved by [`Carve`], which refuses a region the slot
 //! does not hold. Nothing here appends to a cache of the sequence: the drafter's state is its rings.
 
+use std::fmt;
+use std::iter::once;
 use std::sync::Arc;
 
 use euhedral_graph::{Marker, Stage, StageCx, StageError, Submitted};
@@ -16,8 +18,10 @@ use euhedral_inference_cuda::launch::dflash::topk_scratch_bytes;
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
 
+use super::linear::{mode_of, scratch_of};
 use super::sampling::KEY_BYTES;
 use super::{Launch, Quantum, eager, fatal, launch_u32};
+use crate::formats::{LinearFormat, LinearMode, ScratchRegion};
 use crate::model::dflash2::{Dflash2Config, SELECTOR_TOP_K};
 use crate::model::{DrafterRole, LayerIndex, Residence, WeightRef};
 use crate::plan::PlanBuildError;
@@ -85,7 +89,42 @@ impl DrafterProjection {
         Ok(())
     }
 
-    /// `output = input x weight^T` over `rows` rows.
+    /// The scratch bytes a launch of `rows` rows of [`DrafterProjection::submit`] needs from `format`.
+    fn scratch_bytes(&self, format: &dyn LinearFormat, rows: usize, mode: LinearMode) -> usize {
+        if self.runs_on_format() {
+            format.scratch_bytes(&self.weight, rows, mode)
+        } else {
+            0
+        }
+    }
+
+    /// Whether [`DrafterProjection::submit`] hands the weight to the plan's NVFP4 format, which picks the route by
+    /// the rows; a BF16 weight runs the drafter's own kernel.
+    fn runs_on_format(&self) -> bool {
+        self.weight.format == WeightFormat::Nvfp4
+    }
+
+    /// `output = input x weight^T` over `rows` rows, an NVFP4 weight through `format` (the route the base model's
+    /// projections take, native tiles from 9 rows where the device has them) with `scratch` of at least
+    /// [`DrafterProjection::scratch_bytes`].
+    fn submit(
+        &self,
+        kernels: &mut dyn KernelOps,
+        on: &FormatLaunch<'_>,
+        input: DevicePtr,
+        output: DevicePtr,
+        rows: u32,
+    ) -> Result<(), StageError> {
+        if self.runs_on_format() {
+            on.format
+                .submit(kernels, &self.weight, input, output, rows as usize, on.scratch, on.mode)
+                .map_err(fatal)
+        } else {
+            self.apply(kernels, input, output, rows)
+        }
+    }
+
+    /// `output = input x weight^T` over `rows` rows on the decode kernels, which take up to 32 rows.
     fn apply(
         &self,
         kernels: &mut dyn KernelOps,
@@ -114,6 +153,13 @@ impl DrafterProjection {
         }
         .map_err(fatal)
     }
+}
+
+/// What a launch of NVFP4 projections runs with: the plan's format, the scratch it was given and the mode.
+struct FormatLaunch<'a> {
+    format: &'a dyn LinearFormat,
+    scratch: ScratchRegion,
+    mode: LinearMode,
 }
 
 /// A BF16 vector or table of a known shape, held on the device.
@@ -351,14 +397,41 @@ impl Launch for DrafterTap {
 
 /// The context update: the tap rows of the committed rows through the drafter's input projection and norm, and from
 /// them the keys and values of every drafter layer into its rings, at the slots of the rows' positions.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DrafterContext {
     weights: Arc<DrafterWeights>,
+    format: Arc<dyn LinearFormat>,
+    scratch_region: Option<usize>,
+}
+
+impl fmt::Debug for DrafterContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DrafterContext")
+            .field("scratch_region", &self.scratch_region)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DrafterContext {
-    pub fn new(weights: Arc<DrafterWeights>) -> Self {
-        Self { weights }
+    /// A context update over `weights`, whose NVFP4 projections run through `format` (the NVFP4 format of the plan,
+    /// which the base model's projections use) with the workspace's scratch region `scratch_region`.
+    pub fn new(weights: Arc<DrafterWeights>, format: Arc<dyn LinearFormat>, scratch_region: Option<usize>) -> Self {
+        Self {
+            weights,
+            format,
+            scratch_region,
+        }
+    }
+
+    /// The scratch bytes a context update of `rows` rows needs: the most of its projections.
+    fn scratch_bytes(&self, rows: usize, mode: LinearMode) -> usize {
+        let key_values = self.weights.layers.iter().map(|layer| &layer.key_value);
+        once(&self.weights.fc)
+            .chain(key_values)
+            .map(|projection| projection.scratch_bytes(self.format.as_ref(), rows, mode))
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -397,7 +470,22 @@ impl Launch for DrafterContext {
         let context = context_region.take(rows_bytes(rows, config.hidden), "normalized context rows")?;
         let kv = kv_region.take(rows_bytes(rows, 2 * config.kv_width()), "context keys and values")?;
         let hidden = launch_u32(config.hidden, "the drafter's hidden size")?;
-        self.weights.fc.apply(kernels, buffers.taps(), fused, launch_rows)?;
+        let mode = mode_of(quantum);
+        let scratch = scratch_of(
+            quantum,
+            self.scratch_region,
+            self.scratch_bytes(rows, mode),
+            "the drafter's context update",
+            rows,
+        )?;
+        let on = FormatLaunch {
+            format: self.format.as_ref(),
+            scratch,
+            mode,
+        };
+        self.weights
+            .fc
+            .submit(kernels, &on, buffers.taps(), fused, launch_rows)?;
         kernels
             .dflash_rms_norm_bf16(
                 fused,
@@ -410,7 +498,7 @@ impl Launch for DrafterContext {
             .map_err(fatal)?;
         let position = quantum.position_of(0);
         for (index, layer) in self.weights.layers.iter().enumerate() {
-            layer.key_value.apply(kernels, context, kv, launch_rows)?;
+            layer.key_value.submit(kernels, &on, context, kv, launch_rows)?;
             kernels
                 .dflash_context_kv_bf16(
                     kv,
@@ -764,6 +852,9 @@ mod tests {
     use euhedral_inference_cuda::DevicePtr;
 
     use super::*;
+    use crate::formats::{Nvfp4Linear, Nvfp4Route};
+    use crate::plan::builder::Make;
+    use crate::plan::views::Variant;
 
     fn weight(name: &str, shape: &[u64], format: WeightFormat, layout: WeightLayout) -> WeightRef {
         WeightRef {
@@ -818,6 +909,137 @@ mod tests {
         };
         let error = DrafterProjection::new(held, 64, 32).unwrap_err().to_string();
         assert!(error.contains("device"), "{error}");
+    }
+
+    fn config() -> Dflash2Config {
+        Dflash2Config {
+            layers: 2,
+            hidden: 5120,
+            intermediate: 17_408,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            block_size: 8,
+            mask_token: 248_070,
+            conv_kernel: 2,
+            conv_group: 16,
+            selector_top_k: 16,
+            selector_rank: 256,
+            sliding_window: 2048,
+            vocab: 248_320,
+            eps: 1e-6,
+            theta: 1e7,
+            taps: vec![5, 19, 33, 47, 61],
+        }
+    }
+
+    /// The weights of `config` as the artifact lays them out: every projection NVFP4, the rest BF16.
+    fn weights(config: &Dflash2Config) -> DrafterWeights {
+        let hidden = config.hidden as u64;
+        DrafterWeights::new(config, |_, role| {
+            let nvfp4 = |shape: &[u64]| weight("w", shape, WeightFormat::Nvfp4, WeightLayout::RowSplitK128V1);
+            Ok(match role {
+                DrafterRole::Fc => nvfp4(&[hidden, config.tap_width() as u64]),
+                DrafterRole::Query => nvfp4(&[config.query_width() as u64, hidden]),
+                DrafterRole::KeyValue => nvfp4(&[2 * config.kv_width() as u64, hidden]),
+                DrafterRole::Output => nvfp4(&[hidden, config.query_width() as u64]),
+                DrafterRole::GateUp => nvfp4(&[2 * config.intermediate as u64, hidden]),
+                DrafterRole::Down => nvfp4(&[hidden, config.intermediate as u64]),
+                DrafterRole::AttentionConvProjection | DrafterRole::MlpConvProjection => {
+                    nvfp4(&[config.conv_projection_width() as u64, hidden])
+                }
+                DrafterRole::AttentionConvBase | DrafterRole::MlpConvBase => {
+                    bf16(&[2, config.conv_kernel as u64, hidden])
+                }
+                DrafterRole::HiddenNorm
+                | DrafterRole::FinalNorm
+                | DrafterRole::InputNorm
+                | DrafterRole::PostAttentionNorm => bf16(&[hidden]),
+                DrafterRole::QueryNorm | DrafterRole::KeyNorm => bf16(&[config.head_dim as u64]),
+                DrafterRole::SelectorHidden => bf16(&[config.selector_rank as u64, hidden]),
+                DrafterRole::SelectorPredecessor | DrafterRole::SelectorSuccessor => {
+                    bf16(&[config.vocab as u64, config.selector_rank as u64])
+                }
+            })
+        })
+        .unwrap()
+    }
+
+    const DEVICE_SMS: u32 = 170;
+
+    fn context(native: bool) -> (DrafterContext, Arc<Nvfp4Linear>) {
+        let format = Arc::new(Nvfp4Linear::with_native_route(native, DEVICE_SMS));
+        let context = DrafterContext::new(Arc::new(weights(&config())), format.clone(), Some(0));
+        (context, format)
+    }
+
+    const PREFILL: LinearMode = LinearMode {
+        row_exact: false,
+        prefill: true,
+    };
+
+    #[test]
+    fn a_context_update_of_a_prompt_chunk_takes_the_native_routes_scratch() {
+        let (context, format) = context(true);
+        let fc = &context.weights.fc;
+        let wanted = format.scratch_bytes(&fc.weight, 512, PREFILL);
+        assert!(
+            wanted > 0,
+            "512 rows of the input projection run the native tile route, which needs scratch"
+        );
+        assert_eq!(
+            format.route_of(&fc.weight, 512, false, false),
+            Some(Nvfp4Route::Native { skinny: false })
+        );
+        assert!(
+            context.scratch_bytes(512, PREFILL) >= wanted,
+            "the update holds the widest projection's scratch"
+        );
+        let key_value = &context.weights.layers[0].key_value;
+        assert_eq!(
+            format.route_of(&key_value.weight, 512, false, false),
+            Some(Nvfp4Route::Native { skinny: false })
+        );
+    }
+
+    #[test]
+    fn a_context_update_of_verified_rows_or_without_the_native_route_needs_no_scratch() {
+        let (context, _) = context(true);
+        assert_eq!(
+            context.scratch_bytes(7, PREFILL),
+            0,
+            "up to 8 rows run the decode kernels"
+        );
+        let (without, _) = self::context(false);
+        assert_eq!(without.scratch_bytes(512, PREFILL), 0);
+    }
+
+    #[test]
+    fn an_nvfp4_projection_runs_on_the_plans_format_and_a_bf16_one_does_not() {
+        let nvfp4 = weight("w", &[64, 32], WeightFormat::Nvfp4, WeightLayout::RowSplitK128V1);
+        assert!(DrafterProjection::new(nvfp4, 64, 32).unwrap().runs_on_format());
+        assert!(
+            !DrafterProjection::new(bf16(&[64, 32]), 64, 32)
+                .unwrap()
+                .runs_on_format()
+        );
+    }
+
+    #[test]
+    fn a_bf16_projection_needs_no_scratch() {
+        let (_, format) = context(true);
+        let projection = DrafterProjection::new(bf16(&[64, 32]), 64, 32).unwrap();
+        assert_eq!(projection.scratch_bytes(format.as_ref(), 512, PREFILL), 0);
+    }
+
+    #[test]
+    fn the_context_update_takes_the_first_scratch_region_in_every_view() {
+        let make = Make::DrafterContext {
+            weights: Arc::new(weights(&config())),
+        };
+        for variant in Variant::ALL {
+            assert_eq!(make.scratch_region(variant), Some(0), "{variant:?}");
+        }
     }
 
     #[test]

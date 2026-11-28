@@ -438,11 +438,13 @@ impl Make {
     /// `Shape.scratchRegion`): a trellis linear always, and a P2E2 linear (which expands its tensor wherever its fused
     /// decode does not run, as it does under exact numerics), any other quantized linear in the multi-row views; the
     /// value/z projection of a decode-type view has a region of its own, which it takes beside the query/key
-    /// projection.
+    /// projection. The drafter's context update takes the first region in every view: its NVFP4 projections run the
+    /// native route over a prompt chunk.
     pub(crate) fn scratch_region(&self, variant: Variant) -> Option<usize> {
         let Make::Linear { weight, output, .. } = self else {
             return match self {
                 Make::Staged { inner, .. } => inner.scratch_region(variant),
+                Make::DrafterContext { .. } => Some(0),
                 _ => None,
             };
         };
@@ -566,7 +568,10 @@ impl Make {
             }
             Make::SelectedToken => entry(self.kind(), SelectedToken),
             Make::DrafterTap { tap } => entry(self.kind(), DrafterTap::new(tap, FinalHiddenState)),
-            Make::DrafterContext { weights } => entry(self.kind(), DrafterContext::new(weights)),
+            Make::DrafterContext { weights } => entry(
+                self.kind(),
+                DrafterContext::new(weights, Arc::clone(&formats.nvfp4), region),
+            ),
             Make::DrafterBody { weights } => entry(self.kind(), DrafterBody::new(weights)),
             Make::DrafterSelect { weights } => entry(self.kind(), DrafterSelect::new(weights)),
             Make::Staged { inner, .. } => inner.stage(variant, formats)?,
