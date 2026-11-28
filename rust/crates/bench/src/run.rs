@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use euhedral_inference_engine::generation::{
-    FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
+    FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation, Verification,
 };
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::stages::QuantumKind;
@@ -111,13 +111,6 @@ fn phase_of(event: &QuantumEvent) -> Phase {
     }
 }
 
-/// The speculative step a quantum event reports, if it reports one. The event of a verification step carries no draft
-/// statistics yet (accepted drafts, committed tokens, draft time), so no step is reported and a row's `speculative`
-/// block stays null; the speculative decoder's event fills it here.
-fn step_of(_event: &QuantumEvent) -> Option<Step> {
-    None
-}
-
 impl Drop for Probe {
     /// A probe dropped before its request finished hands over what it has, as a failed run, so `main` never waits for
     /// a request that ended without a word.
@@ -149,9 +142,12 @@ impl GenerationListener for Probe {
                 admitted: event.admitted,
                 retired: event.retired,
             });
-            if let Some(step) = step_of(&event) {
-                recorder.steps.push(step);
-            }
+        }
+    }
+
+    fn verification(&mut self, event: Verification) {
+        if let Some(recorder) = &mut self.recorder {
+            recorder.steps.push(Step::from(event));
         }
     }
 
