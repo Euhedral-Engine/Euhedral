@@ -257,7 +257,7 @@ extern "C" __global__ void probe_bf16_widen(const unsigned* input, unsigned* out
                                              P(scratch), P(stride), U(2048), U(0)], block=96)
                         self.gpu.launch('euhedral_attention_merge_bf16_rows', (query_heads, m),
                                         [P(dgate), P(together), P(scratch), U(query_heads), U(heads), P(dstart),
-                                         P(stride), U(2048)], block=128)
+                                         P(stride), U(2048), U(0)], block=128)
                         rows = self.gpu.download(together, m * query_heads * 256 * 2)
                         row_bytes = query_heads * 256 * 2
                         for r in range(m):
