@@ -30,7 +30,7 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
@@ -60,6 +60,9 @@ fn settings(artifact: &Path, sequences: u32, cache: ByteSize) -> Settings {
         name: "test".to_string(),
     });
     settings.context.max_tokens = 4096;
+    // The tests compare a restored run bit for bit with a cold run on a cache-off engine, which cuts the prompt into chunks
+    // of the full size: both have to cut it into the same row counts, so the chunk divides every checkpoint position.
+    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     settings.kernels.graphs.captures_per_view = 8;
     settings.batching.max_sequences = sequences;
     settings.prefix_cache.size = cache;
