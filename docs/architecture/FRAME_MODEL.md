@@ -356,7 +356,7 @@ attention is the FlashAttention-2 style leaf with producer warps for quanta of 5
 cache holds 2048 keys), and a 32-query by 32-key tile with FP16 tensor-core operands, FP32 accumulation and online softmax
 otherwise ([PREFILL_MX.md](../kernels/PREFILL_MX.md)). Single-token decode splits the visible prefix into about 48-key
 spans (at most 64) per query head below 2048 keys, one CTA each, and merges FP32 softmax statistics in a second kernel;
-from 2048 keys one three-warp tensor-core CTA per KV head and 32-key split serves the whole query-head group
+from 2048 keys one three-warp tensor-core CTA per KV head and 32-key split serves the whole query-head group, the splits bounded by one wave of the device for NVFP4 and by 64 for BF16
 ([ATTENTION_DECODE.md](../kernels/ATTENTION_DECODE.md)). Correctness is defined against the represented NVFP4 values
 within the existing FP16/MMA and BF16-output tolerance.
 

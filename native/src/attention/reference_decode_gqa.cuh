@@ -153,19 +153,19 @@ extern "C" __global__ __launch_bounds__(32) void euhedral_attention_decode_gqa_n
 }
 
 // Row-exact multi-row twin for speculative verification: blockIdx.y is the verified row, which attends
-// the keys up to start + row exactly as the one-row launch above at that position would (same split
-// count and block partition); rows below `from` keys are left to the per-head decode twin. Each row
-// writes its own partials (rowStride floats apart). Grid: keyHeads * (largest split count) x rows.
+// the keys up to start + row exactly as the one-row launch above at that position would (the split count is the
+// one-row decode's count at that length under the same `ctas`, with the same block partition); rows
+// below `from` keys are left to the per-head decode twin. Each row writes its own partials (rowStride floats
+// apart). Grid: keyHeads * (largest split count) x rows.
 extern "C" __global__ __launch_bounds__(32) void euhedral_attention_decode_gqa_nvfp4_rows_reference(
         const __nv_bfloat16* queryKey, const unsigned char* const* keyPages, const unsigned char* const* valuePages,
         unsigned int queryHeads, unsigned int keyHeads, const unsigned long long* position, float* partial,
-        unsigned long long rowStride, unsigned int from) {
+        unsigned long long rowStride, unsigned int from, unsigned int ctas) {
     euhedral_pdl_begin();
     const unsigned row = blockIdx.y;
     const unsigned length = (unsigned)*position + row + 1u;
     if (length < from) return;
-    unsigned splits = (length + 31u) / 32u;
-    if (splits > 64u) splits = 64u;
+    const unsigned splits = attention_verify_splits(length, keyHeads, ctas);
     if (blockIdx.x >= keyHeads * splits) return;
     gqa_reference::decode_block(blockIdx.x, queryKey + (unsigned long long)row * (queryHeads + keyHeads) * 256u, keyPages,
             valuePages, queryHeads, keyHeads, length, partial + row * rowStride, splits);
@@ -204,11 +204,12 @@ extern "C" __global__ __launch_bounds__(128) void euhedral_attention_merge_nvfp4
 }
 extern "C" __global__ __launch_bounds__(128) void euhedral_attention_merge_nvfp4_rows_reference(
         const __nv_bfloat16* gateValue, __nv_bfloat16* output, const float* partial, unsigned int queryHeads,
-        unsigned int keyHeads, const unsigned long long* position, unsigned long long rowStride, unsigned int from) {
+        unsigned int keyHeads, const unsigned long long* position, unsigned long long rowStride, unsigned int from,
+        unsigned int ctas) {
     euhedral_pdl_begin();
     const unsigned int row = blockIdx.y;
     const unsigned int length = (unsigned int)*position + row + 1u;
-    unsigned int splits = length >= from ? (length + 31u) / 32u : (length + 47u) / 48u;
+    unsigned int splits = length >= from ? attention_verify_splits(length, keyHeads, ctas) : (length + 47u) / 48u;
     if (splits > 64u) splits = 64u;
     const unsigned long long width = (unsigned long long)(queryHeads + keyHeads) * 256u;
     attention_merge_head_reference(blockIdx.x, gateValue + row * width, output + (unsigned long long)row * queryHeads * 256u,

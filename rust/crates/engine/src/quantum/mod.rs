@@ -40,8 +40,10 @@ use euhedral_graph::{
     EdgeKind, ExternalEdge, GraphError, GraphRuntime, LaneId, Marker, QuantumOutcome, QuantumRef, Stage, StageCx,
     StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
 };
+use euhedral_inference_cuda::launch::attention::CacheFormat;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::{AllocationId, CudaError, KernelOps, PinnedPool, SubmitMode};
+use euhedral_inference_settings::KvFormat;
 use thiserror::Error;
 
 pub use capture_key::{CaptureKey, keyed_split_geometry, split_geometry};
@@ -369,10 +371,14 @@ impl Quantum {
             row_exact: self.mode.row_exact,
             programmatic: self.mode.pdl,
             split_geometry: keyed_split_geometry(
-                source.is_some(),
+                source
+                    .and_then(|source| self.segment().refs.kv(source))
+                    .map(|view| cache_format(view.format())),
                 start,
                 rows,
                 group,
+                self.config.num_key_value_heads as u64,
+                self.lanes.kernels().dispatch().sm_count,
                 &self.lanes.kernels().dispatch().fused_verify_from,
             ),
             reserved_host_pages: keyed_host_pages(source, host_pages(KvSource::Base), host_pages(KvSource::Mtp)),
@@ -384,6 +390,14 @@ impl Quantum {
 
 /// The host pages a key names, `[base, mtp]`: those of the cache the quantum's attention reads, since a graph copies only
 /// that cache's host pages. The other cache growing past a 256-token page must not re-key the quantum.
+/// The launch format of a cache's rows.
+fn cache_format(format: KvFormat) -> CacheFormat {
+    match format {
+        KvFormat::Nvfp4 => CacheFormat::Nvfp4,
+        KvFormat::Bf16 => CacheFormat::Bf16,
+    }
+}
+
 fn keyed_host_pages(source: Option<KvSource>, base: u64, mtp: u64) -> [u64; 2] {
     match source {
         Some(KvSource::Base) => [base, 0],

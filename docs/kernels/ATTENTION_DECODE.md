@@ -19,7 +19,7 @@ Both use the same 256-token pages and page tables. Every attention kernel (appen
 GQA decode, merge, the verifier's row twins, the `_exact` twins) is one body templated on a cache-format policy (`Nvfp4Kv`,
 `Bf16Kv` in `nvfp4_attention.cuh`), instantiated as `euhedral_attention_*_nvfp4` and `euhedral_attention_*_bf16`; the launch planner picks
 the set by the cache's format and the routes and
-split counts are the same for both, so every verification row is one-row decode bit for bit in either format. The per-head
+each row takes the one-row decode's split count at its length (NVFP4 bounds it by the device's SM count, BF16 by 64), so every verification row is one-row decode bit for bit in either format. The per-head
 kernels read BF16 rows as FP32. The tensor-core kernels widen them to FP16 tiles: exact from 2^-14 to 65504, saturated to
 +-65504 beyond, so the tiles stay finite. A batched quantum's sequences share one format, and a sequence's capture key carries it.
 
@@ -29,7 +29,7 @@ to 32768 keys).
 
 ## Design
 
-One CTA per (KV head, key split): 4 KV heads times at most 64 splits of 32 or more keys, so 256 CTAs. The CTA is three warps with
+One CTA per (KV head, key split): the CTA count is key heads times min(64, ctas / key heads), where `ctas` is the SM count for NVFP4 (one wave of the device) and 0, meaning no bound, for BF16; each split is 32 or more keys. The CTA is three warps with
 the arithmetic order of a single-warp loop (the single-warp kernels are kept as test controls in `reference_decode_gqa.cuh`,
 and the exact-numerics oracle runs the `_exact` per-head twins instead of this kernel):
 

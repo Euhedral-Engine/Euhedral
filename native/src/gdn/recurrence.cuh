@@ -12,7 +12,8 @@ extern "C" __global__ __launch_bounds__(32) void euhedral_gdn_recurrence_bf16(
         const __nv_bfloat16* convolved, const float* alpha, const float* beta,
         float* recurrentState, __nv_bfloat16* output, uint32_t rows,
         uint32_t keyHeads, uint32_t valueHeads, uint32_t keyHeadDim,
-        uint32_t valueHeadDim, float outputScale) {
+        uint32_t valueHeadDim, float outputScale,
+        float* checkpointState, float* recordAlpha, float* recordBeta) {
     euhedral_pdl_begin();
     constexpr uint32_t columns = QWEN_GDN_WARP_COLUMNS;
     if (blockDim.x != 32 || keyHeadDim != 128 || valueHeadDim != 128) return;
@@ -30,6 +31,10 @@ extern "C" __global__ __launch_bounds__(32) void euhedral_gdn_recurrence_bf16(
         const uint64_t base = (static_cast<uint64_t>(valueHead) * valueHeadDim + column0 + c) * keyHeadDim;
 #pragma unroll
         for (uint32_t j = 0; j < 4; j++) state[c][j] = recurrentState[base + lane + 32 * j];
+        if (checkpointState != nullptr) {
+#pragma unroll
+            for (uint32_t j = 0; j < 4; j++) checkpointState[base + lane + 32 * j] = state[c][j];
+        }
     }
     for (uint32_t row = 0; row < rows; row++) {
         const uint64_t rowOffset = static_cast<uint64_t>(row) * convolvedWidth;
@@ -53,6 +58,10 @@ extern "C" __global__ __launch_bounds__(32) void euhedral_gdn_recurrence_bf16(
         }
         const float rowAlpha = alpha[static_cast<uint64_t>(row) * valueHeads + valueHead];
         const float rowBeta = beta[static_cast<uint64_t>(row) * valueHeads + valueHead];
+        if (checkpointState != nullptr && lane == 0 && column0 == 0) {
+            recordAlpha[static_cast<uint64_t>(row) * valueHeads + valueHead] = rowAlpha;
+            recordBeta[static_cast<uint64_t>(row) * valueHeads + valueHead] = rowBeta;
+        }
         float stateKeyDot[columns], value[columns];
 #pragma unroll
         for (uint32_t c = 0; c < columns; c++) {
@@ -101,7 +110,8 @@ extern "C" __global__ __launch_bounds__(32) void euhedral_gdn_recurrence_bf16(
 template<int C>
 static __device__ __forceinline__ void gdn_recurrence_columns(
         const __nv_bfloat16* convolved, const float* alpha, const float* beta, float* recurrentState,
-        __nv_bfloat16* output, uint32_t rows, uint32_t keyHeads, uint32_t valueHeads, float outputScale) {
+        __nv_bfloat16* output, uint32_t rows, uint32_t keyHeads, uint32_t valueHeads, float outputScale,
+        float* checkpointState, float* recordAlpha, float* recordBeta) {
     constexpr uint32_t kSlices = 32 / C, kKeys = 128 / kSlices, kVec = kKeys / 8;
     const uint32_t lane = threadIdx.x, column = lane % C, slice = lane / C;
     const uint32_t tilesPerHead = 128 / C;
@@ -117,6 +127,7 @@ static __device__ __forceinline__ void gdn_recurrence_columns(
     for (uint32_t j = 0; j < kKeys; j += 4) {
         const float4 v = *reinterpret_cast<const float4*>(recurrentState + stateBase + j);
         state[j] = v.x; state[j + 1] = v.y; state[j + 2] = v.z; state[j + 3] = v.w;
+        if (checkpointState != nullptr) *reinterpret_cast<float4*>(checkpointState + stateBase + j) = v;
     }
     uint4 nq[kVec], nk[kVec];
     __nv_bfloat16 nv = __float2bfloat16(0.0f);
@@ -146,6 +157,10 @@ static __device__ __forceinline__ void gdn_recurrence_columns(
             }
         }
         const float value = __bfloat162float(nv), rowAlpha = na, rowBeta = nb;
+        if (checkpointState != nullptr && lane == 0 && blockIdx.x % tilesPerHead == 0) {
+            recordAlpha[static_cast<uint64_t>(row) * valueHeads + valueHead] = rowAlpha;
+            recordBeta[static_cast<uint64_t>(row) * valueHeads + valueHead] = rowBeta;
+        }
         if (row + 1 < rows) fetch(row + 1);
         float ks[4] = {}, qs[4] = {}, sk[4] = {};
 #pragma unroll
@@ -189,10 +204,12 @@ static __device__ __forceinline__ void gdn_recurrence_columns(
 extern "C" __global__ __launch_bounds__(32) void euhedral_gdn_recurrence_c##C##_bf16( \
         const __nv_bfloat16* convolved, const float* alpha, const float* beta, float* recurrentState, \
         __nv_bfloat16* output, uint32_t rows, uint32_t keyHeads, uint32_t valueHeads, uint32_t keyHeadDim, \
-        uint32_t valueHeadDim, float outputScale) { \
+        uint32_t valueHeadDim, float outputScale, \
+        float* checkpointState, float* recordAlpha, float* recordBeta) { \
     euhedral_pdl_begin(); \
     if (blockDim.x != 32 || keyHeadDim != 128 || valueHeadDim != 128) return; \
-    gdn_recurrence_columns<C>(convolved, alpha, beta, recurrentState, output, rows, keyHeads, valueHeads, outputScale); \
+    gdn_recurrence_columns<C>(convolved, alpha, beta, recurrentState, output, rows, keyHeads, valueHeads, outputScale, \
+            checkpointState, recordAlpha, recordBeta); \
 }
 QWEN_GDN_RECURRENCE_COLUMNS(8)
 #undef QWEN_GDN_RECURRENCE_COLUMNS

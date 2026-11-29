@@ -2,15 +2,15 @@
 //! convolution state, the recurrence over its recurrent state, and the gated RMSNorm (`Stages.GdnProjectControl`,
 //! `GdnConvolution`, `GdnRecurrence`, `GdnGatedNorm`).
 //!
-//! A verification checkpoints each layer's state and the rows it ran, so that the rows the verifier accepted can be
-//! rebuilt: the state has run past them (ReplaySSM, `docs/speculation/MTP_CONTRACT.md`). Once acceptance is known,
+//! A verification's convolution and recurrence kernels checkpoint each layer's state and record the rows they ran, so
+//! that the rows the verifier accepted can be rebuilt: the state has run past them (ReplaySSM, `docs/speculation/MTP_CONTRACT.md`). Once acceptance is known,
 //! the sequence's owner sets the number of accepted rows on the next quantum it admits
 //! (`SequenceRefs::with_replay_rows`); that quantum's convolution stage of the layer restores the checkpoint and
 //! replays those rows, row-exact, before it runs its own rows. The owner clears the rows when the quantum is
 //! admitted: the stage only reads them.
 
 use euhedral_graph::{Stage, StageCx, StageError, Submitted};
-use euhedral_inference_cuda::{CudaError, DevicePtr, KernelOps};
+use euhedral_inference_cuda::{ConvolutionRecord, CudaError, DevicePtr, KernelOps, RecurrenceRecord};
 
 use super::{Launch, Quantum, QuantumKind, Segment, eager, fatal, launch_u32};
 use crate::state::gdn::{GdnSpeculative, GdnState};
@@ -99,9 +99,9 @@ impl Launch for GdnProjectControl {
     }
 }
 
-/// The convolution of layer `layer` over the sequence's convolution state. A verification checkpoints the state and
-/// its input rows first; a verification before it that accepted only part of its rows leaves a replay, which this
-/// stage runs before its own rows.
+/// The convolution of layer `layer` over the sequence's convolution state. A verification's kernel checkpoints the
+/// state and records its input rows as it reads them; a verification before it that accepted only part of its rows
+/// leaves a replay, which this stage runs before its own rows.
 #[derive(Clone, Debug)]
 pub struct GdnConvolution {
     layer: usize,
@@ -222,33 +222,19 @@ impl Launch for GdnConvolution {
             if replay > 0 {
                 self.replay(quantum, kernels, state, replay)?;
             }
-            if quantum.kind == QuantumKind::Verify {
+            // A verification records the state and the inputs the kernel reads, for the replay of a partial acceptance.
+            let record = if quantum.kind == QuantumKind::Verify {
                 let buffers = speculative(state, segment.rows)?;
-                let rows = segment.rows as u64;
-                kernels
-                    .copy_device_to_device(
-                        buffers.convolution_checkpoint.ptr(),
-                        state.convolution().ptr(),
-                        state.convolution().bytes() as u64,
-                    )
-                    .map_err(fatal)?;
-                kernels
-                    .copy_device_to_device(
-                        buffers.query_key_rows.ptr(),
-                        query_key,
-                        rows * u64::from(query_key_width) * 2,
-                    )
-                    .map_err(fatal)?;
-                kernels
-                    .copy_device_to_device(
-                        buffers.value_z_rows.ptr(),
-                        value_z,
-                        rows * 2 * u64::from(value_width) * 2,
-                    )
-                    .map_err(fatal)?;
-            }
+                ConvolutionRecord {
+                    state: buffers.convolution_checkpoint.ptr(),
+                    query_key: buffers.query_key_rows.ptr(),
+                    value_z: buffers.value_z_rows.ptr(),
+                }
+            } else {
+                ConvolutionRecord::NONE
+            };
             kernels
-                .gdn_convolution_bf16(
+                .gdn_convolution_recording_bf16(
                     query_key,
                     value_z,
                     self.weights,
@@ -259,6 +245,7 @@ impl Launch for GdnConvolution {
                     value_width,
                     channels,
                     launch_u32(config.linear_conv_kernel_dim, "the convolution kernel")?,
+                    record,
                 )
                 .map_err(fatal)?;
         }
@@ -266,8 +253,8 @@ impl Launch for GdnConvolution {
     }
 }
 
-/// The recurrence of layer `layer` over the sequence's recurrent state; a verification checkpoints it, and the
-/// control rows it runs, first.
+/// The recurrence of layer `layer` over the sequence's recurrent state; a verification's kernel checkpoints it, and
+/// records the control rows it runs, as it reads them.
 #[derive(Clone, Debug)]
 pub struct GdnRecurrence {
     layer: usize,
@@ -300,25 +287,20 @@ impl Launch for GdnRecurrence {
             let control = offset * u64::from(value_heads) * 4;
             let alpha = quantum.slot(self.alpha).offset(control);
             let beta = quantum.slot(self.beta).offset(control);
-            if quantum.kind == QuantumKind::Verify {
+            // A verification records the state and the control rows the kernel reads, for the replay of a partial
+            // acceptance.
+            let record = if quantum.kind == QuantumKind::Verify {
                 let buffers = speculative(state, segment.rows)?;
-                let control_bytes = segment.rows as u64 * u64::from(value_heads) * 4;
-                kernels
-                    .copy_device_to_device(
-                        buffers.recurrent_checkpoint.ptr(),
-                        state.recurrent().ptr(),
-                        state.recurrent().bytes() as u64,
-                    )
-                    .map_err(fatal)?;
-                kernels
-                    .copy_device_to_device(buffers.alpha_rows.ptr(), alpha, control_bytes)
-                    .map_err(fatal)?;
-                kernels
-                    .copy_device_to_device(buffers.beta_rows.ptr(), beta, control_bytes)
-                    .map_err(fatal)?;
-            }
+                RecurrenceRecord {
+                    state: buffers.recurrent_checkpoint.ptr(),
+                    alpha: buffers.alpha_rows.ptr(),
+                    beta: buffers.beta_rows.ptr(),
+                }
+            } else {
+                RecurrenceRecord::NONE
+            };
             kernels
-                .gdn_recurrence_bf16(
+                .gdn_recurrence_recording_bf16(
                     quantum.slot(self.convolved).offset(offset * u64::from(channels) * 2),
                     alpha,
                     beta,
@@ -330,6 +312,7 @@ impl Launch for GdnRecurrence {
                     launch_u32(config.linear_key_head_dim, "the key head dimension")?,
                     launch_u32(config.linear_value_head_dim, "the value head dimension")?,
                     output_scale(config.linear_key_head_dim),
+                    record,
                 )
                 .map_err(fatal)?;
         }

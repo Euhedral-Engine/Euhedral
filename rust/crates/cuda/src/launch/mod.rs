@@ -50,7 +50,8 @@ pub(crate) fn advance(pointer: DevicePtr, bytes: u64) -> DevicePtr {
 /// operator. Every launch is planned here and goes through `RusteeOps`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dispatch {
-    /// Streaming multiprocessors of the device; the skinny NVFP4 kernel's K split aims for two blocks per one.
+    /// Streaming multiprocessors of the device; it bounds both the skinny NVFP4 split (two blocks per one) and the NVFP4
+    /// attention key splits.
     pub sm_count: u32,
     /// The grid-y of a one-row RMS norm (`kernels.rms-norm-decode-slices`).
     pub rms_norm_decode_slices: u32,

@@ -109,7 +109,8 @@ class GdnRecurrenceTest(unittest.TestCase):
                     self.launch(kernel, [C.c_uint64(inputs[0]), C.c_uint64(inputs[1]), C.c_uint64(inputs[2]),
                                                  C.c_uint64(state), C.c_uint64(output), C.c_uint(rows),
                                                  C.c_uint(KEY_HEADS), C.c_uint(VALUE_HEADS), C.c_uint(DIM),
-                                                 C.c_uint(DIM), C.c_float(DIM ** -0.5)])
+                                                 C.c_uint(DIM), C.c_float(DIM ** -0.5)]
+                                                + ([] if kernel.startswith('reference') else [C.c_uint64(0)] * 3))
                     results.append(gpu.download(output, rows * OUTPUTS * 2))
                 finally:
                     gpu.free(output)
@@ -156,6 +157,73 @@ class GdnRecurrenceTest(unittest.TestCase):
                         self.assertNotIn(b'\xa5\xa5', [a[i:i + 2] for i in range(0, len(a), 2)])
                         self.assertLess(relative_rms(floats(e, True), floats(a, True)), 4e-3)
                     self.assertLess(relative_rms(floats(expected[-1], False), floats(actual[-1], False)), 1e-5)
+
+    def run_rows(self, kernel, state, convolved, g, beta, rows, record=None):
+        """Runs `rows` rows over the device buffer `state`; `record` is (state, alpha, beta) device buffers or None."""
+        gpu = self.gpu
+        inputs = [gpu.upload(convolved), gpu.upload(g), gpu.upload(beta)]
+        output = gpu.zeros(rows * OUTPUTS * 2, 0xa5)
+        try:
+            self.launch(kernel, [C.c_uint64(inputs[0]), C.c_uint64(inputs[1]), C.c_uint64(inputs[2]),
+                                 C.c_uint64(state), C.c_uint64(output), C.c_uint(rows), C.c_uint(KEY_HEADS),
+                                 C.c_uint(VALUE_HEADS), C.c_uint(DIM), C.c_uint(DIM), C.c_float(DIM ** -0.5)]
+                        + [C.c_uint64(pointer) for pointer in (record or (0, 0, 0))])
+            return gpu.download(output, rows * OUTPUTS * 2)
+        finally:
+            gpu.free(output)
+            for pointer in inputs:
+                gpu.free(pointer)
+
+    def test_recording_checkpoints_the_state_and_control_rows_that_replay_the_accepted_rows(self):
+        gpu = self.gpu
+        rng = random.Random(23)
+        initial = struct.pack(f'<{STATE_BYTES // 4}f', *[rng.gauss(0.0, 0.05) for _ in range(STATE_BYTES // 4)])
+        verified = 7
+        convolved, g, beta = chunk(verified, 500, False)
+        for kernel in ('euhedral_gdn_recurrence_bf16', 'euhedral_gdn_recurrence_c8_bf16'):
+            with self.subTest(kernel=kernel):
+                state = gpu.upload(initial)
+                checkpoint = gpu.zeros(STATE_BYTES, 0xa5)
+                alpha_rows = gpu.zeros(verified * VALUE_HEADS * 4, 0xa5)
+                beta_rows = gpu.zeros(verified * VALUE_HEADS * 4, 0xa5)
+                try:
+                    recorded_output = self.run_rows(kernel, state, convolved, g, beta, verified,
+                                                    (checkpoint, alpha_rows, beta_rows))
+                    final = gpu.download(state, STATE_BYTES)
+                    # The record holds the state before the rows and the rows' control values.
+                    self.assertEqual(gpu.download(checkpoint, STATE_BYTES), initial)
+                    self.assertEqual(gpu.download(alpha_rows, verified * VALUE_HEADS * 4), g)
+                    self.assertEqual(gpu.download(beta_rows, verified * VALUE_HEADS * 4), beta)
+                    # Recording does not change what the kernel computes.
+                    plain = gpu.upload(initial)
+                    try:
+                        self.assertEqual(self.run_rows(kernel, plain, convolved, g, beta, verified), recorded_output)
+                        self.assertEqual(gpu.download(plain, STATE_BYTES), final)
+                    finally:
+                        gpu.free(plain)
+                    # Rolling back to the accepted row: restore the checkpoint, run the accepted rows again from the
+                    # record. The state is exactly that of running only those rows from the initial state.
+                    previous = None
+                    for accepted in range(1, verified + 1):
+                        restored = gpu.upload(gpu.download(checkpoint, STATE_BYTES))
+                        direct = gpu.upload(initial)
+                        try:
+                            row_bytes = accepted * WIDTH * 2
+                            self.run_rows(kernel, restored, convolved[:row_bytes], gpu.download(alpha_rows, accepted * VALUE_HEADS * 4),
+                                          gpu.download(beta_rows, accepted * VALUE_HEADS * 4), accepted)
+                            self.run_rows(kernel, direct, convolved[:row_bytes], g[:accepted * VALUE_HEADS * 4],
+                                          beta[:accepted * VALUE_HEADS * 4], accepted)
+                            replayed = gpu.download(restored, STATE_BYTES)
+                            self.assertEqual(replayed, gpu.download(direct, STATE_BYTES), accepted)
+                            # A replay of the wrong row count leaves a different state.
+                            self.assertNotEqual(replayed, previous)
+                            previous = replayed
+                        finally:
+                            gpu.free(restored)
+                            gpu.free(direct)
+                finally:
+                    for pointer in (state, checkpoint, alpha_rows, beta_rows):
+                        gpu.free(pointer)
 
 
 if __name__ == '__main__':

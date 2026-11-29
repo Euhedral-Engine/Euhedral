@@ -19,6 +19,7 @@ use euhedral_gpu::{Args, GpuError, LaneEnqueue, LaneStream, Launch as GpuLaunch,
 use euhedral_graph::Marker;
 
 use crate::error::{CudaError, check};
+use crate::launch::Dispatch;
 use crate::launch::attention::{
     AppendShape, CacheFormat, CausalShape, RopeShape, plan_causal_with, plan_kv_append, plan_qk_norm_rope,
 };
@@ -36,8 +37,8 @@ use crate::launch::elementwise::{
 };
 use crate::launch::embedding::{EmbedShape, plan_embed_bf16, plan_embed_q3, plan_embed_q3_p2e2};
 use crate::launch::gdn::{
-    ConvolutionShape, GatedRmsNormShape, ProjectControlShape, RecurrenceShape, plan_convolution, plan_gated_rms_norm,
-    plan_project_control, plan_recurrence,
+    ConvolutionRecord, ConvolutionShape, GatedRmsNormShape, ProjectControlShape, RecurrenceRecord, RecurrenceShape,
+    plan_convolution, plan_gated_rms_norm, plan_project_control, plan_recurrence,
 };
 use crate::launch::load::KernelTable;
 use crate::launch::nvfp4::{Nvfp4Operands, plan_linear, plan_native};
@@ -242,9 +243,15 @@ where
 
     fn causal(&mut self, call: &'static str, format: CacheFormat, shape: CausalShape) -> Result<(), CudaError> {
         let modes = self.modes;
-        let fused_from = self.table.dispatch().fused_verify_from;
+        let Dispatch {
+            fused_verify_from,
+            sm_count,
+            ..
+        } = *self.table.dispatch();
         self.planned(call, |sink| {
-            plan_causal_with(format, &shape, modes, &fused_from, &mut |launch| sink(launch))
+            plan_causal_with(format, &shape, modes, &fused_verify_from, sm_count, &mut |launch| {
+                sink(launch)
+            })
         })
     }
 }
@@ -861,6 +868,35 @@ where
         convolution_width: u32,
         kernel_size: u32,
     ) -> Result<(), CudaError> {
+        self.gdn_convolution_recording_bf16(
+            query_key,
+            value_z,
+            convolution_weights,
+            convolution_state,
+            output,
+            rows,
+            query_key_width,
+            value_width,
+            convolution_width,
+            kernel_size,
+            ConvolutionRecord::NONE,
+        )
+    }
+
+    fn gdn_convolution_recording_bf16(
+        &mut self,
+        query_key: DevicePtr,
+        value_z: DevicePtr,
+        convolution_weights: DevicePtr,
+        convolution_state: DevicePtr,
+        output: DevicePtr,
+        rows: u32,
+        query_key_width: u32,
+        value_width: u32,
+        convolution_width: u32,
+        kernel_size: u32,
+        record: ConvolutionRecord,
+    ) -> Result<(), CudaError> {
         let shape = ConvolutionShape {
             query_key,
             value_z,
@@ -872,6 +908,7 @@ where
             value_width,
             convolution_width,
             kernel_size,
+            record,
         };
         self.planned("euhedral_cuda_gdn_convolution_bf16", |sink| {
             plan_convolution(&shape, &mut |launch| sink(launch))
@@ -892,6 +929,37 @@ where
         value_head_dim: u32,
         output_scale: f32,
     ) -> Result<(), CudaError> {
+        self.gdn_recurrence_recording_bf16(
+            convolved,
+            alpha,
+            beta,
+            recurrent_state,
+            output,
+            rows,
+            key_heads,
+            value_heads,
+            key_head_dim,
+            value_head_dim,
+            output_scale,
+            RecurrenceRecord::NONE,
+        )
+    }
+
+    fn gdn_recurrence_recording_bf16(
+        &mut self,
+        convolved: DevicePtr,
+        alpha: DevicePtr,
+        beta: DevicePtr,
+        recurrent_state: DevicePtr,
+        output: DevicePtr,
+        rows: u32,
+        key_heads: u32,
+        value_heads: u32,
+        key_head_dim: u32,
+        value_head_dim: u32,
+        output_scale: f32,
+        record: RecurrenceRecord,
+    ) -> Result<(), CudaError> {
         let shape = RecurrenceShape {
             convolved,
             alpha,
@@ -904,6 +972,7 @@ where
             key_head_dim,
             value_head_dim,
             output_scale,
+            record,
         };
         let modes = self.modes;
         self.planned("euhedral_cuda_gdn_recurrence_bf16", |sink| {
