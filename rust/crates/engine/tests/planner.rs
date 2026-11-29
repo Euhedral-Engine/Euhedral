@@ -21,11 +21,11 @@ use std::path::Path;
 use euhedral_inference_cuda::launch::nvfp4::{nvfp4_native_scratch_bytes, skinny_target_ctas};
 use euhedral_inference_edrl::{TensorTable, WeightFormat};
 use euhedral_inference_engine::error::PlanError;
-use euhedral_inference_engine::model::{ArtifactProfile, Quantization, Speculation};
+use euhedral_inference_engine::model::{ArtifactProfile, ModelConfig, Quantization, Speculation};
 use euhedral_inference_engine::residency::footprint;
 use euhedral_inference_engine::residency::planner::{
     ARENA_ALIGNMENT, DEFAULT_RUNTIME_HEADROOM_BYTES, DEFAULT_RUNTIME_RESERVE_BYTES, PlacementSource, PlanInputs,
-    ResidencyPlan, auto_runtime_headroom, plan, plan_closest, plan_with, sequences_for,
+    ResidencyPlan, auto_runtime_headroom, plan, plan_closest, plan_with, resolve_prefill_chunk, sequences_for,
 };
 use euhedral_inference_engine::runtime::resolve_sequences;
 use euhedral_inference_engine::workspace::{
@@ -289,7 +289,7 @@ fn workspace_sized_for_prefill_chunk() {
     assert_eq!(slot_bytes(&config, BufferSlot::TokenIds, rows), 512 * 4 + 8);
     // The plan sizes the workspace from batching.prefill-chunk-tokens.
     let mut settings = settings(32_768);
-    settings.batching.prefill_chunk_tokens = 256;
+    settings.batching.prefill_chunk_tokens = Auto::Value(256);
     let plan = plan_with(&config, &rco_table(), &settings, inputs(16 * GIB)).unwrap();
     assert_eq!(plan.rows.rows, 256);
     assert_eq!(
@@ -610,7 +610,7 @@ fn the_first_scratch_region_is_the_larger_of_the_trellis_and_the_native_scratch(
 fn a_larger_prefill_chunk_counts_its_workspace_and_a_device_that_cannot_hold_it_is_refused_when_the_host_cannot_take_the_weights()
  {
     let mut chunked = settings(32_768);
-    chunked.batching.prefill_chunk_tokens = 2048;
+    chunked.batching.prefill_chunk_tokens = Auto::Value(2048);
     let big = plan_with(&config(), &rco_table(), &chunked, inputs(64 * GIB)).unwrap();
     assert!(big.runtime_reserve_bytes > DEFAULT_RUNTIME_RESERVE_BYTES);
     assert_eq!(big.runtime_reserve_bytes, reserve_demand(&big));
@@ -1161,4 +1161,162 @@ fn the_plan_names_the_drafter_its_requests_draft_with() {
     assert_eq!(named(SpeculationMode::Dflash2), "dflash2");
     assert_eq!(named(SpeculationMode::Artifact), "dflash2");
     assert_eq!(named(SpeculationMode::None), "none");
+}
+
+/// Inputs whose host cannot take any weight, so a plan that does not fit the device is refused.
+fn resident_only(device_free: u64) -> PlanInputs {
+    PlanInputs {
+        host_pinned_bytes: Some(0),
+        ..inputs(device_free)
+    }
+}
+
+fn with_chunk(mut settings: Settings, chunk: Auto<u32>) -> Settings {
+    settings.batching.prefill_chunk_tokens = chunk;
+    settings
+}
+
+fn without_prefix_cache(mut settings: Settings) -> Settings {
+    settings.prefix_cache.size = ByteSize(0);
+    settings
+}
+
+fn resolved(
+    config: &ModelConfig,
+    table: &TensorTable,
+    settings: &Settings,
+    device_free: u64,
+) -> Result<u32, PlanError> {
+    resolve_prefill_chunk(config, table, settings, resident_only(device_free))
+}
+
+#[test]
+fn auto_resolves_to_the_largest_chunk_the_checkpoint_interval_allows_when_memory_is_plentiful() {
+    let settings = with_chunk(settings(32_768), Auto::Auto);
+    assert_eq!(resolved(&config(), &rco_table(), &settings, 64 * GIB).unwrap(), 2048);
+}
+
+#[test]
+fn auto_falls_to_a_smaller_chunk_when_the_larger_one_does_not_fit_the_device() {
+    let (config, table) = (config(), rco_table());
+    let need = |chunk: u32| {
+        let fixed = with_chunk(settings(131_072), Auto::Value(chunk));
+        plan_with(&config, &table, &fixed, resident_only(64 * GIB))
+            .unwrap()
+            .device_bytes
+    };
+    let (small, large) = (need(512), need(2048));
+    assert!(large > small, "a larger chunk takes more workspace");
+    let free = small + (large - small) / 2;
+    let auto = with_chunk(settings(131_072), Auto::Auto);
+    let chunk = resolved(&config, &table, &auto, free).unwrap();
+    assert!((512..2048).contains(&chunk), "{chunk}");
+    let next = with_chunk(settings(131_072), Auto::Value(chunk * 2));
+    assert!(
+        plan_closest(&config, &table, &next, resident_only(free))
+            .unwrap()
+            .1
+            .is_some(),
+        "the chunk above the resolved one does not fit"
+    );
+    let plan = plan_with(&config, &table, &auto, resident_only(free)).unwrap();
+    assert_eq!(plan.rows.rows, u64::from(chunk), "the plan runs the resolved chunk");
+    // With a host that could take weights, a larger chunk that would push weights off the device is still not chosen.
+    let spilling = resolve_prefill_chunk(&config, &table, &auto, inputs(free)).unwrap();
+    assert_eq!(
+        spilling, chunk,
+        "a chunk that offloads more weights than the smallest does is not taken"
+    );
+}
+
+#[test]
+fn auto_with_no_fitting_candidate_fails_as_the_smallest_candidate_does() {
+    let (config, table) = (config(), rco_table());
+    let free = 4 * GIB;
+    let smallest = plan_with(
+        &config,
+        &table,
+        &with_chunk(settings(131_072), Auto::Value(512)),
+        resident_only(free),
+    );
+    let smallest = smallest.unwrap_err().to_string();
+    let auto = with_chunk(settings(131_072), Auto::Auto);
+    assert_eq!(
+        resolved(&config, &table, &auto, free).unwrap_err().to_string(),
+        smallest
+    );
+}
+
+#[test]
+fn auto_stays_within_the_drafters_window() {
+    let (mut config, table) = (dflash2_config(), dflash2_table_without(true, |_| false));
+    config.dflash2.as_mut().unwrap().sliding_window = 1024;
+    let auto = without_prefix_cache(with_chunk(settings(32_768), Auto::Auto));
+    assert_eq!(resolved(&config, &table, &auto, 64 * GIB).unwrap(), 1024);
+    let plain = (self::config(), rco_table());
+    assert_eq!(
+        resolved(&plain.0, &plain.1, &auto, 64 * GIB).unwrap(),
+        2048,
+        "without a drafter no window limits"
+    );
+}
+
+#[test]
+fn auto_divides_the_checkpoint_interval_and_the_context_bounds_it() {
+    let (config, table) = (config(), rco_table());
+    let mut interval = with_chunk(settings(32_768), Auto::Auto);
+    interval.prefix_cache.checkpoint_tokens = 1024;
+    assert_eq!(resolved(&config, &table, &interval, 64 * GIB).unwrap(), 1024);
+    interval.prefix_cache.checkpoint_tokens = 1536;
+    assert_eq!(
+        resolved(&config, &table, &interval, 64 * GIB).unwrap(),
+        512,
+        "512 is the largest divisor of 1536"
+    );
+    let short = without_prefix_cache(with_chunk(settings(1000), Auto::Auto));
+    assert_eq!(
+        resolved(&config, &table, &short, 64 * GIB).unwrap(),
+        1024,
+        "a chunk beyond the context is idle"
+    );
+}
+
+#[test]
+fn a_stated_chunk_is_kept_exactly_and_one_beyond_a_limit_is_refused_naming_both() {
+    let (config, table) = (config(), rco_table());
+    for stated in [100, 512, 1500, 2048] {
+        let fixed = with_chunk(settings(32_768), Auto::Value(stated));
+        assert_eq!(resolved(&config, &table, &fixed, 64 * GIB).unwrap(), stated);
+    }
+    let beyond = with_chunk(settings(32_768), Auto::Value(4096));
+    let error = resolved(&config, &table, &beyond, 64 * GIB).unwrap_err().to_string();
+    assert!(
+        error.contains("4096") && error.contains("2048") && error.contains("checkpoint"),
+        "{error}"
+    );
+
+    let (mut config, table) = (dflash2_config(), dflash2_table_without(true, |_| false));
+    config.dflash2.as_mut().unwrap().sliding_window = 1024;
+    let beyond = without_prefix_cache(with_chunk(settings(32_768), Auto::Value(2048)));
+    let error = resolved(&config, &table, &beyond, 64 * GIB).unwrap_err().to_string();
+    assert!(
+        error.contains("2048") && error.contains("1024") && error.contains("drafter"),
+        "{error}"
+    );
+}
+
+#[test]
+fn auto_takes_the_smaller_of_the_drafters_window_and_the_checkpoint_interval() {
+    let table = dflash2_table_without(true, |_| false);
+    for (window, interval, expected) in [(1024, 2048, 1024), (2048, 1024, 1024), (2048, 2048, 2048)] {
+        let mut config = dflash2_config();
+        config.dflash2.as_mut().unwrap().sliding_window = window;
+        let mut auto = with_chunk(settings(32_768), Auto::Auto);
+        auto.prefix_cache.checkpoint_tokens = interval;
+        assert_eq!(
+            resolved(&config, &table, &auto, 64 * GIB).unwrap(),
+            expected,
+            "window {window}, interval {interval}"
+        );
+    }
 }

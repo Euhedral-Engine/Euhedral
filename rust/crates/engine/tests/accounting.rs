@@ -206,7 +206,7 @@ fn what_the_plan_admits_the_claims_of_the_startup_fit() {
                 for sequences in [1, 2] {
                     let mut settings = settings(context);
                     settings.context.kv_cache_format = Auto::Value(format);
-                    settings.batching.prefill_chunk_tokens = chunk;
+                    settings.batching.prefill_chunk_tokens = Auto::Value(chunk);
                     let Ok(plan) = plan_with(&config, &table, &settings, inputs(sequences)) else {
                         continue;
                     };
@@ -242,7 +242,7 @@ fn a_reserve_overrun_is_refused_not_warned_about() {
     let mut grown = settings(262_144);
     grown.context.kv_cache_format = Auto::Value(KvFormat::Bf16);
     grown.context.kv_cache_on_gpu_tokens = 262_144;
-    grown.batching.prefill_chunk_tokens = 2048;
+    grown.batching.prefill_chunk_tokens = Auto::Value(2048);
     let plan = plan_with(&config, &table, &grown, inputs(1)).unwrap();
     assert!(plan.runtime_reserve_bytes > DEFAULT_RUNTIME_RESERVE_BYTES);
     let (_account, mut reservation) = admit(&plan);

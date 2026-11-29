@@ -13,6 +13,7 @@
 //! were, naming the memory that is short.
 
 use std::fmt;
+use std::iter::successors;
 
 use euhedral_inference_cuda::launch::nvfp4::{SKINNY_MAX_ROWS, nvfp4_native_scratch_bytes, skinny_target_ctas};
 use euhedral_inference_cuda::launch::q3::linear_scratch_bytes_upto;
@@ -209,8 +210,13 @@ pub struct ResidencyPlan {
 
 /// The rows a shared pass holds by the settings: `batching.max-tokens-per-pass`, at most a prefill chunk (which is its
 /// default).
+///
+/// `batching.prefill_chunk_tokens` must be resolved to a value ([`resolve_prefill_chunk`]): `auto` has no figure to
+/// bound a pass by, so it bounds it by nothing (`usize::MAX`) until it is resolved.
 pub fn pass_rows_limit(batching: &BatchingSettings) -> usize {
-    let chunk = batching.prefill_chunk_tokens;
+    let Some(chunk) = batching.prefill_chunk_tokens.into_value() else {
+        return usize::MAX;
+    };
     batching
         .max_tokens_per_pass
         .into_value()
@@ -410,6 +416,102 @@ pub fn plan(
     )
 }
 
+/// The smallest chunk `batching.prefill-chunk-tokens: auto` resolves to when the model allows it.
+pub const MIN_AUTO_PREFILL_CHUNK_TOKENS: u64 = 512;
+
+/// The largest chunk `auto` tries: past it a longer chunk gains no prefill speed that was measured, and costs workspace.
+pub const MAX_AUTO_PREFILL_CHUNK_TOKENS: u64 = 2048;
+
+/// `settings` with `batching.prefill-chunk-tokens` fixed to `chunk`.
+pub fn with_prefill_chunk(settings: &Settings, chunk: u32) -> Settings {
+    let mut fixed = settings.clone();
+    fixed.batching.prefill_chunk_tokens = Auto::Value(chunk);
+    fixed
+}
+
+/// The longest prefill chunk the model and the settings allow, and what sets it: the DFlash2 drafter's window when a
+/// drafter runs (one context update takes a chunk whole), and the prefix cache's checkpoint interval when the cache is
+/// on (a chunk never crosses a checkpoint). `None` when neither limits.
+fn prefill_chunk_limit(profile: &ArtifactProfile, config: &ModelConfig, settings: &Settings) -> Option<(u64, String)> {
+    let window = config
+        .dflash2
+        .as_ref()
+        .filter(|_| profile.speculation == Speculation::Dflash2)
+        .map(|drafter| (drafter.sliding_window as u64, "the drafter's window"));
+    let interval = (settings.prefix_cache.size.bytes() > 0).then(|| {
+        (
+            u64::from(settings.prefix_cache.checkpoint_tokens),
+            "the prefix cache's checkpoint interval",
+        )
+    });
+    [window, interval]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(limit, _)| *limit)
+        .map(|(limit, what)| (limit, format!("{what} of {limit} rows")))
+}
+
+/// The chunk sizes `auto` tries, largest first: the powers of two from the largest the model allows down to
+/// [`MIN_AUTO_PREFILL_CHUNK_TOKENS`] (only the largest when it is below that). The largest is the greatest power of
+/// two within the drafter window, the checkpoint interval's largest power-of-two divisor (so the interval is a
+/// multiple of the chunk), the smallest power of two holding the context and [`MAX_AUTO_PREFILL_CHUNK_TOKENS`].
+fn prefill_chunk_candidates(limit: Option<u64>, max_tokens: u64) -> Vec<u64> {
+    let context = max_tokens.clamp(1, MAX_AUTO_PREFILL_CHUNK_TOKENS).next_power_of_two();
+    let top = limit.map_or(context, |limit| {
+        let divisor = limit.isolate_lowest_one();
+        context.min(divisor).min(limit)
+    });
+    let top = 1u64 << top.max(1).ilog2();
+    let floor = MIN_AUTO_PREFILL_CHUNK_TOKENS.min(top);
+    successors(Some(top), |chunk| (chunk / 2 >= floor).then_some(chunk / 2)).collect()
+}
+
+/// The prefill chunk the plan runs: `batching.prefill-chunk-tokens` as stated, or for `auto` the largest candidate
+/// ([`prefill_chunk_candidates`]) whose plan against `inputs` fits and moves no more weights and no more cache to the host
+/// than the smallest candidate's does. A stated value is refused, naming it and the limit, when it is above the drafter's window or the prefix
+/// cache's checkpoint interval; whether it fits is the plan's to say. When no candidate fits, returns the refusal of
+/// the smallest one.
+pub fn resolve_prefill_chunk(
+    config: &ModelConfig,
+    table: &TensorTable,
+    settings: &Settings,
+    inputs: PlanInputs,
+) -> Result<u32, PlanError> {
+    let profile = ArtifactProfile::of(table, config)?.under(settings.speculation.mode, &settings.model.artifact)?;
+    let limit = prefill_chunk_limit(&profile, config, settings);
+    if let Auto::Value(stated) = settings.batching.prefill_chunk_tokens {
+        return match limit {
+            Some((rows, what)) if u64::from(stated) > rows => Err(PlanError::Setting(format!(
+                "batching.prefill-chunk-tokens is {stated}, more than {what}; set it at most {rows}"
+            ))),
+            _ => Ok(stated),
+        };
+    }
+    let candidates = prefill_chunk_candidates(limit.map(|(rows, _)| rows), u64::from(settings.context.max_tokens));
+    let at = |chunk: u64| -> Result<(ResidencyPlan, Option<PlanError>), PlanError> {
+        let chunk = u32::try_from(chunk).map_err(|_| PlanError::Setting(format!("a prefill chunk of {chunk} rows")))?;
+        plan_closest(config, table, &with_prefill_chunk(settings, chunk), inputs)
+    };
+    let smallest = candidates.last().copied().unwrap_or(MIN_AUTO_PREFILL_CHUNK_TOKENS);
+    let (base, refusal) = at(smallest)?;
+    if let Some(refusal) = refusal {
+        return Err(refusal);
+    }
+    let spill = |plan: &ResidencyPlan| (plan.offloaded_bytes(), plan.kv_host_bytes);
+    let spilled = spill(&base);
+    for &chunk in &candidates[..candidates.len().saturating_sub(1)] {
+        if let (plan, None) = at(chunk)?
+            && spill(&plan).0 <= spilled.0
+            && spill(&plan).1 <= spilled.1
+        {
+            log::info!("prefill chunk: {chunk} rows (automatic, of {candidates:?})");
+            return Ok(chunk as u32);
+        }
+    }
+    log::info!("prefill chunk: {smallest} rows (automatic, of {candidates:?})");
+    Ok(smallest as u32)
+}
+
 /// Plans residency against `inputs` (see [`plan`]).
 pub fn plan_with(
     config: &ModelConfig,
@@ -434,6 +536,10 @@ pub fn plan_closest(
 ) -> Result<(ResidencyPlan, Option<PlanError>), PlanError> {
     config.check_supported()?;
     validate_inventory(config, table)?;
+    if settings.batching.prefill_chunk_tokens.is_auto() {
+        let resolved = with_prefill_chunk(settings, resolve_prefill_chunk(config, table, settings, inputs)?);
+        return plan_closest(config, table, &resolved, inputs);
+    }
     let profile = ArtifactProfile::of(table, config)?.under(settings.speculation.mode, &settings.model.artifact)?;
     let draft_depth = profile.speculative_depth()?;
     let context = settings.context;
@@ -457,7 +563,7 @@ pub fn plan_closest(
         return Err(PlanError::Setting("the plan needs at least one sequence".to_string()));
     }
     let sequences = inputs.sequences as u64;
-    let chunk = u64::from(settings.batching.prefill_chunk_tokens);
+    let chunk = settings.batching.prefill_chunk_tokens.into_value().map_or(0, u64::from);
     if chunk == 0 {
         return Err(PlanError::Setting(
             "batching.prefill-chunk-tokens must be positive".to_string(),

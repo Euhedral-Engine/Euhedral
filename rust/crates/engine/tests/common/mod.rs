@@ -305,6 +305,7 @@ pub fn config() -> ModelConfig {
 pub fn settings(max_tokens: u32) -> Settings {
     let mut settings = Settings::with_model(ModelSettings::default());
     settings.context.max_tokens = max_tokens;
+    settings.batching.prefill_chunk_tokens = Auto::Value(512);
     settings
 }
 

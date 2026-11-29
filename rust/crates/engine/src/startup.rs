@@ -55,9 +55,12 @@ use crate::residency::disk::{ArtifactFile, DiskReadPiece, DiskReader, DiskWindow
 use crate::residency::footprint;
 use crate::residency::loader::{self, LoadOutcome, Ring};
 use crate::residency::offload::{self, Offload, WindowGeometry};
-use crate::residency::planner::{LocationBytes, Placement, PlanInputs, ResidencyPlan, Tier, TierSummary, plan_with};
+use crate::residency::planner::{
+    LocationBytes, Placement, PlanInputs, ResidencyPlan, Tier, TierSummary, plan_with, resolve_prefill_chunk,
+    with_prefill_chunk,
+};
 use crate::runtime::{Core, EngineRuntime, ReadyHandoff, StartupReport, Units, free_arrival, raw_file};
-use crate::runtime::{lane_sizing, resolve_sequences};
+use crate::runtime::{check_stated_sequences, lane_sizing, resolve_sequences};
 use crate::stages::transfer::DiskTier;
 use crate::state::SequenceState;
 use crate::warmup;
@@ -771,16 +774,22 @@ fn check_segments(
     Ok(ends)
 }
 
-/// Step 3a: resolves the sequence count from the free device memory, which is read after the kernels are loaded and
-/// before the lanes exist. Allocates nothing on the device. The lanes open next, in a device frame.
+/// Step 3a: resolves the prefill chunk ([`resolve_prefill_chunk`]) and then the sequence count from the free device
+/// memory, which is read after the kernels are loaded and before the lanes exist. The settings the rest of startup
+/// plans with carry the resolved chunk. Allocates nothing on the device. The lanes open next, in a device frame.
 fn plan(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u32]>>) {
     let core = Arc::clone(&startup.core);
     let first = device_inputs(&core).and_then(|inputs| {
-        let first = resolve_sequences(&artifact.config, &artifact.table, &core.settings, inputs)?;
-        Ok(first)
+        let chunk = resolve_prefill_chunk(&artifact.config, &artifact.table, &core.settings, inputs)?;
+        let settings = Arc::new(with_prefill_chunk(&core.settings, chunk));
+        check_stated_sequences(&settings.batching)?;
+        let first = resolve_sequences(&artifact.config, &artifact.table, &settings, inputs)?;
+        Ok((first, settings))
     });
     match first {
-        Ok(first) => startup.then(device, move |startup| open_lanes(startup, artifact, ends, first)),
+        Ok((first, settings)) => startup.then(device, move |startup| {
+            open_lanes(startup, artifact, ends, first, settings)
+        }),
         Err(error) => startup.fail(error),
     }
 }
@@ -800,19 +809,25 @@ pub(crate) fn device_inputs(core: &Core) -> Result<PlanInputs, EngineError> {
 /// Step 3b, in a frame of the device lake: opens the lanes with rings for the first count, whose events take device
 /// memory, then reads the free memory again, which is the figure the plan is made from, and resolves an automatic count
 /// again ([`lane_sizing`]).
-fn open_lanes(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u32]>>, first: usize) {
+fn open_lanes(
+    startup: Startup,
+    artifact: Artifact,
+    ends: HashMap<String, Arc<[u32]>>,
+    first: usize,
+    settings: Arc<Settings>,
+) {
     let core = Arc::clone(&startup.core);
     let compute = Plan::lane_width(artifact.speculation == Speculation::Dflash2);
     let sized = core.open_lanes(first, compute).and_then(|()| {
         let inputs = device_inputs(&core)?;
-        let sizing = lane_sizing(core.settings.batching.max_sequences, first, || {
-            resolve_sequences(&artifact.config, &artifact.table, &core.settings, inputs)
+        let sizing = lane_sizing(settings.batching.max_sequences, first, || {
+            resolve_sequences(&artifact.config, &artifact.table, &settings, inputs)
         })?;
         Ok((inputs, sizing))
     });
     match sized {
         Ok((inputs, sizing)) => startup.then(host, move |startup| {
-            plan_residency(startup, artifact, ends, inputs, sizing.sequences)
+            plan_residency(startup, artifact, ends, inputs, sizing.sequences, &settings)
         }),
         Err(error) => startup.fail(error),
     }
@@ -825,6 +840,7 @@ fn plan_residency(
     ends: HashMap<String, Arc<[u32]>>,
     inputs: PlanInputs,
     sequences: usize,
+    settings: &Settings,
 ) {
     let core = Arc::clone(&startup.core);
     // The figure the plan is made from: the free memory after the lanes opened.
@@ -832,7 +848,7 @@ fn plan_residency(
     let planned = plan_with(
         &artifact.config,
         &artifact.table,
-        &core.settings,
+        settings,
         PlanInputs { sequences, ..inputs },
     )
     .map_err(EngineError::from)

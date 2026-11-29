@@ -53,7 +53,7 @@ batching:
   max-sequences: 1                            # optional, default 1: sequences held at once; 0 holds as many as fit
   max-sequences-per-pass: auto                # optional, default auto: sequences in one shared decode or verification pass (auto = no bound)
   max-tokens-per-pass: auto                   # optional, default auto: rows in one shared pass (auto = prefill-chunk-tokens)
-  prefill-chunk-tokens: 512                   # optional, default 512: rows of the longest prefill chunk
+  prefill-chunk-tokens: auto                  # optional, default auto: rows of the longest prefill chunk (auto = the largest the model and device allow, at least 512)
   forced-rows: 0                              # optional, default 0, Rust engine only: rows of one step of a teacher-forced run that takes several rows at a time (0 or 1: one row a step)
 
 memory:

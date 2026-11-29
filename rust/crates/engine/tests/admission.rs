@@ -33,7 +33,7 @@ fn inputs(device_free: u64, host_pinned_bytes: Option<u64>) -> PlanInputs {
 fn forced_rows_up_to_the_chunk_size_the_verification_and_more_are_refused() {
     let (config, table) = (config(), rco_table());
     let mut settings = settings(131_072);
-    let chunk = settings.batching.prefill_chunk_tokens;
+    let chunk = 512;
     settings.batching.forced_rows = chunk + 1;
     match plan_with(&config, &table, &settings, inputs(64 * GIB, Some(u64::MAX))) {
         Err(PlanError::Setting(text)) => assert!(text.contains("batching.forced-rows"), "{text}"),

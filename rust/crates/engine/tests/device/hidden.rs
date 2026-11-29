@@ -34,7 +34,7 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ModelSettings, Settings};
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
@@ -74,7 +74,7 @@ fn start_with(machine: &Machine, sequences: usize) -> (Card, Arc<EngineRuntime>)
     });
     settings.context.max_tokens = 512;
     settings.kernels.graphs.captures_per_view = 8;
-    settings.batching.prefill_chunk_tokens = CHUNK;
+    settings.batching.prefill_chunk_tokens = Auto::Value(CHUNK);
     settings.batching.max_sequences = sequences as u32;
     common::engine(&settings, &machine.library)
 }

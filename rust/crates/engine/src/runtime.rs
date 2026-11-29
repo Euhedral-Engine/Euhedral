@@ -94,8 +94,9 @@ pub fn stage_ring_for(sequences: usize) -> usize {
 }
 
 /// Refuses a stated `batching.max-sequences` above the rows a pass holds: a verification takes a row at least, so more
-/// sequences could not run at once. Zero (automatic) is bounded by the plan ([`resolve_sequences`]).
-fn check_stated_sequences(batching: &BatchingSettings) -> Result<(), EngineError> {
+/// sequences could not run at once. Zero (automatic) is bounded by the plan ([`resolve_sequences`]). An `auto` prefill
+/// chunk bounds nothing until it is resolved, so the check runs again once it is.
+pub(crate) fn check_stated_sequences(batching: &BatchingSettings) -> Result<(), EngineError> {
     let sequences = batching.max_sequences as usize;
     let rows = pass_rows_limit(batching);
     if sequences > rows {
@@ -1524,14 +1525,23 @@ mod tests {
 
     #[test]
     fn a_count_beyond_the_rows_of_a_pass_is_refused_before_anything_opens() {
-        let mut settings = BatchingSettings::default();
+        let mut settings = BatchingSettings {
+            max_sequences: 100_000,
+            ..BatchingSettings::default()
+        };
+        assert!(
+            check_stated_sequences(&settings).is_ok(),
+            "an unresolved chunk bounds nothing; the check runs again once it is resolved"
+        );
+        settings.prefill_chunk_tokens = Auto::Value(512);
+        settings.max_sequences = 1;
         assert!(check_stated_sequences(&settings).is_ok());
         settings.max_sequences = 0;
         assert!(
             check_stated_sequences(&settings).is_ok(),
             "automatic is bounded by the plan"
         );
-        settings.max_sequences = settings.prefill_chunk_tokens;
+        settings.max_sequences = 512;
         assert!(check_stated_sequences(&settings).is_ok());
         settings.max_sequences = 100_000;
         let error = check_stated_sequences(&settings).unwrap_err().to_string();
