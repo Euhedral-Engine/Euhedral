@@ -14,10 +14,10 @@ except ImportError:
     np = None
 
 from gpu_harness import Gpu, NVRTC, CUDA
+import attention_fold
 
 P, U = C.c_uint64, C.c_uint
 PAGE_TOKENS = 256
-FA2_SHARED = 2 * 2 * 32 * 264 * 2  # fa2::kSharedBytes
 ROW_BYTES = 512
 # Relative RMS error a route may add to the float64 oracle beyond the BF16 rounding of its output.
 EXCESS = 1e-4
@@ -135,18 +135,19 @@ extern "C" __global__ void probe_bf16_widen(const unsigned* input, unsigned* out
         def capture(label, output):
             observed.append((label, from_bf16(np.frombuffer(self.gpu.download(output, out_bytes), np.uint16))
                              .reshape(rows, query_heads, 256)))
+        if query_heads // heads <= 6:
+            output = self.owned(scope, self.gpu.zeros(out_bytes, 0x5A))
+            state = self.owned(scope, self.gpu.zeros(attention_fold.state_bytes(rows, heads, query_heads), 0xFF))
+            attention_fold.launch(self.gpu, state, 'bf16', qp, gp, kt, vt, output, rows, query_heads, heads, length,
+                                  start)
+            capture('euhedral_attention_prefill_fold_bf16', output)
         if rows > 1:
             pre = args + [None, U(rows), U(query_heads), U(heads), U(256), U(length), P(start)]
-            for name, grid, block, shared in [
-                    ('euhedral_attention_prefill32_bf16', ((rows + 31) // 32) * query_heads, 128, 0),
-                    ('euhedral_attention_prefill32_bf16_exact', ((rows + 31) // 32) * query_heads, 128, 0),
-                    ('euhedral_attention_prefill_fa2_bf16', ((rows + 15) // 16) * heads, 32 * (query_heads // heads + 2),
-                     FA2_SHARED)]:
-                if 'fa2' in name and query_heads // heads > 6:
-                    continue
+            for name, grid in [('euhedral_attention_prefill32_bf16', ((rows + 31) // 32) * query_heads),
+                               ('euhedral_attention_prefill32_bf16_exact', ((rows + 31) // 32) * query_heads)]:
                 output = self.owned(scope, self.gpu.zeros(out_bytes, 0x5A))
                 pre[4] = P(output)
-                self.gpu.launch(name, grid, pre, block=block, shared=shared)
+                self.gpu.launch(name, grid, pre)
                 capture(name, output)
         else:
             position = self.position(scope, start)
@@ -193,54 +194,48 @@ extern "C" __global__ void probe_bf16_widen(const unsigned* input, unsigned* out
                                                 (128, 3968, 4, 24), (512, 3584, 1, 6)]:
             self.check_routes(rows, start, heads, query_heads, seed=rows * 7919 + start)
 
-    def test_fa2_key_split_matches_unsplit_kernel_and_is_deterministic_for_every_grid(self):
-        """The key-split prefill and its combine equal the unsplit kernel within the relaxed-numerics tolerance for
-        every CTA count: one CTA over the whole axis, a CTA owning several one-tile units (short context), a unit
-        shared by dozens of CTAs (few rows, long context), partial row tiles, partial last tiles, partial and many
-        pages and query-head groups of 1, 3 and 6. The same launch twice gives the same bits."""
+    def test_fa2_prefill_fold_rows_are_bit_equal_under_every_grid_aligned_cut(self):
+        """A query row's output depends on its absolute position and the cache alone: a prompt of three key pieces
+        prefilled in one chunk equals, bit for bit, the same prompt in 2048-row chunks with a 65-row tail, in a long
+        chunk and the tail, with its last row alone off the grid; and the uncut fold agrees with the float64 oracle."""
         rng = np.random.default_rng(0x51c8)
-        for rows, start, heads, query_heads in [(16, 4000, 4, 24), (512, 0, 4, 24), (130, 31, 1, 6), (33, 250, 2, 12),
-                                                (96, 2000, 4, 24), (17, 40, 4, 12), (5, 3, 1, 1), (48, 700, 2, 6),
-                                                (512, 3584, 1, 6)]:
-            group = query_heads // heads
-            length = start + rows
-            qtiles = (rows + 15) // 16
-            tiles = [(min(length, start + min(16 * (q + 1), rows)) + 31) // 32 for q in range(qtiles)]
-            total = sum(tiles) * heads
-            units = qtiles * heads
-            with self.subTest(rows=rows, start=start, heads=heads, query_heads=query_heads), contextlib.ExitStack() as scope:
-                width = (heads + query_heads) * 256
-                qbits, _ = bf16(rng.normal(0, .3, (rows, width)))
-                gbits, _ = bf16(rng.normal(0, .5, (rows, width)))
-                kbits, _ = bf16(rng.normal(0, 1, (length, heads, 256)))
-                vbits, _ = bf16(rng.normal(0, 1, (length, heads, 256)))
-                qp = self.owned(scope, self.gpu.upload(qbits.tobytes()))
-                gp = self.owned(scope, self.gpu.upload(gbits.tobytes()))
-                kt, _ = self.paged(scope, kbits, heads)
-                vt, _ = self.paged(scope, vbits, heads)
-                size = rows * query_heads * 512
-                unsplit = self.owned(scope, self.gpu.zeros(size, 0x5A))
-                self.gpu.launch('euhedral_attention_prefill_fa2_bf16', units,
-                                [P(qp), P(gp), P(kt), P(vt), P(unsplit), U(rows), U(query_heads), U(heads), U(256),
-                                 U(length), P(start)], block=32 * (group + 2), shared=FA2_SHARED)
-                expected = from_bf16(np.frombuffer(self.gpu.download(unsplit, size), np.uint16))
-                for grid in sorted({1, 2, 3, 5, 17, 64, min(total, 170)}):
-                    if grid > total:
-                        continue
-                    partials = self.owned(scope, self.gpu.zeros((units + grid) * group * 16 * 258 * 4, 0xFF))
-                    runs = []
-                    for _ in range(2):
-                        out = self.owned(scope, self.gpu.zeros(size, 0x5A))
-                        self.gpu.launch('euhedral_attention_prefill_fa2_split_bf16', grid,
-                                        [P(qp), P(kt), P(vt), P(partials), U(rows), U(query_heads), U(heads), U(length),
-                                         P(start), P(total)], block=32 * (group + 2), shared=FA2_SHARED)
-                        self.gpu.launch('euhedral_attention_prefill_fa2_combine_bf16', (units, group),
-                                        [P(gp), P(partials), P(out), U(rows), U(query_heads), U(heads), U(length),
-                                         P(start), P(total), U(grid)], block=128)
-                        runs.append(self.gpu.download(out, size))
-                    self.assertEqual(runs[0], runs[1], f"grid {grid}: not deterministic")
-                    actual = from_bf16(np.frombuffer(runs[0], np.uint16))
-                    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=1e-3, err_msg=f"grid {grid}")
+        heads, query_heads, length = 1, 6, 8448 + 65
+        width = (heads + query_heads) * 256
+        qbits, q = bf16(rng.normal(0, .3, (length, width)))
+        gbits, gate = bf16(rng.normal(0, .5, (length, width)))
+        kbits, keys = bf16(rng.normal(0, 1, (length, heads, 256)))
+        vbits, values = bf16(rng.normal(0, 1, (length, heads, 256)))
+        row_bytes = query_heads * 512
+        with contextlib.ExitStack() as scope:
+            kt, _ = self.paged(scope, kbits, heads)
+            vt, _ = self.paged(scope, vbits, heads)
+            state = self.owned(scope, self.gpu.zeros(attention_fold.state_bytes(length, heads, query_heads), 0xFF))
+
+            def run(cuts):
+                result = bytearray()
+                for i, first in enumerate(cuts):
+                    rows = (cuts[i + 1] if i + 1 < len(cuts) else length) - first
+                    qp = self.owned(scope, self.gpu.upload(qbits[first:first + rows].tobytes()))
+                    gp = self.owned(scope, self.gpu.upload(gbits[first:first + rows].tobytes()))
+                    out = self.owned(scope, self.gpu.zeros(rows * row_bytes, 0x5A))
+                    attention_fold.launch(self.gpu, state, 'bf16', qp, gp, kt, vt, out, rows, query_heads, heads,
+                                          first + rows, first)
+                    result += self.gpu.download(out, rows * row_bytes)
+                return np.frombuffer(bytes(result), np.uint16).reshape(length, query_heads * 256)
+
+            uncut = run([0])
+            for label, cuts in {'2048-row chunks': [0, 2048, 4096, 6144, 8192, 8448],
+                                'one long chunk and the tail': [0, 8448],
+                                'the last row alone': [0, length - 1]}.items():
+                with self.subTest(plan=label):
+                    differing = np.flatnonzero((run(cuts) != uncut).any(axis=1))
+                    self.assertEqual(0, differing.size, f'first differing rows {differing[:8].tolist()}')
+        # The oracle over the last 64 rows (a full [rows x length] float64 score matrix of all rows is too large).
+        tail = 64
+        expected = self.oracle(q[-tail:], gate[-tail:], keys, values, tail, length - tail, query_heads, heads)
+        floor = relative_rms(bf16(expected)[1].astype(np.float64), expected)
+        error = relative_rms(from_bf16(uncut[-tail:]).reshape(tail, query_heads, 256).astype(np.float64), expected)
+        self.assertLessEqual(error, floor + EXCESS, f'fold: {error:.3e} against the BF16 floor {floor:.3e}')
 
     def test_decode_routes_match_the_float64_oracle_with_split_kv(self):
         for start, heads, query_heads in [(0, 4, 24), (255, 2, 6), (1023, 4, 24), (1024, 4, 24), (2047, 4, 24),
@@ -333,8 +328,7 @@ extern "C" __global__ void probe_bf16_widen(const unsigned* input, unsigned* out
         attribute.argtypes = [C.POINTER(C.c_int), C.c_int, C.c_void_p]
         attribute.restype = C.c_int
         for name in [b'euhedral_attention_prefill32_bf16', b'euhedral_attention_prefill32_bf16_exact',
-                     b'euhedral_attention_prefill_fa2_bf16', b'euhedral_attention_prefill_fa2_split_bf16',
-                     b'euhedral_attention_prefill_fa2_combine_bf16', b'euhedral_attention_decode_bf16',
+                     b'euhedral_attention_prefill_fold_bf16', b'euhedral_attention_decode_bf16',
                      b'euhedral_attention_decode_bf16_exact', b'euhedral_attention_decode_gqa_bf16',
                      b'euhedral_attention_decode_gqa_bf16_rows', b'euhedral_attention_kv_append_bf16']:
             symbol, local = C.c_void_p(), C.c_int()

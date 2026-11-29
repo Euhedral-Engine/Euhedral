@@ -158,6 +158,31 @@ class GdnRecurrenceTest(unittest.TestCase):
                         self.assertLess(relative_rms(floats(e, True), floats(a, True)), 4e-3)
                     self.assertLess(relative_rms(floats(expected[-1], False), floats(actual[-1], False)), 1e-5)
 
+    def test_relaxed_recurrence_rows_and_state_are_bit_equal_under_any_cut(self):
+        """Prompt rows take the column-owned kernel at any row count: 17 rows in one launch give, bit for bit, the
+        outputs and carried state of the same rows cut into launches of 1, 8 and 9 rows in any order of sizes."""
+        rng = random.Random(13)
+        initial = struct.pack(f'<{STATE_BYTES // 4}f', *[rng.gauss(0.0, 0.05) for _ in range(STATE_BYTES // 4)])
+        convolved, g, beta = chunk(17, 500, False)
+        widths = (WIDTH * 2, VALUE_HEADS * 4, VALUE_HEADS * 4)
+
+        def run(cuts):
+            state = self.gpu.upload(initial)
+            try:
+                outputs, first = b'', 0
+                for rows in cuts:
+                    part = [data[first * w:(first + rows) * w] for data, w in zip((convolved, g, beta), widths)]
+                    outputs += self.run_rows('euhedral_gdn_recurrence_c8_bf16', state, *part, rows)
+                    first += rows
+                return outputs, self.gpu.download(state, STATE_BYTES)
+            finally:
+                self.gpu.free(state)
+
+        whole = run([17])
+        for cuts in ([1, 16], [8, 9], [9, 8], [8, 1, 8], [1] * 17):
+            with self.subTest(cuts=cuts):
+                self.assertEqual(whole, run(cuts))
+
     def run_rows(self, kernel, state, convolved, g, beta, rows, record=None):
         """Runs `rows` rows over the device buffer `state`; `record` is (state, alpha, beta) device buffers or None."""
         gpu = self.gpu

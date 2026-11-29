@@ -1,7 +1,7 @@
 #pragma once
-// Test-only control: the FlashAttention-2 prefill kernel as it was before the warp-specialized rewrite
-// (nvfp4_prefill_fa2.cuh). The production kernel must equal it bit for bit for query-head groups up to 6. Not
-// included by kernels.cu; tests include it after it.
+// Test-only control: a single-role FlashAttention-2 prefill kernel, one CTA per (16-row query tile, KV head) over all of
+// the tile's keys. euhedral_attention_prefill_fold_nvfp4 equals it bit for bit for every unit of one key piece and query-
+// head groups up to 6. Not included by kernels.cu; tests include it after it.
 extern "C" __global__ __launch_bounds__(256, 1) void euhedral_attention_prefill_fa2_nvfp4_reference(
         const __nv_bfloat16* queryKey, const __nv_bfloat16* gateValue,
         const unsigned char* const* keyPages, const unsigned char* const* valuePages,

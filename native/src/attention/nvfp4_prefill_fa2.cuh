@@ -2,12 +2,12 @@
 #include "nvfp4_kv.cuh"
 #include "nvfp4_attention.cuh"
 #include "nvfp4_pipe.cuh"
-// FlashAttention-2 style NVFP4 prefill (relaxed). A CTA owns 16 query rows of one KV head's group of
-// G query heads, one compute warp per query head and two producer warps (blockDim = 32 (G + 2), G <= 6). Each
-// 32-key tile of the cache is expanded once into padded shared FP16 rows that the G warps share; the rotated queries (A fragments)
-// and the 16 x 256 FP32 output stay in registers, scores and probabilities never leave registers, and
-// the online softmax uses quad shuffles. mma.sync m16n8k16 FP16 with FP32 accumulation; only the
-// accumulation order differs from euhedral_attention_prefill32_nvfp4 (and its _exact twin).
+// The FlashAttention-2 prefill leaf (relaxed), the parts of euhedral_attention_prefill_fold_* (nvfp4_prefill_fa2_fold.cuh):
+// a CTA owns 16 query rows of one KV head's group of G query heads, one compute warp per query head and two producer
+// warps (blockDim = 32 (G + 2), G <= 6). Each 32-key tile of the cache is expanded once into padded shared FP16 rows that
+// the G warps share; the rotated queries (A fragments) and the 16 x 256 FP32 output stay in registers, scores and
+// probabilities never leave registers, and the online softmax uses quad shuffles. mma.sync m16n8k16 FP16 with FP32
+// accumulation; only the accumulation order differs from euhedral_attention_prefill32_nvfp4 (and its _exact twin).
 namespace fa2 {
 constexpr int D = 256, KT = 32, STRIDE = D + 8;   // padded FP16 row stride (528 bytes)
 constexpr int kProducerWarps = 2;
@@ -237,103 +237,3 @@ static __device__ __forceinline__ void consume(const unsigned (&qa)[16][4], floa
 }
 }  // namespace fa2
 
-// The rewrite: query-head warps compute, two more warps (the producers) expand the K and V tiles ahead of them into a
-// double buffer, handed over by mbarriers, so the tile expansion no longer stalls the MMAs and the per-tile CTA
-// barriers are gone. Every value is computed by the same operations in the same order as in the single-role kernel
-// (reference_prefill_fa2.cuh), so the output is bit for bit identical. Query-head groups up to 6 (8 warps); the
-// double buffer is dynamic shared memory (fa2::kSharedBytes).
-template <class Kv>
-static __device__ __forceinline__ void attention_prefill_fa2(
-        const __nv_bfloat16* queryKey, const __nv_bfloat16* gateValue,
-        const unsigned char* const* keyPages, const unsigned char* const* valuePages,
-        __nv_bfloat16* output, unsigned rows, unsigned queryHeads, unsigned keyHeads,
-        unsigned cacheLength, unsigned long long start) {
-    using namespace fa2;
-    using namespace nvfp4pipe;
-    extern __shared__ __align__(16) __half kv[];  // [slot][K, V][KT][STRIDE]
-    __shared__ __align__(16) unsigned pairs[256];
-    __shared__ unsigned long long mbarriers[4];   // full[0..1], empty[0..1]
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, g = lane >> 2, tig = lane & 3u;
-    const unsigned group = queryHeads / keyHeads;
-    const unsigned kh = blockIdx.x % keyHeads, first = (blockIdx.x / keyHeads) * 16;
-    const unsigned head = kh * group + warp, width = (queryHeads + keyHeads) * D;
-    const bool producer = warp >= group;
-    for (unsigned i = threadIdx.x; i < 256; i += blockDim.x) pairs[i] = code_pair_bits(i);
-    if (threadIdx.x == 0) {
-        for (int s = 0; s < 2; s++) {
-            mbarrier_init(&mbarriers[s], kProducerWarps * 32);
-            mbarrier_init(&mbarriers[2 + s], group * 32);
-        }
-    }
-    // Rotated queries: two warps at a time through qstage (the first slot's buffers), then into A fragments (16 rows x 256
-    // dims). The producers only take part in the barriers.
-    unsigned qa[16][4];
-    for (unsigned pass = 0; pass < (group + 1) / 2; pass++) {
-        if (warp / 2 == pass) {
-            __half* q = kv + (warp & 1u) * KT * STRIDE;
-            for (unsigned r = 0; r < 16; r++) {
-                float values[8];
-                for (int d = 0; d < 8; d++) values[d] = first + r < rows
-                        ? __bfloat162float(queryKey[(unsigned long long)(first + r) * width + head * D + lane + d * 32]) : 0.0f;
-                Kv::rotate(values, lane);
-                for (int d = 0; d < 8; d++) q[r * STRIDE + lane + d * 32] = __float2half_rn(values[d]);
-            }
-            __syncwarp();
-            for (int k = 0; k < 16; k++) ldsm_x4(qa[k], q + (lane & 15u) * STRIDE + k * 16 + (lane >> 4) * 8);
-        }
-        __syncthreads();
-    }
-    __syncthreads();  // mbarriers and the table are visible to every warp, the query staging is free
-    const unsigned last = min(cacheLength, (unsigned)(start + min(first + 16, rows)));
-    const unsigned tiles = (last + KT - 1) / KT;
-    if (producer) {
-        fa2::produce(Kv{}, kv, pairs, mbarriers, keyPages, valuePages, kh, keyHeads, last, 0, tiles, 0,
-                threadIdx.x - group * 32);
-        return;
-    }
-    float o[32][4];
-    for (int j = 0; j < 32; j++) { o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f; }
-    float m0 = -__int_as_float(0x7f800000), m1 = m0, l0 = 0.0f, l1 = 0.0f;
-    fa2::consume(qa, o, m0, m1, l0, l1, kv, mbarriers, first, 0, tiles, 0, last, rows, start);
-    // Normalize, rotate back and gate: rows through shared memory, two warps at a time (named barrier 1: the query-head
-    // warps only; the producers are done).
-    const unsigned compute_threads = group * 32;
-    asm volatile("bar.sync 1, %0;" ::"r"(compute_threads) : "memory");
-    const float inv0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, inv1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
-    float* rowsbuf = reinterpret_cast<float*>(kv);  // 16 x 256 FP32 = 16 KB per warp; two warps at a time
-    for (unsigned pass = 0; pass < (group + 1) / 2; pass++) {
-        if (warp / 2 == pass) {
-            float* buf = rowsbuf + (warp & 1u) * 16 * D;
-            for (int j = 0; j < 32; j++) {
-                const unsigned col = j * 8 + 2 * tig;
-                buf[g * D + col] = o[j][0] * inv0; buf[g * D + col + 1] = o[j][1] * inv0;
-                buf[(g + 8) * D + col] = o[j][2] * inv1; buf[(g + 8) * D + col + 1] = o[j][3] * inv1;
-            }
-            __syncwarp();
-            for (unsigned r = 0; r < 16; r++) {
-                const unsigned row = first + r;
-                float values[8];
-                for (int d = 0; d < 8; d++) values[d] = buf[r * D + lane + d * 32];
-                Kv::rotate(values, lane);
-                if (row < rows) {
-                    for (int d = 0; d < 8; d++) {
-                        const unsigned col = head * D + lane + d * 32;
-                        const float gate = __bfloat162float(gateValue[(unsigned long long)row * width + col]);
-                        output[(unsigned long long)row * queryHeads * D + col] = __float2bfloat16_rn(values[d] / (1.0f + expf(-gate)));
-                    }
-                }
-            }
-        }
-        asm volatile("bar.sync 1, %0;" ::"r"(compute_threads) : "memory");
-    }
-}
-#define EUHEDRAL_ATTENTION_PREFILL_FA2(name, Kv)                                                               \
-    extern "C" __global__ __launch_bounds__(256, 1) void name(const __nv_bfloat16* queryKey,                       \
-            const __nv_bfloat16* gateValue, const unsigned char* const* keyPages,                                  \
-            const unsigned char* const* valuePages, __nv_bfloat16* output, unsigned rows, unsigned queryHeads,     \
-            unsigned keyHeads, unsigned headDim, unsigned cacheLength, unsigned long long start) {                 \
-        attention_prefill_fa2<Kv>(queryKey, gateValue, keyPages, valuePages, output, rows, queryHeads, keyHeads,   \
-                cacheLength, start);                                                                               \
-    }
-EUHEDRAL_ATTENTION_PREFILL_FA2(euhedral_attention_prefill_fa2_nvfp4, Nvfp4Kv)
-EUHEDRAL_ATTENTION_PREFILL_FA2(euhedral_attention_prefill_fa2_bf16, Bf16Kv)
