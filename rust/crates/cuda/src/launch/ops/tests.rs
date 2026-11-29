@@ -156,7 +156,18 @@ fn a_planner_refusal_is_the_status_the_native_wrapper_returns() {
     assert_eq!(status(ops.argmax_bf16(ptr(256), 0, ptr(512))), INVALID_ARGUMENT);
     // The native NVFP4 route declines a width that is not a multiple of 128: the caller takes the other route.
     assert_eq!(
-        status(ops.linear_nvfp4_native_bf16(ptr(256), ptr(512), ptr(768), ptr(1024), 16, 64, 64, 1 << 20, 1 << 20)),
+        status(ops.linear_nvfp4_native_bf16(
+            ptr(256),
+            ptr(512),
+            ptr(768),
+            ptr(1024),
+            16,
+            64,
+            64,
+            1 << 20,
+            1 << 20,
+            false
+        )),
         ROUTE_UNAVAILABLE
     );
     // A table kernel that is out of range.
@@ -175,7 +186,18 @@ fn a_planner_refusal_is_the_status_the_native_wrapper_returns() {
         },
     );
     assert_eq!(
-        status(exact.linear_nvfp4_native_bf16(ptr(256), ptr(512), ptr(768), ptr(1024), 16, 128, 128, 1 << 20, 1 << 20)),
+        status(exact.linear_nvfp4_native_bf16(
+            ptr(256),
+            ptr(512),
+            ptr(768),
+            ptr(1024),
+            16,
+            128,
+            128,
+            1 << 20,
+            1 << 20,
+            false
+        )),
         ROUTE_UNAVAILABLE
     );
     assert!(queue.calls.is_empty(), "a refused call queued nothing");

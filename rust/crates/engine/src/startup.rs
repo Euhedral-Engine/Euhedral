@@ -573,6 +573,17 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
         let profile =
             ArtifactProfile::of(&table, &config)?.under(settings.speculation.mode, &settings.model.artifact)?;
         refuse_depth_for_dflash2(profile.speculation, &startup.composite)?;
+        settings
+            .kernels
+            .nvfp4_single_term
+            .validate(
+                config.num_hidden_layers,
+                table
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.format() == WeightFormat::Nvfp4),
+            )
+            .map_err(|why| EngineError::Plan(PlanError::Setting(why)))?;
         if let Some((stored, used)) = profile.capped_depth() {
             log::info!(
                 "the artifact stores an MTP draft depth of {stored}; one verification checks at most {used} drafts, so \

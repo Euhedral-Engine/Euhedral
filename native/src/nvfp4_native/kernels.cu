@@ -7,6 +7,12 @@ extern "C" __global__ void __launch_bounds__(nvfp4n::kQuantizeThreads) euhedral_
     nvfp4n::quantize_rows<2>(input, output, rows, k);
 }
 
+// Single-term quantization: only the quantized value (one plane), for the single-term tile kernels (_t1).
+extern "C" __global__ void __launch_bounds__(nvfp4n::kQuantizeThreads) euhedral_nvfp4n_quantize_rows_t1(
+        const __nv_bfloat16* input, unsigned char* output, unsigned int rows, unsigned int k) {
+    nvfp4n::quantize_rows<1>(input, output, rows, k);
+}
+
 // Tile linear: gridDim.x = tiles_m * tiles_n (M fastest), 288 threads (eight consumer warps and a producer warp),
 // nvfp4n::Pipeline<2>::kSharedBytes of dynamic shared memory; the three tensor maps describe the activation code
 // planes, the weight codes and the weight scales (docs/kernels/NVFP4_NATIVE.md).
@@ -24,6 +30,12 @@ EUHEDRAL_NVFP4N_LINEAR(euhedral_nvfp4n_linear_128x128, 2, false, false)
 EUHEDRAL_NVFP4N_LINEAR(euhedral_nvfp4n_gate_up_swiglu_128x64, 2, true, false)
 EUHEDRAL_NVFP4N_LINEAR(euhedral_nvfp4n_linear_128x128_sd4, 2, false, true)
 EUHEDRAL_NVFP4N_LINEAR(euhedral_nvfp4n_gate_up_swiglu_128x64_sd4, 2, true, true)
+// Single-term forms: one activation plane and one MMA per fragment and K step; dynamic shared memory
+// nvfp4n::Pipeline<1>::kSharedBytes.
+EUHEDRAL_NVFP4N_LINEAR(euhedral_nvfp4n_linear_128x128_t1, 1, false, false)
+EUHEDRAL_NVFP4N_LINEAR(euhedral_nvfp4n_gate_up_swiglu_128x64_t1, 1, true, false)
+EUHEDRAL_NVFP4N_LINEAR(euhedral_nvfp4n_linear_128x128_sd4_t1, 1, false, true)
+EUHEDRAL_NVFP4N_LINEAR(euhedral_nvfp4n_gate_up_swiglu_128x64_sd4_t1, 1, true, true)
 
 // Skinny (decode-like) linear: gridDim.x = ceil(cols / 64), gridDim.y = K splits.
 #define EUHEDRAL_NVFP4N_SKINNY(name, terms, mf, sd4)                                                        \

@@ -27,7 +27,7 @@ use euhedral_inference_engine::residency::planner::MAX_AUTO_PREFILL_CHUNK_TOKENS
 use euhedral_inference_engine::runtime::open_device;
 use euhedral_inference_quantization::assemble::{ObjectBytes, SourceSet, TrellisBytes, read_object};
 use euhedral_inference_quantization::mixed::{Bench, MixedError, QuantOption, Shape, hide_launches, launch_mode};
-use euhedral_inference_settings::{Auto, Settings};
+use euhedral_inference_settings::{Auto, Settings, SingleTermMask};
 use euhedral_io::AsyncIo;
 
 /// BF16 0.0078125 (2^-7), the bits the input is filled with: a normal, nonzero value, so the launches read real values
@@ -143,7 +143,7 @@ impl<'a> DeviceBench<'a> {
             stream,
             queue,
             trellis: TrellisLinear::from_settings(&settings.kernels.trellis, library.device().sm_count, prompt_chunk),
-            nvfp4: Nvfp4Linear::new(library),
+            nvfp4: Nvfp4Linear::new(library, SingleTermMask::default()),
             gate,
             gate_copies: GATE_START_COPIES,
             loaded: None,

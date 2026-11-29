@@ -18,6 +18,7 @@ use crate::common;
 use crate::linear_gpu;
 
 use euhedral_inference_engine::formats::{LinearFormat, LinearMode, Nvfp4Linear, Q3Linear, TrellisLinear};
+use euhedral_inference_settings::SingleTermMask;
 use linear_gpu::{Artifact, Random, Rig, activations, compressed_head, rig, synthetic_trellis, upload, values};
 
 const PLAIN: LinearMode = LinearMode {
@@ -72,7 +73,7 @@ fn nvfp4_follows_the_switch(rig: &Rig) {
     let (n, k) = (5120usize, 6144usize);
     let mut random = Random::new(5);
     let x = upload(&rig.library, &activations(&mut random, 64, k));
-    let production = Nvfp4Linear::new(&rig.library);
+    let production = Nvfp4Linear::new(&rig.library, SingleTermMask::default());
     // The scalar reference computes each output element on its own, so its rows do not depend on how many run: above
     // 32 rows a device without the native route reaches it without the switch.
     let portable = Nvfp4Linear::with_native_route(false, 70);

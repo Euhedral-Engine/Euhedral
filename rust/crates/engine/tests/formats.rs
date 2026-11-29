@@ -482,7 +482,7 @@ mod formats {
 
     #[test]
     fn nvfp4_routes_list_the_launches_the_library_makes() {
-        let lines = |route: Nvfp4Route, rows, k, n, sd4| route.lines(rows, k, n, sd4, TARGET_CTAS);
+        let lines = |route: Nvfp4Route, rows, k, n, sd4| route.lines(rows, k, n, sd4, TARGET_CTAS, false);
         // The lm head: 5120 inputs take the 16-row tile, 4 rows are the fourth decode kernel.
         assert_eq!(
             lines(Nvfp4Route::DecodeRows { rows: 4 }, 4, 5120, 248320, false),
@@ -495,7 +495,7 @@ mod formats {
             ["euhedral_nvfp4_decode_rows1_w4r2_sd4 grid=160,1,1 block=128,1,1 smem=0"]
         );
         assert_eq!(
-            Nvfp4Route::DecodeRows { rows: 1 }.lines(1, 17408, 5120, true, skinny_target_ctas(170)),
+            Nvfp4Route::DecodeRows { rows: 1 }.lines(1, 17408, 5120, true, skinny_target_ctas(170), false),
             ["euhedral_nvfp4_decode_rows1_w4_sd4 grid=320,1,1 block=128,1,1 smem=0"]
         );
         assert_eq!(

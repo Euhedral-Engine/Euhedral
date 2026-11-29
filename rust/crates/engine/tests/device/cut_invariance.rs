@@ -29,7 +29,7 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::state::kv::KvCache;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings, SingleTermMask};
 use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
@@ -194,7 +194,7 @@ fn prompt_of(length: usize) -> Vec<u32> {
         .collect()
 }
 
-fn assert_cut_invariant(artifact_key: &str, chunk: usize) {
+fn assert_cut_invariant(artifact_key: &str, chunk: usize, single_term: &str) {
     let Some(library) = test_support::require_property("euhedral.cuda.library") else {
         return;
     };
@@ -215,6 +215,7 @@ fn assert_cut_invariant(artifact_key: &str, chunk: usize) {
     settings.batching.max_sequences = 1;
     settings.prefix_cache.size = ByteSize(0);
     settings.kernels.graphs.captures_per_view = 8;
+    settings.kernels.nvfp4_single_term = SingleTermMask::parse(single_term).unwrap();
     let (_card, runtime) = common::engine(&settings, &PathBuf::from(library));
     let lane = Arc::new(Typed::plain(runtime.library(), 1, 4));
     let mut failures = Vec::new();
@@ -240,17 +241,23 @@ fn assert_cut_invariant(artifact_key: &str, chunk: usize) {
 #[test]
 #[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
 fn a_dflash2_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid() {
-    assert_cut_invariant("euhedral.qwen.dflash2-artifact", 2048);
+    assert_cut_invariant("euhedral.qwen.dflash2-artifact", 2048, "none");
 }
 
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid() {
-    assert_cut_invariant("euhedral.qwen.rco-artifact", 2048);
+    assert_cut_invariant("euhedral.qwen.rco-artifact", 2048, "none");
 }
 
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid_of_a_short_chunk() {
-    assert_cut_invariant("euhedral.qwen.rco-artifact", 512);
+    assert_cut_invariant("euhedral.qwen.rco-artifact", 512, "none");
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_with_single_term_mlp_linears() {
+    assert_cut_invariant("euhedral.qwen.rco-artifact", 2048, "mlp@22-63");
 }

@@ -384,7 +384,7 @@ mod tests {
             out_features,
             weights_byte_size: nvfp4_byte_size(out_features, in_features, layout),
         };
-        let plan = plan_native(&operands, at(scratch), u64::MAX, TARGET_CTAS, Modes::default()).unwrap();
+        let plan = plan_native(&operands, at(scratch), u64::MAX, TARGET_CTAS, Modes::default(), false).unwrap();
         let tile = plan.launches().last().unwrap();
         assert_eq!(tile.args.map_count(), 3);
         tile.args
@@ -461,7 +461,7 @@ mod tests {
             out_features,
             weights_byte_size: nvfp4_byte_size(out_features, in_features, Nvfp4Layout::Plain),
         };
-        *plan_native(&operands, at(0x4000), u64::MAX, TARGET_CTAS, Modes::default())
+        *plan_native(&operands, at(0x4000), u64::MAX, TARGET_CTAS, Modes::default(), false)
             .unwrap()
             .launches()
             .last()

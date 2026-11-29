@@ -8,6 +8,7 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::single_term::SingleTermMask;
 use crate::sizes::ByteSize;
 
 /// A setting that is a value or `auto`, which the engine resolves at run time from the machine.
@@ -446,7 +447,7 @@ impl Default for HostSettings {
 }
 
 /// Kernel thresholds (`kernels`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KernelSettings {
     /// Slices of the output pass of a one-row RMS norm (a decode step); `auto` is 40 on every card, the value chosen with the
     /// sliced kernel; 1 to 65535.
@@ -454,6 +455,9 @@ pub struct KernelSettings {
     /// The fewest keys at which the fused verifier kernel serves each count of verified rows; `auto` is the table
     /// measured on an RTX 5070 Ti.
     pub fused_verify_from: Auto<FusedVerifyFrom>,
+    /// The NVFP4 linears whose prompt rows quantize their activations to one term; the default selects none. It
+    /// changes the numerics, so the generated tokens, of a prompt.
+    pub nvfp4_single_term: SingleTermMask,
     /// The trellis kernels.
     pub trellis: TrellisKernelSettings,
     /// The CUDA graphs of captured quanta.

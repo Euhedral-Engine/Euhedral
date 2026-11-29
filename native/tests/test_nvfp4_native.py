@@ -19,7 +19,7 @@ from gpu_harness import Gpu, NVRTC, CUDA, SKIP_REASON
 from test_nvfp4 import bf16, to_bf16_bytes, from_bf16_bytes, tensor, sd4_tensor, converter
 
 E2M1 = None if np is None else np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], np.float64)
-SHARED = 85040  # nvfp4n::Pipeline<2>::kSharedBytes (the tile kernels)
+SHARED = {1: 57392, 2: 85040}  # nvfp4n::Pipeline<terms>::kSharedBytes (the tile kernels)
 
 
 def device_architecture():
@@ -81,6 +81,7 @@ class Nvfp4NativeKernelTest(unittest.TestCase):
 
     def run_native(self, x, weights, rows, k, cols, terms, paired=False, variant=""):
         suffix = ""
+        form = "_t1" if terms == 1 else ""
         out_cols = cols // 2 if paired else cols
         with contextlib.ExitStack() as stack:
             dx = self.gpu.upload(to_bf16_bytes(x)); stack.callback(self.gpu.free, dx)
@@ -88,10 +89,10 @@ class Nvfp4NativeKernelTest(unittest.TestCase):
             da = self.gpu.zeros(size, fill=0xA5); stack.callback(self.gpu.free, da)
             dw = self.gpu.upload(weights); stack.callback(self.gpu.free, dw)
             dy = self.gpu.zeros(rows * out_cols * 2, fill=0xA5); stack.callback(self.gpu.free, dy)
-            self.gpu.launch("euhedral_nvfp4n_quantize_rows" + suffix, rows,
+            self.gpu.launch("euhedral_nvfp4n_quantize_rows" + suffix + form, rows,
                             [C.c_uint64(dx), C.c_uint64(da), C.c_uint(rows), C.c_uint(k)], block=128)
             kernel = f"euhedral_nvfp4n_gate_up_swiglu{suffix}_128x64" if paired else f"euhedral_nvfp4n_linear{suffix}_128x128"
-            kernel += variant
+            kernel += variant + form
             sd4 = variant.endswith("_sd4")
             row_bytes, row_scales = k // 2, k // (32 if sd4 else 16)
             scale_offset = (cols * row_bytes + 255) // 256 * 256
@@ -101,12 +102,12 @@ class Nvfp4NativeKernelTest(unittest.TestCase):
                     self.gpu.tensor_map(dw + scale_offset, [row_scales, cols], [row_scales], [16, box_rows], 0)]
             grid = (rows + 127) // 128 * ((cols + 127) // 128)
             self.gpu.launch(kernel, grid, maps + [C.c_uint64(da), C.c_uint64(dw), C.c_uint64(dy), C.c_uint(rows), C.c_uint(k),
-                                                  C.c_uint(cols)], block=288, shared=SHARED)
+                                                  C.c_uint(cols)], block=288, shared=SHARED[terms])
             activations = self.gpu.download(da, size)
             return activations, from_bf16_bytes(self.gpu.download(dy, rows * out_cols * 2), (rows, out_cols))
 
     def test_quantizer_reconstruction_error(self):
-        for terms, bound in ((2, 0.012),):
+        for terms, bound in ((1, 0.12), (2, 0.012)):
             with self.subTest(terms=terms):
                 rows, k = 37, 5120
                 x = bf16(self.rng.standard_t(3, (rows, k)).astype(np.float32) * self.rng.uniform(0.01, 10, (rows, 1)).astype(np.float32))
@@ -117,7 +118,7 @@ class Nvfp4NativeKernelTest(unittest.TestCase):
                 self.assertLess(relative.max(), bound)
 
     def test_linear_matches_float64_over_its_operands(self):
-        for terms in (2,):
+        for terms in (1, 2):
             for rows, k, cols in ((3, 5120, 256), (130, 2048, 200), (257, 17408, 384)):
                 with self.subTest(terms=terms, rows=rows, k=k, cols=cols):
                     weights, dense = tensor(self.rng, cols, k)
@@ -128,7 +129,7 @@ class Nvfp4NativeKernelTest(unittest.TestCase):
                     self.assertLess(np.abs(y - expected).max(), 2.0 ** -7 * scale)
 
     def test_paired_gate_up_swiglu_matches_float64_over_its_operands(self):
-        for terms in (2,):
+        for terms in (1, 2):
             with self.subTest(terms=terms):
                 rows, k, cols = 70, 2048, 384
                 weights, dense = tensor(self.rng, cols, k)
@@ -224,7 +225,7 @@ class Nvfp4NativeKernelTest(unittest.TestCase):
                     self.assertEqual(part.tobytes(), np.ascontiguousarray(whole[first:first + rows]).tobytes())
 
     def test_sd4_kernels_are_bitwise_the_plain_kernels_on_the_expanded_tensor(self):
-        for terms in (2,):
+        for terms in (1, 2):
             for rows, k, cols in ((3, 5120, 256), (130, 2048, 384)):
                 sd4, plain = sd4_tensor(self.rng, cols, k)
                 x = bf16(self.rng.standard_normal((rows, k)).astype(np.float32))
@@ -232,6 +233,8 @@ class Nvfp4NativeKernelTest(unittest.TestCase):
                     with self.subTest(terms=terms, rows=rows, k=k, paired=paired):
                         self.assertEqual(self.run_native(x, sd4, rows, k, cols, terms, paired, "_sd4")[1].tobytes(),
                                          self.run_native(x, plain, rows, k, cols, terms, paired)[1].tobytes())
+            if terms == 1:
+                continue
             k, cols = 5120, 320
             sd4, plain = sd4_tensor(self.rng, cols, k)
             x = bf16(self.rng.standard_normal((5, k)).astype(np.float32))
