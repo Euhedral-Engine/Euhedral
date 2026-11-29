@@ -1394,8 +1394,11 @@ mod tests {
                 for rows in [1u32, 2, 5, 8] {
                     for start in (40_000u64..70_000).step_by(997) {
                         for modes in [RELAXED, ROW_EXACT] {
-                            let plan = causal(format, &shape(rows, start), modes);
-                            let plan = plan.unwrap();
+                            let mut plan = Vec::new();
+                            plan_causal(format, &shape(rows, start), modes, sm_count, &mut |launch| {
+                                plan.push(launch)
+                            })
+                            .unwrap();
                             let query_heads = 24;
                             for launch in &plan {
                                 let name = launch.kernel.name();

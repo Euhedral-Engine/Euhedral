@@ -247,6 +247,42 @@ class Fp8AttentionTest(unittest.TestCase):
         self.assertTrue((scale[zero] == 2.0**-14).all())
         self.assertTrue((stored[:, :256].reshape(rows, 16, 16)[zero] & 0x7f == 0).all())
 
+    def test_append_stores_non_finite_rows_as_saturated_codes(self):
+        """A row holding NaN or an infinity rotates to elements that are all NaN or infinite; the append kernel stores
+        every one as a saturated code of magnitude 57344 (a NaN as -57344) under the scale 2^7, so no code is NaN, no
+        scale leaves its range and the stored row decodes to finite values. Rows: a NaN, +Inf, -Inf, opposite
+        infinities, and a finite row beside them that is unchanged by their presence."""
+        rows, heads, width = 5, 1, 256
+        source = np.random.default_rng(31).normal(0, 1, (rows, 256)).astype(np.float32)
+        source[0, 5] = np.nan
+        source[1, 9] = np.inf
+        source[2, 9] = -np.inf
+        source[3, 0], source[3, 1] = np.inf, -np.inf
+        qbits, _ = bf16(np.zeros((rows, 256)))
+        vbits, v = bf16(source)
+        with contextlib.ExitStack() as scope:
+            qp, vp = self.owned(scope, self.gpu.upload(qbits.tobytes())), self.owned(scope, self.gpu.upload(vbits.tobytes()))
+            kpages = [self.owned(scope, self.gpu.zeros(PAGE_TOKENS * heads * ROW_BYTES, 0xA5))]
+            vpages = [self.owned(scope, self.gpu.zeros(PAGE_TOKENS * heads * ROW_BYTES, 0xA5))]
+            kt = self.owned(scope, self.gpu.upload(np.array(kpages, dtype=np.uint64).tobytes()))
+            vt = self.owned(scope, self.gpu.upload(np.array(vpages, dtype=np.uint64).tobytes()))
+            self.gpu.launch('euhedral_attention_kv_append_fp8', (rows * heads + 3) // 4,
+                            [P(qp), P(vp), P(kt), P(vt), U(rows), U(0), U(width), P(self.position(scope, 0))])
+            data = np.frombuffer(self.gpu.download(vpages[0], PAGE_TOKENS * heads * ROW_BYTES), np.uint8)
+        stored = data.reshape(PAGE_TOKENS, heads, ROW_BYTES)[:rows, 0]
+        self.assertTrue((stored[:, 256:] >= 113).all() and (stored[:, 256:] <= 134).all())
+        self.assertTrue(((stored[:, :256] & 0x7f) != 0x7f).all(), 'a stored code is NaN')
+        decoded = decode(stored)
+        self.assertTrue(np.isfinite(decoded).all())
+        non_finite = decoded[:4]
+        self.assertTrue((stored[:4, 256:] == 134).all())
+        self.assertTrue((np.abs(non_finite) == SATURATION).all(), 'a non-finite row holds a value that is not saturated')
+        self.assertTrue((non_finite[0] == -SATURATION).all(), 'a NaN row stores -57344 in every element')
+        finite = decoded[4]
+        wanted = rotate(v[4:5])[0].astype(np.float64)
+        scale = 2.0**(stored[4, 256:].astype(np.float64) - 127)
+        self.assertTrue((np.abs(finite - wanted) <= np.abs(wanted) / 16 + 2.0**-10 * np.repeat(scale, 16)).all())
+
     def oracle(self, q, gate, keys, values, rows, start, query_heads, heads):
         """Causal GQA attention in float64 over the cached values, gated by sigmoid(gate)."""
         length = start + rows

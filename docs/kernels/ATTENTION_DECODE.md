@@ -18,14 +18,14 @@ A sequence keeps its attention caches in one of three formats, chosen per engine
   magnitude within 448 of it, so a code times its scale is exact in FP16 and the product of dequantisation is never rounded
   twice. Group 16 matches the NVFP4 group and makes each group's codes one 16-byte load. Values saturate at 57344, so
   every FP16 tile stays finite. A token's codes and scales are a function of that token's values alone. It is selected only
-  by `context.kv-cache-format: fp8`; `auto` stays NVFP4. It has no fused verification kernel (verification runs the row twins). DFlash2 verification steps on the chat corpus take 12.62, 12.94, 15.10 and 17.84 ms with FP8 at 2K, 4K, 32K and 64K keys, against 12.52, 12.67, 13.85 and 15.05 ms with NVFP4; plain decode is 91 and 86 tok/s at 2K and 32K with either. Moving the K tile of the decode CTA from cp.async to one bulk copy per row (`cp.async.bulk` on an mbarrier) gave the same tokens and was slower at 32K and 64K (15.28 and 19.15 ms) and 1% faster at 4K, so the tile stays on cp.async.
+  by `context.kv-cache-format: fp8`; `auto` stays NVFP4. It has no fused verification kernel (verification runs the row twins). On the chat corpus an FP8 cache decodes with DFlash2 at 267, 226, 194 and 174 tokens per second at 2K, 4K, 32K and 64K keys, and without speculation at 91 and 86 tokens per second at 2K and 32K.
 - **BF16** (`bf16_kv.cuh`): 512-byte head rows, the keys and values as computed, unrotated.
 
 All use the same 256-token pages and page tables. Every attention kernel (append, 32-row and FlashAttention-2 prefill, per-head and
 GQA decode, merge, the verifier's row twins, the `_exact` twins) is one body templated on a cache-format policy (`Nvfp4Kv`,
 `Fp8Kv`, `Bf16Kv` in `nvfp4_attention.cuh`), instantiated as `euhedral_attention_*_nvfp4`, `euhedral_attention_*_fp8` and `euhedral_attention_*_bf16`; the launch planner picks
 the set by the cache's format and the routes and
-each row takes the one-row decode's split count at its length (NVFP4 bounds it by the device's SM count, FP8 and BF16 by 64), so every verification row is one-row decode bit for bit in either format. The per-head
+each row takes the one-row decode's split count at its length (NVFP4 bounds it by the device's SM count, FP8 and BF16 by 64), so every verification row is one-row decode bit for bit in every format. The per-head
 kernels read BF16 rows as FP32. The tensor-core kernels widen them to FP16 tiles: exact from 2^-14 to 65504, saturated to
 +-65504 beyond, so the tiles stay finite. A batched quantum's sequences share one format, and a sequence's capture key carries it.
 
