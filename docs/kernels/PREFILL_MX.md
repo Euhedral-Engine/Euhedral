@@ -111,6 +111,24 @@ The FA2 kernel serves quanta of 512 or more rows, or of 128 or more rows once th
 is at most 6 (the CTA needs 32 (G + 2) threads). Smaller grids and larger groups use the 32-row prefill tile
 (`euhedral_attention_prefill32_nvfp4`), which is faster on few CTAs.
 
+#### Key split
+
+A 512-row chunk gives one CTA per (16-row tile, KV head): 128 CTAs on a 170-multiprocessor card, which leaves 42 idle while each busy
+multiprocessor is tensor-pipe bound (61% active). When the sequence's scratch holds the partials and that grid fills under nine tenths
+of its last wave, the planner launches `euhedral_attention_prefill_fa2_split_{nvfp4,bf16}` and
+`euhedral_attention_prefill_fa2_combine_{nvfp4,bf16}` instead. The units are laid on one axis of 32-key tiles and shared evenly:
+CTA c of G owns tiles [c W / G, (c + 1) W / G), runs each unit it touches as one segment and writes the segment's running softmax
+state (256 unnormalised values, the maximum and the denominator per row and head) to slot u + c, which is unique and bounded by
+units + G - 2. The combine kernel merges each unit's partials in axis order, normalises, rotates back and applies the gate, so a
+result depends only on (rows, start, cache length, G). G is the multiprocessor count, or the tiles over 8 when fewer. The partials
+take (units + multiprocessors) x group x 16 x 258 x 4 bytes per sequence (`prefill_partials_bytes`); with none the unsplit kernel
+runs. The split path is not bitwise equal to the unsplit one (the order of the sums differs); `test_attention_nvfp4.py` holds it to
+the control's tolerance over partial pages, one page and many splits.
+
+Measured on the 5070 Ti-class 170-multiprocessor card, 24 heads over 4 KV heads, chunks of 512 rows over a chat prompt: the attention
+kernel averaged over a 32K prefill falls from 1792 us per call to 1428 us plus a 17 us combine (-19%); prefill throughput is 6077
+tok/s at 32K (5747 before), 4887 at 63K (4476 before) and 7708 at 4K (7619 before).
+
 ## Numerics
 
 - `native/tests/test_q3_mx.py` compares the quantizer and the Q3, Q4 and Q5 linears, the split-K linear and the gate/up kernel with
