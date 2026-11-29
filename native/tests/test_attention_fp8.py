@@ -197,6 +197,56 @@ class Fp8AttentionTest(unittest.TestCase):
                 self.assertEqual(expected, data[begin:end])
                 self.assertEqual(bytes([0xA5]) * (len(data) - end), data[end:])
 
+    def test_append_meets_the_codec_contract_on_heavy_tailed_rows(self):
+        """Read from the device cache (not from the NumPy codec): in every group no code saturates (the group's
+        largest value over its scale is at most 448), a code is at most 448, every normal value is within half an
+        E4M3 step (2^-4 relative) and every value within 2^-10 scales of its rotation, and a zero group has the
+        smallest scale and zero codes. Rows: one channel 1000x the others, a group maximum at and just above a power
+        of two times 448, subnormal-only groups and a zero row."""
+        rng = np.random.default_rng(907)
+        heads, rows = 1, 12
+        width = 256
+        source = rng.normal(0, 1, (rows, 256)).astype(np.float32)
+        source[1, 37] = 1000.0 * 4
+        source[2] = rng.normal(0, 1, 256) * np.where(np.arange(256) == 200, 1000.0, 1.0)
+        source[3] = 0
+        source[4] = rng.normal(0, 1e-7, 256)
+        source[5] = rng.normal(0, 1, 256) * 1e5
+        for row, factor in zip((6, 7, 8, 9), (1.0, 1.0000001, 1.5, 1.7500001)):
+            source[row] = 0
+            source[row, 0] = 448.0 * factor   # an unrotated peak; rotation spreads it over the row
+        source[10] = rng.choice([-1, 1], 256) * 448.0 * 2.0**5          # rotated: one channel of 448 * 2^5 * 16 saturates
+        source[11] = rng.choice([-1, 1], 256) * 3.0
+        qbits, _ = bf16(np.zeros((rows, 256)))
+        vbits, v = bf16(source)
+        with contextlib.ExitStack() as scope:
+            qp, vp = self.owned(scope, self.gpu.upload(qbits.tobytes())), self.owned(scope, self.gpu.upload(vbits.tobytes()))
+            kpages = [self.owned(scope, self.gpu.zeros(PAGE_TOKENS * heads * ROW_BYTES, 0xA5))]
+            vpages = [self.owned(scope, self.gpu.zeros(PAGE_TOKENS * heads * ROW_BYTES, 0xA5))]
+            kt = self.owned(scope, self.gpu.upload(np.array(kpages, dtype=np.uint64).tobytes()))
+            vt = self.owned(scope, self.gpu.upload(np.array(vpages, dtype=np.uint64).tobytes()))
+            self.gpu.launch('euhedral_attention_kv_append_fp8', (rows * heads + 3) // 4,
+                            [P(qp), P(vp), P(kt), P(vt), U(rows), U(0), U(width), P(self.position(scope, 0))])
+            data = np.frombuffer(self.gpu.download(vpages[0], PAGE_TOKENS * heads * ROW_BYTES), np.uint8)
+        stored = data.reshape(PAGE_TOKENS, heads, ROW_BYTES)[:rows, 0]
+        wanted = np.clip(rotate(v), -SATURATION, SATURATION).astype(np.float64)
+        scale = 2.0**(stored[:, 256:].astype(np.float64) - 127)
+        codes = TABLE[np.minimum(stored[:, :256] & 0x7f, 126)]
+        self.assertTrue((stored[:, 256:] >= 113).all() and (stored[:, 256:] <= 134).all())
+        self.assertTrue((codes <= 448).all())
+        groups = np.abs(wanted).reshape(rows, 16, 16).max(axis=-1)
+        fits = groups <= 448 * scale
+        self.assertTrue(fits.all(), f'a group maximum above 448 scales: {(groups / scale)[~fits]}')
+        # The scale is the smallest power of two that fits, unless it is the smallest allowed.
+        smaller = scale / 2
+        self.assertTrue(((groups > 448 * smaller) | (scale == 2.0**-14)).all())
+        decoded = decode(stored)
+        step = np.abs(wanted) / 16 + np.repeat(scale, 16, axis=-1) * 2.0**-10
+        self.assertTrue((np.abs(decoded - wanted) <= step).all())
+        zero = np.abs(wanted).reshape(rows, 16, 16).max(axis=-1) == 0
+        self.assertTrue((scale[zero] == 2.0**-14).all())
+        self.assertTrue((stored[:, :256].reshape(rows, 16, 16)[zero] & 0x7f == 0).all())
+
     def oracle(self, q, gate, keys, values, rows, start, query_heads, heads):
         """Causal GQA attention in float64 over the cached values, gated by sigmoid(gate)."""
         length = start + rows
