@@ -43,7 +43,7 @@ use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
-use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 use sha2::{Digest, Sha256};
 
 struct Machine {
@@ -67,6 +67,7 @@ fn settings(artifact: &Path, max_tokens: u32) -> Settings {
         name: "test".to_string(),
     });
     settings.context.max_tokens = max_tokens;
+    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     settings
 }
 

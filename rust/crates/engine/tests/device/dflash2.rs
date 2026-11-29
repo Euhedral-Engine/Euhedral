@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::common;
 use crate::generation::CHAT_PROMPT;
-use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 
 use common::Card;
 use euhedral_inference_engine::generation::{
@@ -70,6 +70,7 @@ fn start(machine: &Machine, captures_per_view: u32) -> (Card, Arc<EngineRuntime>
         name: "test".to_string(),
     });
     settings.context.max_tokens = 4096;
+    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     // A prefix cache hit would restore the prompt of the first run into the second.
     settings.prefix_cache.size = ByteSize(0);
     settings.kernels.graphs.captures_per_view = captures_per_view;

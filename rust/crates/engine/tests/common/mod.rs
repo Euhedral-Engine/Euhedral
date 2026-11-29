@@ -302,10 +302,13 @@ pub fn config() -> ModelConfig {
     ModelConfig::from(&metadata())
 }
 
+/// The prefill chunk the tests that count chunk boundaries and chunk-sized workspaces run at.
+pub const PREFILL_CHUNK: u32 = 512;
+
 pub fn settings(max_tokens: u32) -> Settings {
     let mut settings = Settings::with_model(ModelSettings::default());
     settings.context.max_tokens = max_tokens;
-    settings.batching.prefill_chunk_tokens = Auto::Value(512);
+    settings.batching.prefill_chunk_tokens = Auto::Value(PREFILL_CHUNK);
     settings
 }
 

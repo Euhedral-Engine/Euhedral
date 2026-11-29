@@ -55,12 +55,9 @@ use crate::residency::disk::{ArtifactFile, DiskReadPiece, DiskReader, DiskWindow
 use crate::residency::footprint;
 use crate::residency::loader::{self, LoadOutcome, Ring};
 use crate::residency::offload::{self, Offload, WindowGeometry};
-use crate::residency::planner::{
-    LocationBytes, Placement, PlanInputs, ResidencyPlan, Tier, TierSummary, plan_with, resolve_prefill_chunk,
-    with_prefill_chunk,
-};
+use crate::residency::planner::{LocationBytes, Placement, PlanInputs, ResidencyPlan, Tier, TierSummary, plan_with};
 use crate::runtime::{Core, EngineRuntime, ReadyHandoff, StartupReport, Units, free_arrival, raw_file};
-use crate::runtime::{check_stated_sequences, lane_sizing, resolve_sequences};
+use crate::runtime::{resolve_sequences, resolved_settings, sized_settings};
 use crate::stages::transfer::DiskTier;
 use crate::state::SequenceState;
 use crate::warmup;
@@ -781,7 +778,7 @@ fn plan(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u32]>>)
     let core = Arc::clone(&startup.core);
     let first = device_inputs(&core).and_then(|inputs| {
         let stated = (core.settings.batching.max_sequences as usize).max(1);
-        let settings = resolved_settings(&core, &artifact, inputs, stated)?;
+        let settings = resolved_settings(&artifact.config, &artifact.table, &core.settings, inputs, stated)?;
         let first = resolve_sequences(&artifact.config, &artifact.table, &settings, inputs)?;
         Ok(first)
     });
@@ -789,26 +786,6 @@ fn plan(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u32]>>)
         Ok(first) => startup.then(device, move |startup| open_lanes(startup, artifact, ends, first)),
         Err(error) => startup.fail(error),
     }
-}
-
-/// The settings the plan is made with: the core's, with `batching.prefill-chunk-tokens` resolved
-/// ([`resolve_prefill_chunk`]) against `inputs` for `sequences` sequences, and the stated sequence count checked
-/// against the rows a pass then holds.
-fn resolved_settings(
-    core: &Core,
-    artifact: &Artifact,
-    inputs: PlanInputs,
-    sequences: usize,
-) -> Result<Settings, EngineError> {
-    let chunk = resolve_prefill_chunk(
-        &artifact.config,
-        &artifact.table,
-        &core.settings,
-        PlanInputs { sequences, ..inputs },
-    )?;
-    let settings = with_prefill_chunk(&core.settings, chunk);
-    check_stated_sequences(&settings.batching)?;
-    Ok(settings)
 }
 
 /// What the plan reads of the device now: the free memory (a failed read is an error, not zero).
@@ -831,12 +808,7 @@ fn open_lanes(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u
     let compute = Plan::lane_width(artifact.speculation == Speculation::Dflash2);
     let sized = core.open_lanes(first, compute).and_then(|()| {
         let inputs = device_inputs(&core)?;
-        // The lanes' events took device memory: the chunk is resolved again from the figure the plan is made from, for
-        // the count the lanes were opened for, which no later count exceeds.
-        let settings = resolved_settings(&core, &artifact, inputs, first)?;
-        let sizing = lane_sizing(settings.batching.max_sequences, first, || {
-            resolve_sequences(&artifact.config, &artifact.table, &settings, inputs)
-        })?;
+        let (sizing, settings) = sized_settings(&artifact.config, &artifact.table, &core.settings, inputs, first)?;
         Ok((inputs, sizing, settings))
     });
     match sized {

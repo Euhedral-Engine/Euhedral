@@ -48,7 +48,8 @@ use crate::residency::accounting::{Consumer, MemoryAccount, PlanReservation};
 use crate::residency::budget::HostBudget;
 use crate::residency::disk::DiskReader;
 use crate::residency::planner::{
-    LocationBytes, PlanInputs, ResidencyPlan, TierSummary, forced_rows_of, pass_rows_limit, sequences_for,
+    LocationBytes, PlanInputs, ResidencyPlan, TierSummary, forced_rows_of, pass_rows_limit, resolve_prefill_chunk,
+    sequences_for, with_prefill_chunk,
 };
 use crate::stages::LaneTable;
 use crate::startup;
@@ -187,6 +188,41 @@ pub fn lane_sizing<E>(
         sequences,
         ring: stage_ring_for(first),
     })
+}
+
+/// The settings `settings` become for a start of `sequences` sequences: `batching.prefill-chunk-tokens` resolved
+/// ([`resolve_prefill_chunk`]) against `inputs`, and a stated sequence count checked against the rows a pass then holds.
+pub fn resolved_settings(
+    config: &ModelConfig,
+    table: &TensorTable,
+    settings: &Settings,
+    inputs: PlanInputs,
+    sequences: usize,
+) -> Result<Settings, EngineError> {
+    let chunk = resolve_prefill_chunk(config, table, settings, PlanInputs { sequences, ..inputs })?;
+    let resolved = with_prefill_chunk(settings, chunk);
+    check_stated_sequences(&resolved.batching)?;
+    Ok(resolved)
+}
+
+/// The sequences and the settings a start plans with, once the lanes are open for `first` sequences. An automatic
+/// count is resolved again ([`lane_sizing`]) under the chunk resolved for one sequence, which any count fits at least
+/// as well as a larger chunk's; the chunk is then resolved for the count the plan holds. Fails when the chunk has no
+/// plan that fits that count.
+pub fn sized_settings(
+    config: &ModelConfig,
+    table: &TensorTable,
+    settings: &Settings,
+    inputs: PlanInputs,
+    first: usize,
+) -> Result<(LaneSizing, Settings), EngineError> {
+    let sizing = lane_sizing(settings.batching.max_sequences, first, || {
+        let stated = (settings.batching.max_sequences as usize).max(1);
+        let one = resolved_settings(config, table, settings, inputs, stated)?;
+        Ok::<_, EngineError>(resolve_sequences(config, table, &one, inputs)?)
+    })?;
+    let resolved = resolved_settings(config, table, settings, inputs, sizing.sequences)?;
+    Ok((sizing, resolved))
 }
 
 /// What the frames of the engine share: the lattice and everything that feeds it, and the device.
