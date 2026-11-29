@@ -276,6 +276,12 @@ impl Speculating {
         self.resuming = false;
     }
 
+    /// Whether the next catch-up pairs rows of a prompt of `prompt_len` tokens: its first row's base hidden is a
+    /// prompt row's. The first step's catch-up does, however few rows the last chunk left it.
+    pub(super) fn catch_up_pairs_prompt(&self, prompt_len: usize) -> bool {
+        self.mtp_position < prompt_len as u64
+    }
+
     /// The prompt selected its first token: the steps go on from it. The last chunk's rows pair with the prompt that
     /// follows them, and with the first token for the last.
     pub(super) fn first_token(&mut self, token: u32, prompt: &[u32]) {
@@ -509,8 +515,7 @@ impl Owner {
         state.drafted_at = None;
         let mtp_start = state.mtp_position;
         let catch_up_rows = catch_up.len();
-        // The first catch-up pairs the last chunk's rows of the prompt; later ones pair generated rows alone.
-        let pairs_prompt = mtp_start + 1 < run.prompt.len() as u64;
+        let pairs_prompt = state.catch_up_pairs_prompt(run.prompt.len());
 
         // The catch-up writes the step's current token and the first draft to the step tokens.
         let admission = Admission {
@@ -778,6 +783,19 @@ mod tests {
             (2560, None, false)
         );
         assert!(state.drafter().is_none());
+    }
+
+    #[test]
+    fn a_catch_up_pairs_the_prompt_while_its_first_row_is_a_prompt_row() {
+        let mut state = state();
+        // A prompt of 3000 tokens whose last chunk is one row: the first step's catch-up is that one row.
+        state.mtp_position = 2999;
+        assert!(state.catch_up_pairs_prompt(3000));
+        state.mtp_position = 2048;
+        assert!(state.catch_up_pairs_prompt(3000));
+        // Past the prompt, a catch-up pairs generated rows alone.
+        state.mtp_position = 3000;
+        assert!(!state.catch_up_pairs_prompt(3000));
     }
 
     #[test]

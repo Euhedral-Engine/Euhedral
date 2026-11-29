@@ -158,6 +158,8 @@ state only up to the first token where their prompts differ.
 - The GDN state of a checkpoint is 147 MiB regardless of the position, so a short span costs far more in GDN state than
   in KV. A smaller interval stores more checkpoints in the same arena at a lower reuse per checkpoint.
 - Only the first prompt of a session uses the cache. The server opens a session per request.
+- Q3, Q4 and Q5 linears still choose their kernel by the chunk's rows, so on an artifact with those formats a restored
+  run is not bit-exact with a cold one and can sample other tokens.
 
 ## Rejected
 
