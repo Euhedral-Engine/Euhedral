@@ -13,7 +13,7 @@ A sequence keeps its attention caches in one of three formats, chosen per engine
 - **NVFP4** (`nvfp4_kv.cuh`): 144-byte head rows of the H256-rotated keys and values, 4-bit codes on the INT4 midrise grid
   (magnitudes 0.5 to 7.5) with an E4M3 scale per 16 values (docs/evaluation/QUALITY.md, KV cache). Queries are rotated into the same basis
   and outputs back out of it.
-- **FP8** (`fp8_kv.cuh`): 272-byte head rows, unrotated: 256 E4M3 codes (element d at byte d) then 16 scale bytes, byte g
+- **FP8** (`fp8_kv.cuh`): 272-byte head rows of the H256 rotation of keys and values (queries rotated into it, outputs back out, as for NVFP4; the rotation spreads a massive channel over the row so that the per-element rounding of E4M3 does not fall on the few terms that dominate q.k): 256 E4M3 codes (rotated element d at byte d) then 16 scale bytes, byte g
   scaling values 16g to 16g+15 by 2^(byte - 127). A scale is the smallest power of two in 2^-14 to 2^7 with the group's largest
   magnitude within 448 of it, so a code times its scale is exact in FP16 and the product of dequantisation is never rounded
   twice. Group 16 matches the NVFP4 group and makes each group's codes one 16-byte load. Values saturate at 57344, so

@@ -5,8 +5,8 @@
 // Storage contract: device page tables address 256-token pages. Within each page, token-major KV heads contain
 // 272-byte rows (a multiple of 16): 256 E4M3 code bytes, element d at byte d, followed by 16 scale bytes, byte g the
 // scale of elements 16 g .. 16 g + 15. A scale byte s is the biased exponent of a power of two, 2^(s - 127), with s
-// in [113, 134] (2^-14 .. 2^7). Every represented value is exactly e4m3(code) * 2^(s - 127), applied to the head row as
-// computed (no rotation), so q.k is taken against unrotated queries.
+// in [113, 134] (2^-14 .. 2^7). Every represented value is exactly e4m3(code) * 2^(s - 127), applied to the H256 rotation of the head row
+// (nvfp4kv::hadamard256), so q.k is taken against queries rotated by the same transform and outputs are rotated back.
 //
 // Encoding: the values saturate to +-57344 (a NaN to -57344), the scale is the smallest power of two in range with
 // max |value| <= 448 * scale, and each value divided by the scale (exact) rounds to nearest even to E4M3 and saturates
@@ -19,6 +19,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+
+#include "nvfp4_kv.cuh"
 
 namespace fp8kv {
 
@@ -104,23 +106,26 @@ __device__ __forceinline__ uint2 encode8(const float (&values)[8], unsigned scal
     return make_uint2(words[0] | (words[1] << 16), words[2] | (words[3] << 16));
 }
 
-// Writes the row a warp owns: lane l holds values 8 l .. 8 l + 7 (`source`, BF16). A scale covers two lanes.
+// Writes the row a warp owns, rotated: `source` is the 256 BF16 values of the head row as computed; lane l holds the
+// values l + 32 r of the rotated row (nvfp4kv::hadamard256, FP32), so a scale group of 16 lies within the 16 lanes of
+// a half-warp at one r. The rotated values saturate, each group takes its scale from its largest magnitude, and the
+// codes are written at their dimensions.
 __device__ __forceinline__ void quantize_row(const __nv_bfloat16* source, unsigned char* row, unsigned int lane) {
-    const uint4 raw = reinterpret_cast<const uint4*>(source)[lane];
-    const unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
     float values[8];
-    float maximum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        values[2 * i] = saturate(__uint_as_float(words[i] << 16));
-        values[2 * i + 1] = saturate(__uint_as_float(words[i] & 0xffff0000u));
+    for (int r = 0; r < 8; r++) values[r] = __bfloat162float(source[lane + 32 * r]);
+    nvfp4kv::hadamard256(values, lane);
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+        const float value = saturate(values[r]);
+        float maximum = fabsf(value);
+#pragma unroll
+        for (int stride = 1; stride <= 8; stride <<= 1) maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, stride));
+        const unsigned scale = scale_byte(maximum);
+        const float inverse = __uint_as_float((2u * kBias - scale) << 23);
+        row[lane + 32 * r] = static_cast<unsigned char>(__nv_cvt_float_to_fp8(value * inverse, __NV_SATFINITE, __NV_E4M3));
+        if ((lane & 15u) == 0) row[kCodeBytes + 2 * r + lane / 16] = static_cast<unsigned char>(scale);
     }
-#pragma unroll
-    for (int i = 0; i < 8; i++) maximum = fmaxf(maximum, fabsf(values[i]));
-    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1));
-    const unsigned scale = scale_byte(maximum);
-    reinterpret_cast<uint2*>(row)[lane] = encode8(values, scale);
-    if ((lane & 1u) == 0) row[kCodeBytes + lane / 2] = static_cast<unsigned char>(scale);
 }
 
 // Writes 32 cached tokens of one KV head as FP16 rows of 256 values `stride` halves apart; tokens from `last` are

@@ -103,8 +103,10 @@ struct Fp8Kv {
     static __device__ __forceinline__ float element(const unsigned char* row, unsigned int d) {
         return fp8kv::element(row, d);
     }
-    // Rows hold keys and values as computed.
-    static __device__ __forceinline__ void rotate(float (&)[8], unsigned int) {}
+    // Rows hold the H256 rotation of keys and values: queries are rotated into it, outputs back out of it.
+    static __device__ __forceinline__ void rotate(float (&values)[8], unsigned int lane) {
+        nvfp4kv::hadamard256(values, lane);
+    }
     // This lane's part of q.k over the contiguous dimensions 8 lane .. 8 lane + 7: eight code bytes, one scale.
     static __device__ __forceinline__ float key_dot(const unsigned char* key, const float (&q)[8], unsigned int lane) {
         const uint2 codes = reinterpret_cast<const uint2*>(key)[lane];

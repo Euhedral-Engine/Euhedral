@@ -2,8 +2,9 @@
 every attention route against a float64 oracle of causal GQA attention over the dequantised cache, fold cut
 equality, row-exact verification twins and finite outputs for extreme keys.
 
-Cache rows are 272 bytes per head row: 256 E4M3 codes of the values as computed (no rotation), then 16 scale bytes,
-byte g scaling values 16g..16g+15 by 2^(byte - 127).
+Cache rows are 272 bytes per head row: 256 E4M3 codes of the values as computed of the H256-rotated row (the normalised Sylvester transform of nvfp4_kv.cuh, in FP32 with the kernel's butterfly
+order), then 16 scale bytes, byte g scaling values 16g..16g+15 by 2^(byte - 127). Queries are rotated into the
+rotated space and attention outputs back out of it, so the oracle reads the cache values rotated back.
 """
 import contextlib
 import ctypes as C
@@ -68,6 +69,44 @@ def encode(values):
     return np.concatenate([codes.reshape(values.shape), scales], axis=-1)
 
 
+def rotate(values):
+    """The H256 rotation of rows (..., 256), FP32 with the order of nvfp4kv::hadamard256 (dimension d = lane + 32 r:
+    the lane-bit stages first, then the register stages, then the 1/16 scale)."""
+    x = np.array(values, dtype=np.float32)
+    shape = x.shape
+    x = x.reshape(-1, 8, 32)  # [row, r, lane]
+    lane = np.arange(32)
+    for stride in (1, 2, 4, 8, 16):
+        peer = x[..., lane ^ stride]
+        x = np.where((lane & stride) == 0, x + peer, peer - x).astype(np.float32)
+    for span in (1, 2, 4):
+        for base in range(0, 8, 2 * span):
+            for offset in range(span):
+                low, high = x[:, base + offset].copy(), x[:, base + offset + span].copy()
+                x[:, base + offset], x[:, base + offset + span] = low + high, low - high
+    return (x * np.float32(0.0625)).reshape(shape)
+
+
+def hadamard_matrix():
+    h = np.ones((1, 1))
+    for _ in range(8):
+        h = np.block([[h, h], [h, -h]])
+    return h / 16
+
+
+H = hadamard_matrix()
+
+
+def cache_rows(values):
+    """The cache rows of head rows `values` (..., 256): the codec of their rotation."""
+    return encode(rotate(values))
+
+
+def cache_values(rows):
+    """The float64 head rows the cache rows hold: the decoded rotated rows rotated back."""
+    return decode(rows) @ H
+
+
 def decode(rows):
     """The float64 values of cache rows (..., 272) bytes."""
     rows = np.asarray(rows, dtype=np.uint8)
@@ -97,7 +136,7 @@ class Fp8AttentionTest(unittest.TestCase):
         """Pages holding the FP8 encoding of `values` (tokens x heads x 256, or None to leave the fill), their
         table, and the dequantised cache the kernels must read."""
         tokens = len(values) if values is not None else 0
-        encoded = encode(values) if values is not None else None
+        encoded = cache_rows(values) if values is not None else None
         pages = []
         for page in range(max(1, (tokens + PAGE_TOKENS - 1) // PAGE_TOKENS)):
             data = np.full((PAGE_TOKENS, heads, ROW_BYTES), fill, np.uint8)
@@ -106,7 +145,7 @@ class Fp8AttentionTest(unittest.TestCase):
                 data[:len(chunk)] = chunk
             pages.append(self.owned(scope, self.gpu.upload(data.tobytes())))
         table = self.owned(scope, self.gpu.upload(np.array(pages, dtype=np.uint64).tobytes()))
-        return table, pages, (decode(encoded) if encoded is not None else None)
+        return table, pages, (cache_values(encoded) if encoded is not None else None)
 
     def test_codec_edges(self):
         """Zero, the saturating maximum, subnormals, mixed magnitudes: finite, within half a code step of the value
@@ -152,7 +191,7 @@ class Fp8AttentionTest(unittest.TestCase):
                              P(self.position(scope, start))])
             for source, pages in [(q, kpages), (v, vpages)]:
                 data = b''.join(self.gpu.download(p, PAGE_TOKENS * heads * ROW_BYTES) for p in pages)
-                expected = encode(source[:, query_heads * 256:].reshape(rows, heads, 256)).tobytes()
+                expected = cache_rows(source[:, query_heads * 256:].reshape(rows, heads, 256)).tobytes()
                 begin, end = start * heads * ROW_BYTES, (start + rows) * heads * ROW_BYTES
                 self.assertEqual(bytes([0xA5]) * begin, data[:begin])
                 self.assertEqual(expected, data[begin:end])
