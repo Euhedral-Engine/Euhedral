@@ -86,13 +86,15 @@ pub fn decode_scratch_bytes(query_heads: u64, rows: u64) -> u64 {
 }
 
 /// Bytes of the key-split prefill's partials of a sequence whose chunks have up to `rows` rows, on a device of
-/// `sm_count` multiprocessors (0 when the device is not known: the prefill then runs unsplit).
-pub fn prefill_partials_bytes(config: &ModelConfig, rows: u64, sm_count: u32) -> u64 {
+/// `sm_count` multiprocessors (`None` when the device is not known: the widest split any device makes) with relaxed
+/// or `exact_numerics`. 0 where the split can never run.
+pub fn prefill_partials_bytes(config: &ModelConfig, rows: u64, sm_count: Option<u32>, exact_numerics: bool) -> u64 {
     kernel_partials_bytes(
         rows.min(u64::from(u32::MAX)) as u32,
         config.num_attention_heads as u32,
         config.num_key_value_heads as u32,
-        sm_count,
+        sm_count.unwrap_or(u32::MAX),
+        exact_numerics,
     )
 }
 

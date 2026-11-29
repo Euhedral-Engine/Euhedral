@@ -9,7 +9,8 @@
 // (one query load, one pass over the segment's tiles), writing the segment's running softmax state as a partial at slot
 // u + c: slots strictly increase along the axis, so they are unique and at most units + grid - 2. The combine kernel
 // then merges the partials of every unit in axis order, so a unit's result depends only on (rows, start, cacheLength,
-// grid).
+// grid). The launch needs grid <= the total number of tiles W, so that every CTA owns at least one tile and writes its
+// slots; a CTA with no tile would leave a slot unwritten and the combine kernel would read stale data.
 //
 // A partial is, for each query head of the group and each of the 16 rows, 256 FP32 values of the unnormalised output
 // followed by the row's running maximum and denominator (258 floats).

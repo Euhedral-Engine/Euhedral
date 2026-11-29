@@ -540,7 +540,7 @@ pub fn plan_closest(
     // more than the setting, the reserve is what they need: admission counts it and the account refuses less.
     let mtp = draft_depth > 0 && profile.speculation == Speculation::Mtp;
     let drafter = footprint::drafter_bytes(config, profile.speculation, draft_depth, chunk);
-    let partials = footprint::prefill_partials_bytes(config, chunk, inputs.multiprocessors.unwrap_or(0));
+    let partials = footprint::prefill_partials_bytes(config, chunk, inputs.multiprocessors, inputs.exact_numerics);
     let first_state = footprint::first_state_bytes(config, kv_format, verified_rows, mtp, chunk) + drafter + partials;
     let mtp_cache = if mtp {
         footprint::mtp_cache_bytes(config, kv_format, max_tokens)
