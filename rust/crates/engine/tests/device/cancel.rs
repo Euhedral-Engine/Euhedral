@@ -515,6 +515,8 @@ fn cancel_one_of_two_staged_sequences() {
     settings.kernels.graphs.captures_per_view = 8;
     settings.batching.max_sequences = 2;
     settings.prefix_cache.size = ByteSize(0);
+    // The limit is made from a plan at this chunk, so the engine runs at it.
+    settings.batching.prefill_chunk_tokens = Auto::Value(PREFILL_CHUNK as u32);
     let limit = common::limit_to_stage(&machine.library, &settings, 1 << 30);
     common::limit_gpu(&mut settings, limit);
     let (_card, runtime) = common::engine(&settings, &machine.library);

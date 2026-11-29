@@ -69,6 +69,8 @@ fn settings(artifact: &Path, max_tokens: u32) -> Settings {
     });
     settings.context.max_tokens = max_tokens;
     settings.kernels.graphs.captures_per_view = 8;
+    // The limits of the staged and disk tiers are made from a plan at this chunk, so the engine runs at it.
+    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     settings
 }
 
