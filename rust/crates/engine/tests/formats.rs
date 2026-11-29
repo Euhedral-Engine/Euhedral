@@ -11,6 +11,7 @@ mod formats {
     use std::sync::Arc;
 
     use euhedral_inference_cuda::DevicePtr;
+    use euhedral_inference_cuda::launch::Modes;
     use euhedral_inference_cuda::launch::nvfp4::skinny_target_ctas;
     use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
     use euhedral_inference_engine::formats::{
@@ -73,6 +74,7 @@ mod formats {
     }
 
     /// One trellis linear of the RCO artifact's layer shapes at a row count, under one set of kernel thresholds.
+    #[derive(Clone)]
     struct Case {
         name: &'static str,
         n: u64,
@@ -127,7 +129,8 @@ mod formats {
                         segments: ends.len() as u64,
                         ends: &ends,
                     };
-                    let scratch = TrellisLinear::new(target, mma, whole_k, wide).scratch_for(&shape, rows as u64, true);
+                    let scratch =
+                        TrellisLinear::new(target, mma, whole_k, wide, mma).scratch_for(&shape, rows as u64, true);
                     cases.push(Case {
                         name,
                         n,
@@ -156,6 +159,14 @@ mod formats {
     const SCRATCH: u64 = 0x7_0000_0000;
 
     fn plan_lines(case: &Case, format: &TrellisLinear, fp8: bool, row_exact: bool) -> Vec<String> {
+        let mode = LinearMode {
+            row_exact,
+            prefill: false,
+        };
+        plan_lines_as(case, format, fp8, mode)
+    }
+
+    fn plan_lines_as(case: &Case, format: &TrellisLinear, fp8: bool, mode: LinearMode) -> Vec<String> {
         let shape = TrellisShape {
             n: case.n,
             k: case.k,
@@ -175,10 +186,6 @@ mod formats {
                 bytes: case.scratch as usize,
             },
         };
-        let mode = LinearMode {
-            row_exact,
-            prefill: true,
-        };
         let mut lines = Vec::new();
         format
             .plan(&shape, &operands, case.rows, mode, fp8, &mut |launch: Launch| {
@@ -190,7 +197,7 @@ mod formats {
     }
 
     fn format_of(case: &Case) -> TrellisLinear {
-        TrellisLinear::new(case.target, case.mma, case.whole_k, case.wide)
+        TrellisLinear::new(case.target, case.mma, case.whole_k, case.wide, case.mma)
     }
 
     #[test]
@@ -220,7 +227,7 @@ mod formats {
 
     #[test]
     fn a_verification_beyond_the_tensor_core_limit_stays_on_the_tensor_core_route() {
-        let format = TrellisLinear::new(560, 16, 64, 128);
+        let format = TrellisLinear::new(560, 16, 64, 128, 16);
         let case = cases().into_iter().find(|case| case.name == "mlp/down").unwrap();
         let big = Case {
             rows: 100,
@@ -240,6 +247,73 @@ mod formats {
                 .iter()
                 .any(|line| line.starts_with("euhedral_trellis_decode_bf16"))
         );
+    }
+
+    /// The kernels of a plan's launches, and the prepass's operand layout.
+    fn kernels_of(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                let name = line.split(' ').next().unwrap_or_default();
+                let layout = line.rsplit(',').next().filter(|_| name == "euhedral_trellis_prepass");
+                format!(
+                    "{name}{}",
+                    layout.map(|layout| format!(" {layout}")).unwrap_or_default()
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_prompts_rows_take_the_route_of_the_engines_chunk_at_any_rows() {
+        let prompt = LinearMode {
+            row_exact: false,
+            prefill: true,
+        };
+        for case in cases() {
+            for chunk in [case.mma, 2 * case.mma] {
+                if case.rows > chunk {
+                    continue;
+                }
+                let format = TrellisLinear::new(case.target, case.mma, case.whole_k, case.wide, chunk);
+                let at = |rows: usize, fp8: bool| {
+                    let case = Case {
+                        rows,
+                        scratch: 1 << 40,
+                        ..case.clone()
+                    };
+                    kernels_of(&plan_lines_as(&case, &format, fp8, prompt))
+                };
+                let (name, rows) = (case.name, case.rows);
+                let kernels = at(rows, true);
+                if chunk > case.mma {
+                    // The prefill route multiplies on the row-exact BF16 GEMM, whose rows have the same bits at any
+                    // row count.
+                    assert!(
+                        kernels.iter().any(|k| k == "euhedral_trellis_decode_bf16"),
+                        "{name} {rows}: {kernels:?}"
+                    );
+                    assert!(kernels.iter().all(|k| !k.contains("fp8")), "{name} {rows}: {kernels:?}");
+                    assert_eq!(
+                        at(rows, false),
+                        kernels,
+                        "{name} {rows}: the prefill route takes no FP8"
+                    );
+                } else {
+                    assert_eq!(kernels, at(1, true), "{name} at {rows} rows of a chunk of {chunk}");
+                    assert!(
+                        kernels.iter().any(|k| k == "euhedral_trellis_mma_rows64_fp8"),
+                        "{name} {rows}: {kernels:?}"
+                    );
+                    let fp16 = at(rows, false);
+                    assert!(
+                        fp16.iter()
+                            .all(|k| !k.contains("fp8") && !k.contains("decode_bf16") && !k.ends_with(" i2")),
+                        "{name} {rows}: without FP8 the tensor-core route on FP16: {fp16:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -286,16 +360,16 @@ mod formats {
             mma
         };
         // 70 multiprocessors aim for 560 blocks, 48 for 384, and a stated value is taken as it is.
-        let seventy = splits_of(&TrellisLinear::from_settings(&settings, 70));
-        assert_eq!(seventy, splits_of(&TrellisLinear::new(560, 512, 64, 128)));
+        let seventy = splits_of(&TrellisLinear::from_settings(&settings, 70, 2048));
+        assert_eq!(seventy, splits_of(&TrellisLinear::new(560, 512, 64, 128, 2048)));
         assert!(seventy.contains("grid=32,18,1"), "{seventy}");
-        let forty_eight = splits_of(&TrellisLinear::from_settings(&settings, 48));
+        let forty_eight = splits_of(&TrellisLinear::from_settings(&settings, 48, 2048));
         assert!(forty_eight.contains("grid=32,12,1"), "{forty_eight}");
         let stated = TrellisKernelSettings {
             target_blocks: Auto::Value(140),
             ..settings
         };
-        assert!(splits_of(&TrellisLinear::from_settings(&stated, 70)).contains("grid=32,5,1"));
+        assert!(splits_of(&TrellisLinear::from_settings(&stated, 70, 2048)).contains("grid=32,5,1"));
     }
 
     fn nvfp4(out: u64, input: u64, layout: WeightLayout) -> WeightRef {
@@ -313,7 +387,11 @@ mod formats {
     }
 
     fn route_of(format: &Nvfp4Linear, weight: &WeightRef, rows: usize, row_exact: bool) -> Nvfp4Route {
-        format.route_of(weight, rows, row_exact, false).unwrap()
+        let modes = Modes {
+            row_exact,
+            ..Modes::default()
+        };
+        format.route_of(weight, rows, modes).unwrap()
     }
 
     #[test]
@@ -383,14 +461,23 @@ mod formats {
         for rows in [1usize, 8, 20, 100] {
             let weight = nvfp4(5120, 5120, WeightLayout::RowSplitK128V1);
             assert_eq!(
-                native.route_of(&weight, rows, false, true).unwrap(),
+                native
+                    .route_of(
+                        &weight,
+                        rows,
+                        Modes {
+                            exact_numerics: true,
+                            ..Modes::default()
+                        }
+                    )
+                    .unwrap(),
                 Nvfp4Route::Reference
             );
         }
         // A weight that is not a two-dimensional NVFP4 object has no route.
         let mut bf16 = nvfp4(5120, 5120, WeightLayout::RowSplitK128V1);
         bf16.format = WeightFormat::Bf16;
-        assert_eq!(native.route_of(&bf16, 1, false, false), None);
+        assert_eq!(native.route_of(&bf16, 1, Modes::default()), None);
     }
 
     #[test]
@@ -458,6 +545,28 @@ mod formats {
     }
 
     #[test]
+    fn nvfp4_scratch_of_a_prompts_rows_is_the_native_routes_at_any_rows() {
+        use euhedral_inference_engine::formats::LinearFormat;
+        let weight = nvfp4(5120, 17408, WeightLayout::RowSplitK128V1);
+        let prompt = LinearMode {
+            row_exact: false,
+            prefill: true,
+        };
+        let native = Nvfp4Linear::with_native_route(true, 70);
+        let portable = Nvfp4Linear::with_native_route(false, 70);
+        for rows in [1usize, 8, 9, 65] {
+            let own = nvfp4_native_scratch_bytes(rows as u64, 17408, 5120, TARGET_CTAS);
+            let skinny = nvfp4_native_scratch_bytes((rows as u64).min(64), 17408, 5120, TARGET_CTAS);
+            assert_eq!(
+                native.scratch_bytes(&weight, rows, prompt) as u64,
+                own.max(skinny),
+                "{rows} rows"
+            );
+            assert_eq!(portable.scratch_bytes(&weight, rows, prompt), 0, "{rows} rows");
+        }
+    }
+
+    #[test]
     fn nvfp4_scratch_covers_every_smaller_launch() {
         use euhedral_inference_engine::formats::LinearFormat;
         // Every NVFP4 projection of the RCO artifact: the heads and the MTP layer.
@@ -520,7 +629,8 @@ mod formats {
                 suh_rows: 1,
             }),
         };
-        let format = TrellisLinear::new(560, 512, 64, 128);
+        let format = TrellisLinear::new(560, 512, 64, 128, 2048);
+        let at_the_limit = TrellisLinear::new(560, 512, 64, 128, 512);
         let decode = LinearMode::default();
         let prefill = LinearMode {
             row_exact: false,
@@ -529,9 +639,21 @@ mod formats {
         // 17408 inputs, 5120 outputs, one segment: the activations of one row, and the split partials.
         let one = format.scratch_bytes(&weight, 1, decode);
         assert!(one > 17408 * 2);
-        assert_eq!(format.scratch_bytes(&weight, 1, prefill), one);
-        // Above the tensor-core limit only a prefill launch needs the decoded object and the rotated outputs.
-        assert!(format.scratch_bytes(&weight, 1024, prefill) > format.scratch_bytes(&weight, 1024, decode));
+        // On an engine whose chunk is above the tensor-core limit a prompt's launch takes the prefill route at any rows:
+        // it alone needs the decoded object and the rotated outputs. At the limit a prompt stays on the tensor-core
+        // route, and only a launch above it needs them.
+        for rows in [1, 512, 1024] {
+            assert!(
+                format.scratch_bytes(&weight, rows, prefill) > format.scratch_bytes(&weight, rows, decode),
+                "{rows} rows"
+            );
+        }
+        assert_eq!(at_the_limit.scratch_bytes(&weight, 1, prefill), one);
+        assert_eq!(
+            at_the_limit.scratch_bytes(&weight, 512, prefill),
+            at_the_limit.scratch_bytes(&weight, 512, decode)
+        );
+        assert!(at_the_limit.scratch_bytes(&weight, 1024, prefill) > at_the_limit.scratch_bytes(&weight, 1024, decode));
         let mut nvfp4 = nvfp4(5120, 5120, WeightLayout::RowSplitK128V1);
         nvfp4.trellis = weight.trellis.clone();
         assert_eq!(format.scratch_bytes(&nvfp4, 1, decode), 0, "not a trellis object");

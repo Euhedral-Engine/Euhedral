@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use euhedral_gpu::cuda::CudaKernel;
 use euhedral_gpu::{LaneEnqueue, LaneStream};
-use euhedral_inference_cuda::launch::attention::Partials;
+use euhedral_inference_cuda::launch::attention::{Partials, prefill_partials_bytes};
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, LaneOps, PinnedPool};
 use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
@@ -66,6 +66,8 @@ pub struct LayerForward {
     delta: DeviceBuffer,
     alpha: DeviceBuffer,
     beta: DeviceBuffer,
+    /// The folded prefill attention's state for up to `max_rows` rows ([`prefill_partials_bytes`]).
+    fold: DeviceBuffer,
     position: DeviceBuffer,
     slots: Vec<Slot>,
     library: Arc<CudaLibrary>,
@@ -124,6 +126,7 @@ impl LayerForward {
             hidden_bytes,
             FP32_BYTES * rows * u64::from(shape.value_heads),
             FP32_BYTES * rows * u64::from(shape.value_heads),
+            prefill_partials_bytes(max_rows, shape.heads, shape.kv_heads, false).max(8),
             8,
         ];
         let mut made = Vec::with_capacity(sizes.len());
@@ -153,12 +156,13 @@ impl LayerForward {
             delta,
             alpha,
             beta,
+            fold,
             position,
-        ] = match <[DeviceBuffer; 11]>::try_from(made) {
+        ] = match <[DeviceBuffer; 12]>::try_from(made) {
             Ok(buffers) => buffers,
             Err(made) => {
                 free_all(lane, made);
-                return Err(ForwardError::Invalid("the workspace is 11 buffers".to_owned()));
+                return Err(ForwardError::Invalid("the workspace is 12 buffers".to_owned()));
             }
         };
         Ok(LayerForward {
@@ -176,6 +180,7 @@ impl LayerForward {
             delta,
             alpha,
             beta,
+            fold,
             position,
             slots: Vec::new(),
             library: Arc::clone(library),
@@ -507,7 +512,10 @@ impl LayerForward {
             0,
             self.position.ptr(),
             DevicePtr::NULL,
-            Partials::NONE,
+            Partials {
+                ptr: self.fold.ptr(),
+                bytes: self.fold.bytes() as u64,
+            },
         )?;
         Ok(())
     }
@@ -626,6 +634,7 @@ impl LayerForward {
             delta,
             alpha,
             beta,
+            fold,
             position,
             slots,
             released,
@@ -652,7 +661,7 @@ impl LayerForward {
         }
         released.drain(&mut free);
         for buffer in [
-            normalized, first, second, mixed, context, gate_up, swiglu, delta, alpha, beta, position,
+            normalized, first, second, mixed, context, gate_up, swiglu, delta, alpha, beta, fold, position,
         ] {
             free(buffer);
         }

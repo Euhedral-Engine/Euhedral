@@ -10,7 +10,7 @@ cache takes no device memory: the context length and the weight residency are th
 | Property | Default | Meaning |
 |---|---|---|
 | `prefix-cache.size` | 4GiB | Pinned host memory for the cache. 0 turns it off. Memory that cannot be pinned turns it off with a warning, and the engine serves as before. |
-| `prefix-cache.checkpoint-tokens` | 2048 | Prompt tokens between stored checkpoints. A multiple of 512, the prefill chunk. |
+| `prefix-cache.checkpoint-tokens` | 2048 | Prompt tokens between stored checkpoints. A positive multiple of 256, the checkpoint granule, and of the prefill chunk. |
 | `prefix-cache.copy-piece-bytes` | 16MiB | The most bytes one copy between a sequence and the arena moves. A checkpoint is copied in groups of pieces, each group holding at most this many bytes and running in its own frame chained behind the one before (a single piece larger than this is a group of its own), so one long copy never holds a transfer lane for its whole length; only the last group reports to the cache. Only the Rust engine reads it. |
 
 The arena is one allocation, 2 MiB aligned with `MADV_HUGEPAGE` and `MADV_COLLAPSE`, registered with `cudaHostRegister`:
@@ -19,7 +19,8 @@ pinning falls to 4 KiB pages.
 
 ## What is stored
 
-A checkpoint is the complete state of a sequence at a token position `p`, and `p` is always a multiple of 512:
+A checkpoint is the complete state of a sequence at a token position `p`, and `p` is always a multiple of 256, the
+checkpoint granule:
 
 - the KV pages of the 16 full-attention layers (NVFP4, 18 KiB per token, 256-token pages);
 - the GDN convolution and recurrent buffers of the 48 linear layers (146.8 MiB, whatever the position);
@@ -32,31 +33,32 @@ nodes whose tokens equal the prompt's, comparing the tokens themselves, and take
 one prompt token to prefill: the logits of the last token have to be computed. Nodes are evicted least recently used
 first, only when they have no children and no restore is reading them.
 
-A prefill takes a checkpoint after every `prefix-cache-checkpoint-tokens`, and at the last chunk boundary before the
-prompt ends (where the next chunk is the final one). The second is what lets a follow-up that repeats or extends the
-prompt skip all but the last chunk, whatever the prompt's length.
+A prefill takes a checkpoint after every `prefix-cache.checkpoint-tokens`, and at the last multiple of 256 before the
+prompt ends. A prompt's chunks end at each of them (`PromptCheckpoints::chunk_rows`), so a chunk may be shorter than
+`batching.prefill-chunk-tokens`. The second is what lets a follow-up that repeats or extends the prompt prefill only
+its last 256 tokens or fewer, whatever the prompt's length.
 
-## Why checkpoints sit on the chunk grid
+## Why a restore is exact
 
-Prefill state depends on how the prompt was split into chunks. The same 1536 tokens prefilled in chunks of other sizes
-leave different bits in almost every buffer (measured over 192 buffers, every GDN buffer and
-every full KV page, on qwen3_8_27b_q3; no automated check reproduces it):
+Prefill state does not depend on how the prompt is cut into chunks, as long as each chunk starts on the 256-token
+grid. A restored sequence prefills the rest of the prompt in other chunks than a cold run (from the restored position,
+ending at its own checkpoints), and it still ends with the cold run's state, bit for bit, and samples its tokens. On
+one engine, every part of a prompt's prefill gives a row the same bits whatever the chunk's rows and start:
 
-| Chunk size | Buffers that differ from the 512-token partition |
-|---|---|
-| 512 (repeated) | 0 |
-| 1024 | 189 |
-| 256 | 189 |
-| 700 | 189 |
-| 1000 | 191 |
-| 1536 | 190 |
+- attention folds each query row's keys in fixed pieces of 4096 keys aligned to position 0, merged in piece order
+  (`nvfp4_prefill_fa2_fold.cuh`), at any rows;
+- the NVFP4 linears of a prompt take the tile kernel at any rows, never the skinny split-K or the decode kernels;
+- the trellis linears of a prompt take one route at any rows, chosen by the engine's chunk (the prefill route above
+  `kernels.trellis.tensor-core-max-tokens`, else the tensor-core route on 64-row whole-K blocks);
+- the residual norm and the GDN recurrence of a prompt take their many-row kernels at any rows.
 
-A sequence restored at a multiple of 512 prefills the rest in the chunks a cold run uses, so it ends with the state a
-cold run has, buffer for buffer, and the tokens it samples are the cold run's (the tokens are checked by `rust/crates/engine/tests/device/prefix_restore.rs`; the buffer-for-buffer equality has no automated check). A
-checkpoint at any other position would continue in other chunks. That rules out the two checkpoints that look natural,
-the state at the end of a prompt and the state at the end of a generation, whenever they fall off the chunk grid: the
-prompt's end is stored only when its length is a multiple of the interval, and the state after a generation (decode
-state is not prefill state either) never is. The last chunk boundary before the prompt's end stands in for the first.
+Decode and verification keep their own kernels. Two engines with different chunks, or different trellis thresholds, can
+give different bits; the cache belongs to one engine. `rust/crates/engine/tests/device/cut_invariance.rs` checks the
+state and the tokens under several cuts, and `prefix_restore.rs`, `prefix_mtp.rs` and `prefix_dflash2.rs` check that
+a restored run samples a cold run's tokens at the engine's own chunk.
+
+The state at the end of a generation is decode state, not prefill state, so it is never stored. The last multiple of
+256 before a prompt's end stands in for the prompt's end.
 
 ## Capture and restore
 
@@ -151,14 +153,19 @@ state only up to the first token where their prompts differ.
 
 ## Limits
 
-- A prompt shorter than 512 tokens has no checkpoint, and one of 513 to 1024 tokens reuses at most its first 512.
+- A prompt of 256 tokens or fewer has no checkpoint and is not looked up; a longer one reuses at most its last
+  multiple of 256 before its end.
 - The GDN state of a checkpoint is 147 MiB regardless of the position, so a short span costs far more in GDN state than
   in KV. A smaller interval stores more checkpoints in the same arena at a lower reuse per checkpoint.
 - Only the first prompt of a session uses the cache. The server opens a session per request.
 
 ## Rejected
 
-- Checkpoints at the end of a prompt and of a generation at positions off the chunk grid: not exact (above).
+- Checkpoints at positions off the 256-token grid (the end of a prompt or of a generation): a chunk that starts off the
+  grid has no exactness guarantee, and the state after a generation is not prefill state.
+- Cutting prompts only on the chunk grid, so that a restored run cuts as a cold run does: it ties checkpoints to the
+  chunk and lets the cache's history choose the bits. Prefill gives the same bits under any cut on the grid instead
+  (above).
 - A hash of the token prefix as the key: the tree compares tokens, which is exact and needs no hash to collide.
 - Keeping the last sequence on the device: the device holds the weights, one sequence's KV and its working set; a second
   sequence would come out of the context length or the weights' residency.

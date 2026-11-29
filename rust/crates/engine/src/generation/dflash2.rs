@@ -148,7 +148,7 @@ impl Owner {
             .checkpoints
             .as_ref()
             .is_some_and(|checkpoints| checkpoints.wants(end));
-        let refs = self.admit_context(start, rows, checkpoint)?;
+        let refs = self.admit_context(start, rows, true, checkpoint)?;
         if let Some(refs) = refs
             && let Some(run) = self.run.as_mut()
             && let Some(addresses) = SequenceAddresses::new(refs, &self.shared.config)
@@ -163,8 +163,15 @@ impl Owner {
     }
 
     /// Admits the context update of `rows` rows from the position `start`, chained to the quantum behind it unless
-    /// `capture` is set, which returns the references the update was admitted with.
-    fn admit_context(&mut self, start: u64, rows: usize, capture: bool) -> Result<Option<SequenceRefs>, String> {
+    /// `capture` is set, which returns the references the update was admitted with. `prompt` is whether any of the
+    /// rows are the prompt's.
+    fn admit_context(
+        &mut self,
+        start: u64,
+        rows: usize,
+        prompt: bool,
+        capture: bool,
+    ) -> Result<Option<SequenceRefs>, String> {
         let admission = Admission {
             role: Role::Context,
             kind: QuantumKind::Context,
@@ -172,6 +179,7 @@ impl Owner {
             start,
             source: None,
             pdl: false,
+            prompt,
             logits: 0,
             replay: Vec::new(),
             last_chunk: false,
@@ -186,12 +194,14 @@ impl Owner {
         let drafter = config.dflash2.as_ref().ok_or("the model has no DFlash2 drafter")?;
         let Some(run) = self.run.as_mut() else { return Ok(()) };
         let base = run.position;
+        let prompt_rows = run.prompt.len() as u64;
         let Mode::Speculative { state, .. } = &mut run.mode else {
             return Err("a speculative step in a request that does not speculate".to_string());
         };
         let step = state.begin_drafter_step(base, drafts, &config)?;
+        // The first step's update takes the last chunk's rows of the prompt; later ones take generated rows alone.
         if let Some((start, rows)) = step.context {
-            self.admit_context(start, rows, false)?;
+            self.admit_context(start, rows, start < prompt_rows, false)?;
         }
         let mut tokens = vec![drafter.mask_token; drafter.block_size];
         tokens[0] = step.current;
@@ -203,6 +213,7 @@ impl Owner {
             start: base,
             source: None,
             pdl: false,
+            prompt: false,
             logits: drafter.drafts_per_block(),
             replay: Vec::new(),
             last_chunk: false,
@@ -217,6 +228,7 @@ impl Owner {
             start: base,
             source: Some(KvSource::Base),
             pdl: base < OVERLAP_MAX_START_POSITION,
+            prompt: false,
             logits: drafts + 1,
             replay: step.replay,
             last_chunk: false,

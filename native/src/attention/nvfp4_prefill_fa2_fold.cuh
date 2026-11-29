@@ -17,7 +17,7 @@
 // that piece holds a lower ticket, so a CTA that has started owns it, and piece 0 never waits: the launch always
 // completes, in any order the device starts its CTAs, and that order changes the speed, never a value.
 //
-// Memory (`state`): the counters, kCounterBytes(units) bytes (the ticket, then fold[u] per unit), zero at the launch
+// Memory (`state`): the counters, counter_bytes(units) bytes (the ticket, then fold[u] per unit), zero at the launch
 // (euhedral_attention_prefill_fold_reset), then per unit, per query head of the group and per row, 256 FP32 values of
 // the unnormalised output and the row's running maximum and denominator (kStateFloats floats).
 namespace fa2fold {

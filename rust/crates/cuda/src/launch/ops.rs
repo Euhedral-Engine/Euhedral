@@ -452,12 +452,8 @@ where
             out_features,
             weights_byte_size: weights_bytes,
         };
-        let plan = plan_linear(
-            &operands,
-            self.modes.exact_numerics,
-            self.table.dispatch().skinny_target_ctas(),
-        )
-        .map_err(|error| refused(CALL, error))?;
+        let plan = plan_linear(&operands, self.modes, self.table.dispatch().skinny_target_ctas())
+            .map_err(|error| refused(CALL, error))?;
         self.enqueue_all(plan.launches())
     }
 
@@ -488,7 +484,7 @@ where
             scratch,
             scratch_bytes,
             self.table.dispatch().skinny_target_ctas(),
-            self.modes.exact_numerics,
+            self.modes,
         )
         .map_err(|error| refused(CALL, error))?;
         self.enqueue_all(plan.launches())

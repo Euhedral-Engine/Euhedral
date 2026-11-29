@@ -25,7 +25,8 @@ pub enum View {
     /// An MTP draft over `rows` rows, at most [`DECODE_MAX_ROWS`]: a recursive draft row, or a catch-up that fits the
     /// decode kernels.
     Draft { rows: usize },
-    /// An MTP catch-up over more than [`DECODE_MAX_ROWS`] rows, whose quantized linears take the expansion scratch.
+    /// An MTP catch-up over more than [`DECODE_MAX_ROWS`] rows, or over a prompt's rows at any count, whose quantized
+    /// linears take the expansion scratch.
     CatchUp { rows: usize },
     /// The DFlash2 drafter's context update over `rows` committed rows.
     Context { rows: usize },
@@ -34,13 +35,14 @@ pub enum View {
 }
 
 impl View {
-    /// The view of a quantum of `kind` over `rows` rows.
-    pub fn of(kind: QuantumKind, rows: usize) -> View {
+    /// The view of a quantum of `kind` over `rows` rows; `prompt` is whether its rows are a prompt's, which a draft
+    /// quantum runs as a catch-up at any rows, so that the topology does not depend on how the prompt is cut.
+    pub fn of(kind: QuantumKind, rows: usize, prompt: bool) -> View {
         match kind {
             QuantumKind::Prefill => View::PrefillChunk,
             QuantumKind::Decode => View::Decode,
             QuantumKind::Verify => View::Verify { rows },
-            QuantumKind::Draft if rows <= DECODE_MAX_ROWS => View::Draft { rows },
+            QuantumKind::Draft if rows <= DECODE_MAX_ROWS && !prompt => View::Draft { rows },
             QuantumKind::Draft => View::CatchUp { rows },
             QuantumKind::Context => View::Context { rows },
             QuantumKind::Block => View::Block,
@@ -173,12 +175,19 @@ mod tests {
 
     #[test]
     fn a_quantum_runs_the_view_java_selects() {
-        assert_eq!(View::of(QuantumKind::Prefill, 512), View::PrefillChunk);
-        assert_eq!(View::of(QuantumKind::Prefill, 3), View::PrefillChunk);
-        assert_eq!(View::of(QuantumKind::Decode, 1), View::Decode);
-        assert_eq!(View::of(QuantumKind::Verify, 5), View::Verify { rows: 5 });
-        assert_eq!(View::of(QuantumKind::Draft, 8), View::Draft { rows: 8 });
-        assert_eq!(View::of(QuantumKind::Draft, 9), View::CatchUp { rows: 9 });
+        assert_eq!(View::of(QuantumKind::Prefill, 512, true), View::PrefillChunk);
+        assert_eq!(View::of(QuantumKind::Prefill, 3, true), View::PrefillChunk);
+        assert_eq!(View::of(QuantumKind::Decode, 1, false), View::Decode);
+        assert_eq!(View::of(QuantumKind::Verify, 5, false), View::Verify { rows: 5 });
+        assert_eq!(View::of(QuantumKind::Draft, 8, false), View::Draft { rows: 8 });
+        assert_eq!(View::of(QuantumKind::Draft, 9, false), View::CatchUp { rows: 9 });
+    }
+
+    #[test]
+    fn a_draft_quantum_over_a_prompts_rows_is_a_catch_up_at_any_rows() {
+        for rows in [1, 2, 8, 9] {
+            assert_eq!(View::of(QuantumKind::Draft, rows, true), View::CatchUp { rows });
+        }
     }
 
     #[test]

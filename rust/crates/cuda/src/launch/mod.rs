@@ -31,13 +31,17 @@ pub enum PlanError {
     RouteUnavailable,
 }
 
-/// The launch modes: row-exact execution and exact numerics (`row_exact`, `exact_numerics`).
+/// The launch modes: row-exact execution, exact numerics and prompt rows (`row_exact`, `exact_numerics`, `prompt`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modes {
     /// Every row computes as a one-row launch would.
     pub row_exact: bool,
     /// The key-ordered softmax sum and the per-element decode kernel.
     pub exact_numerics: bool,
+    /// The rows are a prompt's: every operator whose kernel would change with the row count runs its multi-row route
+    /// at any rows, so a row's bits do not depend on how the prompt is cut into launches (each launch starting on the
+    /// 16-row grid of the attention's query tiles). Row-exact execution and exact numerics take precedence.
+    pub prompt: bool,
 }
 
 /// `pointer + bytes` wrapping, never a panic.

@@ -176,12 +176,13 @@ impl LaneTable {
         &self.library
     }
 
-    /// The modes a submission of the table's lanes launches in: `row_exact` as the quantum says, exact numerics as the
-    /// library has them selected for the process.
-    pub fn modes(&self, row_exact: bool) -> Modes {
+    /// The modes a submission of the table's lanes launches in: `row_exact` and `prompt` as the quantum says, exact
+    /// numerics as the library has them selected for the process.
+    pub fn modes(&self, row_exact: bool, prompt: bool) -> Modes {
         Modes {
             row_exact,
             exact_numerics: self.library.exact_numerics(),
+            prompt,
         }
     }
 
@@ -196,7 +197,7 @@ impl LaneTable {
         work: impl FnOnce(&mut dyn LaneOps) -> Result<R, E>,
     ) -> Result<(R, Marker), SubmitError> {
         let home = Marker::new(DeviceQueue::id(lane), Lane::lane(lane), 0);
-        let modes = self.modes(row_exact);
+        let modes = self.modes(row_exact, false);
         let mut refused = None;
         let made = lane.submit_marked(|queue| {
             let mut ops = RusteeOps::new(queue, &self.kernels, modes).on_lane(&self.library, home);
@@ -217,7 +218,7 @@ impl LaneTable {
     /// and after it. For code that has no kernel to queue, such as a test reading a buffer back.
     pub fn submit_host<R>(&self, lane: &CudaQueue, call: impl FnOnce() -> R) -> Result<(R, Marker), SubmitError> {
         let home = Marker::new(DeviceQueue::id(lane), Lane::lane(lane), 0);
-        let modes = self.modes(false);
+        let modes = self.modes(false, false);
         let made = lane.submit_marked(|queue| {
             let ops = RusteeOps::new(queue, &self.kernels, modes).on_lane(&self.library, home);
             ops.on_lent_stream(|_| call())
@@ -1620,7 +1621,7 @@ pub fn run_stage<L: StageLaunch + ?Sized>(
         .lanes
         .get(id)
         .ok_or_else(|| fatal(format!("lane {} is not in the lane table", id.0)))?;
-    let modes = quantum.lanes.modes(quantum.mode.row_exact);
+    let modes = quantum.lanes.modes(quantum.mode.row_exact, quantum.mode.prompt);
     let table = quantum.lanes.kernels();
     let waits = cx.waits.iter().copied().chain(stage.waits(quantum));
     let marker = submit_on(&**lane, waits, &quantum.unmarked, |queue| {

@@ -23,10 +23,11 @@ use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, KernelOps};
 use euhedral_inference_engine::formats::{LinearFormat, LinearMode, Nvfp4Linear, ScratchRegion, TrellisLinear};
 use euhedral_inference_engine::kernels::kernel_sources;
 use euhedral_inference_engine::model::{Residence, TrellisParts, WeightRef};
+use euhedral_inference_engine::residency::planner::MAX_AUTO_PREFILL_CHUNK_TOKENS;
 use euhedral_inference_engine::runtime::open_device;
 use euhedral_inference_quantization::assemble::{ObjectBytes, SourceSet, TrellisBytes, read_object};
 use euhedral_inference_quantization::mixed::{Bench, MixedError, QuantOption, Shape, hide_launches, launch_mode};
-use euhedral_inference_settings::Settings;
+use euhedral_inference_settings::{Auto, Settings};
 use euhedral_io::AsyncIo;
 
 /// BF16 0.0078125 (2^-7), the bits the input is filled with: a normal, nonzero value, so the launches read real values
@@ -125,6 +126,11 @@ impl<'a> DeviceBench<'a> {
             .map_err(|error| failed("the stream", error))?;
         let stream = streams.pop().ok_or_else(|| failed("the stream", "none was opened"))?;
         let queue = stream.queue();
+        // Prompt rows take the route of the engine's chunk: the stated one, or the largest `auto` resolves to.
+        let prompt_chunk = match settings.batching.prefill_chunk_tokens {
+            Auto::Value(chunk) => chunk as usize,
+            Auto::Auto => MAX_AUTO_PREFILL_CHUNK_TOKENS as usize,
+        };
         let gate = [
             DeviceBuffer::alloc(library, GATE_CHUNK_BYTES).map_err(|error| failed("the gate buffer", error))?,
             DeviceBuffer::alloc(library, GATE_CHUNK_BYTES).map_err(|error| failed("the gate buffer", error))?,
@@ -136,7 +142,7 @@ impl<'a> DeviceBench<'a> {
             table,
             stream,
             queue,
-            trellis: TrellisLinear::from_settings(&settings.kernels.trellis, library.device().sm_count),
+            trellis: TrellisLinear::from_settings(&settings.kernels.trellis, library.device().sm_count, prompt_chunk),
             nvfp4: Nvfp4Linear::new(library),
             gate,
             gate_copies: GATE_START_COPIES,

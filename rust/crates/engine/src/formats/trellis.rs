@@ -12,6 +12,10 @@
 //! - **Prefill route** (more rows, not a verification): the object decoded to BF16 in rotated space, multiplied per
 //!   segment on the row-exact BF16 GEMM, then the epilogue.
 //!
+//! A prompt's rows (`LinearMode::prefill`) take one route at any rows, chosen by the engine's prefill chunk: the
+//! prefill route when the chunk is above `tensor-core-max-tokens`, else the tensor-core route in blocks of 64 rows,
+//! whole K, on FP8 operands where the device has them. So a prompt row's bits do not depend on how the prompt is cut.
+//!
 //! The split depends on the shape and the target alone, never on the rows.
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -94,6 +98,8 @@ pub struct TrellisLinear {
     tensor_core_max_rows: u64,
     whole_k_rows: u64,
     wide_rows: u64,
+    /// The engine's prefill chunk: the most rows a prompt's launch has.
+    prompt_rows: u64,
     exact_numerics: bool,
     record: bool,
     /// Whether the device has the block-scaled FP8 kernels: 0 not asked yet, 1 yes, 2 no.
@@ -104,18 +110,21 @@ impl TrellisLinear {
     /// Linears with `target_blocks` thread blocks to aim the K split for (`kernels.trellis.target-blocks`, 8 per
     /// streaming multiprocessor unless stated), keeping up to `tensor_core_max_tokens` rows of a launch other than a
     /// verification on the tensor-core route, with whole-K blocks from `whole_k_min_tokens` rows and blocks of 64
-    /// rows from `wide_block_min_tokens`.
+    /// rows from `wide_block_min_tokens`; a prompt's launches, of at most `prefill_chunk` rows, take the route that
+    /// chunk selects (the module's rule).
     pub fn new(
         target_blocks: usize,
         tensor_core_max_tokens: usize,
         whole_k_min_tokens: usize,
         wide_block_min_tokens: usize,
+        prefill_chunk: usize,
     ) -> Self {
         Self {
             target_blocks: target_blocks as u64,
             tensor_core_max_rows: tensor_core_max_tokens as u64,
             whole_k_rows: whole_k_min_tokens as u64,
             wide_rows: wide_block_min_tokens as u64,
+            prompt_rows: prefill_chunk as u64,
             exact_numerics: false,
             record: false,
             fp8: AtomicU8::new(0),
@@ -123,8 +132,8 @@ impl TrellisLinear {
     }
 
     /// Linears with the thresholds `settings` state on a device of `sm_count` streaming multiprocessors: the target
-    /// blocks are 8 per multiprocessor unless stated (`TrellisSettings.of`).
-    pub fn from_settings(settings: &TrellisKernelSettings, sm_count: u32) -> Self {
+    /// blocks are 8 per multiprocessor unless stated (`TrellisSettings.of`); `prefill_chunk` is the engine's.
+    pub fn from_settings(settings: &TrellisKernelSettings, sm_count: u32, prefill_chunk: usize) -> Self {
         let target = match settings.target_blocks {
             Auto::Value(blocks) => blocks as usize,
             Auto::Auto => 8 * sm_count as usize,
@@ -134,6 +143,7 @@ impl TrellisLinear {
             settings.tensor_core_max_tokens as usize,
             settings.whole_k_min_tokens as usize,
             settings.wide_block_min_tokens as usize,
+            prefill_chunk,
         )
     }
 
@@ -159,12 +169,13 @@ impl TrellisLinear {
     }
 
     /// The scratch bytes of a launch of up to `rows` rows over an object of `shape`: the tensor-core route's, and, for
-    /// a prefill-capable launch above the tensor-core row limit, the larger prefill route's
-    /// (`TrellisFormat.scratchBytes` and `decodeScratchBytes`).
+    /// a prefill-capable launch (`prefill`) that can take the prefill route (above the tensor-core row limit, or a
+    /// prompt's rows on an engine whose chunk is), the larger of it and the prefill route's (`TrellisFormat.scratchBytes`
+    /// and `decodeScratchBytes`).
     pub fn scratch_for(&self, shape: &TrellisShape<'_>, rows: u64, prefill: bool) -> u64 {
         let thresholds = self.thresholds();
         let mut bytes = trellis_mma_bytes(thresholds, rows, shape.k, shape.n, shape.segments);
-        if prefill && rows > self.tensor_core_max_rows {
+        if prefill && rows.max(self.prompt_rows) > self.tensor_core_max_rows {
             bytes = bytes.max(trellis_prefill_bytes(rows, shape.k, shape.n, shape.segments));
         }
         bytes
@@ -209,14 +220,20 @@ impl TrellisLinear {
             operands,
             rows,
             row_exact: mode.row_exact,
+            prompt: mode.prefill && !mode.row_exact,
             block_fp8,
+        };
+        let prefill_route = if run.prompt {
+            self.prompt_rows > self.tensor_core_max_rows
+        } else {
+            !mode.row_exact && rows > self.tensor_core_max_rows
         };
         if exact {
             run.reference(sink)
-        } else if mode.row_exact || rows <= self.tensor_core_max_rows {
-            run.tensor_core(sink)
-        } else {
+        } else if prefill_route {
             run.prefill(sink)
+        } else {
+            run.tensor_core(sink)
         }
     }
 
@@ -314,6 +331,8 @@ struct Run<'a> {
     operands: &'a TrellisOperands,
     rows: u64,
     row_exact: bool,
+    /// A prompt's rows, not a verification's: the tensor-core route takes one kernel for them at any rows.
+    prompt: bool,
     block_fp8: bool,
 }
 
@@ -379,9 +398,12 @@ impl Run<'_> {
         let splits = splits(shape.k, shape.n, thresholds.target_ctas);
         let activations = self.activations_bytes();
         let scratch = operands.scratch.ptr;
-        if self.rows >= self.linear.whole_k_rows {
+        // A prompt's rows on FP8 take whole K in blocks of 64 at any rows; on FP16 every row count gives a row the bits
+        // of a one-row launch.
+        let prompt_fp8 = self.prompt && self.block_fp8;
+        if self.rows >= self.linear.whole_k_rows || prompt_fp8 {
             self.require_scratch(activations)?;
-            let wide = self.rows >= self.linear.wide_rows;
+            let wide = self.rows >= self.linear.wide_rows || prompt_fp8;
             // A verification's rows must equal one-row launches bit for bit: FP16 operands and FP32 sums. Other
             // launches take block-scaled FP8 operands where the device has them.
             let block_fp8 = !self.row_exact && self.block_fp8;

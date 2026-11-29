@@ -150,19 +150,17 @@ impl AttentionScratch {
         })
     }
 
-    /// The same scratch with the memory of the key-split prefill for chunks of up to `rows` rows on a device of
-    /// `sm_count` multiprocessors, with relaxed or `exact_numerics` ([`prefill_partials_bytes`]); none when that is no
-    /// bytes. The waiting allocator:
+    /// The same scratch with the state of the folded prefill attention for prompt quanta of up to `rows` rows, with
+    /// relaxed or `exact_numerics` ([`prefill_partials_bytes`]); none when that is no bytes. The waiting allocator:
     /// startup only.
     pub fn with_prefill_partials(
         mut self,
         library: &Arc<CudaLibrary>,
         config: &ModelConfig,
         rows: u64,
-        sm_count: u32,
         exact_numerics: bool,
     ) -> Result<AttentionScratch, CudaError> {
-        let bytes = prefill_partials_bytes(config, rows, Some(sm_count), exact_numerics);
+        let bytes = prefill_partials_bytes(config, rows, exact_numerics);
         self.prefill = if bytes == 0 {
             None
         } else {
@@ -171,7 +169,7 @@ impl AttentionScratch {
         Ok(self)
     }
 
-    /// The key-split prefill's partials; none when the scratch has none, which runs the prefill unsplit.
+    /// The folded prefill attention's state; none when the scratch has none, which a prompt's attention refuses.
     pub fn prefill_partials(&self) -> Partials {
         self.prefill.as_ref().map_or(Partials::NONE, |buffer| Partials {
             ptr: buffer.ptr(),

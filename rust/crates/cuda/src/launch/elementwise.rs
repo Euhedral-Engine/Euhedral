@@ -106,9 +106,10 @@ pub struct ResidualRmsNormShape {
 
 /// The residual add and RMS norm.
 ///
-/// One row, or row-exact rows, on 16-byte aligned pointers with a width of a multiple of 8 up to 8192 and relaxed
-/// numerics run the row kernel (one CTA per row); other row-exact rows run one launch per row; the rest run the
-/// 128-thread kernel over all rows.
+/// One row that is not a prompt's, or row-exact rows, on 16-byte aligned pointers with a width of a multiple of 8 up to
+/// 8192 and relaxed numerics run the row kernel (one CTA per row); other row-exact rows run one launch per row; the rest
+/// run the 128-thread kernel over all rows, a prompt's single row too (`modes.prompt`), so that a prompt's row sums in
+/// one order however the prompt is cut.
 pub fn plan_residual_rms_norm(
     shape: &ResidualRmsNormShape,
     modes: Modes,
@@ -164,7 +165,7 @@ pub fn plan_residual_rms_norm(
         .u32(s.rows)
         .u32(s.width)
         .f32(s.epsilon);
-    if (s.rows == 1 || row_exact) && row_kernel {
+    if ((s.rows == 1 && !modes.prompt) || row_exact) && row_kernel {
         let block = (s.width / 8).div_ceil(32) * 32;
         sink(Launch::new(
             RESIDUAL_RMS_NORM_ROW,
@@ -348,14 +349,17 @@ mod tests {
     const RELAXED: Modes = Modes {
         row_exact: false,
         exact_numerics: false,
+        prompt: false,
     };
     const ROW_EXACT: Modes = Modes {
         row_exact: true,
         exact_numerics: false,
+        prompt: false,
     };
     const EXACT: Modes = Modes {
         row_exact: false,
         exact_numerics: true,
+        prompt: false,
     };
 
     fn add(rows: u32, width: u32) -> ResidualAddShape {
@@ -558,6 +562,25 @@ mod tests {
     }
 
     #[test]
+    fn residual_rms_norm_of_a_prompts_single_row_is_the_wide_launch() {
+        let prompt = Modes {
+            prompt: true,
+            ..RELAXED
+        };
+        let (launches, result) = plan_norm(&norm(1, 5120), prompt);
+        assert_eq!(result, Ok(()));
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].kernel, WIDE);
+        assert_eq!((launches[0].grid, launches[0].block), ([1, 1, 1], [128, 1, 1]));
+        // Row-exact rows keep the row kernel.
+        let row_exact = Modes {
+            prompt: true,
+            ..ROW_EXACT
+        };
+        assert_eq!(plan_norm(&norm(9, 5120), row_exact).0[0].kernel, ROW);
+    }
+
+    #[test]
     fn residual_rms_norm_many_rows_relaxed_is_one_wide_launch() {
         // rows blocks of 128, whatever the width.
         let (launches, result) = plan_norm(&norm(7, 4096), RELAXED);
@@ -572,6 +595,7 @@ mod tests {
         let both = Modes {
             row_exact: true,
             exact_numerics: true,
+            prompt: false,
         };
         assert_eq!(plan_norm(&norm(3, 4096), both).0.len(), 3);
     }
@@ -626,6 +650,7 @@ mod tests {
         let exact_rows = Modes {
             row_exact: true,
             exact_numerics: true,
+            prompt: false,
         };
         let (launches, result) = plan_norm(&shape, exact_rows);
         assert_eq!(result, Ok(()));

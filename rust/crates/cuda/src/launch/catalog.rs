@@ -239,7 +239,7 @@ const QWEN4_TABLE_LEN: usize = 36;
 /// reads each entry's size as one word.
 const DFLASH_ATTENTION_SHARED_BYTES: u32 = 32 * 276 * 4 + 2 * 32 * 280 * 2 + 16 * 136 * 2 + 64 * 4;
 
-const SPECS: [KernelSpec; 229] = [
+const SPECS: [KernelSpec; 226] = [
     spec(
         Family::LinearTable,
         "euhedral_trellis_prepass",
@@ -578,24 +578,17 @@ const SPECS: [KernelSpec; 229] = [
     ),
     spec(
         Family::Attention,
-        "euhedral_attention_prefill_fa2_nvfp4",
+        "euhedral_attention_prefill_fold_nvfp4",
         Module::Attention,
         67584,
-        false,
+        true,
     ),
     spec(
         Family::Attention,
-        "euhedral_attention_prefill_fa2_split_nvfp4",
-        Module::Attention,
-        67584,
-        false,
-    ),
-    spec(
-        Family::Attention,
-        "euhedral_attention_prefill_fa2_combine_nvfp4",
+        "euhedral_attention_prefill_fold_reset",
         Module::Attention,
         0,
-        false,
+        true,
     ),
     spec(
         Family::Attention,
@@ -704,24 +697,10 @@ const SPECS: [KernelSpec; 229] = [
     ),
     spec(
         Family::Attention,
-        "euhedral_attention_prefill_fa2_bf16",
+        "euhedral_attention_prefill_fold_bf16",
         Module::Attention,
         67584,
-        false,
-    ),
-    spec(
-        Family::Attention,
-        "euhedral_attention_prefill_fa2_split_bf16",
-        Module::Attention,
-        67584,
-        false,
-    ),
-    spec(
-        Family::Attention,
-        "euhedral_attention_prefill_fa2_combine_bf16",
-        Module::Attention,
-        0,
-        false,
+        true,
     ),
     spec(
         Family::Attention,
@@ -1587,6 +1566,9 @@ mod tests {
             "euhedral_swiglu_bf16",
             "euhedral_attention_qk_norm_rope_bf16",
             "euhedral_attention_qk_norm_rope_rows_bf16",
+            "euhedral_attention_prefill_fold_reset",
+            "euhedral_attention_prefill_fold_nvfp4",
+            "euhedral_attention_prefill_fold_bf16",
         ] {
             registered.insert(name.to_string());
         }
@@ -1776,13 +1758,13 @@ mod tests {
     #[test]
     fn the_opt_in_shared_bytes_are_the_native_ones() {
         assert_eq!(
-            kernel!("euhedral_attention_prefill_fa2_nvfp4")
+            kernel!("euhedral_attention_prefill_fold_nvfp4")
                 .spec()
                 .shared_opt_in_bytes,
             67584
         );
         assert_eq!(
-            kernel!("euhedral_attention_prefill_fa2_bf16")
+            kernel!("euhedral_attention_prefill_fold_bf16")
                 .spec()
                 .shared_opt_in_bytes,
             67584
@@ -1837,20 +1819,7 @@ mod tests {
                 .shared_opt_in_bytes,
             75264
         );
-        // The key-split prefill, in both cache formats, takes the unsplit kernel's shared bytes; its combine none.
-        assert_eq!(
-            kernel!("euhedral_attention_prefill_fa2_split_nvfp4")
-                .spec()
-                .shared_opt_in_bytes,
-            67584
-        );
-        assert_eq!(
-            kernel!("euhedral_attention_prefill_fa2_split_bf16")
-                .spec()
-                .shared_opt_in_bytes,
-            67584
-        );
-        assert_eq!(with, 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2);
+        assert_eq!(with, 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1);
     }
 
     #[test]

@@ -26,6 +26,7 @@ mod capture_exact;
 mod capture_fault;
 mod composite;
 mod constraint;
+mod cut_invariance;
 mod dflash2;
 mod flash;
 mod formats;

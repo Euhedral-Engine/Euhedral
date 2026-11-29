@@ -526,6 +526,7 @@ mod tests {
                 Modes {
                     row_exact: false,
                     exact_numerics: false,
+                    prompt: false,
                 },
                 170,
                 &mut |launch| launches.push(launch),

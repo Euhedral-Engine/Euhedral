@@ -341,12 +341,7 @@ fn the_extra_state_of_a_sequence_is_what_its_buffers_hold() {
             (plan.rows.rows as u64).max(footprint::MINIMUM_VERIFY_ROWS),
         ),
         state.device_bytes() - state.kv.device_bytes() + selections + mtp_pages
-            - footprint::prefill_partials_bytes(
-                &config,
-                plan.rows.rows as u64,
-                Some(library.device().sm_count),
-                library.exact_numerics()
-            )
+            - footprint::prefill_partials_bytes(&config, plan.rows.rows as u64, library.exact_numerics())
     );
 }
 

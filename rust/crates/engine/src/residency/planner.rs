@@ -166,7 +166,7 @@ pub struct ResidencyPlan {
     /// The device bytes each sequence beyond the first needs besides its cache ([`footprint::extra_sequence_bytes`]);
     /// 0 for a plan of one sequence.
     pub extra_sequence_bytes: u64,
-    /// Bytes of the key-split prefill's partials each sequence holds ([`footprint::prefill_partials_bytes`]); in
+    /// Bytes of the folded prefill attention's state each sequence holds ([`footprint::prefill_partials_bytes`]); in
     /// `extra_sequence_bytes` and in the first sequence's state.
     pub prefill_partials_bytes: u64,
     /// Bytes of the workspace slots at the prefill chunk's rows.
@@ -434,7 +434,8 @@ pub fn with_prefill_chunk(settings: &Settings, chunk: u32) -> Settings {
 }
 
 /// What bounds the prefill chunk: the DFlash2 drafter's window when a drafter runs (one context update takes a chunk
-/// whole), and the prefix cache's checkpoint interval when the cache is on (a chunk never crosses a checkpoint).
+/// whole), and the prefix cache's checkpoint interval when the cache is on (a chunk ends at every checkpoint, so it
+/// starts on the checkpoint grid when it is a multiple of the granule).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ChunkLimits {
     window: Option<u64>,
@@ -738,7 +739,7 @@ pub fn plan_closest(
     // more than the setting, the reserve is what they need: admission counts it and the account refuses less.
     let mtp = draft_depth > 0 && profile.speculation == Speculation::Mtp;
     let drafter = footprint::drafter_bytes(config, profile.speculation, draft_depth, chunk);
-    let partials = footprint::prefill_partials_bytes(config, chunk, inputs.multiprocessors, inputs.exact_numerics);
+    let partials = footprint::prefill_partials_bytes(config, chunk, inputs.exact_numerics);
     let first_state = footprint::first_state_bytes(config, kv_format, verified_rows, mtp, chunk) + drafter + partials;
     let mtp_cache = if mtp {
         footprint::mtp_cache_bytes(config, kv_format, max_tokens)
@@ -1152,7 +1153,7 @@ fn admit_with_cache(budgets: Budgets, layout: Layout, prefix: u64) -> Result<boo
 /// Which of a trellis object's routes a scratch is for.
 #[derive(Clone, Copy)]
 enum Route {
-    /// Every route the object may take at the rows: the tensor-core route and, above its row limit, the prefill route.
+    /// Every route the object may take at the rows: the tensor-core route and the prefill route of a prompt's rows.
     Plan,
     /// The tensor-core route alone.
     TensorCore,

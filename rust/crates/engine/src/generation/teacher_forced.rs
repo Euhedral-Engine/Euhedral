@@ -65,6 +65,7 @@ impl Owner {
             start,
             source: Some(KvSource::Base),
             pdl: start < OVERLAP_MAX_START_POSITION,
+            prompt: false,
             logits: rows,
             replay: Vec::new(),
             last_chunk: false,

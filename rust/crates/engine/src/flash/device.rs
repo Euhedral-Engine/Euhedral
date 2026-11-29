@@ -283,6 +283,7 @@ impl DeviceStepper {
                 let mode = SubmitMode {
                     pdl: false,
                     row_exact: false,
+                    prompt: false,
                 };
                 let mut quantum = Quantum::new(
                     step.kind,

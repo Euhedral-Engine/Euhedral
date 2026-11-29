@@ -415,6 +415,7 @@ impl Owner {
             start,
             source: Some(KvSource::Mtp),
             pdl: false,
+            prompt: true,
             logits: 0,
             replay: Vec::new(),
             last_chunk: false,
@@ -466,6 +467,7 @@ impl Owner {
             start,
             source: Some(KvSource::Base),
             pdl: start < OVERLAP_MAX_START_POSITION,
+            prompt: false,
             logits: 0,
             replay: state.take_replay(&config),
             last_chunk: false,
@@ -507,6 +509,8 @@ impl Owner {
         state.drafted_at = None;
         let mtp_start = state.mtp_position;
         let catch_up_rows = catch_up.len();
+        // The first catch-up pairs the last chunk's rows of the prompt; later ones pair generated rows alone.
+        let pairs_prompt = mtp_start + 1 < run.prompt.len() as u64;
 
         // The catch-up writes the step's current token and the first draft to the step tokens.
         let admission = Admission {
@@ -516,6 +520,7 @@ impl Owner {
             start: mtp_start,
             source: Some(KvSource::Mtp),
             pdl: false,
+            prompt: pairs_prompt,
             logits: 1,
             replay: Vec::new(),
             last_chunk: false,
@@ -537,6 +542,7 @@ impl Owner {
                 start: mtp_start + catch_up_rows as u64 + index as u64 - 1,
                 source: Some(KvSource::Mtp),
                 pdl: false,
+                prompt: false,
                 logits: 1,
                 replay: Vec::new(),
                 last_chunk: false,
@@ -557,6 +563,7 @@ impl Owner {
             start: base,
             source: Some(KvSource::Base),
             pdl: base < OVERLAP_MAX_START_POSITION,
+            prompt: false,
             logits: drafts + 1,
             replay,
             last_chunk: false,

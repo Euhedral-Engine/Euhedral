@@ -1015,6 +1015,13 @@ impl EngineRuntime {
         self.generations.panic_after_admissions(quanta);
     }
 
+    /// A test hook: the prompt's first chunks have the sizes of `plan` (each at most the stated chunk, and ending at the
+    /// prompt's end); the chunk rule applies after them.
+    #[cfg(feature = "test-oracles")]
+    pub fn cut_plan_for_tests(&self, plan: &[usize]) {
+        self.generations.cut_plan(plan);
+    }
+
     /// A test hook: with `settle`, a speculative request that ends at its token budget ends with one decode quantum that
     /// feeds its last token, so that the sequence holds what greedy decode of one more token leaves (the replay of the
     /// last verification has run).

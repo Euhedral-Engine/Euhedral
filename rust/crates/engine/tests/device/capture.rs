@@ -247,6 +247,7 @@ impl World {
             Arc::new(TrellisLinear::from_settings(
                 &TrellisKernelSettings::default(),
                 library.device().sm_count,
+                residency.rows.rows as usize,
             )),
             Arc::new(Nvfp4Linear::new(&library)),
         );
@@ -562,6 +563,7 @@ impl Run {
         let mode = SubmitMode {
             pdl: self.pdl && matches!(kind, QuantumKind::Decode | QuantumKind::Verify) && start < 1024,
             row_exact: kind == QuantumKind::Verify,
+            prompt: kind == QuantumKind::Prefill,
         };
         let tokens: Vec<u32> = (0..rows as u64).map(|row| token(start + row)).collect();
         let mut quantum = Quantum::new(
@@ -1171,6 +1173,7 @@ impl Light {
             SubmitMode {
                 pdl: false,
                 row_exact: row_exact_mode,
+                prompt: kind == QuantumKind::Prefill,
             },
             Arc::clone(&self.config),
             self.table.clone(),

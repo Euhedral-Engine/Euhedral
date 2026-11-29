@@ -307,6 +307,14 @@ impl Generation {
             #[cfg(feature = "test-oracles")]
             settle_after_speculation: AtomicBool::new(false),
             #[cfg(feature = "test-oracles")]
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                clippy::absolute_paths,
+                reason = "a test hook set before a request and read by its owner"
+            )]
+            cut_plan: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "test-oracles")]
             copy_admitted: OnceLock::new(),
             #[cfg(feature = "test-oracles")]
             restore_reserved: OnceLock::new(),
@@ -354,6 +362,7 @@ impl Generation {
             Arc::new(TrellisLinear::from_settings(
                 &core.settings.kernels.trellis,
                 library.device().sm_count,
+                residency.rows.rows as usize,
             )),
             Arc::new(Nvfp4Linear::new(library)),
         );
@@ -543,6 +552,14 @@ impl Generation {
     #[cfg(feature = "test-oracles")]
     pub(crate) fn settle_after_speculation(&self, settle: bool) {
         self.shared.settle_after_speculation.store(settle, Ordering::Release);
+    }
+
+    /// The test hook: the prompt's first chunks have these sizes.
+    #[cfg(feature = "test-oracles")]
+    pub(crate) fn cut_plan(&self, plan: &[usize]) {
+        if let Ok(mut held) = self.shared.cut_plan.lock() {
+            *held = plan.to_vec();
+        }
     }
 
     /// The test hook: the engine records no graphs from now on. Only while no request runs.
@@ -805,6 +822,14 @@ impl Generations {
     pub(crate) fn settle_after_speculation(&self, settle: bool) {
         for generation in &self.generations {
             generation.settle_after_speculation(settle);
+        }
+    }
+
+    /// The test hook: the prompt's first chunks have these sizes.
+    #[cfg(feature = "test-oracles")]
+    pub(crate) fn cut_plan(&self, plan: &[usize]) {
+        for generation in &self.generations {
+            generation.cut_plan(plan);
         }
     }
 

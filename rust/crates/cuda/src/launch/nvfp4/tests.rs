@@ -8,6 +8,19 @@ const OUTPUT: u64 = 0x3000;
 const SCRATCH: u64 = 0x4000;
 /// Skinny CTAs of the 70-multiprocessor reference device the expected values below were worked on.
 const TARGET_CTAS: u64 = skinny_target_ctas(70);
+/// The default modes.
+const PLAIN: Modes = Modes {
+    row_exact: false,
+    exact_numerics: false,
+    prompt: false,
+};
+/// Exact numerics.
+const EXACT: Modes = Modes {
+    exact_numerics: true,
+    ..PLAIN
+};
+/// A prompt's rows.
+const PROMPT: Modes = Modes { prompt: true, ..PLAIN };
 
 fn at(address: u64) -> DevicePtr {
     // SAFETY: the plan only does arithmetic on the address and never dereferences it.
@@ -29,7 +42,7 @@ fn operands(rows: u32, in_features: u32, out_features: u32, layout: Nvfp4Layout)
 fn linear(rows: u32, in_features: u32, out_features: u32) -> Nvfp4Plan {
     plan_linear(
         &operands(rows, in_features, out_features, Nvfp4Layout::Plain),
-        false,
+        PLAIN,
         TARGET_CTAS,
     )
     .unwrap()
@@ -41,7 +54,7 @@ fn native(rows: u32, in_features: u32, out_features: u32, layout: Nvfp4Layout) -
         at(SCRATCH),
         u64::MAX,
         TARGET_CTAS,
-        false,
+        PLAIN,
     )
     .unwrap()
 }
@@ -101,7 +114,7 @@ fn the_four_warp_tile_takes_32_rows_per_cta_only_where_that_still_fills_the_devi
     ] {
         let plan = plan_linear(
             &operands(1, 17408, 5120, Nvfp4Layout::Plain),
-            false,
+            PLAIN,
             skinny_target_ctas(sm_count),
         )
         .unwrap();
@@ -116,7 +129,7 @@ fn the_four_warp_tile_takes_32_rows_per_cta_only_where_that_still_fills_the_devi
     // The grouped kernels and the SD4 layout follow the same choice.
     let plan = plan_linear(
         &operands(20, 17408, 5120, Nvfp4Layout::Sd4),
-        false,
+        PLAIN,
         skinny_target_ctas(40),
     )
     .unwrap();
@@ -162,7 +175,7 @@ fn row_edges_of_the_decode_kernels() {
     assert_eq!(grouped.args.words(), [INPUT, WEIGHTS, OUTPUT, 128, 16, 9]);
     assert_eq!(grouped.args.sizes(), [8, 8, 8, 4, 4, 4]);
     // The SD4 twins and the wide tile.
-    let plan = plan_linear(&operands(20, 5248, 64, Nvfp4Layout::Sd4), false, TARGET_CTAS).unwrap();
+    let plan = plan_linear(&operands(20, 5248, 64, Nvfp4Layout::Sd4), PLAIN, TARGET_CTAS).unwrap();
     let launch = only(&plan);
     assert_eq!(launch.kernel.name(), "euhedral_nvfp4_decode_groups3_w4_sd4");
     assert_eq!((launch.grid, launch.block), ([4, 1, 1], [128, 1, 1]));
@@ -172,7 +185,7 @@ fn row_edges_of_the_decode_kernels() {
 fn reference_selection() {
     // Exact numerics, an input width that is not a multiple of 128, an output count that is not a multiple of
     // 16: the reference, grid rows * out, 128 threads, arguments rows, in, out.
-    let exact = plan_linear(&operands(1, 128, 16, Nvfp4Layout::Plain), true, TARGET_CTAS).unwrap();
+    let exact = plan_linear(&operands(1, 128, 16, Nvfp4Layout::Plain), EXACT, TARGET_CTAS).unwrap();
     let launch = only(&exact);
     assert_eq!(launch.kernel.name(), "euhedral_nvfp4_reference");
     assert_eq!(
@@ -186,7 +199,7 @@ fn reference_selection() {
     assert_eq!(only(&narrow).grid, [32, 1, 1]);
     let odd = linear(2, 128, 24);
     assert_eq!(only(&odd).grid, [48, 1, 1]);
-    let sd4 = plan_linear(&operands(40, 128, 16, Nvfp4Layout::Sd4), false, TARGET_CTAS).unwrap();
+    let sd4 = plan_linear(&operands(40, 128, 16, Nvfp4Layout::Sd4), PLAIN, TARGET_CTAS).unwrap();
     assert_eq!(only(&sd4).kernel.name(), "euhedral_nvfp4_reference_sd4");
     // The grid is capped at 2^31 - 1: 200 million rows of 16 outputs is 3.2 billion.
     let big = linear(200_000_000, 128, 16);
@@ -196,11 +209,11 @@ fn reference_selection() {
 #[test]
 fn refusals_before_any_launch() {
     let good = operands(1, 128, 16, Nvfp4Layout::Plain);
-    assert!(plan_linear(&good, false, TARGET_CTAS).is_ok());
+    assert!(plan_linear(&good, PLAIN, TARGET_CTAS).is_ok());
     let refused = |change: &dyn Fn(&mut Nvfp4Operands)| {
         let mut changed = good;
         change(&mut changed);
-        plan_linear(&changed, false, TARGET_CTAS).unwrap_err()
+        plan_linear(&changed, PLAIN, TARGET_CTAS).unwrap_err()
     };
     assert_eq!(refused(&|o| o.input = DevicePtr::NULL), PlanError::InvalidArgument);
     assert_eq!(refused(&|o| o.rows = 0), PlanError::InvalidArgument);
@@ -210,7 +223,7 @@ fn refusals_before_any_launch() {
     // 48 inputs: a valid size for the shape, but not a multiple of 32.
     let narrow = operands(1, 48, 16, Nvfp4Layout::Plain);
     assert_eq!(
-        plan_linear(&narrow, false, TARGET_CTAS).unwrap_err(),
+        plan_linear(&narrow, PLAIN, TARGET_CTAS).unwrap_err(),
         PlanError::InvalidArgument
     );
 }
@@ -288,9 +301,9 @@ fn native_skinny_without_a_split_has_no_finish_and_null_partials() {
     // The scratch it needs is the activations alone: k = 256, 32 planes: 4096 + 4096 = 8192, plus 64 = 8256.
     assert_eq!(nvfp4_native_scratch_bytes(16, 256, 4096, TARGET_CTAS), 8256);
     let operands = operands(16, 256, 4096, Nvfp4Layout::Plain);
-    assert!(plan_native(&operands, at(SCRATCH), 8256, TARGET_CTAS, false).is_ok());
+    assert!(plan_native(&operands, at(SCRATCH), 8256, TARGET_CTAS, PLAIN).is_ok());
     assert_eq!(
-        plan_native(&operands, at(SCRATCH), 8255, TARGET_CTAS, false).unwrap_err(),
+        plan_native(&operands, at(SCRATCH), 8255, TARGET_CTAS, PLAIN).unwrap_err(),
         PlanError::InvalidArgument
     );
 }
@@ -379,36 +392,36 @@ fn native_tile_plan_and_its_tensor_maps() {
 #[test]
 fn native_declines_and_refuses() {
     let tile = operands(65, 512, 256, Nvfp4Layout::Plain);
-    let scratch = |size: u64| plan_native(&tile, at(SCRATCH), size, TARGET_CTAS, false);
+    let scratch = |size: u64| plan_native(&tile, at(SCRATCH), size, TARGET_CTAS, PLAIN);
     // The tile kernel's scratch is the activations alone: 41732 bytes.
     assert!(scratch(41_732).is_ok());
     assert_eq!(scratch(41_731).unwrap_err(), PlanError::InvalidArgument);
     assert_eq!(
-        plan_native(&tile, DevicePtr::NULL, u64::MAX, TARGET_CTAS, false).unwrap_err(),
+        plan_native(&tile, DevicePtr::NULL, u64::MAX, TARGET_CTAS, PLAIN).unwrap_err(),
         PlanError::InvalidArgument
     );
     // A scratch off 16 bytes declines a tile launch but not a skinny one.
     assert_eq!(
-        plan_native(&tile, at(SCRATCH + 8), u64::MAX, TARGET_CTAS, false).unwrap_err(),
+        plan_native(&tile, at(SCRATCH + 8), u64::MAX, TARGET_CTAS, PLAIN).unwrap_err(),
         PlanError::RouteUnavailable
     );
     let skinny = operands(16, 256, 4096, Nvfp4Layout::Plain);
-    assert!(plan_native(&skinny, at(SCRATCH + 8), u64::MAX, TARGET_CTAS, false).is_ok());
+    assert!(plan_native(&skinny, at(SCRATCH + 8), u64::MAX, TARGET_CTAS, PLAIN).is_ok());
     // Exact numerics, a width that is not a multiple of 128.
     assert_eq!(
-        plan_native(&tile, at(SCRATCH), u64::MAX, TARGET_CTAS, true).unwrap_err(),
+        plan_native(&tile, at(SCRATCH), u64::MAX, TARGET_CTAS, EXACT).unwrap_err(),
         PlanError::RouteUnavailable
     );
     let odd = operands(16, 192, 4096, Nvfp4Layout::Plain);
     assert_eq!(
-        plan_native(&odd, at(SCRATCH), u64::MAX, TARGET_CTAS, false).unwrap_err(),
+        plan_native(&odd, at(SCRATCH), u64::MAX, TARGET_CTAS, PLAIN).unwrap_err(),
         PlanError::RouteUnavailable
     );
     // The tile kernels need 256 inputs (plain) or 512 (SD4): 128 inputs with 65 rows, or SD4 with 256, decline.
     for (in_features, layout) in [(128, Nvfp4Layout::Plain), (256, Nvfp4Layout::Sd4)] {
         let shape = operands(65, in_features, 256, layout);
         assert_eq!(
-            plan_native(&shape, at(SCRATCH), u64::MAX, TARGET_CTAS, false).unwrap_err(),
+            plan_native(&shape, at(SCRATCH), u64::MAX, TARGET_CTAS, PLAIN).unwrap_err(),
             PlanError::RouteUnavailable
         );
     }
@@ -419,7 +432,7 @@ fn native_declines_and_refuses() {
             at(SCRATCH),
             u64::MAX,
             TARGET_CTAS,
-            false
+            PLAIN
         )
         .is_ok()
     );
@@ -427,20 +440,25 @@ fn native_declines_and_refuses() {
     let mut wrong = tile;
     wrong.weights_byte_size += 1;
     assert_eq!(
-        plan_native(&wrong, at(SCRATCH), u64::MAX, TARGET_CTAS, false).unwrap_err(),
+        plan_native(&wrong, at(SCRATCH), u64::MAX, TARGET_CTAS, PLAIN).unwrap_err(),
         PlanError::FormatMismatch
     );
     // 2^31 rows over 65536 outputs: 2^24 * 2^9 tiles = 2^33 blocks.
     let huge = operands(1 << 31, 512, 1 << 16, Nvfp4Layout::Plain);
     assert_eq!(
-        plan_native(&huge, at(SCRATCH), u64::MAX, TARGET_CTAS, false).unwrap_err(),
+        plan_native(&huge, at(SCRATCH), u64::MAX, TARGET_CTAS, PLAIN).unwrap_err(),
         PlanError::SizeOverflow
     );
 }
 
 #[test]
 fn route_of_the_engine_policy() {
-    let route = |rows, row_exact, exact| route(rows, 5120, 5120, false, row_exact, exact, true);
+    let modes = |row_exact, exact_numerics| Modes {
+        row_exact,
+        exact_numerics,
+        prompt: false,
+    };
+    let route = |rows, row_exact, exact| route(rows, 5120, 5120, false, modes(row_exact, exact), true);
     assert_eq!(route(8, false, false), Nvfp4Route::DecodeRows { rows: 8 });
     assert_eq!(route(9, false, false), Nvfp4Route::Native { skinny: true });
     assert_eq!(route(64, false, false), Nvfp4Route::Native { skinny: true });
@@ -450,9 +468,73 @@ fn route_of_the_engine_policy() {
     assert_eq!(route(33, true, false), Nvfp4Route::Reference);
     assert_eq!(route(1, false, true), Nvfp4Route::Reference);
     assert_eq!(
-        super::route(9, 5120, 5120, false, false, false, false),
+        super::route(9, 5120, 5120, false, PLAIN, false),
         Nvfp4Route::DecodeGroups { groups: 2 }
     );
+}
+
+#[test]
+fn a_prompts_rows_take_the_tile_kernel_at_any_rows() {
+    for rows in [1, 8, 9, 64, 65] {
+        assert_eq!(
+            route(rows, 5120, 5120, false, PROMPT, true),
+            Nvfp4Route::Native { skinny: false },
+            "{rows} rows"
+        );
+        // The plan is the quantization, then the tile kernel over one 128-row tile.
+        let plan = native(rows, 5120, 5120, Nvfp4Layout::Plain);
+        let prompt = plan_native(
+            &operands(rows, 5120, 5120, Nvfp4Layout::Plain),
+            at(SCRATCH),
+            u64::MAX,
+            TARGET_CTAS,
+            PROMPT,
+        )
+        .unwrap();
+        assert_eq!(prompt.launches().len(), 2, "{rows} rows");
+        assert_eq!(
+            prompt.launches()[1].kernel,
+            native(65, 5120, 5120, Nvfp4Layout::Plain).launches()[1].kernel
+        );
+        if rows > 64 {
+            assert_eq!(prompt.launches(), plan.launches());
+        }
+    }
+    // Without the native route, or with inputs the tile kernel cannot take (SD4 with 256), the scalar reference.
+    assert_eq!(route(8, 5120, 5120, false, PROMPT, false), Nvfp4Route::Reference);
+    assert_eq!(route(8, 256, 5120, true, PROMPT, true), Nvfp4Route::Reference);
+    let reference = plan_linear(&operands(8, 5120, 5120, Nvfp4Layout::Plain), PROMPT, TARGET_CTAS).unwrap();
+    assert_eq!(only(&reference).kernel, only(&linear(40, 5120, 5120)).kernel);
+    assert_eq!(
+        plan_native(
+            &operands(8, 256, 5120, Nvfp4Layout::Sd4),
+            at(SCRATCH),
+            u64::MAX,
+            TARGET_CTAS,
+            PROMPT
+        )
+        .unwrap_err(),
+        PlanError::RouteUnavailable
+    );
+}
+
+#[test]
+fn row_exact_and_exact_numerics_take_precedence_over_a_prompt() {
+    let verify = Modes {
+        row_exact: true,
+        ..PROMPT
+    };
+    let exact = Modes {
+        exact_numerics: true,
+        ..PROMPT
+    };
+    assert_eq!(
+        route(8, 5120, 5120, false, verify, true),
+        Nvfp4Route::DecodeRows { rows: 8 }
+    );
+    assert_eq!(route(8, 5120, 5120, false, exact, true), Nvfp4Route::Reference);
+    let decode = plan_linear(&operands(8, 5120, 5120, Nvfp4Layout::Plain), verify, TARGET_CTAS).unwrap();
+    assert_eq!(only(&decode).kernel, only(&linear(8, 5120, 5120)).kernel);
 }
 
 #[test]
@@ -508,7 +590,7 @@ fn the_skinny_target_is_two_blocks_per_multiprocessor() {
 fn the_skinny_grid_and_scratch_follow_the_device() {
     let shape = operands(16, 4096, 4096, Nvfp4Layout::Plain);
     let grid_y = |sms: u32| {
-        let plan = plan_native(&shape, at(SCRATCH), u64::MAX, skinny_target_ctas(sms), false).unwrap();
+        let plan = plan_native(&shape, at(SCRATCH), u64::MAX, skinny_target_ctas(sms), PLAIN).unwrap();
         plan.launches()[1].grid[1]
     };
     assert_eq!(grid_y(70), 3);
