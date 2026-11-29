@@ -1,6 +1,7 @@
 #pragma once
 #include "nvfp4_kv.cuh"
 #include "bf16_kv.cuh"
+#include "fp8_kv.cuh"
 #include <mma.h>
 #include "common/pdl.cuh"
 
@@ -93,6 +94,48 @@ struct Bf16Kv {
     }
 };
 
+struct Fp8Kv {
+    static constexpr unsigned kRowBytes = fp8kv::kRowBytes;
+    static __device__ __forceinline__ const unsigned char* cache_row(
+            const unsigned char* const* pages, unsigned int token, unsigned int head, unsigned int heads) {
+        return fp8kv::cache_row(pages, token, head, heads);
+    }
+    static __device__ __forceinline__ float element(const unsigned char* row, unsigned int d) {
+        return fp8kv::element(row, d);
+    }
+    // Rows hold keys and values as computed.
+    static __device__ __forceinline__ void rotate(float (&)[8], unsigned int) {}
+    // This lane's part of q.k over the contiguous dimensions 8 lane .. 8 lane + 7: eight code bytes, one scale.
+    static __device__ __forceinline__ float key_dot(const unsigned char* key, const float (&q)[8], unsigned int lane) {
+        const uint2 codes = reinterpret_cast<const uint2*>(key)[lane];
+        const unsigned w[2] = {codes.x, codes.y};
+        float dot = 0;
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const float2 a = fp8kv::e4m3x2_to_float2(w[j]), b = fp8kv::e4m3x2_to_float2(w[j] >> 16);
+            dot = fmaf(q[4 * j], a.x, dot);
+            dot = fmaf(q[4 * j + 1], a.y, dot);
+            dot = fmaf(q[4 * j + 2], b.x, dot);
+            dot = fmaf(q[4 * j + 3], b.y, dot);
+        }
+        return dot * fp8kv::scale_float(key[fp8kv::kCodeBytes + lane / 2]);
+    }
+    static __device__ __forceinline__ void value_accumulate(
+            const unsigned char* value, float (&acc)[8], float a, float b, unsigned int lane) {
+        const uint2 codes = reinterpret_cast<const uint2*>(value)[lane];
+        const unsigned w[2] = {codes.x, codes.y};
+        const float weighted = b * fp8kv::scale_float(value[fp8kv::kCodeBytes + lane / 2]);
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const float2 x = fp8kv::e4m3x2_to_float2(w[j]), y = fp8kv::e4m3x2_to_float2(w[j] >> 16);
+            acc[4 * j] = fmaf(x.x, weighted, acc[4 * j] * a);
+            acc[4 * j + 1] = fmaf(x.y, weighted, acc[4 * j + 1] * a);
+            acc[4 * j + 2] = fmaf(y.x, weighted, acc[4 * j + 2] * a);
+            acc[4 * j + 3] = fmaf(y.y, weighted, acc[4 * j + 3] * a);
+        }
+    }
+};
+
 // Split the context across CTAs; each warp scans a disjoint subsequence of the
 // split using warp shuffles only. Shared memory is used once to combine warps.
 // The exact twin of the relaxed kernel below: lane l owns dimensions l + 32 d.
@@ -161,6 +204,7 @@ static __device__ __forceinline__ void attention_decode_exact(
     }
 EUHEDRAL_ATTENTION_DECODE_EXACT(euhedral_attention_decode_nvfp4_exact, Nvfp4Kv)
 EUHEDRAL_ATTENTION_DECODE_EXACT(euhedral_attention_decode_bf16_exact, Bf16Kv)
+EUHEDRAL_ATTENTION_DECODE_EXACT(euhedral_attention_decode_fp8_exact, Fp8Kv)
 
 // The merge of one query head (block `head` of the one-row merge grid). Lane l owns dimensions l + 32 d. The split
 // statistics are gathered across the lanes first (lane s holds splits s and s + 32; at most 64) and the per-split
@@ -227,6 +271,7 @@ static __device__ __forceinline__ void attention_merge_head(unsigned int head,
     }
 EUHEDRAL_ATTENTION_MERGE(euhedral_attention_merge_nvfp4, Nvfp4Kv)
 EUHEDRAL_ATTENTION_MERGE(euhedral_attention_merge_bf16, Bf16Kv)
+EUHEDRAL_ATTENTION_MERGE(euhedral_attention_merge_fp8, Fp8Kv)
 
 // Relaxed decode attention: lane l owns the contiguous dimensions 8l .. 8l + 7, so each cached row costs
 // one 32-bit code load and one scale byte per lane for K and again for V (NVFP4; 16 bytes per lane for BF16; the
@@ -301,6 +346,7 @@ static __device__ __forceinline__ void attention_decode_block(unsigned int block
     }
 EUHEDRAL_ATTENTION_DECODE(euhedral_attention_decode_nvfp4, Nvfp4Kv)
 EUHEDRAL_ATTENTION_DECODE(euhedral_attention_decode_bf16, Bf16Kv)
+EUHEDRAL_ATTENTION_DECODE(euhedral_attention_decode_fp8, Fp8Kv)
 
 // Row-exact multi-row twins for speculative verification. blockIdx.y is the verified row, which attends
 // the keys up to start + row with the split count and block partition of the one-row launch at that
@@ -324,6 +370,7 @@ EUHEDRAL_ATTENTION_DECODE(euhedral_attention_decode_bf16, Bf16Kv)
     }
 EUHEDRAL_ATTENTION_DECODE_ROWS(euhedral_attention_decode_nvfp4_rows, Nvfp4Kv)
 EUHEDRAL_ATTENTION_DECODE_ROWS(euhedral_attention_decode_bf16_rows, Bf16Kv)
+EUHEDRAL_ATTENTION_DECODE_ROWS(euhedral_attention_decode_fp8_rows, Fp8Kv)
 
 // The key splits of a verified row over `length` keys (from the GQA twin's switch): 32-key splits, at most 64 (the
 // partials a row holds) and, when `ctas` is not 0, at most ctas / keyHeads (at least 1), so that a grid of keyHeads x
@@ -353,3 +400,4 @@ static __device__ __forceinline__ unsigned int attention_verify_splits(
     }
 EUHEDRAL_ATTENTION_MERGE_ROWS(euhedral_attention_merge_nvfp4_rows, Nvfp4Kv)
 EUHEDRAL_ATTENTION_MERGE_ROWS(euhedral_attention_merge_bf16_rows, Bf16Kv)
+EUHEDRAL_ATTENTION_MERGE_ROWS(euhedral_attention_merge_fp8_rows, Fp8Kv)

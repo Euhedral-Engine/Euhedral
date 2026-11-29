@@ -413,8 +413,9 @@ fn name(text: &str) -> Result<String, String> {
 fn kv_format(text: &str) -> Result<KvFormat, String> {
     match text.to_ascii_lowercase().as_str() {
         "nvfp4" => Ok(KvFormat::Nvfp4),
+        "fp8" => Ok(KvFormat::Fp8),
         "bf16" => Ok(KvFormat::Bf16),
-        _ => Err(format!("must be nvfp4, bf16 or auto: {text}")),
+        _ => Err(format!("must be nvfp4, fp8, bf16 or auto: {text}")),
     }
 }
 

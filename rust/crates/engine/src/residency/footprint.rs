@@ -23,10 +23,12 @@ pub const DRAFT_TWIN_ROWS: u64 = 8;
 const DECODE_SPLITS: u64 = 64;
 const DECODE_SPLIT_FLOATS: u64 = 258;
 
-/// Bytes of one 256-value head row.
+/// Bytes of one 256-value head row: NVFP4 packs 128 code bytes and 16 scale bytes, FP8 holds 256 code bytes and 16
+/// scale bytes (one per 16 values), BF16 the 256 values as computed.
 pub fn head_row_bytes(format: KvFormat) -> u64 {
     match format {
         KvFormat::Nvfp4 => 144,
+        KvFormat::Fp8 => 272,
         KvFormat::Bf16 => 512,
     }
 }

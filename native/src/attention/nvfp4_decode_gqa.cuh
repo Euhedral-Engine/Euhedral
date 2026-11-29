@@ -177,6 +177,61 @@ template <> struct Format<Bf16Kv> {
         }
     };
 };
+// FP8: 272-byte rows, a multiple of 16 bytes and 68 words, so the eight rows of a fragment fall in distinct banks.
+template <> struct Format<Fp8Kv> {
+    static constexpr unsigned kRow = fp8kv::kRowBytes;
+    static __device__ __forceinline__ void issue(unsigned char* raw, const unsigned char* const* keyPages, unsigned base,
+            unsigned end, unsigned head, unsigned heads, unsigned lane) {
+#pragma unroll
+        for (int j = 0; j < 9; j++) {
+            const unsigned chunk = lane + 32u * j, t = chunk / 17u, offset = chunk % 17u;
+            if (chunk < KT * 17u && base + t < end)
+                cp_async16(raw + t * kRow + offset * 16u, fp8kv::cache_row(keyPages, base + t, head, heads) + offset * 16u);
+        }
+    }
+    struct Keys {
+        const unsigned char* row0;
+        const unsigned char* row1;
+        __device__ __forceinline__ Keys(const unsigned char* first, const unsigned char* second) : row0(first), row1(second) {}
+        // Dimensions 16 k + 2 tig, + 1 and 16 k + 8 + 2 tig, + 1 of each row: two code bytes each, one scale per row.
+        __device__ __forceinline__ void fragment(int k, unsigned tig, const unsigned*, unsigned (&a)[4]) const {
+            const unsigned scale0 = fp8kv::scale_half2(row0[fp8kv::kCodeBytes + k]);
+            const unsigned scale1 = fp8kv::scale_half2(row1[fp8kv::kCodeBytes + k]);
+            const unsigned short* codes0 = reinterpret_cast<const unsigned short*>(row0 + k * 16) + tig;
+            const unsigned short* codes1 = reinterpret_cast<const unsigned short*>(row1 + k * 16) + tig;
+            a[0] = fp8kv::half2_multiply(fp8kv::e4m3x2_to_half2(codes0[0]), scale0);
+            a[1] = fp8kv::half2_multiply(fp8kv::e4m3x2_to_half2(codes1[0]), scale1);
+            a[2] = fp8kv::half2_multiply(fp8kv::e4m3x2_to_half2(codes0[4]), scale0);
+            a[3] = fp8kv::half2_multiply(fp8kv::e4m3x2_to_half2(codes1[4]), scale1);
+        }
+    };
+    typedef Keys LightKeys;
+    struct Values {
+        uint4 codes[8];
+        unsigned scales[8];
+        __device__ __forceinline__ void load(const unsigned char* const* valuePages, unsigned base, unsigned end,
+                unsigned head, unsigned heads, unsigned lane) {
+#pragma unroll
+            for (unsigned it = 0; it < 8; it++) {
+                const unsigned token = base + 2 * it + (lane >> 4);
+                const bool valid = token < end;
+                const unsigned char* row = fp8kv::cache_row(valuePages, valid ? token : base, head, heads);
+                codes[it] = valid ? reinterpret_cast<const uint4*>(row)[lane & 15u] : make_uint4(0, 0, 0, 0);
+                scales[it] = valid ? row[fp8kv::kCodeBytes + (lane & 15u)] : fp8kv::kUnitScale;
+            }
+        }
+        __device__ __forceinline__ void expand(__half* vbuf, const unsigned*, unsigned lane) const {
+#pragma unroll
+            for (unsigned it = 0; it < 8; it++) {
+                uint4 low, high;
+                fp8kv::dequantize16_f16(codes[it], fp8kv::scale_half2(scales[it]), low, high);
+                uint4* dst = reinterpret_cast<uint4*>(vbuf + (2 * it + (lane >> 4)) * STRIDE + (lane & 15u) * 16);
+                dst[0] = low;
+                dst[1] = high;
+            }
+        }
+    };
+};
 }  // namespace gqa_decode
 namespace gqa_decode {
 // One (KV head, split) block of the decode attention below; `block` is its index in the one-row grid. 96 threads.
@@ -370,6 +425,7 @@ static __device__ __forceinline__ unsigned first_fused_row(
     }
 EUHEDRAL_ATTENTION_DECODE_GQA(euhedral_attention_decode_gqa_nvfp4, Nvfp4Kv)
 EUHEDRAL_ATTENTION_DECODE_GQA(euhedral_attention_decode_gqa_bf16, Bf16Kv)
+EUHEDRAL_ATTENTION_DECODE_GQA(euhedral_attention_decode_gqa_fp8, Fp8Kv)
 
 // Row-exact multi-row twin for speculative verification: blockIdx.y is the verified row, which attends
 // the keys up to start + row exactly as the one-row launch above at that position would (the split count is the
@@ -396,3 +452,4 @@ EUHEDRAL_ATTENTION_DECODE_GQA(euhedral_attention_decode_gqa_bf16, Bf16Kv)
     }
 EUHEDRAL_ATTENTION_DECODE_GQA_ROWS(euhedral_attention_decode_gqa_nvfp4_rows, Nvfp4Kv)
 EUHEDRAL_ATTENTION_DECODE_GQA_ROWS(euhedral_attention_decode_gqa_bf16_rows, Bf16Kv)
+EUHEDRAL_ATTENTION_DECODE_GQA_ROWS(euhedral_attention_decode_gqa_fp8_rows, Fp8Kv)

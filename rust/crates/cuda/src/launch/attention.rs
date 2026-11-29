@@ -14,6 +14,7 @@ use crate::launch::{Modes, PlanError, advance};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheFormat {
     Nvfp4,
+    Fp8,
     Bf16,
 }
 
@@ -70,10 +71,26 @@ const BF16: Kernels = Kernels {
     fused: None,
 };
 
+const FP8: Kernels = Kernels {
+    append: kernel!("euhedral_attention_kv_append_fp8"),
+    prefill: kernel!("euhedral_attention_prefill32_fp8"),
+    prefill_exact: kernel!("euhedral_attention_prefill32_fp8_exact"),
+    prefill_fold: kernel!("euhedral_attention_prefill_fold_fp8"),
+    decode: kernel!("euhedral_attention_decode_fp8"),
+    decode_exact: kernel!("euhedral_attention_decode_fp8_exact"),
+    decode_gqa: kernel!("euhedral_attention_decode_gqa_fp8"),
+    merge: kernel!("euhedral_attention_merge_fp8"),
+    decode_rows: kernel!("euhedral_attention_decode_fp8_rows"),
+    decode_gqa_rows: kernel!("euhedral_attention_decode_gqa_fp8_rows"),
+    merge_rows: kernel!("euhedral_attention_merge_fp8_rows"),
+    fused: None,
+};
+
 impl CacheFormat {
     const fn kernels(self) -> &'static Kernels {
         match self {
             CacheFormat::Nvfp4 => &NVFP4,
+            CacheFormat::Fp8 => &FP8,
             CacheFormat::Bf16 => &BF16,
         }
     }
@@ -139,7 +156,7 @@ pub const fn verify_splits(keys: u32, key_heads: u32, ctas: u32) -> u32 {
 pub const fn decode_ctas(format: CacheFormat, sm_count: u32) -> u32 {
     match format {
         CacheFormat::Nvfp4 => sm_count,
-        CacheFormat::Bf16 => 0,
+        CacheFormat::Fp8 | CacheFormat::Bf16 => 0,
     }
 }
 
@@ -151,7 +168,7 @@ fn launch(kernel: KernelId, grid: [u32; 3], block: u32, shared_bytes: u32, args:
     Launch::new(kernel, grid, [block, 1, 1], shared_bytes, args)
 }
 
-/// The shape of `attention_kv_append_{nvfp4,bf16}`.
+/// The shape of `attention_kv_append_{nvfp4,fp8,bf16}`.
 #[derive(Clone, Copy, Debug)]
 pub struct AppendShape {
     pub query_key: DevicePtr,
@@ -323,7 +340,7 @@ impl Partials {
     };
 }
 
-/// The shape of `attention_causal_{nvfp4,bf16}`.
+/// The shape of `attention_causal_{nvfp4,fp8,bf16}`.
 #[derive(Clone, Copy, Debug)]
 pub struct CausalShape {
     pub query_key: DevicePtr,

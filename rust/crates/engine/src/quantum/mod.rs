@@ -395,6 +395,7 @@ impl Quantum {
 fn cache_format(format: KvFormat) -> CacheFormat {
     match format {
         KvFormat::Nvfp4 => CacheFormat::Nvfp4,
+        KvFormat::Fp8 => CacheFormat::Fp8,
         KvFormat::Bf16 => CacheFormat::Bf16,
     }
 }

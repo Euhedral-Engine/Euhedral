@@ -170,6 +170,17 @@ impl Launch for KvAppend {
                     start,
                     position,
                 ),
+                KvFormat::Fp8 => kernels.attention_kv_append_fp8(
+                    query_key,
+                    gate,
+                    keys,
+                    values,
+                    rows_u32,
+                    query_width,
+                    key_width,
+                    start,
+                    position,
+                ),
                 KvFormat::Bf16 => kernels.attention_kv_append_bf16(
                     query_key,
                     gate,
@@ -268,6 +279,22 @@ impl Launch for AttentionCausal {
             let position = quantum.position_of(segment.index);
             match cache.format() {
                 KvFormat::Nvfp4 => kernels.attention_causal_nvfp4(
+                    query_key,
+                    gate,
+                    keys,
+                    values,
+                    output,
+                    rows_u32,
+                    query_heads,
+                    key_heads,
+                    head_dim,
+                    cache_length,
+                    start,
+                    position,
+                    scratch,
+                    partials,
+                ),
+                KvFormat::Fp8 => kernels.attention_causal_fp8(
                     query_key,
                     gate,
                     keys,

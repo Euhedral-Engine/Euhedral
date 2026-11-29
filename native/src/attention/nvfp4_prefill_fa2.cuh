@@ -164,6 +164,44 @@ static __device__ __forceinline__ void produce(Bf16Kv, __half* kv, const unsigne
         mbarrier_arrive(&mbarriers[slot]);
     }
 }
+// FP8 rows: each thread expands eight 16-value groups per plane, loaded once the slot is free.
+static __device__ __forceinline__ void produce(Fp8Kv, __half* kv, const unsigned*, unsigned long long* mbarriers,
+        const unsigned char* const* keyPages, const unsigned char* const* valuePages, unsigned kh, unsigned keyHeads,
+        unsigned last, unsigned first_tile, unsigned tiles, unsigned issued, unsigned pt) {
+    using namespace nvfp4pipe;
+    constexpr unsigned kThreads = kProducerWarps * 32, kPerThread = KT * fp8kv::kGroups / kThreads;
+    for (unsigned tile = first_tile; tile < tiles; tile++) {
+        const unsigned base = tile * KT, count = issued + tile - first_tile, slot = count & 1u;
+        if (count >= 2) mbarrier_wait(&mbarriers[2 + slot], ((count >> 1) - 1) & 1u);
+#pragma unroll
+        for (unsigned plane = 0; plane < 2; plane++) {
+            const unsigned char* const* pages = plane == 0 ? keyPages : valuePages;
+            uint4 codes[kPerThread];
+            unsigned scales[kPerThread];
+#pragma unroll
+            for (unsigned i = 0; i < kPerThread; i++) {
+                const unsigned group_index = pt + kThreads * i, token = base + group_index / fp8kv::kGroups;
+                const bool valid = token < last;
+                const unsigned char* row = fp8kv::cache_row(pages, valid ? token : base, kh, keyHeads);
+                const unsigned slot_index = group_index % fp8kv::kGroups;
+                codes[i] = valid ? reinterpret_cast<const uint4*>(row)[slot_index] : make_uint4(0, 0, 0, 0);
+                scales[i] = valid ? row[fp8kv::kCodeBytes + slot_index] : fp8kv::kUnitScale;
+            }
+            __half* destination_plane = kv + (slot * 2 + plane) * KT * STRIDE;
+#pragma unroll
+            for (unsigned i = 0; i < kPerThread; i++) {
+                const unsigned group_index = pt + kThreads * i;
+                uint4 low, high;
+                fp8kv::dequantize16_f16(codes[i], fp8kv::scale_half2(scales[i]), low, high);
+                uint4* destination = reinterpret_cast<uint4*>(destination_plane + (group_index / fp8kv::kGroups) * STRIDE
+                        + (group_index % fp8kv::kGroups) * 16);
+                destination[0] = low;
+                destination[1] = high;
+            }
+        }
+        mbarrier_arrive(&mbarriers[slot]);
+    }
+}
 }  // namespace fa2
 
 namespace fa2 {
