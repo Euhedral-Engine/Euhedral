@@ -1091,7 +1091,10 @@ mod tests {
         let verify = causal(CacheFormat::Fp8, &shape(5, 59_000), RELAXED).unwrap();
         assert_eq!(
             names(&verify),
-            ["euhedral_attention_decode_gqa_fp8_rows", "euhedral_attention_merge_fp8_rows"]
+            [
+                "euhedral_attention_decode_gqa_fp8_rows",
+                "euhedral_attention_merge_fp8_rows"
+            ]
         );
         assert_eq!(*verify[0].args.words().last().unwrap(), 0);
         let append = append(CacheFormat::Fp8, &append_shape(2)).unwrap();

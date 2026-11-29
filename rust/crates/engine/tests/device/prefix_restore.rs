@@ -30,7 +30,7 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, KvFormat, ModelSettings, Settings};
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
@@ -54,12 +54,14 @@ fn machine() -> Option<Machine> {
     Some(Machine { artifact, library })
 }
 
-fn settings(artifact: &Path, sequences: u32, cache: ByteSize) -> Settings {
+/// The settings of a test engine over an attention cache of `format`.
+fn settings_in(artifact: &Path, sequences: u32, cache: ByteSize, format: Auto<KvFormat>) -> Settings {
     let mut settings = Settings::with_model(ModelSettings {
         artifact: artifact.to_path_buf(),
         name: "test".to_string(),
     });
     settings.context.max_tokens = 4096;
+    settings.context.kv_cache_format = format;
     settings.kernels.graphs.captures_per_view = 8;
     settings.batching.max_sequences = sequences;
     settings.prefix_cache.size = cache;
@@ -67,13 +69,29 @@ fn settings(artifact: &Path, sequences: u32, cache: ByteSize) -> Settings {
 }
 
 /// The engine without a prefix cache, from the cache of engines: it holds nothing a test could find, so tests share it.
-fn cold(machine: &Machine) -> (common::Card, Arc<EngineRuntime>) {
-    common::engine(&settings(&machine.artifact, 1, ByteSize(0)), &machine.library)
+fn cold_in(machine: &Machine, format: Auto<KvFormat>) -> (common::Card, Arc<EngineRuntime>) {
+    common::engine(
+        &settings_in(&machine.artifact, 1, ByteSize(0), format),
+        &machine.library,
+    )
 }
 
 /// Starts the engine with `sequences` sequences and a prefix cache of `cache` bytes (0: off).
 fn start(machine: &Machine, sequences: u32, cache: ByteSize) -> (Closer, Arc<EngineRuntime>) {
-    common::start_engine(&settings(&machine.artifact, sequences, cache), &machine.library)
+    start_in(machine, sequences, cache, Auto::Auto)
+}
+
+/// [`start`] over an attention cache of `format`.
+fn start_in(
+    machine: &Machine,
+    sequences: u32,
+    cache: ByteSize,
+    format: Auto<KvFormat>,
+) -> (Closer, Arc<EngineRuntime>) {
+    common::start_engine(
+        &settings_in(&machine.artifact, sequences, cache, format),
+        &machine.library,
+    )
 }
 
 /// A prompt of `LENGTH` tokens whose first `shared` tokens are those of every prompt of `seed` 0 and whose others
@@ -199,9 +217,20 @@ fn cases() -> Vec<(&'static str, Vec<u32>, SamplingConfig, usize)> {
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_restored_prefix_gives_the_tokens_of_a_cold_run() {
+    restored_prefix_equals_cold(Auto::Auto);
+}
+
+/// The captured checkpoint pages and the restore copy move the FP8 rows and scales whole.
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_restored_prefix_gives_the_tokens_of_a_cold_run_over_an_fp8_cache() {
+    restored_prefix_equals_cold(Auto::Value(KvFormat::Fp8));
+}
+
+fn restored_prefix_equals_cold(format: Auto<KvFormat>) {
     let Some(machine) = machine() else { return };
     // The cold references: the cache is off.
-    let (card, runtime) = cold(&machine);
+    let (card, runtime) = cold_in(&machine, format);
     let cold: Vec<Recording> = cases()
         .iter()
         .map(|(_, prompt, sampling, _)| generate(&runtime, prompt, *sampling))
@@ -215,7 +244,7 @@ fn a_restored_prefix_gives_the_tokens_of_a_cold_run() {
     drop(card);
     let _card = common::card();
 
-    let (owner, runtime) = start(&machine, 1, ByteSize::gib(2));
+    let (owner, runtime) = start_in(&machine, 1, ByteSize::gib(2), format);
     for ((name, prompt, sampling, restored), cold) in cases().iter().zip(&cold) {
         let warm = generate(&runtime, prompt, *sampling);
         assert_eq!(warm.outcome.reason, FinishReason::Length, "{name}");

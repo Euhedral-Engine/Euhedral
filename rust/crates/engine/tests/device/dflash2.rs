@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::common;
 use crate::generation::CHAT_PROMPT;
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, KvFormat, ModelSettings, Settings};
 
 use common::Card;
 use euhedral_inference_engine::generation::{
@@ -65,11 +65,22 @@ fn machine() -> Option<Machine> {
 
 /// An engine that keeps `captures_per_view` graphs of each captured view (0: every quantum runs stage by stage).
 fn start(machine: &Machine, captures_per_view: u32) -> (Card, Arc<EngineRuntime>) {
+    start_in(machine, captures_per_view, 4096, Auto::Auto)
+}
+
+/// [`start`] for contexts of `max_tokens` over an attention cache of `format`.
+fn start_in(
+    machine: &Machine,
+    captures_per_view: u32,
+    max_tokens: u32,
+    format: Auto<KvFormat>,
+) -> (Card, Arc<EngineRuntime>) {
     let mut settings = Settings::with_model(ModelSettings {
         artifact: machine.artifact.clone(),
         name: "test".to_string(),
     });
-    settings.context.max_tokens = 4096;
+    settings.context.max_tokens = max_tokens;
+    settings.context.kv_cache_format = format;
     settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     // A prefix cache hit would restore the prompt of the first run into the second.
     settings.prefix_cache.size = ByteSize(0);
@@ -241,6 +252,37 @@ fn dflash2_output_equals_greedy() {
             "{name}: the drafter accepts drafts: {} verifications for {} tokens",
             drafted.verifications.len(),
             drafted.tokens.len()
+        );
+    }
+}
+
+/// Over an FP8 cache the drafted decode equals plain greedy decode on prompts of 2K and 32K tokens: the verification
+/// reads the cache the one-row decode reads.
+#[test]
+#[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
+fn dflash2_output_equals_greedy_over_an_fp8_cache() {
+    let Some(machine) = machine() else { return };
+    let (_card, runtime) = start_in(&machine, CAPTURES, 32_768 + 256, Auto::Value(KvFormat::Fp8));
+    assert!(runtime.plan().draft_depth > 0, "the artifact drafts");
+    for tokens in [2048, 32_768] {
+        let prompt: Vec<u32> = CHAT_PROMPT.iter().copied().cycle().take(tokens).collect();
+        let plain = generate(&runtime, &prompt, Speculation::Off);
+        assert_eq!(
+            plain.tokens.len(),
+            GENERATED as usize,
+            "{tokens} tokens: plain greedy generates"
+        );
+        let drafted = generate(&runtime, &prompt, Speculation::Artifact);
+        println!(
+            "{tokens} tokens: drafted against plain greedy {} of {} tokens match, {} verifications",
+            match_length(&drafted.tokens, &plain.tokens),
+            plain.tokens.len(),
+            drafted.verifications.len()
+        );
+        assert_eq!(
+            drafted.tokens, plain.tokens,
+            "{tokens} tokens: the drafted tokens are greedy decode's (the generation ended with {:?})",
+            drafted.outcome.reason
         );
     }
 }

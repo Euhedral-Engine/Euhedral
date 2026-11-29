@@ -258,7 +258,10 @@ fn limits_and_formats() {
     );
     assert!(problems(&format!("{MODEL}context:\n  kv-cache-format: fp16\n"))[0].contains("nvfp4, fp8, bf16 or auto"));
     assert_eq!(
-        load(&format!("{MODEL}context:\n  kv-cache-format: FP8\n")).unwrap().context.kv_cache_format,
+        load(&format!("{MODEL}context:\n  kv-cache-format: FP8\n"))
+            .unwrap()
+            .context
+            .kv_cache_format,
         Auto::Value(KvFormat::Fp8)
     );
     assert_eq!(
