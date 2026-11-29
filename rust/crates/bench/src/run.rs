@@ -205,6 +205,7 @@ pub fn snapshot(options: &Options, runtime: &EngineRuntime) -> Value {
             "prefixCacheBytes": plan.prefix_cache_bytes,
             "kvDeviceTokens": plan.kv_device_tokens,
             "kvHostTokens": plan.kv_host_tokens,
+            "prefillChunkTokens": plan.rows.rows,
         },
         "model": {
             "artifactPath": options.artifact.display().to_string(),

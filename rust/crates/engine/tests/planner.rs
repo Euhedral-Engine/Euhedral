@@ -1320,3 +1320,59 @@ fn auto_takes_the_smaller_of_the_drafters_window_and_the_checkpoint_interval() {
         );
     }
 }
+
+#[test]
+fn auto_is_resolved_for_the_sequences_the_plan_holds() {
+    let (config, table) = (config(), rco_table());
+    let need = |chunk: u32, sequences: usize| {
+        let fixed = with_chunk(settings(32_768), Auto::Value(chunk));
+        let inputs = PlanInputs {
+            sequences,
+            ..inputs(64 * GIB)
+        };
+        plan_with(&config, &table, &fixed, inputs).unwrap().device_bytes
+    };
+    let (one, many) = (need(2048, 1), need(2048, 4));
+    assert!(many > one, "more sequences take more device memory");
+    assert!(need(512, 4) < many, "a smaller chunk takes less");
+    let free = one + (many - one) / 2;
+    let auto = with_chunk(settings(32_768), Auto::Auto);
+    let resolve = |sequences: usize| {
+        let inputs = PlanInputs {
+            sequences,
+            ..inputs(free)
+        };
+        resolve_prefill_chunk(&config, &table, &auto, inputs)
+    };
+    assert_eq!(resolve(1).unwrap(), 2048);
+    assert!(
+        resolve(4).unwrap() < 2048,
+        "four sequences do not fit a chunk of 2048 here"
+    );
+}
+
+#[test]
+fn auto_on_a_16_gib_card_keeps_the_plan_resident_with_a_chunk_that_fits() {
+    let (config, table) = (config(), rco_table());
+    let auto = with_chunk(settings(131_072), Auto::Auto);
+    let at_512 = with_chunk(settings(131_072), Auto::Value(512));
+    let base = plan_with(&config, &table, &at_512, inputs(16 * GIB)).unwrap();
+    let chunk = resolve_prefill_chunk(&config, &table, &auto, inputs(16 * GIB)).unwrap();
+    assert!((512..2048).contains(&chunk), "{chunk}");
+    let plan = plan_with(&config, &table, &auto, inputs(16 * GIB)).unwrap();
+    assert_eq!(plan.rows.rows, u64::from(chunk));
+    assert_eq!(plan.offloaded_bytes(), base.offloaded_bytes());
+    assert_eq!(plan.kv_host_bytes, base.kv_host_bytes);
+}
+
+#[test]
+fn a_stated_chunk_whose_plan_does_not_fit_is_refused_naming_it() {
+    let fixed = with_chunk(settings(131_072), Auto::Value(2048));
+    let error = resolved(&config(), &rco_table(), &fixed, 4 * GIB).unwrap_err();
+    assert!(matches!(error, PlanError::Setting(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(
+        text.contains("batching.prefill-chunk-tokens") && text.contains("2048"),
+        "{text}"
+    );
+}

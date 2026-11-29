@@ -419,7 +419,7 @@ pub fn plan(
 /// The smallest chunk `batching.prefill-chunk-tokens: auto` resolves to when the model allows it.
 pub const MIN_AUTO_PREFILL_CHUNK_TOKENS: u64 = 512;
 
-/// The largest chunk `auto` tries: past it a longer chunk gains no prefill speed that was measured, and costs workspace.
+/// The largest chunk `auto` tries: the longest one the dense path is run and checked at; a longer one is only stated.
 pub const MAX_AUTO_PREFILL_CHUNK_TOKENS: u64 = 2048;
 
 /// `settings` with `batching.prefill-chunk-tokens` fixed to `chunk`.
@@ -479,19 +479,22 @@ pub fn resolve_prefill_chunk(
 ) -> Result<u32, PlanError> {
     let profile = ArtifactProfile::of(table, config)?.under(settings.speculation.mode, &settings.model.artifact)?;
     let limit = prefill_chunk_limit(&profile, config, settings);
+    let at = |chunk: u64| -> Result<(ResidencyPlan, Option<PlanError>), PlanError> {
+        let chunk = u32::try_from(chunk).map_err(|_| PlanError::Setting(format!("a prefill chunk of {chunk} rows")))?;
+        plan_closest(config, table, &with_prefill_chunk(settings, chunk), inputs)
+    };
     if let Auto::Value(stated) = settings.batching.prefill_chunk_tokens {
-        return match limit {
-            Some((rows, what)) if u64::from(stated) > rows => Err(PlanError::Setting(format!(
+        return match (limit, at(u64::from(stated))?.1) {
+            (Some((rows, what)), _) if u64::from(stated) > rows => Err(PlanError::Setting(format!(
                 "batching.prefill-chunk-tokens is {stated}, more than {what}; set it at most {rows}"
+            ))),
+            (_, Some(refusal)) => Err(PlanError::Setting(format!(
+                "batching.prefill-chunk-tokens is {stated} and its plan does not fit: {refusal}; set it lower or auto"
             ))),
             _ => Ok(stated),
         };
     }
     let candidates = prefill_chunk_candidates(limit.map(|(rows, _)| rows), u64::from(settings.context.max_tokens));
-    let at = |chunk: u64| -> Result<(ResidencyPlan, Option<PlanError>), PlanError> {
-        let chunk = u32::try_from(chunk).map_err(|_| PlanError::Setting(format!("a prefill chunk of {chunk} rows")))?;
-        plan_closest(config, table, &with_prefill_chunk(settings, chunk), inputs)
-    };
     let smallest = candidates.last().copied().unwrap_or(MIN_AUTO_PREFILL_CHUNK_TOKENS);
     let (base, refusal) = at(smallest)?;
     if let Some(refusal) = refusal {

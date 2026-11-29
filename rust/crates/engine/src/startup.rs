@@ -774,24 +774,41 @@ fn check_segments(
     Ok(ends)
 }
 
-/// Step 3a: resolves the prefill chunk ([`resolve_prefill_chunk`]) and then the sequence count from the free device
-/// memory, which is read after the kernels are loaded and before the lanes exist. The settings the rest of startup
-/// plans with carry the resolved chunk. Allocates nothing on the device. The lanes open next, in a device frame.
+/// Step 3a: resolves the sequence count from the free device memory, which is read after the kernels are loaded and
+/// before the lanes exist, under the prefill chunk resolved against the same figure ([`resolved_settings`]). Allocates
+/// nothing on the device. The lanes open next, in a device frame.
 fn plan(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u32]>>) {
     let core = Arc::clone(&startup.core);
     let first = device_inputs(&core).and_then(|inputs| {
-        let chunk = resolve_prefill_chunk(&artifact.config, &artifact.table, &core.settings, inputs)?;
-        let settings = Arc::new(with_prefill_chunk(&core.settings, chunk));
-        check_stated_sequences(&settings.batching)?;
+        let stated = (core.settings.batching.max_sequences as usize).max(1);
+        let settings = resolved_settings(&core, &artifact, inputs, stated)?;
         let first = resolve_sequences(&artifact.config, &artifact.table, &settings, inputs)?;
-        Ok((first, settings))
+        Ok(first)
     });
     match first {
-        Ok((first, settings)) => startup.then(device, move |startup| {
-            open_lanes(startup, artifact, ends, first, settings)
-        }),
+        Ok(first) => startup.then(device, move |startup| open_lanes(startup, artifact, ends, first)),
         Err(error) => startup.fail(error),
     }
+}
+
+/// The settings the plan is made with: the core's, with `batching.prefill-chunk-tokens` resolved
+/// ([`resolve_prefill_chunk`]) against `inputs` for `sequences` sequences, and the stated sequence count checked
+/// against the rows a pass then holds.
+fn resolved_settings(
+    core: &Core,
+    artifact: &Artifact,
+    inputs: PlanInputs,
+    sequences: usize,
+) -> Result<Settings, EngineError> {
+    let chunk = resolve_prefill_chunk(
+        &artifact.config,
+        &artifact.table,
+        &core.settings,
+        PlanInputs { sequences, ..inputs },
+    )?;
+    let settings = with_prefill_chunk(&core.settings, chunk);
+    check_stated_sequences(&settings.batching)?;
+    Ok(settings)
 }
 
 /// What the plan reads of the device now: the free memory (a failed read is an error, not zero).
@@ -807,26 +824,23 @@ pub(crate) fn device_inputs(core: &Core) -> Result<PlanInputs, EngineError> {
 }
 
 /// Step 3b, in a frame of the device lake: opens the lanes with rings for the first count, whose events take device
-/// memory, then reads the free memory again, which is the figure the plan is made from, and resolves an automatic count
-/// again ([`lane_sizing`]).
-fn open_lanes(
-    startup: Startup,
-    artifact: Artifact,
-    ends: HashMap<String, Arc<[u32]>>,
-    first: usize,
-    settings: Arc<Settings>,
-) {
+/// memory, then reads the free memory again, which is the figure the plan is made from, and resolves the prefill chunk
+/// and an automatic count again ([`lane_sizing`]).
+fn open_lanes(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u32]>>, first: usize) {
     let core = Arc::clone(&startup.core);
     let compute = Plan::lane_width(artifact.speculation == Speculation::Dflash2);
     let sized = core.open_lanes(first, compute).and_then(|()| {
         let inputs = device_inputs(&core)?;
+        // The lanes' events took device memory: the chunk is resolved again from the figure the plan is made from, for
+        // the count the lanes were opened for, which no later count exceeds.
+        let settings = resolved_settings(&core, &artifact, inputs, first)?;
         let sizing = lane_sizing(settings.batching.max_sequences, first, || {
             resolve_sequences(&artifact.config, &artifact.table, &settings, inputs)
         })?;
-        Ok((inputs, sizing))
+        Ok((inputs, sizing, settings))
     });
     match sized {
-        Ok((inputs, sizing)) => startup.then(host, move |startup| {
+        Ok((inputs, sizing, settings)) => startup.then(host, move |startup| {
             plan_residency(startup, artifact, ends, inputs, sizing.sequences, &settings)
         }),
         Err(error) => startup.fail(error),
