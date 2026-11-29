@@ -186,7 +186,6 @@ impl Rig {
                 host: Arc::clone(&host) as Arc<dyn HostArena>,
                 format: FORMAT,
                 interval: INTERVAL,
-                chunk: CHUNK,
                 drafting: None,
                 piece_bytes,
                 first_serial: 1 << 40,
@@ -703,13 +702,18 @@ fn jobs_are_cut_into_pieces_no_larger_than_the_setting() {
 }
 
 #[test]
-fn checkpoints_fall_on_the_interval_and_at_the_last_chunk_before_the_prompt_ends() {
+fn checkpoints_fall_on_the_interval_and_at_the_last_granule_before_the_prompt_ends() {
     let rig = Rig::new(8);
     let wants = |end, len| rig.cache.wants_checkpoint(end, len);
     assert!(wants(INTERVAL, 5000), "on the interval");
     assert!(!wants(CHUNK, 5000), "off the interval and far from the end");
-    assert!(wants(CHUNK, 900), "the last chunk before the prompt ends");
+    assert!(wants(768, 900), "the last granule boundary before the prompt ends");
+    assert!(
+        !wants(CHUNK, 900),
+        "a granule boundary more than a granule from the end"
+    );
     assert!(!wants(1100, 1100), "the prompt ends there: nothing is left to prefill");
+    assert!(!wants(2570, 2600), "a position off the granule grid");
     assert!(wants(2560, 2600) && !wants(2048 + CHUNK, 5000));
     rig.cache.limit_checkpoints(1024);
     assert!(
@@ -717,6 +721,41 @@ fn checkpoints_fall_on_the_interval_and_at_the_last_chunk_before_the_prompt_ends
         "past the limit nothing is wanted"
     );
     assert!(!wants(1280, 1300));
+}
+
+#[test]
+fn the_next_checkpoint_is_the_first_wanted_position_whatever_the_chunk() {
+    let rig = Rig::new(8);
+    let walk = |len: u32| {
+        let mut found = Vec::new();
+        let mut after = 0;
+        while let Some(end) = rig.cache.next_checkpoint(after, len) {
+            assert!(rig.cache.wants_checkpoint(end, len), "{len}: {end} is wanted");
+            found.push(end);
+            after = end;
+        }
+        found
+    };
+    assert_eq!(walk(2000), [1024, 1792], "an interval, then the last granule boundary");
+    assert_eq!(walk(900), [768]);
+    assert_eq!(walk(3964), [1024, 2048, 3072, 3840]);
+    assert_eq!(walk(1024), [768, 1024], "the prompt's end on the interval is wanted");
+    assert_eq!(
+        walk(1025),
+        [1024],
+        "the interval and the last granule boundary coincide"
+    );
+    assert_eq!(walk(257), [256]);
+    assert_eq!(walk(256), [], "a prompt of one granule has no checkpoint");
+    assert_eq!(walk(100), []);
+    assert_eq!(
+        rig.cache.next_checkpoint(1024, 2000),
+        Some(1792),
+        "from any offset, not only from 0"
+    );
+    assert_eq!(rig.cache.next_checkpoint(1792, 2000), None);
+    rig.cache.limit_checkpoints(1024);
+    assert_eq!(walk(3964), [1024], "nothing past the limit");
 }
 
 #[test]
@@ -731,7 +770,6 @@ fn a_cache_over_the_wrong_slot_size_or_an_off_grid_interval_does_not_open() {
         host: Arc::clone(&host),
         format: FORMAT,
         interval,
-        chunk: CHUNK,
         drafting: None,
         piece_bytes: 1 << 20,
         first_serial: 0,
@@ -764,7 +802,6 @@ fn parts_with(layout: &CheckpointLayout, slots: u32, drafting: Option<Speculatio
         }),
         format: FORMAT,
         interval: INTERVAL,
-        chunk: CHUNK,
         drafting,
         piece_bytes: 1 << 20,
         first_serial: 0,

@@ -302,7 +302,6 @@ fn two_sequences_capture_and_restore_their_own_bytes_at_once() {
                 copy_piece_bytes: ByteSize((slot / 3).max(1)),
             },
             granted,
-            chunk: TOKENS,
             device_tokens: TOKENS,
         },
         spawn,

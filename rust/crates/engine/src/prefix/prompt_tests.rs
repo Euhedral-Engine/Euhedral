@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use super::cache_tests::{CHUNK, Device, FORMAT, Rig, answer, same_speculative_state, same_state};
 use super::fixtures::tokens;
-use super::{Ended, Hit, NodeId, PromptCheckpoints, Resolve, RestoreError, Restored, Speculation};
+use super::{Ended, Hit, NodeId, POSITION_GRANULE, PromptCheckpoints, Resolve, RestoreError, Restored, Speculation};
 use crate::state::SequenceId;
 
 const ROWS: u64 = 8192;
@@ -80,7 +80,7 @@ fn serve_as(rig: &Rig, device: &Arc<Device>, prompt: &[u32], kind: Option<Specul
     let mut captured = Vec::new();
     while offset < len {
         assert!(!checkpoints.holds(), "a chunk is admitted");
-        let end = (offset + CHUNK).min(len);
+        let end = offset + checkpoints.chunk_rows(offset as usize, CHUNK as usize) as u32;
         if checkpoints.wants(end as usize) {
             device.fill(&rig.layout, end, 5);
             checkpoints.expect(end as usize, Arc::clone(device) as Arc<dyn Resolve>);
@@ -171,12 +171,12 @@ fn an_identical_prompt_still_prefills_its_last_tokens() {
     let first = serve(&rig, &device, &prompt);
     assert_eq!(
         first.captured,
-        vec![512, 1024],
+        vec![768, 1024],
         "the end is on the interval: a prompt that extends this one restores it"
     );
     let second = serve(&rig, &Device::new(FORMAT, ROWS), &prompt);
     assert_eq!(
-        second.cached, 512,
+        second.cached, 768,
         "the checkpoint at the prompt's end would leave nothing to prefill"
     );
     let mut longer = prompt.clone();
@@ -189,26 +189,26 @@ fn an_identical_prompt_still_prefills_its_last_tokens() {
 }
 
 #[test]
-fn a_prompt_of_one_chunk_or_less_is_not_looked_up() {
+fn a_prompt_of_one_granule_or_less_is_not_looked_up() {
     let (rig, _) = rig();
-    for len in [1, 100, CHUNK] {
+    for len in [1, 100, POSITION_GRANULE] {
         let checkpoints = PromptCheckpoints::begin(rig.cache.clone(), tokens(0, len).into(), None, |_| {
             panic!("a prompt that cannot match is not looked up")
         });
         assert!(!checkpoints.holds(), "{len} tokens: the first chunk starts at once");
         assert_eq!(checkpoints.pending(), 0);
     }
-    let longer = PromptCheckpoints::begin(rig.cache.clone(), tokens(0, CHUNK + 1).into(), None, |_| {});
+    let longer = PromptCheckpoints::begin(rig.cache.clone(), tokens(0, POSITION_GRANULE + 1).into(), None, |_| {});
     assert!(longer.holds(), "a longer prompt waits for its lookup");
 }
 
 #[test]
-fn a_short_prompt_stores_its_last_chunk_boundary() {
+fn a_short_prompt_stores_its_last_granule_boundary() {
     let (rig, device) = rig();
     let first = serve(&rig, &device, &tokens(0, 900));
-    assert_eq!(first.captured, vec![512]);
+    assert_eq!(first.captured, vec![768]);
     let second = serve(&rig, &Device::new(FORMAT, ROWS), &tokens(0, 900));
-    assert_eq!(second.cached, 512);
+    assert_eq!(second.cached, 768);
 }
 
 #[test]
@@ -427,4 +427,35 @@ fn a_request_without_speculation_restores_the_checkpoints_of_one_that_drafts() {
     assert_eq!(second.cached, 2560, "the base state is all it needs");
     assert!(second.captured.is_empty());
     assert!(same_state(&rig.layout, 2560, &drafting, &plain));
+}
+
+#[test]
+fn the_chunks_end_at_the_checkpoints_whatever_their_size() {
+    let (rig, _) = rig();
+    let cut = |len: u32, chunk: usize| {
+        let checkpoints = PromptCheckpoints::begin(rig.cache.clone(), tokens(0, len).into(), None, |_| {});
+        let mut ends = Vec::new();
+        let mut offset = 0;
+        while offset < len as usize {
+            let rows = checkpoints.chunk_rows(offset, chunk);
+            assert!(rows > 0 && rows <= chunk, "{len} tokens: {rows} rows at {offset}");
+            offset += rows;
+            ends.push(offset);
+        }
+        ends
+    };
+    // The checkpoints of a prompt are the interval's multiples and the last granule boundary: chunks of 2048 and of
+    // 512 rows both end on each of them, and elsewhere take as much as the chunk allows.
+    assert_eq!(cut(2000, 2048), [1024, 1792, 2000]);
+    assert_eq!(cut(3964, 2048), [1024, 2048, 3072, 3840, 3964]);
+    assert_eq!(cut(3964, 512), [512, 1024, 1536, 2048, 2560, 3072, 3584, 3840, 3964]);
+    assert_eq!(
+        cut(900, 2048),
+        [768, 900],
+        "a prompt under the chunk still gets its last granule boundary"
+    );
+    assert_eq!(cut(1024, 2048), [768, 1024]);
+    assert_eq!(cut(256, 2048), [256], "a prompt of one granule is one chunk");
+    assert_eq!(cut(100, 2048), [100]);
+    assert_eq!(cut(5000, 4096), [1024, 2048, 3072, 4096, 4864, 5000]);
 }

@@ -45,7 +45,7 @@ use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
 use euhedral_inference_tokenizer::Tokenizer;
 
 /// Rows of a page of the caches.
@@ -84,9 +84,6 @@ fn settings(machine: &Machine, max_tokens: u32, cache: ByteSize) -> Settings {
     settings.context.max_tokens = max_tokens;
     settings.kernels.graphs.captures_per_view = 8;
     settings.prefix_cache.size = cache;
-    // A checkpoint sits at the end of a chunk short of the prompt's end: at this chunk the prompt of the restore test
-    // has some, and a chunk as long as the prompt has none.
-    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     settings
 }
 

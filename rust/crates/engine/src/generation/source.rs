@@ -578,6 +578,16 @@ impl Run {
         self.in_flight.len() + self.concluding.len()
     }
 
+    /// The rows of the prompt's next chunk (the prompt is not all prefilled): up to `chunk`, and ending at the next
+    /// checkpoint the prefix cache wants, when that is sooner.
+    pub(super) fn prefill_rows(&self, chunk: usize) -> usize {
+        let left = self.prompt.len() - self.offset;
+        self.checkpoints.as_ref().map_or_else(
+            || chunk.min(left),
+            |checkpoints| checkpoints.chunk_rows(self.offset, chunk),
+        )
+    }
+
     /// The next step to admit, or `None` once the request has no more (or has been told to stop).
     pub(super) fn next_step(&self, chunk: usize) -> Option<Step> {
         if self.stopping.is_some() {
@@ -587,7 +597,7 @@ impl Run {
             return state.next_step(self, chunk);
         }
         if self.offset < self.prompt.len() {
-            let rows = chunk.min(self.prompt.len() - self.offset);
+            let rows = self.prefill_rows(chunk);
             return Some(Step::Prefill {
                 rows,
                 last: self.offset + rows == self.prompt.len(),

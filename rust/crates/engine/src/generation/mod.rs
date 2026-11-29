@@ -588,9 +588,8 @@ fn mtp_requests_draft(drafts_with: ArtifactSpeculation, token_ids: bool) -> bool
 }
 
 /// Opens the prefix cache the plan granted memory for, once for the engine; `None` (and why, once, in the log) when the
-/// engine cannot use it: the chunk is not a multiple of the checkpoint granule or does not divide the interval between
-/// checkpoints. A drafting request stores and restores its drafter's state with the target's (the MTP cache, or the
-/// DFlash2 rings), so an engine whose drafter cannot be stored in one checkpoint opens no cache; `mtp` is whether the
+/// engine cannot use it: the chunk is not a multiple of the checkpoint granule. A drafting request stores and restores its drafter's state
+/// with the target's (the MTP cache, or the DFlash2 rings), so an engine whose drafter cannot be stored in one checkpoint opens no cache; `mtp` is whether the
 /// requests draft with the MTP layer, and an engine whose requests never draft is sized for base state alone. Nothing is
 /// opened, and nothing is logged, when the plan granted no memory (`prefix-cache.size: 0`).
 fn open_cache(
@@ -612,13 +611,6 @@ fn open_cache(
         );
         return None;
     }
-    if !u64::from(settings.checkpoint_tokens).is_multiple_of(chunk) {
-        log::warn!(
-            "the prefix cache is off: the checkpoint interval is {} tokens, and it must be a multiple of the {chunk}-token prefill chunk",
-            settings.checkpoint_tokens
-        );
-        return None;
-    }
     let spec = CacheSpec {
         library: &core.library,
         config,
@@ -630,7 +622,6 @@ fn open_cache(
         format: residency.kv_format,
         settings,
         granted: residency.prefix_cache_bytes,
-        chunk: u32::try_from(chunk).ok()?,
         device_tokens: u32::try_from(residency.kv_device_tokens).unwrap_or(u32::MAX),
     };
     open_prefix_cache_claimed(spec, Generation::spawner(core), claim)

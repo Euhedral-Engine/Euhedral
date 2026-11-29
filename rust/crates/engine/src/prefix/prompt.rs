@@ -200,6 +200,19 @@ impl PromptCheckpoints {
             .is_some_and(|(end, len)| end <= len && self.cache.wants_checkpoint(end, len))
     }
 
+    /// The rows of the prompt's next chunk, which starts at `offset` (before the prompt's end): up to `chunk`, and
+    /// ending at the next position the cache wants a checkpoint at when that is sooner, so that the checkpoints do not
+    /// depend on `chunk`. Never more than the prompt has left.
+    pub fn chunk_rows(&self, offset: usize, chunk: usize) -> usize {
+        let left = self.tokens.len().saturating_sub(offset);
+        let cut = u32::try_from(offset)
+            .ok()
+            .zip(u32::try_from(self.tokens.len()).ok())
+            .and_then(|(offset, len)| self.cache.next_checkpoint(offset, len))
+            .map_or(left, |end| (end as usize).saturating_sub(offset));
+        chunk.min(cut).min(left)
+    }
+
     /// The chunk that ends at `end` is admitted; `refs` are the references it was admitted with.
     pub fn expect(&mut self, end: usize, refs: Arc<dyn Resolve>) {
         if let Ok(end) = u32::try_from(end) {

@@ -306,7 +306,7 @@ impl Speculating {
             return Some(Step::PromptCatchUp { rows });
         }
         if run.offset < run.prompt.len() {
-            let rows = chunk.min(run.prompt.len() - run.offset);
+            let rows = run.prefill_rows(chunk);
             return Some(Step::Prefill {
                 rows,
                 last: run.offset + rows == run.prompt.len(),

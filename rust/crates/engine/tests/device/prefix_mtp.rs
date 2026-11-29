@@ -36,14 +36,14 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
 use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
 /// The tokens each request generates.
 const GENERATED: u32 = 96;
-/// The prompts' length: checkpoints fall at 1024 and 2048 (the interval) and 2560 (the last chunk boundary before the
+/// The prompts' length: checkpoints fall at 2048 (the interval) and 2560 (the last granule boundary before the
 /// end).
 const LENGTH: usize = 2600;
 /// The position of the last checkpoint of the long prompt.
@@ -72,7 +72,6 @@ fn settings(artifact: &Path, cache: ByteSize) -> Settings {
         name: "test".to_string(),
     });
     settings.context.max_tokens = 4096;
-    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     settings.kernels.graphs.captures_per_view = 8;
     settings.prefix_cache.size = cache;
     settings
