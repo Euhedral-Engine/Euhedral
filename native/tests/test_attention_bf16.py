@@ -193,6 +193,55 @@ extern "C" __global__ void probe_bf16_widen(const unsigned* input, unsigned* out
                                                 (128, 3968, 4, 24), (512, 3584, 1, 6)]:
             self.check_routes(rows, start, heads, query_heads, seed=rows * 7919 + start)
 
+    def test_fa2_key_split_matches_unsplit_kernel_and_is_deterministic_for_every_grid(self):
+        """The key-split prefill and its combine equal the unsplit kernel within the relaxed-numerics tolerance for
+        every CTA count: one CTA over the whole axis, a CTA owning several one-tile units (short context), a unit
+        shared by dozens of CTAs (few rows, long context), partial row tiles, partial last tiles, partial and many
+        pages and query-head groups of 1, 3 and 6. The same launch twice gives the same bits."""
+        rng = np.random.default_rng(0x51c8)
+        for rows, start, heads, query_heads in [(16, 4000, 4, 24), (512, 0, 4, 24), (130, 31, 1, 6), (33, 250, 2, 12),
+                                                (96, 2000, 4, 24), (17, 40, 4, 12), (5, 3, 1, 1), (48, 700, 2, 6),
+                                                (512, 3584, 1, 6)]:
+            group = query_heads // heads
+            length = start + rows
+            qtiles = (rows + 15) // 16
+            tiles = [(min(length, start + min(16 * (q + 1), rows)) + 31) // 32 for q in range(qtiles)]
+            total = sum(tiles) * heads
+            units = qtiles * heads
+            with self.subTest(rows=rows, start=start, heads=heads, query_heads=query_heads), contextlib.ExitStack() as scope:
+                width = (heads + query_heads) * 256
+                qbits, _ = bf16(rng.normal(0, .3, (rows, width)))
+                gbits, _ = bf16(rng.normal(0, .5, (rows, width)))
+                kbits, _ = bf16(rng.normal(0, 1, (length, heads, 256)))
+                vbits, _ = bf16(rng.normal(0, 1, (length, heads, 256)))
+                qp = self.owned(scope, self.gpu.upload(qbits.tobytes()))
+                gp = self.owned(scope, self.gpu.upload(gbits.tobytes()))
+                kt, _ = self.paged(scope, kbits, heads)
+                vt, _ = self.paged(scope, vbits, heads)
+                size = rows * query_heads * 512
+                unsplit = self.owned(scope, self.gpu.zeros(size, 0x5A))
+                self.gpu.launch('euhedral_attention_prefill_fa2_bf16', units,
+                                [P(qp), P(gp), P(kt), P(vt), P(unsplit), U(rows), U(query_heads), U(heads), U(256),
+                                 U(length), P(start)], block=32 * (group + 2), shared=FA2_SHARED)
+                expected = from_bf16(np.frombuffer(self.gpu.download(unsplit, size), np.uint16))
+                for grid in sorted({1, 2, 3, 5, 17, 64, min(total, 170)}):
+                    if grid > total:
+                        continue
+                    partials = self.owned(scope, self.gpu.zeros((units + grid) * group * 16 * 258 * 4, 0xFF))
+                    runs = []
+                    for _ in range(2):
+                        out = self.owned(scope, self.gpu.zeros(size, 0x5A))
+                        self.gpu.launch('euhedral_attention_prefill_fa2_split_bf16', grid,
+                                        [P(qp), P(kt), P(vt), P(partials), U(rows), U(query_heads), U(heads), U(length),
+                                         P(start), P(total)], block=32 * (group + 2), shared=FA2_SHARED)
+                        self.gpu.launch('euhedral_attention_prefill_fa2_combine_bf16', (units, group),
+                                        [P(gp), P(partials), P(out), U(rows), U(query_heads), U(heads), U(length),
+                                         P(start), P(total), U(grid)], block=128)
+                        runs.append(self.gpu.download(out, size))
+                    self.assertEqual(runs[0], runs[1], f"grid {grid}: not deterministic")
+                    actual = from_bf16(np.frombuffer(runs[0], np.uint16))
+                    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=1e-3, err_msg=f"grid {grid}")
+
     def test_decode_routes_match_the_float64_oracle_with_split_kv(self):
         for start, heads, query_heads in [(0, 4, 24), (255, 2, 6), (1023, 4, 24), (1024, 4, 24), (2047, 4, 24),
                                           (4096, 4, 24), (9000, 2, 12)]:
@@ -284,7 +333,8 @@ extern "C" __global__ void probe_bf16_widen(const unsigned* input, unsigned* out
         attribute.argtypes = [C.POINTER(C.c_int), C.c_int, C.c_void_p]
         attribute.restype = C.c_int
         for name in [b'euhedral_attention_prefill32_bf16', b'euhedral_attention_prefill32_bf16_exact',
-                     b'euhedral_attention_prefill_fa2_bf16', b'euhedral_attention_decode_bf16',
+                     b'euhedral_attention_prefill_fa2_bf16', b'euhedral_attention_prefill_fa2_split_bf16',
+                     b'euhedral_attention_prefill_fa2_combine_bf16', b'euhedral_attention_decode_bf16',
                      b'euhedral_attention_decode_bf16_exact', b'euhedral_attention_decode_gqa_bf16',
                      b'euhedral_attention_decode_gqa_bf16_rows', b'euhedral_attention_kv_append_bf16']:
             symbol, local = C.c_void_p(), C.c_int()

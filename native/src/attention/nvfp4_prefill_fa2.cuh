@@ -55,10 +55,11 @@ static __device__ __forceinline__ void stage(__half* kv, const unsigned char* co
 
 namespace fa2 {
 // The producer warps of the kernel below (thread `pt` of 32 kProducerWarps): K and V tiles of 32 tokens expanded to
-// FP16 rows in the slot each tile's full barrier hands over, after the consumers released it.
+// FP16 rows in the slot each tile's full barrier hands over, after the consumers released it. Produces tiles
+// [first_tile, tiles); `issued` is the number of tiles this CTA produced before, which continues the barrier phases.
 static __device__ __forceinline__ void produce(Nvfp4Kv, __half* kv, const unsigned* pairs, unsigned long long* mbarriers,
         const unsigned char* const* keyPages, const unsigned char* const* valuePages, unsigned kh, unsigned keyHeads,
-        unsigned last, unsigned tiles, unsigned pt) {
+        unsigned last, unsigned first_tile, unsigned tiles, unsigned issued, unsigned pt) {
     using namespace nvfp4pipe;
     constexpr unsigned kThreads = kProducerWarps * 32, kPerThread = KT * nvfp4kv::kGroups / kThreads;
     uint2 codes[2][kPerThread];
@@ -78,9 +79,9 @@ static __device__ __forceinline__ void produce(Nvfp4Kv, __half* kv, const unsign
             scales[1][i] = valid ? value[nvfp4kv::kCodeBytes + slot] : 0u;
         }
     };
-    if (tiles > 0) load(0);
-    for (unsigned tile = 0; tile < tiles; tile++) {
-        const unsigned base = tile * KT, slot = tile & 1u;
+    if (first_tile < tiles) load(first_tile * KT);
+    for (unsigned tile = first_tile; tile < tiles; tile++) {
+        const unsigned base = tile * KT, count = issued + tile - first_tile, slot = count & 1u;
         uint2 next_codes[2][kPerThread];
         unsigned next_scales[2][kPerThread];
         if (tile + 1 < tiles) {
@@ -99,7 +100,7 @@ static __device__ __forceinline__ void produce(Nvfp4Kv, __half* kv, const unsign
                 next_scales[1][i] = valid ? value[nvfp4kv::kCodeBytes + slot_index] : 0u;
             }
         }
-        if (tile >= 2) mbarrier_wait(&mbarriers[2 + slot], ((tile >> 1) - 1) & 1u);
+        if (count >= 2) mbarrier_wait(&mbarriers[2 + slot], ((count >> 1) - 1) & 1u);
 #pragma unroll
         for (unsigned plane = 0; plane < 2; plane++) {
             __half* destination_plane = kv + (slot * 2 + plane) * KT * STRIDE;
@@ -132,12 +133,12 @@ static __device__ __forceinline__ void produce(Nvfp4Kv, __half* kv, const unsign
 // of a tile do not fit beside the consumers' registers twice).
 static __device__ __forceinline__ void produce(Bf16Kv, __half* kv, const unsigned*, unsigned long long* mbarriers,
         const unsigned char* const* keyPages, const unsigned char* const* valuePages, unsigned kh, unsigned keyHeads,
-        unsigned last, unsigned tiles, unsigned pt) {
+        unsigned last, unsigned first_tile, unsigned tiles, unsigned issued, unsigned pt) {
     using namespace nvfp4pipe;
     constexpr unsigned kThreads = kProducerWarps * 32, kPerThread = KT * 16 / kThreads;
-    for (unsigned tile = 0; tile < tiles; tile++) {
-        const unsigned base = tile * KT, slot = tile & 1u;
-        if (tile >= 2) mbarrier_wait(&mbarriers[2 + slot], ((tile >> 1) - 1) & 1u);
+    for (unsigned tile = first_tile; tile < tiles; tile++) {
+        const unsigned base = tile * KT, count = issued + tile - first_tile, slot = count & 1u;
+        if (count >= 2) mbarrier_wait(&mbarriers[2 + slot], ((count >> 1) - 1) & 1u);
 #pragma unroll
         for (unsigned plane = 0; plane < 2; plane++) {
             const unsigned char* const* pages = plane == 0 ? keyPages : valuePages;
@@ -161,6 +162,77 @@ static __device__ __forceinline__ void produce(Bf16Kv, __half* kv, const unsigne
             }
         }
         mbarrier_arrive(&mbarriers[slot]);
+    }
+}
+}  // namespace fa2
+
+namespace fa2 {
+// The query-head warps' tile loop: the online softmax and O += P V of one 16-row query tile (first row `first`) over
+// the key tiles [first_tile, tiles) of the cache prefix `last`, accumulated into o, m and l (the running state of rows
+// g and g + 8 of each lane's quad). `issued` is the number of tiles this CTA consumed before, which continues the
+// barrier phases.
+static __device__ __forceinline__ void consume(const unsigned (&qa)[16][4], float (&o)[32][4], float& m0, float& m1,
+        float& l0, float& l1, const __half* kv, unsigned long long* mbarriers, unsigned first, unsigned first_tile,
+        unsigned tiles, unsigned issued, unsigned last, unsigned rows, unsigned long long start) {
+    using namespace nvfp4pipe;
+    const unsigned lane = threadIdx.x & 31u, g = lane >> 2, tig = lane & 3u;
+    const unsigned row0 = first + g, row1 = first + g + 8;
+    for (unsigned tile = first_tile; tile < tiles; tile++) {
+        const unsigned base = tile * KT, count = issued + tile - first_tile, slot = count & 1u;
+        const __half* kbuf = kv + (slot * 2) * KT * STRIDE;
+        const __half* vbuf = kv + (slot * 2 + 1) * KT * STRIDE;
+        mbarrier_wait(&mbarriers[slot], (count >> 1) & 1u);
+        // S = Q K^T: 16 rows x 32 keys (4 n-tiles of 8 keys).
+        float s[4][4];
+        for (int n = 0; n < 4; n++) { s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f; }
+        for (int k = 0; k < 16; k++) {
+            for (int np = 0; np < 2; np++) {
+                unsigned b[4];
+                // keys 16 np + (lane & 7) + 8 (lane >> 4), dims 16 k + 8 ((lane >> 3) & 1)
+                ldsm_x4(b, kbuf + (np * 16 + (lane & 7u) + ((lane >> 4) << 3)) * STRIDE + k * 16 + ((lane >> 3) & 1u) * 8);
+                mma16816(s[2 * np], qa[k], b[0], b[1]);
+                mma16816(s[2 * np + 1], qa[k], b[2], b[3]);
+            }
+        }
+        // Mask, scale, online softmax per row (rows g and g + 8; the quad of tig lanes shares a row).
+        float mx0 = m0, mx1 = m1;
+        for (int n = 0; n < 4; n++) {
+            for (int e = 0; e < 2; e++) {
+                const unsigned key = base + n * 8 + 2 * tig + e;
+                const bool v0 = row0 < rows && key < last && key <= start + row0;
+                const bool v1 = row1 < rows && key < last && key <= start + row1;
+                s[n][e] = v0 ? s[n][e] * 0.0625f : -__int_as_float(0x7f800000);
+                s[n][2 + e] = v1 ? s[n][2 + e] * 0.0625f : -__int_as_float(0x7f800000);
+                mx0 = fmaxf(mx0, s[n][e]); mx1 = fmaxf(mx1, s[n][2 + e]);
+            }
+        }
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1)); mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1)); mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+        const float c0 = isfinite(m0) ? __expf(m0 - mx0) : 0.0f, c1 = isfinite(m1) ? __expf(m1 - mx1) : 0.0f;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned pa[2][4];  // P as A fragments: two k16 steps of 16 keys
+        for (int n = 0; n < 4; n++) {
+            const float p00 = isfinite(s[n][0]) ? __expf(s[n][0] - mx0) : 0.0f, p01 = isfinite(s[n][1]) ? __expf(s[n][1] - mx0) : 0.0f;
+            const float p10 = isfinite(s[n][2]) ? __expf(s[n][2] - mx1) : 0.0f, p11 = isfinite(s[n][3]) ? __expf(s[n][3] - mx1) : 0.0f;
+            sum0 += p00 + p01; sum1 += p10 + p11;
+            pa[n / 2][(n & 1) * 2] = pack_half2(p00, p01);
+            pa[n / 2][(n & 1) * 2 + 1] = pack_half2(p10, p11);
+        }
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1); sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1); sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+        l0 = l0 * c0 + sum0; l1 = l1 * c1 + sum1; m0 = mx0; m1 = mx1;
+        for (int j = 0; j < 32; j++) { o[j][0] *= c0; o[j][1] *= c0; o[j][2] *= c1; o[j][3] *= c1; }
+        // O += P V: 2 k16 steps x 32 n-tiles of 8 dims; V^T fragments by transposed ldmatrix.
+        for (int k = 0; k < 2; k++) {
+            for (int jp = 0; jp < 16; jp++) {
+                unsigned b[4];
+                // keys 16 k + (lane & 7) + 8 ((lane >> 3) & 1), dims 16 jp + 8 (lane >> 4)
+                ldsm_x4_t(b, vbuf + (k * 16 + (lane & 7u) + (((lane >> 3) & 1u) << 3)) * STRIDE + jp * 16 + (lane >> 4) * 8);
+                mma16816(o[2 * jp], pa[k], b[0], b[1]);
+                mma16816(o[2 * jp + 1], pa[k], b[2], b[3]);
+            }
+        }
+        mbarrier_arrive(&mbarriers[2 + slot]);
     }
 }
 }  // namespace fa2
@@ -215,71 +287,14 @@ static __device__ __forceinline__ void attention_prefill_fa2(
     const unsigned last = min(cacheLength, (unsigned)(start + min(first + 16, rows)));
     const unsigned tiles = (last + KT - 1) / KT;
     if (producer) {
-        fa2::produce(Kv{}, kv, pairs, mbarriers, keyPages, valuePages, kh, keyHeads, last, tiles,
+        fa2::produce(Kv{}, kv, pairs, mbarriers, keyPages, valuePages, kh, keyHeads, last, 0, tiles, 0,
                 threadIdx.x - group * 32);
         return;
     }
     float o[32][4];
     for (int j = 0; j < 32; j++) { o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f; }
     float m0 = -__int_as_float(0x7f800000), m1 = m0, l0 = 0.0f, l1 = 0.0f;
-    const unsigned row0 = first + g, row1 = first + g + 8;
-    for (unsigned tile = 0; tile < tiles; tile++) {
-        const unsigned base = tile * KT, slot = tile & 1u;
-        const __half* kbuf = kv + (slot * 2) * KT * STRIDE;
-        const __half* vbuf = kv + (slot * 2 + 1) * KT * STRIDE;
-        mbarrier_wait(&mbarriers[slot], (tile >> 1) & 1u);
-        // S = Q K^T: 16 rows x 32 keys (4 n-tiles of 8 keys).
-        float s[4][4];
-        for (int n = 0; n < 4; n++) { s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f; }
-        for (int k = 0; k < 16; k++) {
-            for (int np = 0; np < 2; np++) {
-                unsigned b[4];
-                // keys 16 np + (lane & 7) + 8 (lane >> 4), dims 16 k + 8 ((lane >> 3) & 1)
-                ldsm_x4(b, kbuf + (np * 16 + (lane & 7u) + ((lane >> 4) << 3)) * STRIDE + k * 16 + ((lane >> 3) & 1u) * 8);
-                mma16816(s[2 * np], qa[k], b[0], b[1]);
-                mma16816(s[2 * np + 1], qa[k], b[2], b[3]);
-            }
-        }
-        // Mask, scale, online softmax per row (rows g and g + 8; the quad of tig lanes shares a row).
-        float mx0 = m0, mx1 = m1;
-        for (int n = 0; n < 4; n++) {
-            for (int e = 0; e < 2; e++) {
-                const unsigned key = base + n * 8 + 2 * tig + e;
-                const bool v0 = row0 < rows && key < last && key <= start + row0;
-                const bool v1 = row1 < rows && key < last && key <= start + row1;
-                s[n][e] = v0 ? s[n][e] * 0.0625f : -__int_as_float(0x7f800000);
-                s[n][2 + e] = v1 ? s[n][2 + e] * 0.0625f : -__int_as_float(0x7f800000);
-                mx0 = fmaxf(mx0, s[n][e]); mx1 = fmaxf(mx1, s[n][2 + e]);
-            }
-        }
-        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1)); mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
-        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1)); mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-        const float c0 = isfinite(m0) ? __expf(m0 - mx0) : 0.0f, c1 = isfinite(m1) ? __expf(m1 - mx1) : 0.0f;
-        float sum0 = 0.0f, sum1 = 0.0f;
-        unsigned pa[2][4];  // P as A fragments: two k16 steps of 16 keys
-        for (int n = 0; n < 4; n++) {
-            const float p00 = isfinite(s[n][0]) ? __expf(s[n][0] - mx0) : 0.0f, p01 = isfinite(s[n][1]) ? __expf(s[n][1] - mx0) : 0.0f;
-            const float p10 = isfinite(s[n][2]) ? __expf(s[n][2] - mx1) : 0.0f, p11 = isfinite(s[n][3]) ? __expf(s[n][3] - mx1) : 0.0f;
-            sum0 += p00 + p01; sum1 += p10 + p11;
-            pa[n / 2][(n & 1) * 2] = pack_half2(p00, p01);
-            pa[n / 2][(n & 1) * 2 + 1] = pack_half2(p10, p11);
-        }
-        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1); sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
-        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1); sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
-        l0 = l0 * c0 + sum0; l1 = l1 * c1 + sum1; m0 = mx0; m1 = mx1;
-        for (int j = 0; j < 32; j++) { o[j][0] *= c0; o[j][1] *= c0; o[j][2] *= c1; o[j][3] *= c1; }
-        // O += P V: 2 k16 steps x 32 n-tiles of 8 dims; V^T fragments by transposed ldmatrix.
-        for (int k = 0; k < 2; k++) {
-            for (int jp = 0; jp < 16; jp++) {
-                unsigned b[4];
-                // keys 16 k + (lane & 7) + 8 ((lane >> 3) & 1), dims 16 jp + 8 (lane >> 4)
-                ldsm_x4_t(b, vbuf + (k * 16 + (lane & 7u) + (((lane >> 3) & 1u) << 3)) * STRIDE + jp * 16 + (lane >> 4) * 8);
-                mma16816(o[2 * jp], pa[k], b[0], b[1]);
-                mma16816(o[2 * jp + 1], pa[k], b[2], b[3]);
-            }
-        }
-        if (tile + 2 < tiles) mbarrier_arrive(&mbarriers[2 + slot]);
-    }
+    fa2::consume(qa, o, m0, m1, l0, l1, kv, mbarriers, first, 0, tiles, 0, last, rows, start);
     // Normalize, rotate back and gate: rows through shared memory, two warps at a time (named barrier 1: the query-head
     // warps only; the producers are done).
     const unsigned compute_threads = group * 32;

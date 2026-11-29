@@ -166,6 +166,9 @@ pub struct ResidencyPlan {
     /// The device bytes each sequence beyond the first needs besides its cache ([`footprint::extra_sequence_bytes`]);
     /// 0 for a plan of one sequence.
     pub extra_sequence_bytes: u64,
+    /// Bytes of the key-split prefill's partials each sequence holds ([`footprint::prefill_partials_bytes`]); in
+    /// `extra_sequence_bytes` and in the first sequence's state.
+    pub prefill_partials_bytes: u64,
     /// Bytes of the workspace slots at the prefill chunk's rows.
     pub workspace_bytes: u64,
     /// Bytes of the largest linear scratch (the trellis prefill route of the largest object at the chunk's rows).
@@ -735,7 +738,8 @@ pub fn plan_closest(
     // more than the setting, the reserve is what they need: admission counts it and the account refuses less.
     let mtp = draft_depth > 0 && profile.speculation == Speculation::Mtp;
     let drafter = footprint::drafter_bytes(config, profile.speculation, draft_depth, chunk);
-    let first_state = footprint::first_state_bytes(config, kv_format, verified_rows, mtp, chunk) + drafter;
+    let partials = footprint::prefill_partials_bytes(config, chunk, inputs.multiprocessors, inputs.exact_numerics);
+    let first_state = footprint::first_state_bytes(config, kv_format, verified_rows, mtp, chunk) + drafter + partials;
     let mtp_cache = if mtp {
         footprint::mtp_cache_bytes(config, kv_format, max_tokens)
     } else {
@@ -763,7 +767,7 @@ pub fn plan_closest(
         );
     }
     let extra = if sequences > 1 {
-        footprint::extra_sequence_bytes(config, kv_format, max_tokens, verified_rows, mtp, chunk) + drafter
+        footprint::extra_sequence_bytes(config, kv_format, max_tokens, verified_rows, mtp, chunk) + drafter + partials
     } else {
         0
     };
@@ -872,6 +876,7 @@ pub fn plan_closest(
             kv_host_bytes,
             sequences: inputs.sequences,
             extra_sequence_bytes: extra,
+            prefill_partials_bytes: partials,
             workspace_bytes,
             scratch_bytes,
             decode_scratch_bytes,

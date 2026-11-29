@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 
+use euhedral_inference_cuda::launch::attention::Partials;
 use euhedral_inference_cuda::{AllocationId, CudaError, CudaLibrary, DeviceBuffer, DevicePtr};
 
 use crate::model::ModelConfig;
 use crate::model::dflash2::Dflash2Config;
-use crate::residency::footprint::decode_scratch_bytes;
+use crate::residency::footprint::{decode_scratch_bytes, prefill_partials_bytes};
 
 /// Slots of the draft token buffer: the step's current token and up to 16 drafts.
 pub const DRAFT_TOKEN_SLOTS: u64 = 17;
@@ -111,6 +112,7 @@ pub struct AttentionScratch {
     decode: DeviceBuffer,
     decode_rows: u64,
     query_heads: u64,
+    prefill: Option<DeviceBuffer>,
     draft: Option<DraftBuffers>,
     drafter: Option<DrafterBuffers>,
 }
@@ -142,8 +144,38 @@ impl AttentionScratch {
             decode,
             decode_rows,
             query_heads,
+            prefill: None,
             draft,
             drafter: None,
+        })
+    }
+
+    /// The same scratch with the memory of the key-split prefill for chunks of up to `rows` rows on a device of
+    /// `sm_count` multiprocessors, with relaxed or `exact_numerics` ([`prefill_partials_bytes`]); none when that is no
+    /// bytes. The waiting allocator:
+    /// startup only.
+    pub fn with_prefill_partials(
+        mut self,
+        library: &Arc<CudaLibrary>,
+        config: &ModelConfig,
+        rows: u64,
+        sm_count: u32,
+        exact_numerics: bool,
+    ) -> Result<AttentionScratch, CudaError> {
+        let bytes = prefill_partials_bytes(config, rows, Some(sm_count), exact_numerics);
+        self.prefill = if bytes == 0 {
+            None
+        } else {
+            Some(DeviceBuffer::alloc(library, bytes as usize)?)
+        };
+        Ok(self)
+    }
+
+    /// The key-split prefill's partials; none when the scratch has none, which runs the prefill unsplit.
+    pub fn prefill_partials(&self) -> Partials {
+        self.prefill.as_ref().map_or(Partials::NONE, |buffer| Partials {
+            ptr: buffer.ptr(),
+            bytes: buffer.bytes() as u64,
         })
     }
 
@@ -182,6 +214,7 @@ impl AttentionScratch {
     /// The allocation serial of every buffer of the scratch, in a fixed order.
     pub fn generations(&self, out: &mut Vec<AllocationId>) {
         out.push(self.decode.generation());
+        out.extend(self.prefill.as_ref().map(DeviceBuffer::generation));
         if let Some(draft) = &self.draft {
             out.extend([
                 draft.seed_rows.generation(),
@@ -197,6 +230,7 @@ impl AttentionScratch {
     /// The device bytes the scratch holds.
     pub fn device_bytes(&self) -> u64 {
         self.decode.bytes() as u64
+            + self.prefill.as_ref().map_or(0, |buffer| buffer.bytes() as u64)
             + self.draft.as_ref().map_or(0, |draft| {
                 (draft.seed_rows.bytes() + draft.recursion_hidden.bytes() + draft.tokens.bytes()) as u64
             })

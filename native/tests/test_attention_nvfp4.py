@@ -567,6 +567,56 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                     outputs.append(self.gpu.download(out, rows * query_heads * 512))
                 self.assertEqual(outputs[0], outputs[1])
 
+    def test_fa2_key_split_matches_unsplit_kernel_and_is_deterministic_for_every_grid(self):
+        """The key-split prefill and its combine equal the unsplit kernel within the relaxed-numerics tolerance for
+        every CTA count: one CTA over the whole axis, a CTA owning several one-tile units (short context), a unit
+        shared by dozens of CTAs (few rows, long context), partial row tiles, partial last tiles, page edges and
+        query-head groups of 1, 3 and 6. The same launch twice gives the same bits."""
+        rng = np.random.default_rng(0x51c7)
+        for rows, start, heads, query_heads in [(16, 4000, 4, 24), (512, 0, 4, 24), (130, 31, 1, 6), (33, 250, 2, 12),
+                                                (96, 2000, 4, 24), (17, 40, 4, 12), (5, 3, 1, 1), (48, 700, 2, 6)]:
+            group = query_heads // heads
+            length = start + rows
+            qtiles = (rows + 15) // 16
+            tiles = [(min(length, start + min(16 * (q + 1), rows)) + 31) // 32 for q in range(qtiles)]
+            total = sum(tiles) * heads
+            units = qtiles * heads
+            with self.subTest(rows=rows, start=start, heads=heads, query_heads=query_heads), contextlib.ExitStack() as scope:
+                width = (heads + query_heads) * 256
+                qbits, _ = bf16(rng.normal(0, .3, (rows, width)))
+                gbits, _ = bf16(rng.normal(0, .2, (rows, width)))
+                kt, kp = self.paged(scope, length + 8, heads)
+                vt, vp = self.paged(scope, length + 8, heads)
+                for page in kp + vp:
+                    raw = rng.integers(0, 256, (PAGE_TOKENS * heads, ROW_BYTES), dtype=np.uint8)
+                    raw[:, 128:] = rng.integers(0x20, 0x48, (PAGE_TOKENS * heads, 16))
+                    self.gpu.htod(page, C.create_string_buffer(raw.tobytes(), raw.nbytes), raw.nbytes)
+                qp = self.owned(scope, self.gpu.upload(qbits.tobytes()))
+                gp = self.owned(scope, self.gpu.upload(gbits.tobytes()))
+                size = rows * query_heads * 512
+                unsplit = self.owned(scope, self.gpu.zeros(size, 0x5A))
+                self.gpu.launch('euhedral_attention_prefill_fa2_nvfp4', units,
+                                [P(qp), P(gp), P(kt), P(vt), P(unsplit), U(rows), U(query_heads), U(heads), U(256),
+                                 U(length), P(start)], block=32 * (group + 2), shared=FA2_SHARED)
+                expected = (np.frombuffer(self.gpu.download(unsplit, size), np.uint16).astype(np.uint32) << 16).view(np.float32)
+                for grid in sorted({1, 2, 3, 5, 17, 64, min(total, 170)}):
+                    if grid > total:
+                        continue
+                    partials = self.owned(scope, self.gpu.zeros((units + grid) * group * 16 * 258 * 4, 0xFF))
+                    runs = []
+                    for _ in range(2):
+                        out = self.owned(scope, self.gpu.zeros(size, 0x5A))
+                        self.gpu.launch('euhedral_attention_prefill_fa2_split_nvfp4', grid,
+                                        [P(qp), P(kt), P(vt), P(partials), U(rows), U(query_heads), U(heads), U(length),
+                                         P(start), P(total)], block=32 * (group + 2), shared=FA2_SHARED)
+                        self.gpu.launch('euhedral_attention_prefill_fa2_combine_nvfp4', (units, group),
+                                        [P(gp), P(partials), P(out), U(rows), U(query_heads), U(heads), U(length),
+                                         P(start), P(total), U(grid)], block=128)
+                        runs.append(self.gpu.download(out, size))
+                    self.assertEqual(runs[0], runs[1], f"grid {grid}: not deterministic")
+                    actual = (np.frombuffer(runs[0], np.uint16).astype(np.uint32) << 16).view(np.float32)
+                    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=1e-3, err_msg=f"grid {grid}")
+
     def test_split_append_and_prefill_preserve_cache_and_continuation(self):
         rows, heads, query_heads = 261, 1, 6
         width = (heads + query_heads) * 256

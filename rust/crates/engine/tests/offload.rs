@@ -378,9 +378,9 @@ fn the_staging_slots_do_not_alter_a_resident_plan() {
 fn auto_sequences_never_offload_more_than_one_sequence_does() {
     let (config, table, settings) = (config(), rco_table(), settings(4096));
     let need = resident(4096).device_bytes;
-    // Short by 80 MiB: the embedding leaves and the room it frees holds a second sequence, so the search has more
+    // Short by 60 MiB: the embedding leaves and the room it frees holds a second sequence, so the search has more
     // than one to find.
-    let free = need - 80 * MIB;
+    let free = need - 60 * MIB;
     let single = plan_with(&config, &table, &settings, inputs(free, Some(u64::MAX))).unwrap();
     assert_eq!(single.offload.host, [EMBEDDING]);
     let found = sequences_for(&config, &table, &settings, inputs(free, Some(u64::MAX)), 102).unwrap();

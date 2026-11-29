@@ -517,6 +517,25 @@ fn the_automatic_headroom_grows_with_the_device_multiprocessors_and_never_falls_
 }
 
 #[test]
+fn a_plan_without_the_device_counts_the_widest_prefill_partials_and_none_where_the_split_cannot_run() {
+    let partials = |multiprocessors: Option<u32>, exact_numerics: bool| {
+        let mut inputs = inputs(64 * GIB);
+        inputs.multiprocessors = multiprocessors;
+        inputs.exact_numerics = exact_numerics;
+        plan_with(&config(), &rco_table(), &settings(8192), inputs)
+            .unwrap()
+            .prefill_partials_bytes
+    };
+    let unknown = partials(None, false);
+    assert!(unknown > 0);
+    for count in [1, 70, 170, 256, 1000] {
+        assert!(unknown >= partials(Some(count), false), "{count} multiprocessors");
+    }
+    assert_eq!(partials(None, true), 0);
+    assert_eq!(partials(Some(170), true), 0);
+}
+
+#[test]
 fn a_reserve_the_setting_already_covers_is_not_raised_by_the_headroom() {
     let plan = plan_with(&config(), &rco_table(), &settings(8192), inputs(64 * GIB)).unwrap();
     assert_eq!(plan.runtime_reserve_bytes, DEFAULT_RUNTIME_RESERVE_BYTES);
@@ -666,7 +685,7 @@ fn extra_of(plan: &ResidencyPlan) -> u64 {
         1 + plan.draft_depth as u64,
         true,
         plan.rows.rows,
-    )
+    ) + plan.prefill_partials_bytes
 }
 
 #[test]

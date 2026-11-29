@@ -17,6 +17,7 @@
 use euhedral_graph::Marker;
 
 use crate::error::CudaError;
+use crate::launch::attention::Partials;
 use crate::launch::gdn::{ConvolutionRecord, RecurrenceRecord};
 use crate::memory::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
 
@@ -265,6 +266,7 @@ pub trait KernelOps {
         start: u64,
         position: DevicePtr,
         scratch: DevicePtr,
+        partials: Partials,
     ) -> Result<(), CudaError>;
     fn attention_causal_bf16(
         &mut self,
@@ -281,6 +283,7 @@ pub trait KernelOps {
         start: u64,
         position: DevicePtr,
         scratch: DevicePtr,
+        partials: Partials,
     ) -> Result<(), CudaError>;
     fn gdn_project_control_fp32(
         &mut self,

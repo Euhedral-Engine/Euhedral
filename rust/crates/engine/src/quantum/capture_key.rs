@@ -243,7 +243,7 @@ pub(crate) fn trimmed(replay: &[u32]) -> Vec<u32> {
 mod tests {
     use euhedral_inference_cuda::DevicePtr;
     use euhedral_inference_cuda::launch::Modes;
-    use euhedral_inference_cuda::launch::attention::{CausalShape, DEFAULT_FUSED_VERIFY_FROM, plan_causal};
+    use euhedral_inference_cuda::launch::attention::{CausalShape, DEFAULT_FUSED_VERIFY_FROM, Partials, plan_causal};
 
     use super::*;
 
@@ -511,6 +511,7 @@ mod tests {
                 output: address(0x5000),
                 scratch: address(0x6000),
                 position: address(0x7000),
+                partials: Partials::NONE,
                 rows,
                 query_heads: GROUP as u32 * KEY_HEADS as u32,
                 key_heads: KEY_HEADS as u32,
