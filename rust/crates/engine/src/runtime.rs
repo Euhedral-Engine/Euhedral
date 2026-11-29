@@ -158,7 +158,8 @@ pub(crate) struct DeviceLanes {
     stage_ring: usize,
     /// Turns the lanes' progress into frames.
     completions: Arc<Completions>,
-    /// The device memory the lanes took when they opened, as the free memory falling across the open (0 if unread).
+    /// The device memory the lanes took when they opened, as the free memory falling across the open (0 if unread). Read by the test oracles only.
+    #[cfg_attr(not(feature = "test-oracles"), allow(dead_code))]
     bytes: u64,
 }
 
@@ -321,6 +322,7 @@ impl Core {
     }
 
     /// The device bytes the lanes took when they opened.
+    #[cfg(feature = "test-oracles")]
     pub(crate) fn lane_bytes(&self) -> u64 {
         self.device_lanes().bytes
     }

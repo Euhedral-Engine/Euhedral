@@ -14,6 +14,7 @@ use crate::launch::{Modes, PlanError, advance};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheFormat {
     Nvfp4,
+    Fp8,
     Bf16,
 }
 
@@ -70,10 +71,26 @@ const BF16: Kernels = Kernels {
     fused: None,
 };
 
+const FP8: Kernels = Kernels {
+    append: kernel!("euhedral_attention_kv_append_fp8"),
+    prefill: kernel!("euhedral_attention_prefill32_fp8"),
+    prefill_exact: kernel!("euhedral_attention_prefill32_fp8_exact"),
+    prefill_fold: kernel!("euhedral_attention_prefill_fold_fp8"),
+    decode: kernel!("euhedral_attention_decode_fp8"),
+    decode_exact: kernel!("euhedral_attention_decode_fp8_exact"),
+    decode_gqa: kernel!("euhedral_attention_decode_gqa_fp8"),
+    merge: kernel!("euhedral_attention_merge_fp8"),
+    decode_rows: kernel!("euhedral_attention_decode_fp8_rows"),
+    decode_gqa_rows: kernel!("euhedral_attention_decode_gqa_fp8_rows"),
+    merge_rows: kernel!("euhedral_attention_merge_fp8_rows"),
+    fused: None,
+};
+
 impl CacheFormat {
     const fn kernels(self) -> &'static Kernels {
         match self {
             CacheFormat::Nvfp4 => &NVFP4,
+            CacheFormat::Fp8 => &FP8,
             CacheFormat::Bf16 => &BF16,
         }
     }
@@ -139,7 +156,7 @@ pub const fn verify_splits(keys: u32, key_heads: u32, ctas: u32) -> u32 {
 pub const fn decode_ctas(format: CacheFormat, sm_count: u32) -> u32 {
     match format {
         CacheFormat::Nvfp4 => sm_count,
-        CacheFormat::Bf16 => 0,
+        CacheFormat::Fp8 | CacheFormat::Bf16 => 0,
     }
 }
 
@@ -151,7 +168,7 @@ fn launch(kernel: KernelId, grid: [u32; 3], block: u32, shared_bytes: u32, args:
     Launch::new(kernel, grid, [block, 1, 1], shared_bytes, args)
 }
 
-/// The shape of `attention_kv_append_{nvfp4,bf16}`.
+/// The shape of `attention_kv_append_{nvfp4,fp8,bf16}`.
 #[derive(Clone, Copy, Debug)]
 pub struct AppendShape {
     pub query_key: DevicePtr,
@@ -323,7 +340,7 @@ impl Partials {
     };
 }
 
-/// The shape of `attention_causal_{nvfp4,bf16}`.
+/// The shape of `attention_causal_{nvfp4,fp8,bf16}`.
 #[derive(Clone, Copy, Debug)]
 pub struct CausalShape {
     pub query_key: DevicePtr,
@@ -1054,6 +1071,35 @@ mod tests {
                 "euhedral_attention_prefill_fold_bf16"
             ]
         );
+        let fp8 = causal(CacheFormat::Fp8, &fold_shape(1, 0, u64::MAX), PROMPT).unwrap();
+        assert_eq!(
+            names(&fp8),
+            [
+                "euhedral_attention_prefill_fold_reset",
+                "euhedral_attention_prefill_fold_fp8"
+            ]
+        );
+    }
+
+    #[test]
+    fn fp8_runs_its_own_kernels_with_no_fused_twin_and_no_split_bound() {
+        let decode = causal(CacheFormat::Fp8, &shape(1, 5000), RELAXED).unwrap();
+        assert_eq!(
+            names(&decode),
+            ["euhedral_attention_decode_gqa_fp8", "euhedral_attention_merge_fp8"]
+        );
+        let verify = causal(CacheFormat::Fp8, &shape(5, 59_000), RELAXED).unwrap();
+        assert_eq!(
+            names(&verify),
+            [
+                "euhedral_attention_decode_gqa_fp8_rows",
+                "euhedral_attention_merge_fp8_rows"
+            ]
+        );
+        assert_eq!(*verify[0].args.words().last().unwrap(), 0);
+        let append = append(CacheFormat::Fp8, &append_shape(2)).unwrap();
+        assert_eq!(append[0].kernel.name(), "euhedral_attention_kv_append_fp8");
+        assert_eq!(decode_ctas(CacheFormat::Fp8, 170), decode_ctas(CacheFormat::Bf16, 170));
     }
 
     #[test]
@@ -1335,6 +1381,43 @@ mod tests {
         assert_eq!(verify_splits(1 << 20, 4, 340), 64);
         assert_eq!(verify_splits(1 << 20, 8, 4), 1);
         assert_eq!(verify_splits(1 << 20, 0, 170), MAX_VERIFY_SPLITS);
+    }
+
+    #[test]
+    fn decode_launches_over_long_caches_never_exceed_the_partials_of_a_row() {
+        // A row's partials hold query_heads * 64 splits of STATE_FLOATS floats; every decode and merge grid of every
+        // format, wave bound and row count stays within it from 40K to 70K keys, and a split count passed to a kernel
+        // is at most 64.
+        let mut checked = 0;
+        for format in [CacheFormat::Nvfp4, CacheFormat::Bf16, CacheFormat::Fp8] {
+            for sm_count in [0u32, 170] {
+                for rows in [1u32, 2, 5, 8] {
+                    for start in (40_000u64..70_000).step_by(997) {
+                        for modes in [RELAXED, ROW_EXACT] {
+                            let mut plan = Vec::new();
+                            plan_causal(format, &shape(rows, start), modes, sm_count, &mut |launch| {
+                                plan.push(launch)
+                            })
+                            .unwrap();
+                            let query_heads = 24;
+                            for launch in &plan {
+                                let name = launch.kernel.name();
+                                if !name.contains("decode") && !name.contains("merge") {
+                                    continue;
+                                }
+                                let context = (format, sm_count, rows, start, name);
+                                checked += 1;
+                                assert!(launch.grid[0] <= query_heads * 64, "{context:?}: {:?}", launch.grid);
+                                if !name.ends_with("_rows") && !name.contains("fused") {
+                                    assert!(*launch.args.words().last().unwrap() <= 64, "{context:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000, "the plans held {checked} decode and merge launches");
     }
 
     #[test]

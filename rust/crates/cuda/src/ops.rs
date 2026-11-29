@@ -245,6 +245,18 @@ pub trait KernelOps {
         start: u64,
         position: DevicePtr,
     ) -> Result<(), CudaError>;
+    fn attention_kv_append_fp8(
+        &mut self,
+        query_key: DevicePtr,
+        gate: DevicePtr,
+        keys: DevicePtr,
+        values: DevicePtr,
+        rows: u32,
+        query_width: u32,
+        key_width: u32,
+        start: u64,
+        position: DevicePtr,
+    ) -> Result<(), CudaError>;
     fn attention_kv_append_bf16(
         &mut self,
         query_key: DevicePtr,
@@ -258,6 +270,23 @@ pub trait KernelOps {
         position: DevicePtr,
     ) -> Result<(), CudaError>;
     fn attention_causal_nvfp4(
+        &mut self,
+        query_key: DevicePtr,
+        gate: DevicePtr,
+        keys: DevicePtr,
+        values: DevicePtr,
+        output: DevicePtr,
+        rows: u32,
+        query_heads: u32,
+        key_heads: u32,
+        head_dim: u32,
+        cache_length: u32,
+        start: u64,
+        position: DevicePtr,
+        scratch: DevicePtr,
+        partials: Partials,
+    ) -> Result<(), CudaError>;
+    fn attention_causal_fp8(
         &mut self,
         query_key: DevicePtr,
         gate: DevicePtr,

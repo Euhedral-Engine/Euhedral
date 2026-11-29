@@ -252,3 +252,4 @@ extern "C" __global__ void euhedral_attention_prefill_fold_reset(unsigned* count
     }
 EUHEDRAL_ATTENTION_PREFILL_FOLD(euhedral_attention_prefill_fold_nvfp4, Nvfp4Kv)
 EUHEDRAL_ATTENTION_PREFILL_FOLD(euhedral_attention_prefill_fold_bf16, Bf16Kv)
+EUHEDRAL_ATTENTION_PREFILL_FOLD(euhedral_attention_prefill_fold_fp8, Fp8Kv)

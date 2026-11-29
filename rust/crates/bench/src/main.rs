@@ -6,7 +6,8 @@
 //! dump --artifact FILE --prefix N --steps N --out FILE [--cuda-library FILE]
 //! score --artifact FILE --results FILE (--reference R.kld --name NAME)... [--values DIR] [--config YAML]
 //!       [--cuda-library FILE]
-//! drift --artifact FILE --prefix N --steps N --candidate host-tier|identical|exact-numerics [--config YAML] [--cuda-library FILE]
+//! drift --artifact FILE --prefix N --steps N --candidate host-tier|identical|exact-numerics [--config YAML]
+//!       [--reference-config YAML] [--cuda-library FILE]
 //! ```
 //!
 //! Exit codes: 0 success, 1 a measured row failed or was ineligible, 2 usage or configuration, 3 the engine did not load.
@@ -46,7 +47,8 @@ const USAGE: &str = "usage:
   dump --artifact FILE --prefix N --steps N --out FILE [--cuda-library FILE]
   score --artifact FILE --results FILE (--reference R.kld --name NAME)... [--values DIR] [--config YAML]
         [--cuda-library FILE]
-  drift --artifact FILE --prefix N --steps N --candidate host-tier|identical|exact-numerics [--config YAML] [--cuda-library FILE]
+  drift --artifact FILE --prefix N --steps N --candidate host-tier|identical|exact-numerics [--config YAML]
+        [--reference-config YAML] [--cuda-library FILE]
 
 CONFIG.json is a benchmark configuration file (see rust/resources/bench/configs); it requires \"artifact\" and \"cudaLibrary\".
 --fork-id labels this process as one externally launched fork.
@@ -56,7 +58,8 @@ little-endian i32, then float64 nll, reference nll, kl, agree, probability diffe
 decodes the forced tokens one row at a time, which gives the rows a verification of up to 8 tokens gives.
 drift decodes PREFIX + STEPS forced tokens of the corpus document twice and compares the runs: the first on the
 engine's default settings (all layers on the GPU), the second on --config (required for host-tier; the same settings
-again for identical, which must agree bitwise; for exact-numerics the first run is on the exact reference kernels and
+again for identical, which must agree bitwise (--reference-config, for host-tier and exact-numerics, names the first run's settings
+instead of the defaults, to compare two settings of one engine); for exact-numerics the first run is on the exact reference kernels and
 the second on the production kernels, same settings). It exits 1 on a breach: mean KL >= 1e-2; more than 2% of steps flip top-1
 with a lead above 0.25; median peak 32-step hidden error >= 12%; median late/early hidden error above 1.5.
 Exit codes: 0 success, 1 a measured row failed or was ineligible (a drift breach), 2 usage or configuration, 3 the engine
@@ -455,7 +458,7 @@ impl Drop for ExactNumerics {
 
 fn drift_command(args: &[String]) -> Result<u8, Failure> {
     let (mut artifact, mut config, mut library, mut candidate) = (None, None, None, None);
-    let (mut prefix, mut steps) = (None, None);
+    let (mut prefix, mut steps, mut reference) = (None, None, None);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let mut value = |name: &str| {
@@ -470,6 +473,7 @@ fn drift_command(args: &[String]) -> Result<u8, Failure> {
         match arg.as_str() {
             "--artifact" => artifact = Some(PathBuf::from(value("--artifact")?)),
             "--config" => config = Some(PathBuf::from(value("--config")?)),
+            "--reference-config" => reference = Some(PathBuf::from(value("--reference-config")?)),
             "--cuda-library" => library = Some(PathBuf::from(value("--cuda-library")?)),
             "--prefix" => prefix = Some(number(value("--prefix")?, "--prefix")?),
             "--steps" => steps = Some(number(value("--steps")?, "--steps")?),
@@ -488,6 +492,12 @@ fn drift_command(args: &[String]) -> Result<u8, Failure> {
         return Err(Failure::Usage("--steps must be at least 4".to_string()));
     }
     candidate.check_config(config.is_some()).map_err(Failure::Usage)?;
+    if reference.is_some() && candidate == Candidate::Identical {
+        return Err(Failure::Usage(
+            "--reference-config is not for the identical candidate: both runs already share the engine's settings"
+                .to_string(),
+        ));
+    }
     let Some(library) = library.or_else(default_cuda_library) else {
         return Err(Failure::Usage(
             "drift needs --cuda-library on this platform".to_string(),
@@ -496,7 +506,7 @@ fn drift_command(args: &[String]) -> Result<u8, Failure> {
     let tokenizer = load_tokenizer(&artifact)?;
     // One more forced token than steps: the prefill's own row is step 0 and is not compared.
     let (prefix_ids, forced) = split_document(&tokenizer, prefix, steps + 1)?;
-    let first = tool_settings(&artifact, None, prefix + steps + 1)?;
+    let first = tool_settings(&artifact, reference.as_deref(), prefix + steps + 1)?;
     // The exact switch never changes while an engine lives: it is set before the first engine starts and cleared
     // after it shut down, and the readers (the plan, the kernel table, the capture decision) read it per submission
     // and per quantum. Exact launches are never captured, so no graph crosses the two modes.
@@ -533,4 +543,40 @@ fn drift_command(args: &[String]) -> Result<u8, Failure> {
         println!("breach: {breach}");
     }
     Ok(u8::from(!breaches.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Failure, drift_command};
+
+    fn arguments(candidate: &str, reference: Option<&str>) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "--artifact",
+            "a.edrl",
+            "--prefix",
+            "8",
+            "--steps",
+            "8",
+            "--candidate",
+            candidate,
+        ]
+        .map(String::from)
+        .into();
+        if let Some(reference) = reference {
+            args.extend(["--reference-config".to_string(), reference.to_string()]);
+        }
+        args
+    }
+
+    #[test]
+    fn a_reference_config_is_refused_for_the_identical_candidate_before_any_file_is_read() {
+        let refused = drift_command(&arguments("identical", Some("reference.yaml")));
+        let Err(Failure::Usage(message)) = refused else {
+            panic!("the identical candidate takes no reference config");
+        };
+        assert!(
+            message.contains("--reference-config is not for the identical candidate"),
+            "{message}"
+        );
+    }
 }

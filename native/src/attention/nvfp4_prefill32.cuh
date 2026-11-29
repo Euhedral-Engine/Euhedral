@@ -30,7 +30,7 @@ __device__ __forceinline__ void stage_tokens32(__half* kv, const unsigned char* 
 }
 }  // namespace nvfp4kv
 
-// The 32-token tile of either cache format as FP16 rows of 256.
+// The 32-token tile of any cache format as FP16 rows of 256.
 static __device__ __forceinline__ void stage_tokens32(Nvfp4Kv, __half* kv, const unsigned char* const* pages,
         unsigned int base, unsigned int last, unsigned int head, unsigned int heads) {
     nvfp4kv::stage_tokens32(kv, pages, base, last, head, heads);
@@ -38,6 +38,10 @@ static __device__ __forceinline__ void stage_tokens32(Nvfp4Kv, __half* kv, const
 static __device__ __forceinline__ void stage_tokens32(Bf16Kv, __half* kv, const unsigned char* const* pages,
         unsigned int base, unsigned int last, unsigned int head, unsigned int heads) {
     bf16kv::stage_tokens32(kv, 256, pages, base, last, head, heads);
+}
+static __device__ __forceinline__ void stage_tokens32(Fp8Kv, __half* kv, const unsigned char* const* pages,
+        unsigned int base, unsigned int last, unsigned int head, unsigned int heads) {
+    fp8kv::stage_tokens32(kv, 256, pages, base, last, head, heads);
 }
 
 // 32 query rows x 32 keys; K and V share the same staging storage. Accumulation
@@ -206,4 +210,6 @@ static __device__ __forceinline__ void attention_prefill32(
 EUHEDRAL_ATTENTION_PREFILL32(euhedral_attention_prefill32_nvfp4, Nvfp4Kv, false)
 EUHEDRAL_ATTENTION_PREFILL32(euhedral_attention_prefill32_nvfp4_exact, Nvfp4Kv, true)
 EUHEDRAL_ATTENTION_PREFILL32(euhedral_attention_prefill32_bf16, Bf16Kv, false)
+EUHEDRAL_ATTENTION_PREFILL32(euhedral_attention_prefill32_fp8, Fp8Kv, false)
 EUHEDRAL_ATTENTION_PREFILL32(euhedral_attention_prefill32_bf16_exact, Bf16Kv, true)
+EUHEDRAL_ATTENTION_PREFILL32(euhedral_attention_prefill32_fp8_exact, Fp8Kv, true)

@@ -729,6 +729,31 @@ where
         self.append("euhedral_cuda_attention_kv_append_nvfp4", CacheFormat::Nvfp4, shape)
     }
 
+    fn attention_kv_append_fp8(
+        &mut self,
+        query_key: DevicePtr,
+        gate: DevicePtr,
+        keys: DevicePtr,
+        values: DevicePtr,
+        rows: u32,
+        query_width: u32,
+        key_width: u32,
+        start: u64,
+        position: DevicePtr,
+    ) -> Result<(), CudaError> {
+        let shape = AppendShape {
+            query_key,
+            gate_value: gate,
+            key_cache: keys,
+            value_cache: values,
+            position,
+            rows,
+            query_width,
+            key_value_width: key_width,
+            start_position: start,
+        };
+        self.append("euhedral_cuda_attention_kv_append_fp8", CacheFormat::Fp8, shape)
+    }
     fn attention_kv_append_bf16(
         &mut self,
         query_key: DevicePtr,
@@ -791,6 +816,41 @@ where
         self.causal("euhedral_cuda_attention_causal_nvfp4", CacheFormat::Nvfp4, shape)
     }
 
+    fn attention_causal_fp8(
+        &mut self,
+        query_key: DevicePtr,
+        gate: DevicePtr,
+        keys: DevicePtr,
+        values: DevicePtr,
+        output: DevicePtr,
+        rows: u32,
+        query_heads: u32,
+        key_heads: u32,
+        head_dim: u32,
+        cache_length: u32,
+        start: u64,
+        position: DevicePtr,
+        scratch: DevicePtr,
+        partials: Partials,
+    ) -> Result<(), CudaError> {
+        let shape = CausalShape {
+            query_key,
+            gate,
+            keys,
+            values,
+            output,
+            scratch,
+            position,
+            partials,
+            rows,
+            query_heads,
+            key_heads,
+            head_dim,
+            cache_length,
+            start,
+        };
+        self.causal("euhedral_cuda_attention_causal_fp8", CacheFormat::Fp8, shape)
+    }
     fn attention_causal_bf16(
         &mut self,
         query_key: DevicePtr,

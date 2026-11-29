@@ -23,10 +23,12 @@ pub const DRAFT_TWIN_ROWS: u64 = 8;
 const DECODE_SPLITS: u64 = 64;
 const DECODE_SPLIT_FLOATS: u64 = 258;
 
-/// Bytes of one 256-value head row.
+/// Bytes of one 256-value head row: NVFP4 packs 128 code bytes and 16 scale bytes, FP8 holds 256 code bytes and 16
+/// scale bytes (one per 16 values), BF16 the 256 values as computed.
 pub fn head_row_bytes(format: KvFormat) -> u64 {
     match format {
         KvFormat::Nvfp4 => 144,
+        KvFormat::Fp8 => 272,
         KvFormat::Bf16 => 512,
     }
 }
@@ -191,5 +193,27 @@ pub fn mtp_cache_bytes_of(plan: &ResidencyPlan, config: &ModelConfig) -> u64 {
         mtp_cache_bytes(config, plan.kv_format, plan.max_context_tokens as u64)
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_head_row_costs_its_codes_and_scales() {
+        // 256 E4M3 codes and 16 scale bytes.
+        assert_eq!(head_row_bytes(KvFormat::Fp8), 256 + 16);
+        // 128 packed code bytes and 16 scale bytes.
+        assert_eq!(head_row_bytes(KvFormat::Nvfp4), 128 + 16);
+        assert_eq!(head_row_bytes(KvFormat::Bf16), 512);
+    }
+
+    #[test]
+    fn a_plane_page_is_its_tokens_times_the_rows_of_every_kv_head() {
+        // Four KV heads of 256 values.
+        assert_eq!(plane_page_bytes(1024, KvFormat::Fp8), PAGE_TOKENS * 272 * 4);
+        assert!(plane_page_bytes(1024, KvFormat::Nvfp4) < plane_page_bytes(1024, KvFormat::Fp8));
+        assert!(plane_page_bytes(1024, KvFormat::Fp8) < plane_page_bytes(1024, KvFormat::Bf16));
     }
 }

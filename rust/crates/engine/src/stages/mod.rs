@@ -1098,6 +1098,7 @@ impl Quantum {
             None => 0,
             Some(KvFormat::Nvfp4) => 1,
             Some(KvFormat::Bf16) => 2,
+            Some(KvFormat::Fp8) => 3,
         };
         logits | format << 8
     }

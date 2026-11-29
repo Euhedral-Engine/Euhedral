@@ -178,6 +178,8 @@ impl Default for RequestSettings {
 pub enum KvFormat {
     /// 4-bit floating point with block scales.
     Nvfp4,
+    /// 8-bit floating point (E4M3) with a power-of-two scale per 16 values.
+    Fp8,
     /// 16-bit brain floating point.
     Bf16,
 }

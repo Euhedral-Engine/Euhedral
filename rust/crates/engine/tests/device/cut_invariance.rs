@@ -29,7 +29,7 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::state::kv::KvCache;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings, SingleTermMask};
+use euhedral_inference_settings::{Auto, ByteSize, KvFormat, ModelSettings, Settings, SingleTermMask};
 use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
@@ -198,6 +198,17 @@ fn prompt_of(length: usize) -> Vec<u32> {
 /// `single_term`, asserts each plan leaves the state of the stated chunk's own cuts, and returns what the first tail's
 /// prompt left under them (`None` when the test skips).
 fn assert_cut_invariant(artifact_key: &str, chunk: usize, single_term: &str, tails: &[usize]) -> Option<Left> {
+    assert_cut_invariant_in(artifact_key, chunk, single_term, tails, Auto::Auto)
+}
+
+/// [`assert_cut_invariant`] over an attention cache of `format`.
+fn assert_cut_invariant_in(
+    artifact_key: &str,
+    chunk: usize,
+    single_term: &str,
+    tails: &[usize],
+    format: Auto<KvFormat>,
+) -> Option<Left> {
     let library = test_support::require_property("euhedral.cuda.library")?;
     let artifact = test_support::require_property(artifact_key)?;
     let artifact = PathBuf::from(artifact);
@@ -210,6 +221,7 @@ fn assert_cut_invariant(artifact_key: &str, chunk: usize, single_term: &str, tai
         name: "test".to_string(),
     });
     settings.context.max_tokens = 8192;
+    settings.context.kv_cache_format = format;
     settings.batching.prefill_chunk_tokens = Auto::Value(chunk as u32);
     settings.batching.max_sequences = 1;
     settings.prefix_cache.size = ByteSize(0);
@@ -244,6 +256,32 @@ fn assert_cut_invariant(artifact_key: &str, chunk: usize, single_term: &str, tai
 #[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
 fn a_dflash2_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid() {
     assert_cut_invariant("euhedral.qwen.dflash2-artifact", 2048, "none", &TAILS);
+}
+
+/// An FP8 cache stores each token's codes and scales from that token's values alone, and a chunk's keys are read from
+/// the cache: the rows and tokens stay bit-equal under every cut.
+#[test]
+#[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
+fn a_dflash2_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid_of_an_fp8_cache() {
+    assert_cut_invariant_in(
+        "euhedral.qwen.dflash2-artifact",
+        2048,
+        "none",
+        &TAILS,
+        Auto::Value(KvFormat::Fp8),
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid_of_an_fp8_cache() {
+    assert_cut_invariant_in(
+        "euhedral.qwen.rco-artifact",
+        2048,
+        "none",
+        &TAILS,
+        Auto::Value(KvFormat::Fp8),
+    );
 }
 
 #[test]

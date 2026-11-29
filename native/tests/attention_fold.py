@@ -27,7 +27,7 @@ def state_bytes(rows, heads, query_heads):
 
 
 def launch(gpu, state, kind, qp, gp, kt, vt, out, rows, query_heads, heads, length, start):
-    """Resets the counters in `state` and runs the fold of `kind` ('nvfp4' or 'bf16'), one CTA per work item."""
+    """Resets the counters in `state` and runs the fold of `kind` ('nvfp4', 'fp8' or 'bf16'), one CTA per work item."""
     units = (rows + 15) // 16 * heads
     gpu.launch('euhedral_attention_prefill_fold_reset', (units + 256) // 256, [P(state), U(units)], block=256)
     gpu.launch('euhedral_attention_prefill_fold_' + kind, items(rows, heads, length, start),

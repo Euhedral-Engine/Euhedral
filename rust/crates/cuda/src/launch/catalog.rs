@@ -239,7 +239,7 @@ const QWEN4_TABLE_LEN: usize = 36;
 /// reads each entry's size as one word.
 const DFLASH_ATTENTION_SHARED_BYTES: u32 = 32 * 276 * 4 + 2 * 32 * 280 * 2 + 16 * 136 * 2 + 64 * 4;
 
-const SPECS: [KernelSpec; 229] = [
+const SPECS: [KernelSpec; 240] = [
     spec(
         Family::LinearTable,
         "euhedral_trellis_prepass",
@@ -747,6 +747,83 @@ const SPECS: [KernelSpec; 229] = [
     spec(
         Family::Attention,
         "euhedral_attention_merge_bf16_rows",
+        Module::Attention,
+        0,
+        true,
+    ),
+    spec(
+        Family::Attention,
+        "euhedral_attention_kv_append_fp8",
+        Module::Attention,
+        0,
+        true,
+    ),
+    spec(
+        Family::Attention,
+        "euhedral_attention_prefill32_fp8",
+        Module::Attention,
+        0,
+        false,
+    ),
+    spec(
+        Family::Attention,
+        "euhedral_attention_prefill32_fp8_exact",
+        Module::Attention,
+        0,
+        false,
+    ),
+    spec(
+        Family::Attention,
+        "euhedral_attention_prefill_fold_fp8",
+        Module::Attention,
+        67584,
+        true,
+    ),
+    spec(
+        Family::Attention,
+        "euhedral_attention_decode_fp8",
+        Module::Attention,
+        0,
+        true,
+    ),
+    spec(
+        Family::Attention,
+        "euhedral_attention_decode_fp8_exact",
+        Module::Attention,
+        0,
+        true,
+    ),
+    spec(
+        Family::Attention,
+        "euhedral_attention_decode_gqa_fp8",
+        Module::Attention,
+        0,
+        true,
+    ),
+    spec(
+        Family::Attention,
+        "euhedral_attention_merge_fp8",
+        Module::Attention,
+        0,
+        true,
+    ),
+    spec(
+        Family::Attention,
+        "euhedral_attention_decode_fp8_rows",
+        Module::Attention,
+        0,
+        true,
+    ),
+    spec(
+        Family::Attention,
+        "euhedral_attention_decode_gqa_fp8_rows",
+        Module::Attention,
+        0,
+        true,
+    ),
+    spec(
+        Family::Attention,
+        "euhedral_attention_merge_fp8_rows",
         Module::Attention,
         0,
         true,
@@ -1595,12 +1672,13 @@ mod tests {
             "euhedral_attention_prefill_fold_reset",
             "euhedral_attention_prefill_fold_nvfp4",
             "euhedral_attention_prefill_fold_bf16",
+            "euhedral_attention_prefill_fold_fp8",
         ] {
             registered.insert(name.to_string());
         }
         // Once per cache format: append, decode, decode_exact, decode_gqa, merge, decode_rows, decode_gqa_rows,
         // merge_rows, and the fused kernels of 2 to 6 tiles, which only nvfp4 has.
-        for format in ["nvfp4", "bf16"] {
+        for format in ["nvfp4", "fp8", "bf16"] {
             for pattern in [
                 "kv_append_F",
                 "decode_F",
@@ -1795,6 +1873,12 @@ mod tests {
                 .shared_opt_in_bytes,
             67584
         );
+        assert_eq!(
+            kernel!("euhedral_attention_prefill_fold_fp8")
+                .spec()
+                .shared_opt_in_bytes,
+            67584
+        );
         // The fused kernels for 2 and 6 tiles.
         assert_eq!(
             kernel!("euhedral_attention_decode_gqa_nvfp4_fused2")
@@ -1845,7 +1929,7 @@ mod tests {
                 .shared_opt_in_bytes,
             75264
         );
-        assert_eq!(with, 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2);
+        assert_eq!(with, 1 + 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2);
     }
 
     #[test]

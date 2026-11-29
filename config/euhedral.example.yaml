@@ -38,7 +38,7 @@ server:
 
 context:
   max-tokens: 32768                           # optional, default 32768: longest context of one sequence
-  kv-cache-format: auto                       # optional, default auto: nvfp4 | bf16 | auto (the artifact's)
+  kv-cache-format: auto                       # optional, default auto: nvfp4 | fp8 | bf16 | auto (the artifact's)
   kv-cache-on-gpu-tokens: 65536               # optional, default 65536: tokens of a sequence kept on the GPU before its cache spills to the host
 
 speculation:

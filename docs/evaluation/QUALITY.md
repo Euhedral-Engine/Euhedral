@@ -325,6 +325,23 @@ both depths. KL at 32K is no higher than at 2,560 tokens with any grid: neither 
 error with depth on this text. INT2 is rejected (2.5 to 4.5 times the KL). INT3 stays within 0.01 KL and 1 top-1 point
 of E2M1 at 32K on both artifacts; a 3-bit cache would still need long-context retrieval and a reasoning task.
 
+### FP8 cache
+
+`context.kv-cache-format: fp8` stores each row after the H256 rotation as 256 E4M3 codes with a power-of-two scale per 16
+elements (272 bytes per row). Its error against the BF16 cache is measured with `euhedral-bench drift --candidate
+host-tier --reference-config bf16.yaml --config fp8.yaml` (`--reference-config` names the first run's settings; the
+second run's settings differ from it only in the cache format). Both runs decode the forced tokens of the chat document,
+so the measurement is teacher-forced. Each row below is the mean over eight 64-step windows (512 steps from the stated
+prefix), with 2048-token prefill chunks and single-term MLP linears of layers 22 to 63:
+
+| Prefix | Peak hidden error | Mean KL | Mean of window p99 KL | Largest window p99 KL | Top-1 of 64 |
+|---|---|---|---|---|---|
+| 4096 | 0.0842 | 5.84e-3 | 6.5e-2 | 0.22 | 60.6 |
+| 32768 | 0.0999 | 7.16e-3 | 8.0e-2 | 0.15 | 61.9 |
+| 59000 | 0.2796 | 4.87e-3 | 0.26 | 0.66 | 63.9 |
+
+A window's p99 over 64 steps is its worst step or two, so it varies from window to window.
+
 ## Exact speculative verifier
 
 Speculative decoding verifies drafts with the base model in row-exact mode: every row of a verification is bit for bit what a
