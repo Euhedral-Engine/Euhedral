@@ -21,7 +21,9 @@
 use std::collections::HashSet;
 
 use euhedral_inference_cuda::launch::Modes;
-use euhedral_inference_cuda::launch::nvfp4::{NATIVE_MIN_ROWS, SKINNY_MAX_ROWS, skinny_target_ctas};
+use euhedral_inference_cuda::launch::nvfp4::{
+    NATIVE_MIN_ROWS, SKINNY_MAX_ROWS, gate_up_swiglu_shape, skinny_target_ctas,
+};
 pub use euhedral_inference_cuda::launch::nvfp4::{Nvfp4Route, nvfp4_native_scratch_bytes, route};
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, KernelOps};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
@@ -163,6 +165,61 @@ impl LinearFormat for Nvfp4Linear {
         kernels.linear_nvfp4_bf16(x, weight.ptr, y, rows, in_features, out_features, weight.bytes)
     }
 
+    /// A prompt's rows of a gate/up weight the tile kernel takes (plain or SD4 scales, one or two activation terms by
+    /// the single-term mask), on a device with the native route.
+    fn fuses_gate_up_swiglu(&self, weight: &WeightRef, rows: usize, mode: LinearMode) -> bool {
+        self.native_available
+            && mode.prefill
+            && !mode.row_exact
+            && rows > 0
+            && matrix(weight)
+                .is_ok_and(|(out_features, in_features)| gate_up_swiglu_shape(in_features, out_features, weight.bytes))
+    }
+
+    fn submit_gate_up_swiglu(
+        &self,
+        kernels: &mut dyn KernelOps,
+        weight: &WeightRef,
+        x: DevicePtr,
+        y: DevicePtr,
+        rows: usize,
+        scratch: ScratchRegion,
+        mode: LinearMode,
+    ) -> Result<bool, CudaError> {
+        if !self.fuses_gate_up_swiglu(weight, rows, mode) || kernels.row_exact() || kernels.exact_numerics() {
+            return Ok(false);
+        }
+        let (out_features, in_features) = matrix(weight)?;
+        let rows = u32::try_from(rows)
+            .map_err(|_| CudaError::Argument(format!("an NVFP4 launch of {rows} rows exceeds 32 bits")))?;
+        let modes = Modes {
+            row_exact: false,
+            exact_numerics: false,
+            prompt: true,
+        };
+        let queued = kernels.linear_nvfp4_native_gate_up_swiglu_bf16(
+            x,
+            weight.ptr,
+            y,
+            scratch.ptr,
+            rows,
+            in_features,
+            out_features,
+            weight.bytes,
+            scratch.bytes as u64,
+            self.single_term(weight, modes),
+        );
+        match queued {
+            Ok(()) => Ok(true),
+            // The device declines what its tile kernel does not take.
+            Err(CudaError::Call {
+                status: ROUTE_UNAVAILABLE,
+                ..
+            }) => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
     /// Enough for any launch of up to `rows` rows. The skinny kernels split over K and keep FP32 partials, which grow
     /// with the rows up to 64 and are gone above it, so the tile route's scratch at 65 rows is smaller than the
     /// skinny route's at 64: the answer is the larger of the two routes' at `rows`, and of the skinny route's at its
@@ -249,6 +306,7 @@ fn matrix(weight: &WeightRef) -> Result<(u32, u32), CudaError> {
 mod tests {
     use super::*;
 
+    use euhedral_inference_cuda::launch::nvfp4::{Nvfp4Layout, nvfp4_byte_size};
     use euhedral_inference_edrl::TensorDataType;
 
     use crate::model::Residence;
@@ -387,5 +445,79 @@ mod tests {
         assert!(why.contains("the clause `gdn_ab`"), "{why}");
         let why = check("down@0-5", 64, true).unwrap_err();
         assert!(why.contains("the clause `down@0-5`"), "{why}");
+    }
+
+    fn gate_up(out_features: u32, in_features: u32, layout: Nvfp4Layout) -> WeightRef {
+        WeightRef {
+            shape: vec![out_features.into(), in_features.into()],
+            bytes: nvfp4_byte_size(out_features, in_features, layout),
+            layout: if layout == Nvfp4Layout::Sd4 {
+                WeightLayout::RowSplitK128Sd4V1
+            } else {
+                WeightLayout::RowSplitK128V1
+            },
+            ..weight("text/layers/30/mlp/gate_up")
+        }
+    }
+
+    #[test]
+    fn a_prompts_gate_up_weight_fuses_with_its_swiglu_at_any_row_count_in_either_layout() {
+        let linears = linears("mlp@22-63");
+        let prompt = LinearMode {
+            row_exact: false,
+            prefill: true,
+        };
+        for layout in [Nvfp4Layout::Plain, Nvfp4Layout::Sd4] {
+            let weight = gate_up(34816, 5120, layout);
+            for rows in [1, 8, 9, 64, 65, 2048] {
+                assert!(
+                    linears.fuses_gate_up_swiglu(&weight, rows, prompt),
+                    "{layout:?} {rows} rows"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_gate_up_weight_does_not_fuse_where_the_tile_kernel_does_not_run() {
+        let linears = linears("none");
+        let prompt = LinearMode {
+            row_exact: false,
+            prefill: true,
+        };
+        let plain = gate_up(34816, 5120, Nvfp4Layout::Plain);
+        // Decode and verification rows, no rows, a device without the native route.
+        assert!(!linears.fuses_gate_up_swiglu(&plain, 64, LinearMode::default()));
+        assert!(!linears.fuses_gate_up_swiglu(
+            &plain,
+            64,
+            LinearMode {
+                row_exact: true,
+                ..prompt
+            }
+        ));
+        assert!(!linears.fuses_gate_up_swiglu(&plain, 0, prompt));
+        assert!(!Nvfp4Linear::with_native_route(false, 70).fuses_gate_up_swiglu(&plain, 64, prompt));
+        // Shapes the paired kernel has no tiles for: outputs not a multiple of 4, inputs short of the scale unit
+        // (256 plain, 512 SD4), a byte size that is no layout's, another format.
+        assert!(!linears.fuses_gate_up_swiglu(&gate_up(34814, 5120, Nvfp4Layout::Plain), 64, prompt));
+        assert!(!linears.fuses_gate_up_swiglu(&gate_up(34816, 128, Nvfp4Layout::Plain), 64, prompt));
+        assert!(!linears.fuses_gate_up_swiglu(&gate_up(34816, 256, Nvfp4Layout::Sd4), 64, prompt));
+        assert!(!linears.fuses_gate_up_swiglu(
+            &WeightRef {
+                bytes: 1000,
+                ..plain.clone()
+            },
+            64,
+            prompt
+        ));
+        assert!(!linears.fuses_gate_up_swiglu(
+            &WeightRef {
+                format: WeightFormat::Q3G64Fp16,
+                ..plain
+            },
+            64,
+            prompt
+        ));
     }
 }

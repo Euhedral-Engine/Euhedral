@@ -659,3 +659,139 @@ fn only_a_prompts_tile_launch_ever_takes_one_term() {
         );
     }
 }
+
+fn gate_up(
+    rows: u32,
+    in_features: u32,
+    out_features: u32,
+    layout: Nvfp4Layout,
+    modes: Modes,
+    single_term: bool,
+) -> Result<Nvfp4Plan, PlanError> {
+    plan_native_gate_up_swiglu(
+        &operands(rows, in_features, out_features, layout),
+        at(SCRATCH),
+        u64::MAX,
+        TARGET_CTAS,
+        modes,
+        single_term,
+    )
+}
+
+#[test]
+fn the_gate_up_tile_replaces_the_projection_tile_by_layout_and_term_count() {
+    for rows in [1, 8, 9, 64, 65, 300] {
+        for (layout, plain, one, name, name_one) in [
+            (
+                Nvfp4Layout::Plain,
+                GATE_UP[0],
+                GATE_UP_T1[0],
+                "euhedral_nvfp4n_gate_up_swiglu_128x64",
+                "euhedral_nvfp4n_gate_up_swiglu_128x64_t1",
+            ),
+            (
+                Nvfp4Layout::Sd4,
+                GATE_UP[1],
+                GATE_UP_T1[1],
+                "euhedral_nvfp4n_gate_up_swiglu_128x64_sd4",
+                "euhedral_nvfp4n_gate_up_swiglu_128x64_sd4_t1",
+            ),
+        ] {
+            let two = gate_up(rows, 5120, 512, layout, PROMPT, false).unwrap();
+            let [quantize, tile] = two.launches() else {
+                panic!("{rows} rows: two launches")
+            };
+            assert_eq!((quantize.kernel, tile.kernel), (QUANTIZE, plain), "{rows} rows");
+            assert_eq!(
+                (plain.name(), tile.shared_bytes),
+                (name, NATIVE_SHARED_BYTES),
+                "{rows} rows"
+            );
+            let single = gate_up(rows, 5120, 512, layout, PROMPT, true).unwrap();
+            let [quantize, tile] = single.launches() else {
+                panic!("{rows} rows: two launches")
+            };
+            assert_eq!((quantize.kernel, tile.kernel), (QUANTIZE_T1, one), "{rows} rows");
+            assert_eq!(
+                (one.name(), tile.shared_bytes),
+                (name_one, SINGLE_TERM_SHARED_BYTES),
+                "{rows} rows"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_gate_up_tile_covers_64_outputs_in_a_128_row_tile() {
+    // 130 rows, 512 inputs, 256 weight rows (128 gate, 128 up): grid ceil(130 / 128) * ceil(256 / 128) = 4.
+    let plan = gate_up(130, 512, 256, Nvfp4Layout::Plain, PROMPT, false).unwrap();
+    let tile = &plan.launches()[1];
+    assert_eq!((tile.grid, tile.block), ([4, 1, 1], [288, 1, 1]));
+    assert_eq!(tile.args.words(), [SCRATCH, WEIGHTS, OUTPUT, 130, 512, 256]);
+    // The weight maps take 64 rows a box: the tile pairs 32 gate rows with the 32 up rows 128 weight rows away.
+    let [a, b, scales] = plan.tensor_maps().unwrap();
+    assert_eq!(a.box_dims(), &[64, 128, 1][..]);
+    assert_eq!((b.dims(), b.box_dims()), (&[256, 256][..], &[64, 64][..]));
+    assert_eq!((scales.dims(), scales.box_dims()), (&[32, 256][..], &[16, 64][..]));
+}
+
+#[test]
+fn the_gate_up_tile_is_a_prompts_alone_and_declines_what_it_cannot_take() {
+    // Rows a skinny kernel takes, exact numerics.
+    for rows in [9, 64] {
+        assert_eq!(
+            gate_up(rows, 5120, 512, Nvfp4Layout::Plain, PLAIN, false).unwrap_err(),
+            PlanError::RouteUnavailable,
+            "{rows} rows"
+        );
+    }
+    assert!(gate_up(65, 5120, 512, Nvfp4Layout::Plain, PLAIN, false).is_ok());
+    assert_eq!(
+        gate_up(65, 5120, 512, Nvfp4Layout::Plain, EXACT, false).unwrap_err(),
+        PlanError::RouteUnavailable
+    );
+    // An output count that is not a multiple of 4, inputs short of the layout's scale unit.
+    assert_eq!(
+        gate_up(65, 5120, 514, Nvfp4Layout::Plain, PROMPT, false).unwrap_err(),
+        PlanError::RouteUnavailable
+    );
+    assert_eq!(
+        gate_up(65, 128, 512, Nvfp4Layout::Plain, PROMPT, false).unwrap_err(),
+        PlanError::RouteUnavailable
+    );
+    assert_eq!(
+        gate_up(65, 256, 512, Nvfp4Layout::Sd4, PROMPT, false).unwrap_err(),
+        PlanError::RouteUnavailable
+    );
+    // An output the paired store cannot take as 4-byte words.
+    let mut misaligned = operands(65, 5120, 512, Nvfp4Layout::Plain);
+    misaligned.output = at(OUTPUT + 2);
+    assert_eq!(
+        plan_native_gate_up_swiglu(&misaligned, at(SCRATCH), u64::MAX, TARGET_CTAS, PROMPT, false).unwrap_err(),
+        PlanError::RouteUnavailable
+    );
+    // The projection's own refusals hold: scratch too small.
+    assert_eq!(
+        plan_native_gate_up_swiglu(
+            &operands(65, 512, 256, Nvfp4Layout::Plain),
+            at(SCRATCH),
+            41_731,
+            TARGET_CTAS,
+            PROMPT,
+            false
+        )
+        .unwrap_err(),
+        PlanError::InvalidArgument
+    );
+}
+
+#[test]
+fn the_gate_up_shape_is_the_tile_routes_with_four_outputs_a_unit() {
+    let bytes = |out, inputs, layout| nvfp4_byte_size(out, inputs, layout);
+    assert!(gate_up_swiglu_shape(5120, 512, bytes(512, 5120, Nvfp4Layout::Plain)));
+    assert!(gate_up_swiglu_shape(5120, 512, bytes(512, 5120, Nvfp4Layout::Sd4)));
+    assert!(gate_up_swiglu_shape(256, 256, bytes(256, 256, Nvfp4Layout::Plain)));
+    assert!(!gate_up_swiglu_shape(256, 256, bytes(256, 256, Nvfp4Layout::Sd4)));
+    assert!(!gate_up_swiglu_shape(5120, 514, bytes(514, 5120, Nvfp4Layout::Plain)));
+    assert!(!gate_up_swiglu_shape(5120, 512, 1000));
+}
