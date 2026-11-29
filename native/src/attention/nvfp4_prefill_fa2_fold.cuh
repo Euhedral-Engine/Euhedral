@@ -190,6 +190,8 @@ static __device__ __forceinline__ void attention_prefill_fold(
                 __stcg(reinterpret_cast<float2*>(row0 + col), make_float2(o[j][0], o[j][1]));
                 __stcg(reinterpret_cast<float2*>(row1 + col), make_float2(o[j][2], o[j][3]));
             }
+            // The four lanes of a quad read the row's (m, l) above; the warp has read it before lane 0 rewrites it.
+            __syncwarp();
             if (tig == 0) {
                 __stcg(reinterpret_cast<float2*>(row0 + D), make_float2(m0, l0));
                 __stcg(reinterpret_cast<float2*>(row1 + D), make_float2(m1, l1));
