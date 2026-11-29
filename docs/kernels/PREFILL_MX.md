@@ -125,7 +125,7 @@ take (units + multiprocessors) x group x 16 x 258 x 4 bytes per sequence (`prefi
 runs. The split path is not bitwise equal to the unsplit one (the order of the sums differs); `test_attention_nvfp4.py` holds it to
 the control's tolerance over partial pages, one page and many splits.
 
-Measured on the 5070 Ti-class 170-multiprocessor card, 24 heads over 4 KV heads, chunks of 512 rows over a chat prompt: the attention
+Measured on a 170-multiprocessor card, 24 heads over 4 KV heads, chunks of 512 rows over a chat prompt: the attention
 kernel averaged over a 32K prefill falls from 1792 us per call to 1428 us plus a 17 us combine (-19%); prefill throughput is 6077
 tok/s at 32K (5747 before), 4887 at 63K (4476 before) and 7708 at 4K (7619 before).
 
