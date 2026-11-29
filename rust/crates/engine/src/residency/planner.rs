@@ -505,22 +505,16 @@ fn prefill_chunk_candidates(ceiling: Option<u64>, max_tokens: u64) -> Vec<u64> {
     successors(Some(top), |chunk| (chunk / 2 >= floor).then_some(chunk / 2)).collect()
 }
 
-/// An `auto` prefill chunk and the plan made at it: when the plan is refused for want of memory, the plan beside the
-/// refusal is the smallest candidate's ([`plan_closest`]).
-struct AutoChunk {
-    chunk: u32,
-    closest: (ResidencyPlan, Option<PlanError>),
-}
-
 /// The largest candidate ([`prefill_chunk_candidates`]) whose plan against `inputs` fits and moves no more weights and
-/// no more cache to the host than the smallest candidate's does; the smallest when none does or none fits.
+/// no more cache to the host than the smallest candidate's does; the smallest when none does. Returns the smallest
+/// candidate's refusal when even it does not fit.
 fn resolve_auto_chunk(
     config: &ModelConfig,
     table: &TensorTable,
     settings: &Settings,
     inputs: PlanInputs,
     limits: &ChunkLimits,
-) -> Result<AutoChunk, PlanError> {
+) -> Result<u32, PlanError> {
     let candidates = prefill_chunk_candidates(limits.auto_ceiling()?, u64::from(settings.context.max_tokens));
     let at = |chunk: u64| -> Result<(u32, (ResidencyPlan, Option<PlanError>)), PlanError> {
         let chunk = u32::try_from(chunk).map_err(|_| PlanError::Setting(format!("a prefill chunk of {chunk} rows")))?;
@@ -529,8 +523,8 @@ fn resolve_auto_chunk(
     };
     let smallest = candidates.last().copied().unwrap_or(MIN_AUTO_PREFILL_CHUNK_TOKENS);
     let (chunk, base) = at(smallest)?;
-    if base.1.is_some() {
-        return Ok(AutoChunk { chunk, closest: base });
+    if let Some(refusal) = base.1 {
+        return Err(refusal);
     }
     let spill = |plan: &ResidencyPlan| (plan.offloaded_bytes(), plan.kv_host_bytes);
     let spilled = spill(&base.0);
@@ -538,11 +532,11 @@ fn resolve_auto_chunk(
         let (larger, closest) = at(larger)?;
         if closest.1.is_none() && spill(&closest.0).0 <= spilled.0 && spill(&closest.0).1 <= spilled.1 {
             log::info!("prefill chunk: {larger} rows (automatic, of {candidates:?})");
-            return Ok(AutoChunk { chunk: larger, closest });
+            return Ok(larger);
         }
     }
     log::info!("prefill chunk: {chunk} rows (automatic, of {candidates:?})");
-    Ok(AutoChunk { chunk, closest: base })
+    Ok(chunk)
 }
 
 /// The prefill chunk the plan runs: `batching.prefill-chunk-tokens` as stated, or for `auto` the largest candidate
@@ -569,11 +563,7 @@ pub fn resolve_prefill_chunk(
             }
         });
     }
-    let auto = resolve_auto_chunk(config, table, settings, inputs, &limits)?;
-    match auto.closest.1 {
-        Some(refusal) => Err(refusal),
-        None => Ok(auto.chunk),
-    }
+    resolve_auto_chunk(config, table, settings, inputs, &limits)
 }
 
 /// Refuses a stated chunk the drafter or the prefix cache cannot run, naming the value and the limit.
