@@ -551,7 +551,7 @@ fn resolve_auto_chunk(
 ///
 /// A stated value is refused, naming it and the limit, when it is above the drafter's window or the prefix cache's
 /// checkpoint interval, or, with the prefix cache on, when it does not divide the interval or is not a multiple of
-/// [`POSITION_GRANULE`]; whether it fits is the plan's to say. An `auto` whose window or interval allows less than
+/// [`POSITION_GRANULE`]; whether it fits is the plan's to say, and its refusal is returned as it is. An `auto` whose window or interval allows less than
 /// [`MIN_AUTO_PREFILL_CHUNK_TOKENS`] is refused. When no candidate fits, returns the refusal of the smallest one.
 pub fn resolve_prefill_chunk(
     config: &ModelConfig,
@@ -564,9 +564,7 @@ pub fn resolve_prefill_chunk(
     if let Auto::Value(stated) = settings.batching.prefill_chunk_tokens {
         return check_stated_chunk(stated, &limits).and_then(|()| {
             match plan_closest(config, table, settings, inputs)?.1 {
-                Some(refusal) => Err(PlanError::Setting(format!(
-                    "batching.prefill-chunk-tokens is {stated} and its plan does not fit: {refusal}; set it lower or auto"
-                ))),
+                Some(refusal) => Err(refusal),
                 None => Ok(stated),
             }
         });

@@ -1501,13 +1501,10 @@ fn auto_on_a_small_card_keeps_the_plan_resident_with_a_chunk_that_fits() {
 }
 
 #[test]
-fn a_stated_chunk_whose_plan_does_not_fit_is_refused_naming_it() {
+fn a_stated_chunk_whose_plan_does_not_fit_is_refused_as_the_plan_refuses_it() {
     let fixed = with_chunk(settings(131_072), Auto::Value(2048));
+    let planned = plan_with(&config(), &rco_table(), &fixed, resident_only(4 * GIB)).unwrap_err();
     let error = resolved(&config(), &rco_table(), &fixed, 4 * GIB).unwrap_err();
-    assert!(matches!(error, PlanError::Setting(_)), "{error:?}");
-    let text = error.to_string();
-    assert!(
-        text.contains("batching.prefill-chunk-tokens") && text.contains("2048"),
-        "{text}"
-    );
+    assert!(!matches!(error, PlanError::Setting(_)), "{error:?}");
+    assert_eq!(error.to_string(), planned.to_string());
 }
