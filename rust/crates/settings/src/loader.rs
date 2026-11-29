@@ -542,8 +542,8 @@ fn leaves() -> Vec<Leaf> {
         optional("batching.max-tokens-per-pass", |s, t| {
             assign!(s.batching.max_tokens_per_pass, auto_or(t, |t| int(t, 1, COUNT_MAX)))
         }),
-        fixed("batching.prefill-chunk-tokens", |s, t| {
-            assign!(s.batching.prefill_chunk_tokens, int(t, 1, COUNT_MAX))
+        optional("batching.prefill-chunk-tokens", |s, t| {
+            assign!(s.batching.prefill_chunk_tokens, auto_or(t, |t| int(t, 1, COUNT_MAX)))
         }),
         fixed("batching.forced-rows", |s, t| {
             assign!(s.batching.forced_rows, int(t, 0, COUNT_MAX))

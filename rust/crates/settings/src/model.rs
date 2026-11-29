@@ -255,8 +255,9 @@ pub struct BatchingSettings {
     pub max_sequences_per_pass: Auto<u32>,
     /// Rows in one shared pass; `auto` is `prefill_chunk_tokens`.
     pub max_tokens_per_pass: Auto<u32>,
-    /// Rows of the longest prefill chunk.
-    pub prefill_chunk_tokens: u32,
+    /// Rows of the longest prefill chunk; `auto` is the largest power of two the device, the model and the drafter
+    /// allow, at least 512, which the plan resolves once at start.
+    pub prefill_chunk_tokens: Auto<u32>,
     /// Rows of one step of a teacher-forced run that takes several rows at a time; every sequence is sized to verify
     /// that many rows. 0 (or 1) keeps teacher-forced runs at one row a step and sizes nothing for them.
     pub forced_rows: u32,
@@ -268,7 +269,7 @@ impl Default for BatchingSettings {
             max_sequences: 1,
             max_sequences_per_pass: Auto::Auto,
             max_tokens_per_pass: Auto::Auto,
-            prefill_chunk_tokens: 512,
+            prefill_chunk_tokens: Auto::Auto,
             forced_rows: 0,
         }
     }

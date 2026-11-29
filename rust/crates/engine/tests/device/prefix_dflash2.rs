@@ -30,7 +30,7 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
@@ -64,6 +64,7 @@ fn settings(artifact: &Path, cache: ByteSize) -> Settings {
         name: "test".to_string(),
     });
     settings.context.max_tokens = 4096;
+    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     // One sequence: the rings read back are the only sequence's.
     settings.batching.max_sequences = 1;
     settings.prefix_cache.size = cache;

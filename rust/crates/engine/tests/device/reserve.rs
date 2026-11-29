@@ -101,6 +101,7 @@ fn the_device_loses_no_more_after_admission_than_the_reserve_the_claims_leave() 
         name: "test".to_string(),
     });
     settings.context.max_tokens = 8192;
+    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     settings.context.kv_cache_format = Auto::Value(KvFormat::Bf16);
     settings.prefix_cache.size = ByteSize(0);
     // The reserve is only what the settings need: the tightest the plan can be, drafting on.
