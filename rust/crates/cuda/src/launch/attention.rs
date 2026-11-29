@@ -23,6 +23,8 @@ struct Kernels {
     prefill: KernelId,
     prefill_exact: KernelId,
     prefill_fa2: KernelId,
+    prefill_split: KernelId,
+    prefill_combine: KernelId,
     decode: KernelId,
     decode_exact: KernelId,
     decode_gqa: KernelId,
@@ -39,6 +41,8 @@ const NVFP4: Kernels = Kernels {
     prefill: kernel!("euhedral_attention_prefill32_nvfp4"),
     prefill_exact: kernel!("euhedral_attention_prefill32_nvfp4_exact"),
     prefill_fa2: kernel!("euhedral_attention_prefill_fa2_nvfp4"),
+    prefill_split: kernel!("euhedral_attention_prefill_fa2_split_nvfp4"),
+    prefill_combine: kernel!("euhedral_attention_prefill_fa2_combine_nvfp4"),
     decode: kernel!("euhedral_attention_decode_nvfp4"),
     decode_exact: kernel!("euhedral_attention_decode_nvfp4_exact"),
     decode_gqa: kernel!("euhedral_attention_decode_gqa_nvfp4"),
@@ -60,6 +64,8 @@ const BF16: Kernels = Kernels {
     prefill: kernel!("euhedral_attention_prefill32_bf16"),
     prefill_exact: kernel!("euhedral_attention_prefill32_bf16_exact"),
     prefill_fa2: kernel!("euhedral_attention_prefill_fa2_bf16"),
+    prefill_split: kernel!("euhedral_attention_prefill_fa2_split_bf16"),
+    prefill_combine: kernel!("euhedral_attention_prefill_fa2_combine_bf16"),
     decode: kernel!("euhedral_attention_decode_bf16"),
     decode_exact: kernel!("euhedral_attention_decode_bf16_exact"),
     decode_gqa: kernel!("euhedral_attention_decode_gqa_bf16"),
@@ -84,6 +90,13 @@ const QK_NORM_ROPE_ROWS: KernelId = kernel!("euhedral_attention_qk_norm_rope_row
 
 /// The dynamic shared bytes of the FA2 prefill kernel.
 const FA2_SHARED_BYTES: u32 = 67584;
+/// The threads of a combine block of the key-split prefill: four warps over a unit's 16 rows.
+const COMBINE_THREADS: u32 = 128;
+/// The fewest key tiles a CTA of the key-split prefill owns: a CTA pays one query load per unit it touches.
+const SPLIT_MIN_TILES: u64 = 8;
+/// The floats of one row-head partial of the key-split prefill: 256 unnormalised output values, the maximum and the
+/// denominator.
+const PARTIAL_FLOATS: u64 = 258;
 /// The only head dimension the kernels serve (`head_dim == 256` checks).
 const HEAD_DIM: u32 = 256;
 
@@ -297,6 +310,22 @@ fn plan_rope(
     Ok(())
 }
 
+/// Device memory for the partials of the key-split prefill ([`prefill_partials_bytes`] bytes serve every chunk of up to
+/// the rows it was sized for).
+#[derive(Clone, Copy, Debug)]
+pub struct Partials {
+    pub ptr: DevicePtr,
+    pub bytes: u64,
+}
+
+impl Partials {
+    /// No memory: the prefill runs unsplit.
+    pub const NONE: Partials = Partials {
+        ptr: DevicePtr::NULL,
+        bytes: 0,
+    };
+}
+
 /// The shape of `attention_causal_{nvfp4,bf16}`.
 #[derive(Clone, Copy, Debug)]
 pub struct CausalShape {
@@ -308,6 +337,8 @@ pub struct CausalShape {
     /// The decode partials (`query_heads * 64 * 258` floats per row); null when the caller brings none.
     pub scratch: DevicePtr,
     pub position: DevicePtr,
+    /// The memory of the key-split prefill's partials; none when the caller brings none, which runs the unsplit kernel.
+    pub partials: Partials,
     pub rows: u32,
     pub query_heads: u32,
     pub key_heads: u32,
@@ -423,7 +454,7 @@ fn plan_causal_at(
         return Err(PlanError::SizeOverflow);
     }
     if rows > 1 {
-        plan_prefill(kernels, s, grid as u32, modes.exact_numerics, sink);
+        plan_prefill(kernels, s, grid as u32, modes.exact_numerics, sm_count, sink);
     } else {
         plan_decode(kernels, s, position_offset, modes.exact_numerics, ctas, sink);
     }
@@ -530,8 +561,66 @@ fn plan_row_twins(
     sink(launch(kernels.merge_rows, [query_heads, rows, 1], 128, 0, args));
 }
 
+/// The key tiles (32 keys) of the unit of query tile `q` (16 rows) of a chunk of `rows` rows at `start` over
+/// `cache_length` keys.
+fn unit_tiles(q: u64, rows: u32, start: u64, cache_length: u32) -> u64 {
+    (start + (16 * (q + 1)).min(u64::from(rows)))
+        .min(u64::from(cache_length))
+        .div_ceil(32)
+}
+
+/// The bytes of partials a chunk of up to `rows` rows over `key_heads` KV heads of `query_heads` query heads needs
+/// on a device of `sm_count` multiprocessors (the key-split prefill's slots: one per unit plus one per CTA).
+pub fn prefill_partials_bytes(rows: u32, query_heads: u32, key_heads: u32, sm_count: u32) -> u64 {
+    if key_heads == 0 || sm_count == 0 {
+        return 0;
+    }
+    let group = u64::from(query_heads / key_heads);
+    let units = u64::from(rows).div_ceil(16) * u64::from(key_heads);
+    (units + u64::from(sm_count)) * group * 16 * PARTIAL_FLOATS * 4
+}
+
+/// The CTAs and total tiles of a key-split launch.
+struct KeySplit {
+    ctas: u32,
+    tiles: u64,
+}
+
+/// The key-split launch of a prefill chunk, or `None` for the unsplit kernel: the device has multiprocessors, the
+/// shape brings memory for the partials, and the unsplit grid of one CTA per (16-row tile, KV head) leaves a tenth of
+/// the last wave of `sm_count` CTAs idle or more. The CTAs number the multiprocessors, each owning an equal share of
+/// the tiles of the whole chunk (at least [`SPLIT_MIN_TILES`] each).
+fn key_split(s: &CausalShape, sm_count: u32) -> Option<KeySplit> {
+    let units = u64::from(s.rows).div_ceil(16) * u64::from(s.key_heads);
+    let sms = u64::from(sm_count);
+    if sms == 0 || units * 10 >= 9 * units.div_ceil(sms) * sms {
+        return None;
+    }
+    if s.partials.ptr.is_null()
+        || s.partials.bytes < prefill_partials_bytes(s.rows, s.query_heads, s.key_heads, sm_count)
+    {
+        return None;
+    }
+    let tiles: u64 = (0..u64::from(s.rows).div_ceil(16))
+        .map(|q| unit_tiles(q, s.rows, s.start, s.cache_length))
+        .sum::<u64>()
+        * u64::from(s.key_heads);
+    let ctas = (tiles / SPLIT_MIN_TILES).clamp(1, sms);
+    Some(KeySplit {
+        ctas: ctas as u32,
+        tiles,
+    })
+}
+
 /// More than one row, not served by the twins.
-fn plan_prefill(kernels: &Kernels, s: &CausalShape, grid: u32, exact: bool, sink: &mut impl FnMut(Launch)) {
+fn plan_prefill(
+    kernels: &Kernels,
+    s: &CausalShape,
+    grid: u32,
+    exact: bool,
+    sm_count: u32,
+    sink: &mut impl FnMut(Launch),
+) {
     let args = Arguments::new()
         .pointer(s.query_key)
         .pointer(s.gate)
@@ -548,6 +637,46 @@ fn plan_prefill(kernels: &Kernels, s: &CausalShape, grid: u32, exact: bool, sink
     // The FlashAttention-2 leaf where its grid carries enough work (machine-measured).
     if !exact && (1..=6).contains(&group) && (s.rows >= 512 || (s.rows >= 128 && u64::from(s.cache_length) >= 2048)) {
         let fa2_grid = u64::from(s.rows).div_ceil(16) * u64::from(s.key_heads);
+        if let Some(split) = key_split(s, sm_count) {
+            let partials = s.partials.ptr;
+            let args = Arguments::new()
+                .pointer(s.query_key)
+                .pointer(s.keys)
+                .pointer(s.values)
+                .pointer(partials)
+                .u32(s.rows)
+                .u32(s.query_heads)
+                .u32(s.key_heads)
+                .u32(s.cache_length)
+                .u64(s.start)
+                .u64(split.tiles);
+            sink(launch(
+                kernels.prefill_split,
+                [split.ctas, 1, 1],
+                32 * (group + 2),
+                FA2_SHARED_BYTES,
+                args,
+            ));
+            let args = Arguments::new()
+                .pointer(s.gate)
+                .pointer(partials)
+                .pointer(s.output)
+                .u32(s.rows)
+                .u32(s.query_heads)
+                .u32(s.key_heads)
+                .u32(s.cache_length)
+                .u64(s.start)
+                .u64(split.tiles)
+                .u32(split.ctas);
+            sink(launch(
+                kernels.prefill_combine,
+                [fa2_grid as u32, group, 1],
+                COMBINE_THREADS,
+                0,
+                args,
+            ));
+            return;
+        }
         if fa2_grid <= u64::from(u32::MAX) {
             sink(launch(
                 kernels.prefill_fa2,
@@ -639,6 +768,7 @@ mod tests {
             output: ptr(OUT),
             scratch: ptr(SCRATCH),
             position: ptr(POSITION),
+            partials: Partials::NONE,
             rows,
             query_heads: 24,
             key_heads: 4,
@@ -867,6 +997,83 @@ mod tests {
         );
         // The tile is 16 rows: 129 rows is 9 tiles.
         assert_eq!(prefill(129, 2048, 24, 4, RELAXED).grid, [9 * 4, 1, 1]);
+    }
+
+    /// A prefill chunk of `rows` rows at `start` (group 6 over 4 KV heads) on `sm_count` multiprocessors, with `bytes` of
+    /// partials.
+    fn split_plan(rows: u32, start: u64, sm_count: u32, bytes: u64) -> Vec<Launch> {
+        let mut s = with_group(shape(rows, start), 24, 4);
+        s.cache_length = (start + u64::from(rows)) as u32;
+        s.scratch = DevicePtr::NULL;
+        s.partials = Partials {
+            ptr: ptr(SCRATCH),
+            bytes,
+        };
+        let mut out = Vec::new();
+        plan_causal(CacheFormat::Nvfp4, &s, RELAXED, sm_count, &mut |launch| {
+            out.push(launch)
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_chunk_that_leaves_the_device_idle_splits_its_keys_over_the_multiprocessors() {
+        let bytes = prefill_partials_bytes(512, 24, 4, 170);
+        let plan = split_plan(512, 31744, 170, bytes);
+        assert_eq!(
+            names(&plan),
+            [
+                "euhedral_attention_prefill_fa2_split_nvfp4",
+                "euhedral_attention_prefill_fa2_combine_nvfp4"
+            ]
+        );
+        // One CTA per multiprocessor, 67584 shared bytes; one combine block per (query tile, KV head, group member).
+        assert_eq!(plan[0].grid, [170, 1, 1]);
+        assert_eq!(plan[0].block, [256, 1, 1]);
+        assert_eq!(plan[0].shared_bytes, 67584);
+        assert_eq!(plan[1].grid, [32 * 4, 6, 1]);
+        assert_eq!(plan[1].shared_bytes, 0);
+        // 4 KV heads x the sum over the 32 query tiles of ceil((31744 + 16 (q + 1)) / 32) tiles; the combine takes
+        // the same total and the CTA count.
+        assert_eq!(*words(&plan[0]).last().unwrap(), 4 * (992 * 32 + 272));
+        assert_eq!(
+            words(&plan[1])[words(&plan[1]).len() - 2..],
+            [4 * (992 * 32 + 272), 170]
+        );
+    }
+
+    #[test]
+    fn a_short_chunk_gets_no_more_ctas_than_eight_tiles_each() {
+        let bytes = prefill_partials_bytes(512, 24, 4, 170);
+        let plan = split_plan(512, 0, 170, bytes);
+        assert_eq!(plan[0].grid, [1088 / 8, 1, 1]);
+    }
+
+    #[test]
+    fn the_prefill_stays_unsplit_without_memory_for_its_partials_or_a_device_to_fill() {
+        let bytes = prefill_partials_bytes(512, 24, 4, 170);
+        let unsplit = ["euhedral_attention_prefill_fa2_nvfp4"];
+        assert_eq!(names(&split_plan(512, 31744, 170, bytes - 1)), unsplit);
+        assert_eq!(names(&split_plan(512, 31744, 170, 0)), unsplit);
+        assert_eq!(names(&split_plan(512, 31744, 0, bytes)), unsplit);
+        // A grid that fills a whole wave has nothing to gain: 170 units on 170 multiprocessors.
+        let mut s = with_group(shape(2720, 31744), 6, 1);
+        s.cache_length = 31744 + 2720;
+        s.partials = Partials {
+            ptr: ptr(SCRATCH),
+            bytes: u64::MAX,
+        };
+        let mut out = Vec::new();
+        plan_causal(CacheFormat::Nvfp4, &s, RELAXED, 170, &mut |launch| out.push(launch)).unwrap();
+        assert_eq!(names(&out), unsplit);
+    }
+
+    #[test]
+    fn the_partials_hold_one_slot_per_unit_and_one_per_cta() {
+        assert_eq!(prefill_partials_bytes(512, 24, 4, 170), (128 + 170) * 6 * 16 * 258 * 4);
+        assert_eq!(prefill_partials_bytes(512, 24, 4, 0), 0);
+        assert_eq!(prefill_partials_bytes(512, 24, 0, 170), 0);
     }
 
     #[test]

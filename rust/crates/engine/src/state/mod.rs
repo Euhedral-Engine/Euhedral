@@ -225,6 +225,7 @@ impl SequenceState {
                 plan.rows.rows.max(MINIMUM_VERIFY_ROWS)
             },
         )?;
+        scratch = scratch.with_prefill_partials(library, config, plan.rows.rows, library.device().sm_count)?;
         if dflash2 {
             let drafter = config.dflash2.as_ref().ok_or_else(|| {
                 EngineError::Runtime("the plan drafts with DFlash2 but the model has no drafter".into())

@@ -666,7 +666,7 @@ fn extra_of(plan: &ResidencyPlan) -> u64 {
         1 + plan.draft_depth as u64,
         true,
         plan.rows.rows,
-    )
+    ) + plan.prefill_partials_bytes
 }
 
 #[test]

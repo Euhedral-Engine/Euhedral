@@ -244,6 +244,7 @@ impl Launch for AttentionCausal {
             // The append stage queued these rows earlier on the quantum's lane: readable here, not yet committed.
             let cache_length = u32::try_from(start + segment.rows as u64)
                 .map_err(|_| fatal(format!("{} keys exceed a launch", start + segment.rows as u64)))?;
+            let partials = segment.refs.device().scratch.prefill_partials();
             let scratch = if takes_decode_scratch(quantum.kind, segment.rows) {
                 let scratch = &segment.refs.device().scratch;
                 if segment.rows as u64 > scratch.decode_rows() {
@@ -280,6 +281,7 @@ impl Launch for AttentionCausal {
                     start,
                     position,
                     scratch,
+                    partials,
                 ),
                 KvFormat::Bf16 => kernels.attention_causal_bf16(
                     query_key,
@@ -295,6 +297,7 @@ impl Launch for AttentionCausal {
                     start,
                     position,
                     scratch,
+                    partials,
                 ),
             }
             .map_err(fatal)?;
