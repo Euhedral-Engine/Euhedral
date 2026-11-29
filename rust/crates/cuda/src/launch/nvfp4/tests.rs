@@ -728,7 +728,7 @@ fn the_gate_up_tile_covers_64_outputs_in_a_128_row_tile() {
     let tile = &plan.launches()[1];
     assert_eq!((tile.grid, tile.block), ([4, 1, 1], [288, 1, 1]));
     assert_eq!(tile.args.words(), [SCRATCH, WEIGHTS, OUTPUT, 130, 512, 256]);
-    // The weight maps take 64 rows a box: the tile pairs 32 gate rows with the 32 up rows 128 weight rows away.
+    // The weight maps take 64 rows a box: the tile pairs 64 gate rows with the 64 up rows half the weight rows away.
     let [a, b, scales] = plan.tensor_maps().unwrap();
     assert_eq!(a.box_dims(), &[64, 128, 1][..]);
     assert_eq!((b.dims(), b.box_dims()), (&[256, 256][..], &[64, 64][..]));
