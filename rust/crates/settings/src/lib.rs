@@ -18,6 +18,7 @@
 mod loader;
 mod model;
 mod retired;
+mod single_term;
 mod sizes;
 
 use std::env;
@@ -32,6 +33,7 @@ pub use model::{
     SpeculationSettings, TrellisKernelSettings, WeightStreamingSettings,
 };
 pub use retired::{key_message as retired_key_message, message as retired_message};
+pub use single_term::{ProjectionKind, SingleTermMask};
 pub use sizes::{ByteSize, parse_duration};
 
 /// The configuration file named by `--config <path>` or `--config=<path>` in `args`, else by `EUHEDRAL_CONFIG`; `None`

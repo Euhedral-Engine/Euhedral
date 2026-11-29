@@ -29,7 +29,7 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::state::kv::KvCache;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings, SingleTermMask};
 use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
@@ -194,17 +194,16 @@ fn prompt_of(length: usize) -> Vec<u32> {
         .collect()
 }
 
-fn assert_cut_invariant(artifact_key: &str, chunk: usize) {
-    let Some(library) = test_support::require_property("euhedral.cuda.library") else {
-        return;
-    };
-    let Some(artifact) = test_support::require_property(artifact_key) else {
-        return;
-    };
+/// Runs the prompts of `tails` under every plan of `chunk` on an engine of `artifact_key` with the single-term mask
+/// `single_term`, asserts each plan leaves the state of the stated chunk's own cuts, and returns what the first tail's
+/// prompt left under them (`None` when the test skips).
+fn assert_cut_invariant(artifact_key: &str, chunk: usize, single_term: &str, tails: &[usize]) -> Option<Left> {
+    let library = test_support::require_property("euhedral.cuda.library")?;
+    let artifact = test_support::require_property(artifact_key)?;
     let artifact = PathBuf::from(artifact);
     if !artifact.is_file() {
         println!("skipped: {artifact_key} names no file");
-        return;
+        return None;
     }
     let mut settings = Settings::with_model(ModelSettings {
         artifact,
@@ -215,10 +214,12 @@ fn assert_cut_invariant(artifact_key: &str, chunk: usize) {
     settings.batching.max_sequences = 1;
     settings.prefix_cache.size = ByteSize(0);
     settings.kernels.graphs.captures_per_view = 8;
+    settings.kernels.nvfp4_single_term = SingleTermMask::parse(single_term).unwrap();
     let (_card, runtime) = common::engine(&settings, &PathBuf::from(library));
     let lane = Arc::new(Typed::plain(runtime.library(), 1, 4));
     let mut failures = Vec::new();
-    for tail in TAILS {
+    let mut first = None;
+    for &tail in tails {
         let prompt = prompt_of(BODY + tail);
         let reference = run(&runtime, &lane, &prompt, &[]);
         assert_eq!(reference.tokens.len(), GENERATED as usize);
@@ -227,6 +228,7 @@ fn assert_cut_invariant(artifact_key: &str, chunk: usize) {
                 failures.push(format!("chunk {chunk}, tail {tail}, plan {plan:?}: {difference}"));
             }
         }
+        first.get_or_insert(reference);
     }
     // The engine serves other tests after this one.
     runtime.cut_plan_for_tests(&[]);
@@ -235,22 +237,39 @@ fn assert_cut_invariant(artifact_key: &str, chunk: usize) {
         "cuts on the grid changed the state:\n{}",
         failures.join("\n")
     );
+    first
 }
 
 #[test]
 #[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
 fn a_dflash2_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid() {
-    assert_cut_invariant("euhedral.qwen.dflash2-artifact", 2048);
+    assert_cut_invariant("euhedral.qwen.dflash2-artifact", 2048, "none", &TAILS);
 }
 
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid() {
-    assert_cut_invariant("euhedral.qwen.rco-artifact", 2048);
+    assert_cut_invariant("euhedral.qwen.rco-artifact", 2048, "none", &TAILS);
 }
 
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid_of_a_short_chunk() {
-    assert_cut_invariant("euhedral.qwen.rco-artifact", 512);
+    assert_cut_invariant("euhedral.qwen.rco-artifact", 512, "none", &TAILS);
+}
+
+/// The NVFP4 linears of the DFlash2 artifact's decoder layers run single-term under the mask: the prompt leaves a
+/// different state than under the default, and under every cut of the grid each stays bit-equal to its own reference.
+#[test]
+#[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
+fn a_dflash2_prompts_state_is_the_same_under_every_cut_with_single_term_mlp_linears_and_differs_from_two_terms() {
+    let Some(two_terms) = assert_cut_invariant("euhedral.qwen.dflash2-artifact", 2048, "none", &TAILS[..1]) else {
+        return;
+    };
+    let one_term = assert_cut_invariant("euhedral.qwen.dflash2-artifact", 2048, "mlp@22-63", &TAILS)
+        .expect("the artifact was there a moment ago");
+    assert!(
+        first_difference(&two_terms, &one_term).is_some(),
+        "the mask left the prompt's state bit-equal to two terms: no linear ran single-term"
+    );
 }

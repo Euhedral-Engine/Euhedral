@@ -208,6 +208,7 @@ fn warm(
                         out,
                         down.bytes,
                         scratch.bytes() as u64,
+                        false,
                     )
                 });
             }

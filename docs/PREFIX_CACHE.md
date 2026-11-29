@@ -47,7 +47,8 @@ one engine, every part of a prompt's prefill gives a row the same bits whatever 
 
 - attention folds each query row's keys in fixed pieces of 4096 keys aligned to position 0, merged in piece order
   (`nvfp4_prefill_fa2_fold.cuh`), at any rows;
-- the NVFP4 linears of a prompt take the tile kernel at any rows, never the skinny split-K or the decode kernels;
+- the NVFP4 linears of a prompt take the tile kernel at any rows, never the skinny split-K or the decode kernels, with
+  the activation terms (`kernels.nvfp4-single-term`) that the linear's kind and layer fix for the life of the process;
 - the trellis linears of a prompt take one route at any rows, chosen by the engine's chunk (the prefill route above
   `kernels.trellis.tensor-core-max-tokens`, else the tensor-core route on 64-row whole-K blocks);
 - the residual norm and the GDN recurrence of a prompt take their many-row kernels at any rows.

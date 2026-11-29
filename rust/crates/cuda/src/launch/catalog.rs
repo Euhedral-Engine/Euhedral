@@ -239,7 +239,7 @@ const QWEN4_TABLE_LEN: usize = 36;
 /// reads each entry's size as one word.
 const DFLASH_ATTENTION_SHARED_BYTES: u32 = 32 * 276 * 4 + 2 * 32 * 280 * 2 + 16 * 136 * 2 + 64 * 4;
 
-const SPECS: [KernelSpec; 226] = [
+const SPECS: [KernelSpec; 229] = [
     spec(
         Family::LinearTable,
         "euhedral_trellis_prepass",
@@ -1134,6 +1134,13 @@ const SPECS: [KernelSpec; 226] = [
     ),
     spec(
         Family::Nvfp4,
+        "euhedral_nvfp4n_quantize_rows_t1",
+        Module::Nvfp4Native,
+        0,
+        false,
+    ),
+    spec(
+        Family::Nvfp4,
         "euhedral_nvfp4n_skinny_finish",
         Module::Nvfp4Native,
         0,
@@ -1144,6 +1151,13 @@ const SPECS: [KernelSpec; 226] = [
         "euhedral_nvfp4n_linear_128x128",
         Module::Nvfp4Native,
         85040,
+        false,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4n_linear_128x128_t1",
+        Module::Nvfp4Native,
+        57392,
         false,
     ),
     spec(
@@ -1172,6 +1186,13 @@ const SPECS: [KernelSpec; 226] = [
         "euhedral_nvfp4n_linear_128x128_sd4",
         Module::Nvfp4Native,
         85040,
+        false,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4n_linear_128x128_sd4_t1",
+        Module::Nvfp4Native,
+        57392,
         false,
     ),
     spec(
@@ -1533,7 +1554,12 @@ mod tests {
             .filter(|kernel| kernel.tensor_map_arguments())
             .map(|kernel| kernel.name)
             .collect();
-        let expected = BTreeSet::from(["euhedral_nvfp4n_linear_128x128", "euhedral_nvfp4n_linear_128x128_sd4"]);
+        let expected = BTreeSet::from([
+            "euhedral_nvfp4n_linear_128x128",
+            "euhedral_nvfp4n_linear_128x128_sd4",
+            "euhedral_nvfp4n_linear_128x128_t1",
+            "euhedral_nvfp4n_linear_128x128_sd4_t1",
+        ]);
         assert_eq!(names, expected);
     }
 
@@ -1819,7 +1845,7 @@ mod tests {
                 .shared_opt_in_bytes,
             75264
         );
-        assert_eq!(with, 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1);
+        assert_eq!(with, 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2);
     }
 
     #[test]

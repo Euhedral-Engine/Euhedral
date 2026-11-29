@@ -468,6 +468,7 @@ where
         out_features: u32,
         weights_bytes: u64,
         scratch_bytes: u64,
+        single_term: bool,
     ) -> Result<(), CudaError> {
         const CALL: &str = "euhedral_cuda_linear_nvfp4_native_bf16";
         let operands = Nvfp4Operands {
@@ -485,6 +486,7 @@ where
             scratch_bytes,
             self.table.dispatch().skinny_target_ctas(),
             self.modes,
+            single_term,
         )
         .map_err(|error| refused(CALL, error))?;
         self.enqueue_all(plan.launches())

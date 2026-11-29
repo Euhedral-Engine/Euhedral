@@ -124,6 +124,8 @@ pub trait KernelOps {
         out_features: u32,
         weights_bytes: u64,
     ) -> Result<(), CudaError>;
+    /// The native route's linear. `single_term` quantizes the activations to one term instead of two; it takes effect
+    /// only for a prompt's rows on the tile kernel ([`Modes::prompt`](crate::launch::Modes::prompt)).
     fn linear_nvfp4_native_bf16(
         &mut self,
         input: DevicePtr,
@@ -135,6 +137,7 @@ pub trait KernelOps {
         out_features: u32,
         weights_bytes: u64,
         scratch_bytes: u64,
+        single_term: bool,
     ) -> Result<(), CudaError>;
     fn linear_q3_bf16(
         &mut self,

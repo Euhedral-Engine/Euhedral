@@ -112,6 +112,7 @@ impl Op<'_> {
                         out_features,
                         weights_bytes,
                         scratch.bytes,
+                        false,
                     );
                     match queued {
                         // The native route declines under exact numerics and for shapes it has no kernel for.

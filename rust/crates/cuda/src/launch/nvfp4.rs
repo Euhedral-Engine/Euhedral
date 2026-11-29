@@ -44,6 +44,9 @@ pub const NATIVE_TILE_THREADS: u32 = 288;
 /// Activation terms of the native route: the value and its quantized residual.
 const NATIVE_TERMS: u64 = 2;
 
+/// Dynamic shared bytes of a single-term tile kernel.
+const SINGLE_TERM_SHARED_BYTES: u32 = 57392;
+
 /// The largest grid-x of a launch (`2147483647`).
 const MAX_GRID: u64 = 2_147_483_647;
 
@@ -195,7 +198,13 @@ const SKINNY: [[KernelId; 3]; 2] = [
     ],
 ];
 
+const TILE_T1: [KernelId; 2] = [
+    find_const("euhedral_nvfp4n_linear_128x128_t1"),
+    find_const("euhedral_nvfp4n_linear_128x128_sd4_t1"),
+];
+
 const QUANTIZE: KernelId = find_const("euhedral_nvfp4n_quantize_rows");
+const QUANTIZE_T1: KernelId = find_const("euhedral_nvfp4n_quantize_rows_t1");
 const FINISH: KernelId = find_const("euhedral_nvfp4n_skinny_finish");
 
 fn align256(value: u64) -> u64 {
@@ -442,6 +451,29 @@ fn reference_launch(rows: u32, in_features: u32, out_features: u32, layout: Nvfp
     Launch::new(REFERENCE[layout.index()], [grid, 1, 1], [128, 1, 1], 0, args)
 }
 
+/// The native kernels a launch takes: the skinny kernels (two activation terms), the tile kernel with two terms, or
+/// the tile kernel with one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeKernel {
+    Skinny,
+    Tile,
+    TileSingleTerm,
+}
+
+impl NativeKernel {
+    /// The kernels of a launch on the skinny route when `skinny`, else on the tile route with one activation term when
+    /// `single_term` and two otherwise.
+    const fn of(skinny: bool, single_term: bool) -> Self {
+        if skinny {
+            Self::Skinny
+        } else if single_term {
+            Self::TileSingleTerm
+        } else {
+            Self::Tile
+        }
+    }
+}
+
 /// The native launches once the checks have passed.
 fn native_launches(
     rows: u32,
@@ -449,13 +481,15 @@ fn native_launches(
     out_features: u32,
     layout: Nvfp4Layout,
     target_ctas: u64,
-    skinny: bool,
+    kernel: NativeKernel,
     at: &Pointers,
 ) -> Nvfp4Plan {
     let (rows64, inputs, outputs) = (u64::from(rows), u64::from(in_features), u64::from(out_features));
     let scratch = at.scratch;
+    let skinny = kernel == NativeKernel::Skinny;
+    let single = kernel == NativeKernel::TileSingleTerm;
     let quantize = Launch::new(
-        QUANTIZE,
+        if single { QUANTIZE_T1 } else { QUANTIZE },
         [rows, 1, 1],
         [128, 1, 1],
         0,
@@ -523,7 +557,7 @@ fn native_launches(
         TensorMapPlan {
             address: scratch.get(),
             rank: 3,
-            dims: [row_bytes, rows64, NATIVE_TERMS],
+            dims: [row_bytes, rows64, if single { 1 } else { NATIVE_TERMS }],
             strides: [row_bytes, row_bytes * rows64],
             box_dims: [64, 128, 1],
             swizzle: TensorMapSwizzle::B64,
@@ -548,10 +582,14 @@ fn native_launches(
     plan.maps = Some(maps);
     let grid = rows64.div_ceil(128) * outputs.div_ceil(128);
     plan.push(Launch::new(
-        TILE[layout.index()],
+        if single { TILE_T1 } else { TILE }[layout.index()],
         [grid as u32, 1, 1],
         [NATIVE_TILE_THREADS, 1, 1],
-        NATIVE_SHARED_BYTES,
+        if single {
+            SINGLE_TERM_SHARED_BYTES
+        } else {
+            NATIVE_SHARED_BYTES
+        },
         maps.iter()
             .fold(Arguments::new(), |args, map| args.tensor_map(*map))
             .pointer(scratch)
@@ -624,15 +662,17 @@ pub fn plan_linear(operands: &Nvfp4Operands, modes: Modes, target_ctas: u64) -> 
 /// activations into `scratch`, then the skinny kernel (and its finish when split over K) or the tile kernel.
 ///
 /// `scratch_byte_size` is the scratch's size, and `target_ctas` the blocks a skinny launch splits over K to reach
-/// ([`skinny_target_ctas`] of the device). A prompt's rows (see [`route`]) take the tile kernel at any rows. Where
-/// the native route declines, the refusal is [`PlanError::RouteUnavailable`] and the caller runs [`plan_linear`]
-/// instead.
+/// ([`skinny_target_ctas`] of the device). A prompt's rows (see [`route`]) take the tile kernel at any rows.
+/// `single_term` asks for one activation term instead of two; it holds only for a prompt's rows, so a launch that is
+/// not a prompt's keeps two whatever the row count. Where the native route declines, the refusal is
+/// [`PlanError::RouteUnavailable`] and the caller runs [`plan_linear`] instead.
 pub fn plan_native(
     operands: &Nvfp4Operands,
     scratch: DevicePtr,
     scratch_byte_size: u64,
     target_ctas: u64,
     modes: Modes,
+    single_term: bool,
 ) -> Result<Nvfp4Plan, PlanError> {
     let Nvfp4Operands {
         input,
@@ -678,15 +718,23 @@ pub fn plan_native(
         out_features,
         layout,
         target_ctas,
-        skinny,
+        NativeKernel::of(skinny, single_term && prompt_rows(modes)),
         &at,
     ))
 }
 
 impl Nvfp4Route {
     /// The launches of the route as lines of the shape recorder's format, without arguments: the library queues them
-    /// itself, so the geometry is what it computes for the shape.
-    pub fn lines(self, rows: u32, in_features: u32, out_features: u32, sd4: bool, target_ctas: u64) -> Vec<String> {
+    /// itself, so the geometry is what it computes for the shape. `single_term` takes effect on the tile route only.
+    pub fn lines(
+        self,
+        rows: u32,
+        in_features: u32,
+        out_features: u32,
+        sd4: bool,
+        target_ctas: u64,
+        single_term: bool,
+    ) -> Vec<String> {
         let layout = if sd4 { Nvfp4Layout::Sd4 } else { Nvfp4Layout::Plain };
         let at = Pointers {
             input: DevicePtr::NULL,
@@ -712,9 +760,15 @@ impl Nvfp4Route {
                 &at,
             )),
             Nvfp4Route::Reference => Nvfp4Plan::single(reference_launch(rows, in_features, out_features, layout, &at)),
-            Nvfp4Route::Native { skinny } => {
-                native_launches(rows, in_features, out_features, layout, target_ctas, skinny, &at)
-            }
+            Nvfp4Route::Native { skinny } => native_launches(
+                rows,
+                in_features,
+                out_features,
+                layout,
+                target_ctas,
+                NativeKernel::of(skinny, single_term),
+                &at,
+            ),
         };
         plan.launches()
             .iter()

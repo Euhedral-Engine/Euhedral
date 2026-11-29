@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use euhedral_inference_settings::{
-    Auto, ByteSize, CpuList, HostLayerCompute, KvFormat, ModelSettings, Settings, SettingsErrors, SpeculationMode,
-    load_file, load_for_tool,
+    Auto, ByteSize, CpuList, HostLayerCompute, KvFormat, ModelSettings, ProjectionKind, Settings, SettingsErrors,
+    SpeculationMode, load_file, load_for_tool,
 };
 
 const MODEL: &str = "model:\n  artifact: /m/a.edrl\n  name: q\n";
@@ -245,6 +245,17 @@ fn limits_and_formats() {
         ByteSize::mib(4)
     );
     assert!(problems(&format!("{MODEL}kernels:\n  trellis:\n    tensor-core-max-tokens: 7\n"))[0].contains("8 to"));
+    let mask = load(&format!("{MODEL}kernels:\n  nvfp4-single-term: mlp@22-63\n"))
+        .unwrap()
+        .kernels
+        .nvfp4_single_term;
+    assert!(mask.selects(ProjectionKind::MlpDown, 22) && !mask.selects(ProjectionKind::MlpDown, 21));
+    assert!(load(MODEL).unwrap().kernels.nvfp4_single_term.is_empty());
+    let refused = problems(&format!("{MODEL}kernels:\n  nvfp4-single-term: dwon\n"));
+    assert!(
+        refused[0].contains("kernels.nvfp4-single-term") && refused[0].contains("`dwon`"),
+        "{refused:?}"
+    );
     assert!(problems(&format!("{MODEL}context:\n  kv-cache-format: fp8\n"))[0].contains("nvfp4, bf16 or auto"));
     assert_eq!(
         load(&format!("{MODEL}server:\n  requests:\n    max-queued: 0\n"))

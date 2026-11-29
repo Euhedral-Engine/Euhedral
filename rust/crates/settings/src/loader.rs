@@ -18,6 +18,7 @@ use crate::model::{
     SpeculationMode,
 };
 use crate::retired;
+use crate::single_term::SingleTermMask;
 use crate::sizes::{ByteSize, parse_duration};
 
 const PREFIX: &str = "EUHEDRAL_";
@@ -624,6 +625,9 @@ fn leaves() -> Vec<Leaf> {
         }),
         optional("kernels.fused-verify-from", |s, t| {
             assign!(s.kernels.fused_verify_from, auto_or(t, FusedVerifyFrom::parse))
+        }),
+        fixed("kernels.nvfp4-single-term", |s, t| {
+            assign!(s.kernels.nvfp4_single_term, SingleTermMask::parse(t))
         }),
         fixed("kernels.trellis.tensor-core-max-tokens", |s, t| {
             assign!(
