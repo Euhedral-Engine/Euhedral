@@ -40,6 +40,7 @@ use crate::composite::{
     Composed, Composite, compose, composed_depth, refuse_depth_for_dflash2, refuse_replaced_on_disk,
 };
 use crate::error::{EngineError, PlanError};
+use crate::formats::nvfp4::check_single_term;
 use crate::frames::{Kind, step};
 use crate::generation::{Generation, Generations};
 use crate::handoff::Handoff;
@@ -573,17 +574,17 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
         let profile =
             ArtifactProfile::of(&table, &config)?.under(settings.speculation.mode, &settings.model.artifact)?;
         refuse_depth_for_dflash2(profile.speculation, &startup.composite)?;
-        settings
-            .kernels
-            .nvfp4_single_term
-            .validate(
-                config.num_hidden_layers,
-                table
-                    .entries()
-                    .iter()
-                    .any(|entry| entry.format() == WeightFormat::Nvfp4),
-            )
-            .map_err(|why| EngineError::Plan(PlanError::Setting(why)))?;
+        check_single_term(
+            &settings.kernels.nvfp4_single_term,
+            config.num_hidden_layers,
+            table
+                .entries()
+                .iter()
+                .filter(|entry| entry.format() == WeightFormat::Nvfp4)
+                .map(|entry| entry.name()),
+            startup.core.library.nvfp4_native_available(),
+        )
+        .map_err(|why| EngineError::Plan(PlanError::Setting(why)))?;
         if let Some((stored, used)) = profile.capped_depth() {
             log::info!(
                 "the artifact stores an MTP draft depth of {stored}; one verification checks at most {used} drafts, so \

@@ -58,6 +58,8 @@ struct Clause {
     kinds: u16,
     /// The inclusive layer range, or `None` for every layer.
     layers: Option<(u32, u32)>,
+    /// The clause as written.
+    text: String,
 }
 
 impl Clause {
@@ -113,7 +115,11 @@ impl SingleTermMask {
                     .ok_or_else(|| format!("`{name}` in `{clause}` is not a projection kind"))?;
                 bits |= bit;
             }
-            clauses.push(Clause { kinds: bits, layers });
+            clauses.push(Clause {
+                kinds: bits,
+                layers,
+                text: clause.to_owned(),
+            });
         }
         Ok(SingleTermMask {
             clauses,
@@ -131,18 +137,10 @@ impl SingleTermMask {
         &self.text
     }
 
-    /// Checks the mask against the model it will run on: every layer range ends below `layers`, and a non-empty mask
-    /// needs `has_nvfp4`, an artifact with NVFP4 linears. The refusal names the value and the limit.
-    pub fn validate(&self, layers: usize, has_nvfp4: bool) -> Result<(), String> {
-        if self.is_empty() {
-            return Ok(());
-        }
-        if !has_nvfp4 {
-            return Err(format!(
-                "kernels.nvfp4-single-term is `{}`, but the artifact has no NVFP4 linears",
-                self.text
-            ));
-        }
+    /// Checks the mask against the model it will run on: every layer range ends below `layers`, and every clause
+    /// selects at least one of `linears`, the (kind, layer) of each NVFP4 decoder linear of the artifact. The refusal
+    /// names the value, the clause and what the artifact has.
+    pub fn validate(&self, layers: usize, linears: &[(ProjectionKind, u32)]) -> Result<(), String> {
         for clause in &self.clauses {
             if let Some((_, last)) = clause.layers
                 && last as usize >= layers
@@ -151,6 +149,18 @@ impl SingleTermMask {
                     "kernels.nvfp4-single-term is `{}`: layer {last} is beyond the model's {layers} layers (0 to {})",
                     self.text,
                     layers.saturating_sub(1)
+                ));
+            }
+            if !linears
+                .iter()
+                .any(|(kind, layer)| clause.kinds & kind.bit() != 0 && clause.holds(*layer))
+            {
+                return Err(format!(
+                    "kernels.nvfp4-single-term is `{}`: the clause `{}` selects none of the artifact's {} NVFP4 decoder \
+                     linears (the setting applies to NVFP4 decoder linears only)",
+                    self.text,
+                    clause.text,
+                    linears.len()
                 ));
             }
         }
@@ -243,19 +253,41 @@ mod tests {
     }
 
     #[test]
-    fn a_mask_is_checked_against_the_layer_count_and_the_artifact_format() {
+    fn a_mask_is_checked_against_the_layer_count_and_the_linears_the_artifact_has() {
+        use ProjectionKind::*;
+        let linears: Vec<_> = (0..64)
+            .flat_map(|layer| [(MlpGateUp, layer), (MlpDown, layer)])
+            .collect();
         let mask = SingleTermMask::parse("mlp@22-63").unwrap();
-        assert!(mask.validate(64, true).is_ok());
-        let why = mask.validate(48, true).unwrap_err();
+        assert!(mask.validate(64, &linears).is_ok());
+        let why = mask.validate(48, &linears).unwrap_err();
         assert!(
             why.contains("`mlp@22-63`") && why.contains("layer 63") && why.contains("48 layers"),
             "{why}"
         );
-        let why = mask.validate(64, false).unwrap_err();
-        assert!(why.contains("`mlp@22-63`") && why.contains("no NVFP4"), "{why}");
-        assert!(SingleTermMask::parse("down").unwrap().validate(1, true).is_ok());
-        let why = SingleTermMask::parse("down@0-4294967295").unwrap().validate(64, true).unwrap_err();
+        let why = mask.validate(64, &[(MlpDown, 3), (GdnA, 30)]).unwrap_err();
+        assert!(
+            why.contains("`mlp@22-63`") && why.contains("selects none") && why.contains("2 NVFP4"),
+            "{why}"
+        );
+        let why = mask.validate(64, &[]).unwrap_err();
+        assert!(why.contains("selects none") && why.contains("0 NVFP4"), "{why}");
+        let why = SingleTermMask::parse("down;gdn_ab")
+            .unwrap()
+            .validate(64, &linears)
+            .unwrap_err();
+        assert!(why.contains("the clause `gdn_ab`"), "{why}");
+        assert!(
+            SingleTermMask::parse("down")
+                .unwrap()
+                .validate(1, &[(MlpDown, 0)])
+                .is_ok()
+        );
+        let why = SingleTermMask::parse("down@0-4294967295")
+            .unwrap()
+            .validate(64, &linears)
+            .unwrap_err();
         assert!(why.contains("layer 4294967295") && why.contains("64 layers"), "{why}");
-        assert!(SingleTermMask::default().validate(0, false).is_ok());
+        assert!(SingleTermMask::default().validate(0, &[]).is_ok());
     }
 }

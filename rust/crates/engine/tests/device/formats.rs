@@ -38,7 +38,7 @@ use euhedral_inference_engine::formats::{
 use euhedral_inference_engine::model::{Residence, WeightRef};
 use euhedral_inference_engine::residency::offload::{MAPPED_HEAD_MAX_ROWS, OUTPUT_HEAD};
 use euhedral_inference_engine::residency::planner::nvfp4;
-use euhedral_inference_settings::{SingleTermMask, TrellisKernelSettings};
+use euhedral_inference_settings::TrellisKernelSettings;
 use linear_gpu::{
     Artifact, Random, Rig, Trellis, activations, assert_close, bf16, bf16_value, compressed_head, relative_rms, rig,
     synthetic_trellis, upload, values,
@@ -145,7 +145,7 @@ fn linear_bitwise_matches_reference_oracle() {
     };
     // Above 32 rows a device without the native route runs the scalar reference: the oracle.
     let portable = Nvfp4Linear::with_native_route(false, 70);
-    let production = Nvfp4Linear::new(&rig.library, SingleTermMask::default());
+    let production = Nvfp4Linear::new(&rig.library);
     let reference = nvfp4(&portable, 64, PLAIN);
     for rows in 1..=8usize {
         let decode = nvfp4(&production, rows, PLAIN);
@@ -199,7 +199,7 @@ fn a_repeated_tile_prefill_encodes_no_tensor_map() {
     let (_weights, weight) = artifact.plain(&rig.library, "mtp/layer/attention/output");
     let (n, k, rows) = (5120usize, 6144usize, 128usize);
     let x = upload(&rig.library, &activations(&mut Random::new(11), rows, k));
-    let production = Nvfp4Linear::new(&rig.library, SingleTermMask::default());
+    let production = Nvfp4Linear::new(&rig.library);
     let run = || values(&rig.linear(&production, &weight, &x, 0, k, n, rows, PLAIN));
     let first = run();
     let (asked, encoded) = tensor_map_counts();
@@ -244,7 +244,7 @@ fn row_twins_equal_single_rows() {
     let (_weights, weight) = artifact.plain(&rig.library, "mtp/layer/mlp/down");
     let (n, k) = (5120usize, 17408usize);
     let x = upload(&rig.library, &activations(&mut random, 32, k));
-    let format = Nvfp4Linear::new(&rig.library, SingleTermMask::default());
+    let format = Nvfp4Linear::new(&rig.library);
     let ones: Vec<Vec<f32>> = (0..32)
         .map(|row| values(&rig.linear(&format, &weight, &x, row, k, n, 1, PLAIN)))
         .collect();
@@ -272,7 +272,7 @@ fn nvfp4_launch_shapes_follow_the_route_of_the_shape() {
     let mut random = Random::new(3);
     // The library queues these launches itself, so the geometry is what the route computes for the shape.
     let (_weights, down) = artifact.plain(&rig.library, "mtp/layer/mlp/down");
-    let nvfp4 = Nvfp4Linear::new(&rig.library, SingleTermMask::default()).with_shape_recording();
+    let nvfp4 = Nvfp4Linear::new(&rig.library).with_shape_recording();
     let x = upload(&rig.library, &activations(&mut random, 64, 17408));
     let record = |rows: usize, mode: LinearMode| {
         rig.linear(&nvfp4, &down, &x, 0, 17408, 5120, rows, mode);
@@ -570,7 +570,7 @@ fn a_mapped_head_computes_the_device_heads_logits() {
         &rig.library,
         &activations(&mut random, MAPPED_HEAD_MAX_ROWS as usize, k),
     );
-    let format = Nvfp4Linear::new(&rig.library, SingleTermMask::default());
+    let format = Nvfp4Linear::new(&rig.library);
     let mut compared = 0;
     for (rows, mode) in (1..=8usize).flat_map(|rows| [(rows, PLAIN), (rows, VERIFY)]).chain(
         [9usize, 12, 16, 20, 32]

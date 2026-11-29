@@ -364,10 +364,15 @@ impl Generation {
                 library.device().sm_count,
                 residency.rows.rows as usize,
             )),
-            Arc::new(Nvfp4Linear::new(
-                library,
-                core.settings.kernels.nvfp4_single_term.clone(),
-            )),
+            Arc::new(
+                Nvfp4Linear::new(library).with_single_term(
+                    &core.settings.kernels.nvfp4_single_term,
+                    weights
+                        .iter()
+                        .filter(|(_, weight)| weight.format == WeightFormat::Nvfp4)
+                        .map(|(_, weight)| weight.name.as_str()),
+                ),
+            ),
         );
         // The grouped format asks the device for its FP8 route, which compiles a module: only an artifact that has
         // grouped tensors pays for it.

@@ -8,7 +8,7 @@ use std::path::Path;
 
 pub use euhedral_inference_edrl::ModelFamily;
 use euhedral_inference_edrl::{DETECT_BYTES, EdrlError};
-use euhedral_inference_settings::{BatchingSettings, MemorySettings, Settings};
+use euhedral_inference_settings::{BatchingSettings, KernelSettings, MemorySettings, Settings};
 
 use crate::error::EngineError;
 use crate::residency::budget::HostBudget;
@@ -36,10 +36,22 @@ pub fn compute_streams(memory: &MemorySettings) -> Result<usize, EngineError> {
     }
 }
 
+/// Refuses a single-term mask: a Flash-Next engine has no single-term kernel, so the setting would change nothing.
+pub fn no_single_term(kernels: &KernelSettings) -> Result<(), EngineError> {
+    if kernels.nvfp4_single_term.is_empty() {
+        return Ok(());
+    }
+    Err(EngineError::Runtime(format!(
+        "kernels.nvfp4-single-term is `{}`, but a Flash-Next engine has no single-term kernels; set it to `none`",
+        kernels.nvfp4_single_term.text()
+    )))
+}
+
 /// Refuses the settings a Flash-Next engine cannot serve, before anything is opened or allocated: the sequences
-/// ([`one_sequence`]) and the streams ([`compute_streams`], returned).
+/// ([`one_sequence`]), the single-term mask ([`no_single_term`]) and the streams ([`compute_streams`], returned).
 pub fn check_settings(settings: &Settings) -> Result<usize, EngineError> {
     one_sequence(&settings.batching)?;
+    no_single_term(&settings.kernels)?;
     compute_streams(&settings.memory)
 }
 
@@ -94,7 +106,7 @@ pub fn host_budget(memory: &MemorySettings, available: Option<u64>) -> HostBudge
 
 #[cfg(test)]
 mod tests {
-    use euhedral_inference_settings::{Auto, ByteSize, ModelSettings};
+    use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, SingleTermMask};
 
     use crate::residency::budget::BudgetSource;
 
@@ -116,6 +128,18 @@ mod tests {
         assert_eq!(family_of(&head(3, 1)).expect("flash"), ModelFamily::FlashNextV3);
         let refused = family_of(&head(3, 7)).expect_err("unknown architecture").to_string();
         assert!(refused.contains("architecture 7"), "{refused}");
+    }
+
+    #[test]
+    fn a_flash_next_start_refuses_a_single_term_mask_naming_it() {
+        let mut kernels = KernelSettings::default();
+        no_single_term(&kernels).expect("none is accepted");
+        kernels.nvfp4_single_term = SingleTermMask::parse("mlp@22-63").expect("mask");
+        let refused = no_single_term(&kernels).expect_err("a mask").to_string();
+        assert!(
+            refused.contains("`mlp@22-63`") && refused.contains("no single-term kernels"),
+            "{refused}"
+        );
     }
 
     #[test]

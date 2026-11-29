@@ -16,7 +16,9 @@
 //!
 //! The tile kernel of a prompt's rows quantizes the activations to two terms, or to one for the projections that
 //! `kernels.nvfp4-single-term` selects by kind and layer ([`Nvfp4Linear::single_term`]): the choice is the mask's and
-//! the launch's mode, never the rows.
+//! the launch's mode, never the rows. It is made once for each weight when the linears are built.
+
+use std::collections::HashSet;
 
 use euhedral_inference_cuda::launch::Modes;
 use euhedral_inference_cuda::launch::nvfp4::{NATIVE_MIN_ROWS, SKINNY_MAX_ROWS, skinny_target_ctas};
@@ -39,19 +41,19 @@ pub struct Nvfp4Linear {
     record: bool,
     /// The grid the skinny kernels split over K to fill: two blocks per multiprocessor of the device.
     target_ctas: u64,
-    /// The projections whose prompt rows run single-term; fixed for the life of the linears.
-    single_term: SingleTermMask,
+    /// The names of the weights whose prompt rows run single-term; fixed for the life of the linears.
+    single_term: HashSet<String>,
 }
 
 impl Nvfp4Linear {
-    /// Linears on `library`'s device: the native route runs where the device has it, and the prompt rows of the
-    /// projections `single_term` selects take one activation term.
-    pub fn new(library: &CudaLibrary, single_term: SingleTermMask) -> Self {
+    /// Linears on `library`'s device: the native route runs where the device has it, and every prompt row takes two
+    /// activation terms.
+    pub fn new(library: &CudaLibrary) -> Self {
         Self {
             native_available: library.nvfp4_native_available(),
             record: false,
             target_ctas: skinny_target_ctas(library.device().sm_count),
-            single_term,
+            single_term: HashSet::new(),
         }
     }
 
@@ -61,24 +63,25 @@ impl Nvfp4Linear {
             native_available,
             record: false,
             target_ctas: skinny_target_ctas(sm_count),
-            single_term: SingleTermMask::default(),
+            single_term: HashSet::new(),
         }
     }
 
-    /// The same linears with the prompt rows of the projections `mask` selects on one activation term.
-    pub fn with_single_term(mut self, mask: SingleTermMask) -> Self {
-        self.single_term = mask;
+    /// The same linears with the prompt rows of the weights among `names` that `mask` selects on one activation term.
+    pub fn with_single_term<'a>(mut self, mask: &SingleTermMask, names: impl IntoIterator<Item = &'a str>) -> Self {
+        self.single_term = names
+            .into_iter()
+            .filter(|name| projection_of(name).is_some_and(|(kind, layer)| mask.selects(kind, layer)))
+            .map(str::to_owned)
+            .collect();
         self
     }
 
     /// Whether the native tile kernel quantizes the activations of `weight` to one term in a launch of `modes`: the
-    /// mask selects the weight's kind and layer, and the rows are a prompt's. A function of those alone, never of the
-    /// rows, the chunk, the batch or the device; decode and verification have no single-term kernel.
+    /// weight was selected when the linears were built, and the rows are a prompt's. A function of those alone, never
+    /// of the rows, the chunk, the batch or the device; decode and verification have no single-term kernel.
     pub fn single_term(&self, weight: &WeightRef, modes: Modes) -> bool {
-        modes.prompt
-            && !modes.row_exact
-            && !modes.exact_numerics
-            && projection_of(&weight.name).is_some_and(|(kind, layer)| self.single_term.selects(kind, layer))
+        modes.prompt && !modes.row_exact && !modes.exact_numerics && self.single_term.contains(&weight.name)
     }
 
     /// Linears that list each launch they queue on [`ShapeRecorder`] (for tests).
@@ -180,6 +183,33 @@ impl LinearFormat for Nvfp4Linear {
     }
 }
 
+/// Refuses a mask that would change nothing on this model and device: a layer past the model's `layers`, a clause that
+/// selects none of the NVFP4 decoder linears named `nvfp4_names`, or a non-empty mask on a device without the native
+/// route (its prompts take the reference path, which has no single-term kernel). The refusal names the value and why.
+pub fn check_single_term<'a>(
+    mask: &SingleTermMask,
+    layers: usize,
+    nvfp4_names: impl IntoIterator<Item = &'a str>,
+    native_available: bool,
+) -> Result<(), String> {
+    if mask.is_empty() {
+        return Ok(());
+    }
+    if !native_available {
+        return Err(format!(
+            "kernels.nvfp4-single-term is `{}`, but this device has no native NVFP4 route, so prompts run the reference \
+             kernels, which have no single-term form",
+            mask.text()
+        ));
+    }
+    mask.validate(layers, &projections_of(nvfp4_names))
+}
+
+/// The kind and decoder layer of every projection among the weights named `names`: the linears a mask can select.
+pub fn projections_of<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<(ProjectionKind, u32)> {
+    names.into_iter().filter_map(projection_of).collect()
+}
+
 /// The kind and decoder layer of the projection the weight named `name` is, or `None` for any other weight (the
 /// drafters' and the head's included).
 fn projection_of(name: &str) -> Option<(ProjectionKind, u32)> {
@@ -243,8 +273,40 @@ mod tests {
         prompt: true,
     };
 
+    const NAMES: [&str; 12] = [
+        "text/layers/22/mlp/down",
+        "text/layers/63/mlp/gate_up",
+        "text/layers/21/mlp/down",
+        "text/layers/64/mlp/down",
+        "text/layers/30/gdn/output",
+        "text/layers/3/attention/output",
+        "text/layers/4/attention/output",
+        "mtp/layer/mlp/down",
+        "dflash2/layers/30/mlp/down",
+        "text/output_head",
+        "text/layers/x/mlp/down",
+        "text/layers/30/mlp/down",
+    ];
+
     fn linears(mask: &str) -> Nvfp4Linear {
-        Nvfp4Linear::with_native_route(true, 70).with_single_term(SingleTermMask::parse(mask).unwrap())
+        Nvfp4Linear::with_native_route(true, 70).with_single_term(&SingleTermMask::parse(mask).unwrap(), NAMES)
+    }
+
+    #[test]
+    fn the_projections_of_a_table_are_its_decoder_linears_by_kind_and_layer() {
+        assert_eq!(
+            projections_of(NAMES),
+            [
+                (ProjectionKind::MlpDown, 22),
+                (ProjectionKind::MlpGateUp, 63),
+                (ProjectionKind::MlpDown, 21),
+                (ProjectionKind::MlpDown, 64),
+                (ProjectionKind::GdnOutput, 30),
+                (ProjectionKind::AttentionOutput, 3),
+                (ProjectionKind::AttentionOutput, 4),
+                (ProjectionKind::MlpDown, 30),
+            ]
+        );
     }
 
     #[test]
@@ -293,5 +355,37 @@ mod tests {
         for layer in [0, 22, 63] {
             assert!(!linears.single_term(&weight(&format!("text/layers/{layer}/mlp/down")), PROMPT));
         }
+    }
+
+    #[test]
+    fn a_mask_that_would_change_nothing_is_refused_at_start() {
+        let nvfp4 = [
+            "text/layers/30/mlp/down",
+            "text/layers/30/mlp/gate_up",
+            "mtp/layer/mlp/down",
+            "text/output_head",
+        ];
+        let check = |mask: &str, layers, native| {
+            check_single_term(&SingleTermMask::parse(mask).unwrap(), layers, nvfp4, native)
+        };
+        assert!(check("none", 0, false).is_ok());
+        assert!(check("mlp@22-63", 64, true).is_ok());
+        let why = check("mlp@22-63", 64, false).unwrap_err();
+        assert!(
+            why.contains("`mlp@22-63`") && why.contains("no native NVFP4 route"),
+            "{why}"
+        );
+        let why = check("mlp@22-63", 48, true).unwrap_err();
+        assert!(why.contains("layer 63") && why.contains("48 layers"), "{why}");
+        // Only the head and the MTP layer are NVFP4: no decoder linear is there to select.
+        let why = SingleTermMask::parse("all")
+            .map(|mask| check_single_term(&mask, 64, ["mtp/layer/mlp/down", "text/output_head"], true))
+            .unwrap()
+            .unwrap_err();
+        assert!(why.contains("selects none") && why.contains("0 NVFP4"), "{why}");
+        let why = check("gdn_ab", 64, true).unwrap_err();
+        assert!(why.contains("the clause `gdn_ab`"), "{why}");
+        let why = check("down@0-5", 64, true).unwrap_err();
+        assert!(why.contains("the clause `down@0-5`"), "{why}");
     }
 }

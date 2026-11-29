@@ -39,7 +39,6 @@ use euhedral_inference_engine::flash::ple::{
 use euhedral_inference_engine::flash::sequence::{Op, queue_all};
 use euhedral_inference_engine::formats::{LinearMode, Nvfp4Linear};
 use euhedral_inference_engine::model::{Residence, WeightRef};
-use euhedral_inference_settings::SingleTermMask;
 use linear_gpu::{Random, Rig, assert_close, bf16, bf16_value, empty, rig, upload};
 
 use crate::common;
@@ -611,7 +610,7 @@ fn nvfp4_projections_of_a_prefill_take_the_formats_route() {
         trellis: None,
     };
     let device = Nvfp4Device::new(&rig.library);
-    let format = Nvfp4Linear::new(&rig.library, SingleTermMask::default());
+    let format = Nvfp4Linear::new(&rig.library);
     for rows in [3usize, 9, 40, 70] {
         let x = on_device(&rig, &gaussians(&mut random, rows * k, 1.0));
         let wanted = rig.linear(

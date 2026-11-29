@@ -68,7 +68,7 @@ use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
 use euhedral_inference_engine::state::released::ReleasedBuffers;
 use euhedral_inference_engine::state::{SequenceDevice, SequenceId, SequenceState};
 use euhedral_inference_engine::workspace::{BufferSlot, Workspace, WorkspaceRows};
-use euhedral_inference_settings::{KvFormat, ModelSettings, Settings, SingleTermMask, TrellisKernelSettings};
+use euhedral_inference_settings::{KvFormat, ModelSettings, Settings, TrellisKernelSettings};
 use linear_gpu::Artifact;
 
 /// Layers of the reduced model: the artifact's layers 0 to 3.
@@ -248,7 +248,7 @@ impl World {
                 library.device().sm_count,
                 residency.rows.rows as usize,
             )),
-            Arc::new(Nvfp4Linear::new(&library, SingleTermMask::default())),
+            Arc::new(Nvfp4Linear::new(&library)),
         );
         let plan = Arc::new(Plan::build(&config, &model.weights, &residency, &formats, None, None).unwrap());
         let width = plan.fan_out_width();
