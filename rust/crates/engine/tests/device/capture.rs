@@ -369,7 +369,17 @@ impl World {
             )
             .unwrap()
         };
-        let scratch = AttentionScratch::allocate(&self.library, config, 8, true, self.residency.rows.rows).unwrap();
+        // Prompt quanta take the folded attention: the scratch holds its state at the chunk's rows, as the engine's does.
+        let scratch = AttentionScratch::allocate(&self.library, config, 8, true, self.residency.rows.rows)
+            .and_then(|scratch| {
+                scratch.with_prefill_partials(
+                    &self.library,
+                    config,
+                    self.residency.rows.rows,
+                    self.library.exact_numerics(),
+                )
+            })
+            .unwrap();
         SequenceState::from_parts(
             kv(config.attention_layers()),
             Some(kv(1)),
