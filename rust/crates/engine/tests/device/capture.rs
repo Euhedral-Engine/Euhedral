@@ -1462,6 +1462,7 @@ fn the_capture_key_of_each_kind_of_quantum_is_pinned() {
         input_record: 0,
         token_from: None,
         row_exact: false,
+        prompt: false,
         programmatic: false,
         split_geometry: geometry,
         reserved_host_pages: [0, 0],

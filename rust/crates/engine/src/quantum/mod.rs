@@ -369,6 +369,7 @@ impl Quantum {
             input_record: self.record as u8,
             token_from: self.token_from.as_ref().map(|selection| selection.generation()),
             row_exact: self.mode.row_exact,
+            prompt: self.mode.prompt,
             programmatic: self.mode.pdl,
             split_geometry: keyed_split_geometry(
                 source
