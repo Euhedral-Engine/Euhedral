@@ -102,11 +102,9 @@ that ended at `p`, its catch-up has appended row `p - 1`, which pairs the base h
 the hidden row, and a restore recomputes row `p - 1` with the resuming prompt's next token before it prefills. Rows
 before `p - 1` do not depend on what follows.
 
-The recomputed row is the one place a restored sequence is not a cold run's: it is computed in a one-row quantum where a
-cold run computed it inside a chunk's catch-up, and its bits differ. Compared after a 5000-token prompt restored at 4608
-(419 buffers: the base state and the 19 full MTP pages; no automated check reproduces it), the one buffer that differs is
-the MTP page holding row 4607. The row only seeds drafts, so it can change which drafts a verification accepts; the tokens
-are the verifier's, and equal the cold run's.
+The recomputed row runs in a one-row catch-up under the prompt's routes, so it has the bits a cold run gives it inside a
+chunk's catch-up: a restored sequence's MTP cache is a cold run's, row for row. `prefix_mtp.rs` compares every whole MTP
+page with a cold run's after restores that recompute the row.
 
 A prompt that does not speculate (sampling, a constrained output) stores checkpoints without MTP state; a speculating
 prompt restores through nodes that have it and stops at the first that does not. A span stored both ways keeps both
