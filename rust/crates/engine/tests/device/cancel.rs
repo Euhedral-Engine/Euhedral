@@ -34,7 +34,7 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::stages::QuantumKind;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
@@ -68,7 +68,7 @@ fn settings(machine: &Machine) -> Settings {
     settings.context.max_tokens = 4096;
     settings.kernels.graphs.captures_per_view = 8;
     // The long prompt takes many chunks of this size, whatever the default is.
-    settings.batching.prefill_chunk_tokens = PREFILL_CHUNK as u32;
+    settings.batching.prefill_chunk_tokens = Auto::Value(PREFILL_CHUNK as u32);
     // A cached prefix would skip the chunks the mid-prefill cancel counts; cancels around a restore are `prefix_restore`'s.
     settings.prefix_cache.size = ByteSize(0);
     settings
@@ -515,6 +515,8 @@ fn cancel_one_of_two_staged_sequences() {
     settings.kernels.graphs.captures_per_view = 8;
     settings.batching.max_sequences = 2;
     settings.prefix_cache.size = ByteSize(0);
+    // The limit is made from a plan at this chunk, so the engine runs at it.
+    settings.batching.prefill_chunk_tokens = Auto::Value(PREFILL_CHUNK as u32);
     let limit = common::limit_to_stage(&machine.library, &settings, 1 << 30);
     common::limit_gpu(&mut settings, limit);
     let (_card, runtime) = common::engine(&settings, &machine.library);

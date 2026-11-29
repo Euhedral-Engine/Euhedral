@@ -48,7 +48,8 @@ use crate::residency::accounting::{Consumer, MemoryAccount, PlanReservation};
 use crate::residency::budget::HostBudget;
 use crate::residency::disk::DiskReader;
 use crate::residency::planner::{
-    LocationBytes, PlanInputs, ResidencyPlan, TierSummary, forced_rows_of, pass_rows_limit, sequences_for,
+    LocationBytes, PlanInputs, ResidencyPlan, TierSummary, forced_rows_of, pass_rows_limit, resolve_prefill_chunk,
+    sequences_for, with_prefill_chunk,
 };
 use crate::stages::LaneTable;
 use crate::startup;
@@ -94,8 +95,9 @@ pub fn stage_ring_for(sequences: usize) -> usize {
 }
 
 /// Refuses a stated `batching.max-sequences` above the rows a pass holds: a verification takes a row at least, so more
-/// sequences could not run at once. Zero (automatic) is bounded by the plan ([`resolve_sequences`]).
-fn check_stated_sequences(batching: &BatchingSettings) -> Result<(), EngineError> {
+/// sequences could not run at once. Zero (automatic) is bounded by the plan ([`resolve_sequences`]). An `auto` prefill
+/// chunk bounds nothing until it is resolved, so the check runs again once it is.
+pub(crate) fn check_stated_sequences(batching: &BatchingSettings) -> Result<(), EngineError> {
     let sequences = batching.max_sequences as usize;
     let rows = pass_rows_limit(batching);
     if sequences > rows {
@@ -186,6 +188,41 @@ pub fn lane_sizing<E>(
         sequences,
         ring: stage_ring_for(first),
     })
+}
+
+/// The settings `settings` become for a start of `sequences` sequences: `batching.prefill-chunk-tokens` resolved
+/// ([`resolve_prefill_chunk`]) against `inputs`, and a stated sequence count checked against the rows a pass then holds.
+pub fn resolved_settings(
+    config: &ModelConfig,
+    table: &TensorTable,
+    settings: &Settings,
+    inputs: PlanInputs,
+    sequences: usize,
+) -> Result<Settings, EngineError> {
+    let chunk = resolve_prefill_chunk(config, table, settings, PlanInputs { sequences, ..inputs })?;
+    let resolved = with_prefill_chunk(settings, chunk);
+    check_stated_sequences(&resolved.batching)?;
+    Ok(resolved)
+}
+
+/// The sequences and the settings a start plans with, once the lanes are open for `first` sequences. An automatic
+/// count is resolved again ([`lane_sizing`]) under the chunk resolved for one sequence, which any count fits at least
+/// as well as a larger chunk's; the chunk is then resolved for the count the plan holds. Fails when the chunk has no
+/// plan that fits that count.
+pub fn sized_settings(
+    config: &ModelConfig,
+    table: &TensorTable,
+    settings: &Settings,
+    inputs: PlanInputs,
+    first: usize,
+) -> Result<(LaneSizing, Settings), EngineError> {
+    let sizing = lane_sizing(settings.batching.max_sequences, first, || {
+        let stated = (settings.batching.max_sequences as usize).max(1);
+        let one = resolved_settings(config, table, settings, inputs, stated)?;
+        Ok::<_, EngineError>(resolve_sequences(config, table, &one, inputs)?)
+    })?;
+    let resolved = resolved_settings(config, table, settings, inputs, sizing.sequences)?;
+    Ok((sizing, resolved))
 }
 
 /// What the frames of the engine share: the lattice and everything that feeds it, and the device.
@@ -1524,14 +1561,23 @@ mod tests {
 
     #[test]
     fn a_count_beyond_the_rows_of_a_pass_is_refused_before_anything_opens() {
-        let mut settings = BatchingSettings::default();
+        let mut settings = BatchingSettings {
+            max_sequences: 100_000,
+            ..BatchingSettings::default()
+        };
+        assert!(
+            check_stated_sequences(&settings).is_ok(),
+            "an unresolved chunk bounds nothing; the check runs again once it is resolved"
+        );
+        settings.prefill_chunk_tokens = Auto::Value(512);
+        settings.max_sequences = 1;
         assert!(check_stated_sequences(&settings).is_ok());
         settings.max_sequences = 0;
         assert!(
             check_stated_sequences(&settings).is_ok(),
             "automatic is bounded by the plan"
         );
-        settings.max_sequences = settings.prefill_chunk_tokens;
+        settings.max_sequences = 512;
         assert!(check_stated_sequences(&settings).is_ok());
         settings.max_sequences = 100_000;
         let error = check_stated_sequences(&settings).unwrap_err().to_string();

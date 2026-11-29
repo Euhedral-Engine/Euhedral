@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use euhedral_gpu::cuda::CudaKernel;
 use euhedral_gpu::{LaneEnqueue, LaneStream};
+use euhedral_inference_cuda::launch::attention::Partials;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, LaneOps, PinnedPool};
 use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
@@ -506,6 +507,7 @@ impl LayerForward {
             0,
             self.position.ptr(),
             DevicePtr::NULL,
+            Partials::NONE,
         )?;
         Ok(())
     }

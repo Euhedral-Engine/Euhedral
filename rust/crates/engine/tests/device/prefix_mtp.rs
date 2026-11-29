@@ -36,7 +36,7 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
@@ -72,6 +72,7 @@ fn settings(artifact: &Path, cache: ByteSize) -> Settings {
         name: "test".to_string(),
     });
     settings.context.max_tokens = 4096;
+    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     settings.kernels.graphs.captures_per_view = 8;
     settings.prefix_cache.size = cache;
     settings

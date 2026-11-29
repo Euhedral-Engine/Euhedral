@@ -44,7 +44,7 @@ use euhedral_inference_engine::{EngineRuntime, Handoff};
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
-use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ModelSettings, Settings};
 use euhedral_inference_tokenizer::Tokenizer;
 
 struct Machine {
@@ -69,6 +69,8 @@ fn settings(artifact: &Path, max_tokens: u32) -> Settings {
     });
     settings.context.max_tokens = max_tokens;
     settings.kernels.graphs.captures_per_view = 8;
+    // The limits of the staged and disk tiers are made from a plan at this chunk, so the engine runs at it.
+    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     settings
 }
 
@@ -680,7 +682,7 @@ fn sampled_tokens_are_drawn_at_the_position_they_follow() {
     let config = SamplingConfig::new(50.0, 40, 1.0, 77, false).unwrap();
     let tokens = 24;
     let mut settings = settings(&machine.artifact, 4096);
-    settings.batching.prefill_chunk_tokens = 256;
+    settings.batching.prefill_chunk_tokens = Auto::Value(256);
     let (_card, runtime) = common::engine(&settings, &machine.library);
     let prompts = [
         reference.prompt.clone(),

@@ -21,7 +21,7 @@ use euhedral_graph::Marker;
 use crate::error::{CudaError, check};
 use crate::launch::Dispatch;
 use crate::launch::attention::{
-    AppendShape, CacheFormat, CausalShape, RopeShape, plan_causal_with, plan_kv_append, plan_qk_norm_rope,
+    AppendShape, CacheFormat, CausalShape, Partials, RopeShape, plan_causal_with, plan_kv_append, plan_qk_norm_rope,
 };
 use crate::launch::catalog::{Launch, linear_table, lookup};
 use crate::launch::dflash::{
@@ -772,6 +772,7 @@ where
         start: u64,
         position: DevicePtr,
         scratch: DevicePtr,
+        partials: Partials,
     ) -> Result<(), CudaError> {
         let shape = CausalShape {
             query_key,
@@ -781,6 +782,7 @@ where
             output,
             scratch,
             position,
+            partials,
             rows,
             query_heads,
             key_heads,
@@ -806,6 +808,7 @@ where
         start: u64,
         position: DevicePtr,
         scratch: DevicePtr,
+        partials: Partials,
     ) -> Result<(), CudaError> {
         let shape = CausalShape {
             query_key,
@@ -815,6 +818,7 @@ where
             output,
             scratch,
             position,
+            partials,
             rows,
             query_heads,
             key_heads,
