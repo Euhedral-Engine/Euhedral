@@ -1384,6 +1384,40 @@ mod tests {
     }
 
     #[test]
+    fn decode_launches_over_long_caches_never_exceed_the_partials_of_a_row() {
+        // A row's partials hold query_heads * 64 splits of STATE_FLOATS floats; every decode and merge grid of every
+        // format, wave bound and row count stays within it from 40K to 70K keys, and a split count passed to a kernel
+        // is at most 64.
+        let mut checked = 0;
+        for format in [CacheFormat::Nvfp4, CacheFormat::Bf16, CacheFormat::Fp8] {
+            for sm_count in [0u32, 170] {
+                for rows in [1u32, 2, 5, 8] {
+                    for start in (40_000u64..70_000).step_by(997) {
+                        for modes in [RELAXED, ROW_EXACT] {
+                            let plan = causal(format, &shape(rows, start), modes);
+                            let plan = plan.unwrap();
+                            let query_heads = 24;
+                            for launch in &plan {
+                                let name = launch.kernel.name();
+                                if !name.contains("decode") && !name.contains("merge") {
+                                    continue;
+                                }
+                                let context = (format, sm_count, rows, start, name);
+                                checked += 1;
+                                assert!(launch.grid[0] <= query_heads * 64, "{context:?}: {:?}", launch.grid);
+                                if !name.ends_with("_rows") && !name.contains("fused") {
+                                    assert!(*launch.args.words().last().unwrap() <= 64, "{context:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000, "the plans held {checked} decode and merge launches");
+    }
+
+    #[test]
     fn a_configured_fused_table_moves_where_the_fused_kernel_starts() {
         // Rows 4, group 6: the default starts the fused kernel at 4096 keys. A table that starts it at 2048 chooses it at
         // 3000 keys, and one that never starts it keeps the row twins at 5000. (The fused kernel serves only the keys
