@@ -53,11 +53,17 @@ const TOKENS: [(&str, u16); 13] = [
     ),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Clause {
     kinds: u16,
-    first: u32,
-    last: u32,
+    /// The inclusive layer range, or `None` for every layer.
+    layers: Option<(u32, u32)>,
+}
+
+impl Clause {
+    fn holds(&self, layer: u32) -> bool {
+        self.layers.is_none_or(|(first, last)| (first..=last).contains(&layer))
+    }
 }
 
 /// The linears that run single-term. Immutable once built; safe to share. The default selects nothing.
@@ -81,17 +87,23 @@ impl SingleTermMask {
                 return Err(format!("`{text}` has an empty clause; write `none` to select nothing"));
             }
             let (kinds, range) = clause.split_once('@').unwrap_or((clause, ""));
-            let (first, last) = if clause.contains('@') {
+            let layers = if clause.contains('@') {
                 let malformed = || format!("`{range}` in `{clause}` is not a layer range `first-last`");
                 let (first, last) = range.split_once('-').ok_or_else(malformed)?;
-                let number = |part: &str| part.trim().parse::<u32>().map_err(|_| malformed());
+                let number = |part: &str| {
+                    let digits = part.trim();
+                    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(malformed());
+                    }
+                    digits.parse::<u32>().map_err(|_| malformed())
+                };
                 let (first, last) = (number(first)?, number(last)?);
                 if first > last {
                     return Err(format!("the layer range `{range}` in `{clause}` ends before it starts"));
                 }
-                (first, last)
+                Some((first, last))
             } else {
-                (0, u32::MAX)
+                None
             };
             let mut bits = 0;
             for name in kinds.split('+').map(str::trim) {
@@ -101,11 +113,7 @@ impl SingleTermMask {
                     .ok_or_else(|| format!("`{name}` in `{clause}` is not a projection kind"))?;
                 bits |= bit;
             }
-            clauses.push(Clause {
-                kinds: bits,
-                first,
-                last,
-            });
+            clauses.push(Clause { kinds: bits, layers });
         }
         Ok(SingleTermMask {
             clauses,
@@ -136,11 +144,12 @@ impl SingleTermMask {
             ));
         }
         for clause in &self.clauses {
-            if clause.last != u32::MAX && clause.last as usize >= layers {
+            if let Some((_, last)) = clause.layers
+                && last as usize >= layers
+            {
                 return Err(format!(
-                    "kernels.nvfp4-single-term is `{}`: layer {} is beyond the model's {layers} layers (0 to {})",
+                    "kernels.nvfp4-single-term is `{}`: layer {last} is beyond the model's {layers} layers (0 to {})",
                     self.text,
-                    clause.last,
                     layers.saturating_sub(1)
                 ));
             }
@@ -152,7 +161,7 @@ impl SingleTermMask {
     pub fn selects(&self, kind: ProjectionKind, layer: u32) -> bool {
         self.clauses
             .iter()
-            .any(|clause| clause.kinds & kind.bit() != 0 && (clause.first..=clause.last).contains(&layer))
+            .any(|clause| clause.kinds & kind.bit() != 0 && clause.holds(layer))
     }
 }
 
@@ -220,6 +229,9 @@ mod tests {
             ("down@a-b", "`a-b`"),
             ("down@5-2", "ends before it starts"),
             ("down@", "not a layer range"),
+            ("down@+1-3", "`+1-3`"),
+            ("down@1-+3", "`1-+3`"),
+            ("down@-1-3", "`-1-3`"),
             ("down;", "empty clause"),
             (";down", "empty clause"),
             ("down;;gate_up", "empty clause"),
@@ -242,6 +254,8 @@ mod tests {
         let why = mask.validate(64, false).unwrap_err();
         assert!(why.contains("`mlp@22-63`") && why.contains("no NVFP4"), "{why}");
         assert!(SingleTermMask::parse("down").unwrap().validate(1, true).is_ok());
+        let why = SingleTermMask::parse("down@0-4294967295").unwrap().validate(64, true).unwrap_err();
+        assert!(why.contains("layer 4294967295") && why.contains("64 layers"), "{why}");
         assert!(SingleTermMask::default().validate(0, false).is_ok());
     }
 }
