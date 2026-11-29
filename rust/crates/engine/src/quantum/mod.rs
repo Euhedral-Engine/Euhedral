@@ -112,7 +112,7 @@ pub enum PrepareError {
 impl Quantum {
     /// The view the quantum runs.
     pub fn view(&self) -> View {
-        View::of(self.kind, self.rows)
+        View::of(self.kind, self.rows, self.mode.prompt)
     }
 
     /// How the quantum's graph body ran, once it has run: `None` for a quantum that runs stage by stage (and until its
@@ -369,6 +369,7 @@ impl Quantum {
             input_record: self.record as u8,
             token_from: self.token_from.as_ref().map(|selection| selection.generation()),
             row_exact: self.mode.row_exact,
+            prompt: self.mode.prompt,
             programmatic: self.mode.pdl,
             split_geometry: keyed_split_geometry(
                 source
@@ -569,7 +570,7 @@ struct QuantumLaunches<'a> {
 impl Launches<CudaGpu> for QuantumLaunches<'_> {
     fn launch<E: Enqueue<Kernel = CudaKernel>>(&mut self, enq: &mut E) -> Result<(), StageError> {
         let quantum = self.quantum;
-        let modes = quantum.lanes.modes(quantum.mode.row_exact);
+        let modes = quantum.lanes.modes(quantum.mode.row_exact, quantum.mode.prompt);
         // The passes the hook leaves alone (a probe the cache makes before it records) neither keep nor fail.
         #[cfg(feature = "test-oracles")]
         let applies = match &mut self.fault {
@@ -1057,6 +1058,7 @@ impl Executor {
         let mode = SubmitMode {
             pdl: false,
             row_exact: true,
+            prompt: false,
         };
         let batch = Quantum::batch(parts, workspace, mode, config, lanes)?.with_input_record(record);
         // What the carriers made: a segment that lost its place would never conclude.

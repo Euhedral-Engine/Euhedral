@@ -29,6 +29,9 @@ pub struct SubmitMode {
     /// Row-exact execution (speculative verification): every operator whose kernel changes with the row count runs
     /// each row through its single-row path.
     pub row_exact: bool,
+    /// The rows are a prompt's ([`Modes::prompt`](crate::launch::Modes::prompt)): their bits do not depend on how the
+    /// prompt is cut into quanta.
+    pub prompt: bool,
 }
 
 /// The address of `bytes` at `offset` of the `len` bytes at `base`, refused when they leave them.

@@ -208,6 +208,21 @@ class Nvfp4NativeKernelTest(unittest.TestCase):
                     alone = self.skinny(x[row:row + 1], weights, k, cols, splits)
                     self.assertEqual(together[row * cols * 2:(row + 1) * cols * 2], alone, f"row {row}")
 
+    def test_tile_rows_are_bit_equal_for_any_row_count(self):
+        """Prompt rows take the tile kernels at any row count, so a row's output (and its quantized activations) is
+        bit for bit the same in a launch of 1 to 129 rows at any offset of the prompt as in one launch of all rows,
+        for the linear and the paired gate/up SwiGLU."""
+        k, cols, total = 2048, 256, 400
+        weights, _ = tensor(self.rng, cols, k)
+        x = bf16(self.rng.standard_normal((total, k)).astype(np.float32))
+        for paired in (False, True):
+            _, whole = self.run_native(x, weights, total, k, cols, 2, paired)
+            for first, rows in ((0, 1), (256, 1), (3, 1), (0, 8), (256, 8), (0, 9), (256, 64), (0, 65), (256, 127),
+                                (0, 128), (256, 129)):
+                with self.subTest(paired=paired, first=first, rows=rows):
+                    _, part = self.run_native(x[first:first + rows], weights, rows, k, cols, 2, paired)
+                    self.assertEqual(part.tobytes(), np.ascontiguousarray(whole[first:first + rows]).tobytes())
+
     def test_sd4_kernels_are_bitwise_the_plain_kernels_on_the_expanded_tensor(self):
         for terms in (2,):
             for rows, k, cols in ((3, 5120, 256), (130, 2048, 384)):

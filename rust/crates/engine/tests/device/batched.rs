@@ -246,6 +246,7 @@ impl World {
             Arc::new(TrellisLinear::from_settings(
                 &TrellisKernelSettings::default(),
                 library.device().sm_count,
+                residency.rows.rows as usize,
             )),
             Arc::new(Nvfp4Linear::new(&library)),
         );
@@ -371,7 +372,17 @@ impl World {
             )
             .unwrap()
         };
-        let scratch = AttentionScratch::allocate(&self.library, config, 8, true, self.residency.rows.rows).unwrap();
+        // Prompt quanta take the folded attention: the scratch holds its state at the chunk's rows, as the engine's does.
+        let scratch = AttentionScratch::allocate(&self.library, config, 8, true, self.residency.rows.rows)
+            .and_then(|scratch| {
+                scratch.with_prefill_partials(
+                    &self.library,
+                    config,
+                    self.residency.rows.rows,
+                    self.library.exact_numerics(),
+                )
+            })
+            .unwrap();
         SequenceState::from_parts(
             kv(config.attention_layers()),
             Some(kv(1)),
@@ -577,6 +588,7 @@ impl Run {
         let mode = SubmitMode {
             pdl: self.pdl && matches!(kind, QuantumKind::Decode | QuantumKind::Verify) && start < 1024,
             row_exact: kind == QuantumKind::Verify,
+            prompt: kind == QuantumKind::Prefill,
         };
         let tokens: Vec<u32> = self
             .tokens
@@ -894,6 +906,7 @@ fn batch(world: &World, runner: &mut Runner, runs: &mut [Run], members: &[Member
     let mode = SubmitMode {
         pdl: false,
         row_exact: true,
+        prompt: false,
     };
     let mut quantum = Quantum::batch(
         parts,
@@ -1275,6 +1288,7 @@ fn a_batch_refuses_what_is_for_one_sequence_and_one_sequence_under_two_ids() {
     let mode = SubmitMode {
         pdl: false,
         row_exact: true,
+        prompt: false,
     };
     let make = |parts: Vec<Part>| {
         Quantum::batch(
@@ -1336,6 +1350,7 @@ fn each_member_of_a_batch_holds_its_own_count_in_flight() {
     let mode = SubmitMode {
         pdl: false,
         row_exact: true,
+        prompt: false,
     };
     let mut first = prefilled(&world, 300);
     let mut second = prefilled(&world, 411);
@@ -1374,6 +1389,7 @@ fn each_part_of_a_batch_keeps_its_own_sequences_place() {
     let mode = SubmitMode {
         pdl: false,
         row_exact: true,
+        prompt: false,
     };
     let mut first = prefilled(&world, 300);
     let mut second = prefilled(&world, 411);

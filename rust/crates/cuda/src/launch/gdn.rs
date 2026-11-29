@@ -199,8 +199,9 @@ impl RecurrenceRecord {
 }
 
 /// One launch of `value_heads * 128 / 8` blocks of 32
-/// threads. The column-owned kernel (c8) runs for two or more rows, not row-exact, not exact, when the convolved,
-/// state and recorded-state pointers are 16-byte aligned (`gdn_recurrence_bf16`); the warp kernel runs otherwise.
+/// threads. The column-owned kernel (c8) runs for two or more rows, or a prompt's rows at any count (`modes.prompt`),
+/// not row-exact, not exact, when the convolved, state and recorded-state pointers are 16-byte aligned
+/// (`gdn_recurrence_bf16`); the warp kernel runs otherwise.
 pub fn plan_recurrence(shape: &RecurrenceShape, modes: Modes, sink: &mut impl FnMut(Launch)) -> Result<(), PlanError> {
     let s = shape;
     if s.convolved.is_null()
@@ -240,7 +241,7 @@ pub fn plan_recurrence(shape: &RecurrenceShape, modes: Modes, sink: &mut impl Fn
         .pointer(s.record.alpha)
         .pointer(s.record.beta);
     let aligned = (s.convolved.get() | s.recurrent_state.get() | s.record.state.get()) & 15 == 0;
-    let kernel = if !modes.exact_numerics && aligned && s.rows > 1 && !modes.row_exact {
+    let kernel = if !modes.exact_numerics && aligned && (s.rows > 1 || modes.prompt) && !modes.row_exact {
         RECURRENCE_C8
     } else {
         RECURRENCE
@@ -635,6 +636,7 @@ mod tests {
         let modes = Modes {
             row_exact,
             exact_numerics,
+            prompt: false,
         };
         (plan_recurrence(shape, modes, &mut |l| launches.push(l)), launches)
     }
@@ -683,6 +685,35 @@ mod tests {
         // Only those two pointers are tested: the others may be unaligned.
         assert_eq!(recurrence(2).alpha.get() & 15, 8);
         assert_eq!(kernel_of(&recurrence(2), false, false), C8);
+    }
+
+    #[test]
+    fn a_prompts_rows_take_c8_at_any_count_unless_row_exact_or_exact() {
+        let kernel_of = |rows: u32, row_exact: bool, exact_numerics: bool| {
+            let modes = Modes {
+                row_exact,
+                exact_numerics,
+                prompt: true,
+            };
+            let mut launches = Vec::new();
+            let result = plan_recurrence(&recurrence(rows), modes, &mut |l| launches.push(l));
+            one(result, launches).kernel
+        };
+        assert_eq!(kernel_of(1, false, false), C8);
+        assert_eq!(kernel_of(2, false, false), C8);
+        assert_eq!(kernel_of(1, true, false), WARP);
+        assert_eq!(kernel_of(1, false, true), WARP);
+        let unaligned = RecurrenceShape {
+            convolved: ptr(0x1008),
+            ..recurrence(1)
+        };
+        let mut launches = Vec::new();
+        let modes = Modes {
+            prompt: true,
+            ..Modes::default()
+        };
+        let result = plan_recurrence(&unaligned, modes, &mut |l| launches.push(l));
+        assert_eq!(one(result, launches).kernel, WARP);
     }
 
     #[test]

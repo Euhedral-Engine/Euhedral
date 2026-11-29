@@ -202,7 +202,7 @@ impl Stage<CopyJob> for CopyStage {
             .host()
             .pinned()
             .ok_or_else(|| fatal("a copy job's arena is not pinned"))?;
-        let modes = self.lanes.modes(false);
+        let modes = self.lanes.modes(false, false);
         let table = self.lanes.kernels();
         let waits = cx.waits.iter().copied().chain(job.ready());
         let marker = submit_on(&**lane, waits, &self.unmarked, |queue| {

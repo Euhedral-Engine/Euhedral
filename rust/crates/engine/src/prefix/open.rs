@@ -28,8 +28,6 @@ pub struct CacheSpec<'a> {
     pub settings: PrefixCacheSettings,
     /// The pinned bytes the memory plan granted the arena; 0 for none.
     pub granted: u64,
-    /// Tokens a prefill chunk takes.
-    pub chunk: u32,
     /// The tokens of a sequence's cache that are on the device: no checkpoint reaches past them.
     pub device_tokens: u32,
 }
@@ -98,7 +96,6 @@ fn open_with(spec: CacheSpec<'_>, spawn: Spawn, granted: Option<Claim>) -> Optio
         host: Arc::new(host),
         format: spec.format,
         interval: spec.settings.checkpoint_tokens,
-        chunk: spec.chunk,
         drafting: match (spec.drafter, spec.mtp) {
             (Some(_), _) => Some(Speculation::Dflash2),
             (None, true) => Some(Speculation::Mtp),

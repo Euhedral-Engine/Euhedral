@@ -46,7 +46,8 @@ impl ScratchRegion {
 pub struct LinearMode {
     /// Every row computes as a one-row launch does (a speculative verification).
     pub row_exact: bool,
-    /// The launch belongs to a prefill chunk, not to decode.
+    /// The rows are a prompt's (the quantum's `Modes::prompt`): every format whose kernel would change with the row
+    /// count takes its multi-row route at any rows, so a row's bits do not depend on how the prompt is cut.
     pub prefill: bool,
 }
 

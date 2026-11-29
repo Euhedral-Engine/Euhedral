@@ -73,8 +73,8 @@ fn linear_bitwise_matches_reference_oracle() {
     // The routes sum in other orders than the scalar
     // reference, so they agree with it within a tolerance, and agree with each other bit for bit where the kernels
     // are the same twins. Tensor-core rows up to 32, 140 target blocks, whole-K from 128 rows, wide blocks from 1024.
-    let format = TrellisLinear::new(140, 32, 128, 1024);
-    let oracle = TrellisLinear::new(140, 32, 128, 1024).with_exact_numerics();
+    let format = TrellisLinear::new(140, 32, 128, 1024, 32);
+    let oracle = TrellisLinear::new(140, 32, 128, 1024, 32).with_exact_numerics();
     // n / 128 = 4 blocks: ceil(140 / 4) = 35 splits, capped at k / 256 = 4.
     let split = synthetic_trellis(&rig.library, &mut random, 512, 1024, 56, &[128, 512]);
     let x_bytes = activations(&mut random, 40, 1024);
@@ -86,9 +86,9 @@ fn linear_bitwise_matches_reference_oracle() {
     let verify = run(&rig, &format, &split, &x, 40, VERIFY);
     assert_close(&reference, &verify, 512, 0.02, "verification");
     // From the whole-K rows each block runs every split itself: the same bits.
-    let whole_k = TrellisLinear::new(140, 32, 16, 1024);
+    let whole_k = TrellisLinear::new(140, 32, 16, 1024, 32);
     assert_eq!(verify, run(&rig, &whole_k, &split, &x, 40, VERIFY), "whole-K rows");
-    let wide = TrellisLinear::new(140, 32, 16, 16);
+    let wide = TrellisLinear::new(140, 32, 16, 16, 32);
     assert_eq!(
         verify,
         run(&rig, &wide, &split, &x, 40, VERIFY),
@@ -102,7 +102,7 @@ fn linear_bitwise_matches_reference_oracle() {
             .unwrap()
     );
     for wide_rows in [1024usize, 16] {
-        let fp8 = TrellisLinear::new(140, 64, 16, wide_rows);
+        let fp8 = TrellisLinear::new(140, 64, 16, wide_rows, 64);
         let blocks = run(&rig, &fp8, &split, &x, 40, PLAIN);
         let error = relative_rms(&reference, &blocks);
         println!("FP8 rows, wide rows {wide_rows}: relative rms {error:.4}");
@@ -223,7 +223,7 @@ fn row_twins_equal_single_rows() {
     // A trellis object of a decode layer's size: 18 K splits at the default 8 blocks per multiprocessor of 70.
     let object = synthetic_trellis(&rig.library, &mut random, 4096, 5120, 40, &[4096]);
     let x = upload(&rig.library, &activations(&mut random, 8, 5120));
-    let format = TrellisLinear::from_settings(&TrellisKernelSettings::default(), rig.library.device().sm_count);
+    let format = TrellisLinear::from_settings(&TrellisKernelSettings::default(), rig.library.device().sm_count, 2048);
     for mode in [PLAIN, VERIFY] {
         let ones: Vec<Vec<f32>> = (0..8)
             .map(|row| values(&rig.linear(&format, &object.weight, &x, row, 5120, 4096, 1, mode)))
@@ -502,8 +502,8 @@ fn real_trellis_objects_agree_with_the_scalar_reference() {
     let Some(mut artifact) = Artifact::open() else { return };
     let sm_count = rig.library.device().sm_count;
     let settings = TrellisKernelSettings::default();
-    let format = TrellisLinear::from_settings(&settings, sm_count);
-    let oracle = TrellisLinear::from_settings(&settings, sm_count).with_exact_numerics();
+    let format = TrellisLinear::from_settings(&settings, sm_count, 2048);
+    let oracle = TrellisLinear::from_settings(&settings, sm_count, 2048).with_exact_numerics();
     let mut random = Random::new(9);
     // The first layer's down projection (one segment, 17408 inputs) and gate/up projection (two segments).
     for name in [

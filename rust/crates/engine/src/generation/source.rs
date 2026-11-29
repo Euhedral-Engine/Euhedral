@@ -204,6 +204,15 @@ pub(crate) struct Shared {
     /// runs).
     #[cfg(feature = "test-oracles")]
     pub(crate) settle_after_speculation: AtomicBool,
+    /// A test hook: the sizes of the prompt's first chunks, in order; the chunk rule applies after them.
+    #[cfg(feature = "test-oracles")]
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::absolute_paths,
+        reason = "a test hook set before a request and read by its owner"
+    )]
+    pub(crate) cut_plan: std::sync::Mutex<Vec<usize>>,
     /// A test hook: told, from the owner, of each prefix-cache copy job once it is admitted (`true` for a restore).
     #[cfg(feature = "test-oracles")]
     pub(crate) copy_admitted: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
@@ -578,6 +587,26 @@ impl Run {
         self.in_flight.len() + self.concluding.len()
     }
 
+    /// The rows of the prompt's next chunk (the prompt is not all prefilled): up to `chunk`, and ending at the next
+    /// checkpoint the prefix cache wants, when that is sooner.
+    pub(super) fn prefill_rows(&self, chunk: usize) -> usize {
+        let left = self.prompt.len() - self.offset;
+        #[cfg(feature = "test-oracles")]
+        if let Ok(plan) = self.shared.cut_plan.lock() {
+            let mut start = 0;
+            for size in plan.iter() {
+                if start == self.offset {
+                    return (*size).min(chunk).min(left);
+                }
+                start += size;
+            }
+        }
+        self.checkpoints.as_ref().map_or_else(
+            || chunk.min(left),
+            |checkpoints| checkpoints.chunk_rows(self.offset, chunk),
+        )
+    }
+
     /// The next step to admit, or `None` once the request has no more (or has been told to stop).
     pub(super) fn next_step(&self, chunk: usize) -> Option<Step> {
         if self.stopping.is_some() {
@@ -587,7 +616,7 @@ impl Run {
             return state.next_step(self, chunk);
         }
         if self.offset < self.prompt.len() {
-            let rows = chunk.min(self.prompt.len() - self.offset);
+            let rows = self.prefill_rows(chunk);
             return Some(Step::Prefill {
                 rows,
                 last: self.offset + rows == self.prompt.len(),
@@ -743,6 +772,9 @@ pub(super) struct Admission {
     pub(super) source: Option<KvSource>,
     /// Whether its launches overlap with the quantum before it (programmatic dependent launch).
     pub(super) pdl: bool,
+    /// Whether any of its rows are the prompt's: it runs in the prompt mode ([`SubmitMode::prompt`]), so the bits of
+    /// its rows do not depend on how the prompt is cut.
+    pub(super) prompt: bool,
     /// The logits rows it scores; a quantum that scores any takes a selection.
     pub(super) logits: usize,
     /// The rows each GDN layer replays from its checkpoint before the quantum's own rows.
@@ -2126,6 +2158,7 @@ impl Owner {
                 start,
                 source: Some(KvSource::Base),
                 pdl: false,
+                prompt: true,
                 logits: usize::from(last && run.wanted > 0),
                 replay: Vec::new(),
                 last_chunk: last,
@@ -2144,6 +2177,7 @@ impl Owner {
                 start,
                 source: Some(KvSource::Base),
                 pdl: start < OVERLAP_MAX_START_POSITION,
+                prompt: false,
                 logits: 1,
                 replay: match &mut run.mode {
                     Mode::Speculative { state, .. } => state.take_replay(&self.shared.config),
@@ -2241,6 +2275,7 @@ impl Owner {
             start,
             source,
             pdl,
+            prompt,
             logits,
             replay,
             last_chunk,
@@ -2296,6 +2331,7 @@ impl Owner {
         let mode = SubmitMode {
             pdl,
             row_exact: kind == QuantumKind::Verify,
+            prompt,
         };
         let record = match run.mode {
             Mode::Speculative { .. } => run.cursor,

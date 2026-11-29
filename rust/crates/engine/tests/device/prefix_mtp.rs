@@ -36,14 +36,14 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
 use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
 /// The tokens each request generates.
 const GENERATED: u32 = 96;
-/// The prompts' length: checkpoints fall at 1024 and 2048 (the interval) and 2560 (the last chunk boundary before the
+/// The prompts' length: checkpoints fall at 2048 (the interval) and 2560 (the last granule boundary before the
 /// end).
 const LENGTH: usize = 2600;
 /// The position of the last checkpoint of the long prompt.
@@ -72,7 +72,6 @@ fn settings(artifact: &Path, cache: ByteSize) -> Settings {
         name: "test".to_string(),
     });
     settings.context.max_tokens = 4096;
-    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     settings.kernels.graphs.captures_per_view = 8;
     settings.prefix_cache.size = cache;
     settings
@@ -113,10 +112,6 @@ fn prompt_unrelated() -> Vec<u32> {
 
 /// Rows of a page of the MTP cache.
 const PAGE: usize = 256;
-/// The share of the bytes of the re-paired row that may differ from the cold run's (low bits only); a row computed
-/// from the wrong hidden row differs in nearly every byte.
-const REPAIRED_ROW_TOLERANCE: f64 = 0.5;
-
 /// The whole pages of the sequence's MTP cache, K plane then V plane of each.
 struct MtpPages {
     pages: Vec<Vec<u8>>,
@@ -142,10 +137,10 @@ fn mtp_pages(runtime: &EngineRuntime, lane: &Arc<Typed>) -> MtpPages {
         .expect("the generation gave the sequence back")
 }
 
-/// A restored run leaves the MTP cache a cold run leaves: every row bit for bit, but the rows `repaired` (the last of
+/// A restored run leaves the MTP cache a cold run leaves: every row bit for bit, the rows `repaired` too (the last of
 /// the restored prefix when the prompt had another token after it than the checkpoint's, and the same row of an
 /// earlier such restore, which a later checkpoint stored), which the restore computes again from the stored hidden row
-/// and which may differ in low bits. None, when every restore had the checkpoint's token.
+/// under the prompt's routes. None, when every restore had the checkpoint's token.
 fn same_mtp_rows(name: &str, warm: &MtpPages, cold: &MtpPages, repaired: &[usize]) {
     assert_eq!(
         warm.pages.len(),
@@ -169,19 +164,7 @@ fn same_mtp_rows(name: &str, warm: &MtpPages, cold: &MtpPages, repaired: &[usize
                 .filter(|(a, b)| a != b)
                 .count();
         }
-        if repaired.contains(&row) {
-            let share = differing as f64 / (2 * bytes) as f64;
-            println!(
-                "{name}: the re-paired row {row} differs in {differing} of {} bytes",
-                2 * bytes
-            );
-            assert!(
-                share <= REPAIRED_ROW_TOLERANCE,
-                "{name}: row {row} differs in {share} of its bytes"
-            );
-        } else {
-            assert_eq!(differing, 0, "{name}: MTP row {row} differs from the cold run's");
-        }
+        assert_eq!(differing, 0, "{name}: MTP row {row} differs from the cold run's");
     }
 }
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::KernelOps;
 
-use super::{Launch, Quantum, QuantumKind, eager, fatal, launch_u32};
+use super::{Launch, Quantum, eager, fatal, launch_u32};
 use crate::formats::{LinearFormat, LinearMode, ScratchRegion};
 use crate::model::WeightRef;
 use crate::workspace::BufferSlot;
@@ -147,11 +147,12 @@ impl Launch for Linear {
     }
 }
 
-/// The mode a format runs a linear of `quantum` in: row-exact for a verification, prefill for a prompt's chunks.
+/// The mode a format runs a linear of `quantum` in: row-exact for a verification, prefill for a quantum over a prompt's
+/// rows (`SubmitMode::prompt`).
 pub(super) fn mode_of(quantum: &Quantum) -> LinearMode {
     LinearMode {
         row_exact: quantum.mode.row_exact,
-        prefill: quantum.kind == QuantumKind::Prefill,
+        prefill: quantum.mode.prompt,
     }
 }
 

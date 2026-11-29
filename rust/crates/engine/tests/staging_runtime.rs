@@ -99,7 +99,11 @@ fn fixture() -> Fixture {
             .collect(),
     );
     let formats = Formats::new(
-        Arc::new(TrellisLinear::from_settings(&TrellisKernelSettings::default(), 70)),
+        Arc::new(TrellisLinear::from_settings(
+            &TrellisKernelSettings::default(),
+            70,
+            2048,
+        )),
         Arc::new(Nvfp4Linear::with_native_route(true, 70)),
     );
     Fixture {

@@ -134,6 +134,7 @@ fn the_row_exact_selection_changes_later_plans_and_not_the_mode_the_quantum_bega
         Modes {
             row_exact: true,
             exact_numerics: true,
+            prompt: false,
         },
     );
     assert!(ops.row_exact() && ops.exact_numerics());
@@ -170,6 +171,7 @@ fn a_planner_refusal_is_the_status_the_native_wrapper_returns() {
         Modes {
             row_exact: false,
             exact_numerics: true,
+            prompt: false,
         },
     );
     assert_eq!(

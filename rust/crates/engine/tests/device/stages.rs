@@ -302,6 +302,7 @@ impl Rig {
         let mode = SubmitMode {
             pdl: false,
             row_exact: kind == QuantumKind::Verify,
+            prompt: kind == QuantumKind::Prefill,
         };
         // The admission uploads the input record: the start position, after the token ids.
         let offset = InputRecordRef::position_offset(rows) as usize;
@@ -1917,7 +1918,11 @@ fn a_quantum_runs_row_exact_if_and_only_if_it_verifies() {
             InputRecordRef::new(0),
             Arc::clone(&workspace),
             SequenceRefs::new(Arc::clone(&sequence.device)),
-            SubmitMode { pdl: false, row_exact },
+            SubmitMode {
+                pdl: false,
+                row_exact,
+                prompt: false,
+            },
             Arc::clone(&config),
             rig.lanes.clone(),
         )

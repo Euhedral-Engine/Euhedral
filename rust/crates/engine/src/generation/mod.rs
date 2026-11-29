@@ -307,6 +307,14 @@ impl Generation {
             #[cfg(feature = "test-oracles")]
             settle_after_speculation: AtomicBool::new(false),
             #[cfg(feature = "test-oracles")]
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                clippy::absolute_paths,
+                reason = "a test hook set before a request and read by its owner"
+            )]
+            cut_plan: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "test-oracles")]
             copy_admitted: OnceLock::new(),
             #[cfg(feature = "test-oracles")]
             restore_reserved: OnceLock::new(),
@@ -354,6 +362,7 @@ impl Generation {
             Arc::new(TrellisLinear::from_settings(
                 &core.settings.kernels.trellis,
                 library.device().sm_count,
+                residency.rows.rows as usize,
             )),
             Arc::new(Nvfp4Linear::new(library)),
         );
@@ -545,6 +554,14 @@ impl Generation {
         self.shared.settle_after_speculation.store(settle, Ordering::Release);
     }
 
+    /// The test hook: the prompt's first chunks have these sizes.
+    #[cfg(feature = "test-oracles")]
+    pub(crate) fn cut_plan(&self, plan: &[usize]) {
+        if let Ok(mut held) = self.shared.cut_plan.lock() {
+            *held = plan.to_vec();
+        }
+    }
+
     /// The test hook: the engine records no graphs from now on. Only while no request runs.
     #[cfg(feature = "test-oracles")]
     pub(crate) fn disable_graphs(&self) -> bool {
@@ -588,9 +605,8 @@ fn mtp_requests_draft(drafts_with: ArtifactSpeculation, token_ids: bool) -> bool
 }
 
 /// Opens the prefix cache the plan granted memory for, once for the engine; `None` (and why, once, in the log) when the
-/// engine cannot use it: the chunk is not a multiple of the checkpoint granule or does not divide the interval between
-/// checkpoints. A drafting request stores and restores its drafter's state with the target's (the MTP cache, or the
-/// DFlash2 rings), so an engine whose drafter cannot be stored in one checkpoint opens no cache; `mtp` is whether the
+/// engine cannot use it ([`cache_off`]). A drafting request stores and restores its drafter's state
+/// with the target's (the MTP cache, or the DFlash2 rings), so an engine whose drafter cannot be stored in one checkpoint opens no cache; `mtp` is whether the
 /// requests draft with the MTP layer, and an engine whose requests never draft is sized for base state alone. Nothing is
 /// opened, and nothing is logged, when the plan granted no memory (`prefix-cache.size: 0`).
 fn open_cache(
@@ -605,18 +621,8 @@ fn open_cache(
     }
     let claim = claim?;
     let settings = core.settings.prefix_cache;
-    let chunk = residency.rows.rows;
-    if chunk == 0 || !chunk.is_multiple_of(u64::from(POSITION_GRANULE)) {
-        log::warn!(
-            "the prefix cache is off: the prefill chunk is {chunk} tokens, and it must be a multiple of {POSITION_GRANULE}, the granule of a checkpoint's position"
-        );
-        return None;
-    }
-    if !u64::from(settings.checkpoint_tokens).is_multiple_of(chunk) {
-        log::warn!(
-            "the prefix cache is off: the checkpoint interval is {} tokens, and it must be a multiple of the {chunk}-token prefill chunk",
-            settings.checkpoint_tokens
-        );
+    if let Some(why) = cache_off(residency.rows.rows, residency.prefill_partials_bytes) {
+        log::warn!("the prefix cache is off: {why}");
         return None;
     }
     let spec = CacheSpec {
@@ -630,10 +636,46 @@ fn open_cache(
         format: residency.kv_format,
         settings,
         granted: residency.prefix_cache_bytes,
-        chunk: u32::try_from(chunk).ok()?,
         device_tokens: u32::try_from(residency.kv_device_tokens).unwrap_or(u32::MAX),
     };
     open_prefix_cache_claimed(spec, Generation::spawner(core), claim)
+}
+
+/// Why an engine cannot keep a prefix cache ([`cache_off`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheOff {
+    /// The prefill chunk, in tokens, is not a whole number of checkpoint granules.
+    Chunk(u64),
+    /// The folded prefill attention does not serve the model or the numerics: prompt attention depends on the cut.
+    NoFold,
+}
+
+impl fmt::Display for CacheOff {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            CacheOff::Chunk(chunk) => write!(
+                formatter,
+                "the prefill chunk is {chunk} tokens, and it must be a multiple of {POSITION_GRANULE}, the granule of a checkpoint's position"
+            ),
+            CacheOff::NoFold => write!(
+                formatter,
+                "the folded prefill attention does not serve this model or numerics (exact numerics, or more than 6 query heads per KV head), so prompt attention depends on the chunk cut and a restore would not be a cold run's"
+            ),
+        }
+    }
+}
+
+/// Why an engine with a prefill chunk of `chunk` tokens and `partials` bytes of folded prefill state per sequence
+/// cannot keep a prefix cache, or `None` when it can. A restore is a cold run's only when the chunk is a whole number of
+/// checkpoint granules and the prompt's attention folds (`partials` is not 0).
+fn cache_off(chunk: u64, partials: u64) -> Option<CacheOff> {
+    if chunk == 0 || !chunk.is_multiple_of(u64::from(POSITION_GRANULE)) {
+        return Some(CacheOff::Chunk(chunk));
+    }
+    if partials == 0 {
+        return Some(CacheOff::NoFold);
+    }
+    None
 }
 
 /// The engine's sequences, each with an owner of its own, the pool that says which of them is idle, and the one order
@@ -817,6 +859,14 @@ impl Generations {
         }
     }
 
+    /// The test hook: the prompt's first chunks have these sizes.
+    #[cfg(feature = "test-oracles")]
+    pub(crate) fn cut_plan(&self, plan: &[usize]) {
+        for generation in &self.generations {
+            generation.cut_plan(plan);
+        }
+    }
+
     /// The test hook: `hook` is told of every prefix-cache copy job a sequence's owner admits.
     #[cfg(feature = "test-oracles")]
     pub(crate) fn copy_admitted(&self, hook: Arc<dyn Fn(bool) + Send + Sync>) {
@@ -987,6 +1037,16 @@ mod tests {
         );
         assert!(!mtp_requests_draft(ArtifactSpeculation::Dflash2, true));
         assert!(!mtp_requests_draft(ArtifactSpeculation::None, true));
+    }
+
+    #[test]
+    fn the_prefix_cache_needs_a_chunk_on_the_granule_and_the_fold() {
+        let granule = u64::from(POSITION_GRANULE);
+        assert_eq!(cache_off(8 * granule, 1), None);
+        assert_eq!(cache_off(granule, 1), None);
+        assert_eq!(cache_off(0, 1), Some(CacheOff::Chunk(0)));
+        assert_eq!(cache_off(granule + 128, 1), Some(CacheOff::Chunk(granule + 128)));
+        assert_eq!(cache_off(8 * granule, 0), Some(CacheOff::NoFold));
     }
 
     #[test]

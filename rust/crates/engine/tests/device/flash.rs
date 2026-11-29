@@ -583,8 +583,9 @@ fn gdn_conv_control_and_gated_norm_match_the_host_reference() {
 }
 
 /// The flash linear of a prefill, 40 rows over 512 values into 1024, against the format's own launch over the same
-/// weight: the stage plans the native route, and what it queues is what the format queues. Below nine rows both run
-/// the decode kernels. The weight is arbitrary bytes, so the outputs are compared bit for bit.
+/// weight outside a prompt's routes (the flash path plans none): the stage plans the native route, and what it queues
+/// is what the format queues. Below nine rows both run the decode kernels. The weight is arbitrary bytes, so the
+/// outputs are compared bit for bit.
 #[test]
 #[ignore = "needs a GPU and the native library"]
 fn nvfp4_projections_of_a_prefill_take_the_formats_route() {
@@ -623,7 +624,7 @@ fn nvfp4_projections_of_a_prefill_take_the_formats_route() {
             rows,
             LinearMode {
                 row_exact: false,
-                prefill: true,
+                prefill: false,
             },
         );
         let expansion_bytes = device.expansion_bytes(rows as u32, k as u32, n as u32);

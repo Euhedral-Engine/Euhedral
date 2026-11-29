@@ -14,10 +14,10 @@ except ImportError:
     np = None
 
 from gpu_harness import Gpu, NVRTC, CUDA
+import attention_fold
 
 P, U = C.c_uint64, C.c_uint
 PAGE_TOKENS = 256
-FA2_SHARED = 2 * 2 * 32 * 264 * 2  # fa2::kSharedBytes
 ROW_BYTES = 144
 
 
@@ -229,7 +229,7 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
             self.assertEqual(0, attribute(C.byref(local), 3, symbol))  # CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES
             self.assertEqual(0, local.value, 'FP4 decode must not materialize a thread-local lookup table')
             for name in [b'euhedral_attention_prefill32_nvfp4', b'euhedral_attention_prefill32_nvfp4_exact',
-                         b'euhedral_attention_prefill_fa2_nvfp4',
+                         b'euhedral_attention_prefill_fold_nvfp4', b'euhedral_attention_prefill_fold_reset',
                          b'euhedral_attention_decode_nvfp4', b'euhedral_attention_decode_nvfp4_exact',
                          b'euhedral_attention_decode_gqa_nvfp4'] + [b'euhedral_attention_decode_gqa_nvfp4_fused%d' % t
                                                                      for t in range(2, 7)]:
@@ -281,10 +281,11 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                     self.gpu.launch('euhedral_attention_prefill32_nvfp4', ((rows + 31) // 32) * query_heads, args)
                     capture('prefill32')
                     np.testing.assert_allclose(observed[-1][1], observed[-2][1], rtol=1e-2, atol=1e-4)
-                    # The FlashAttention-2 leaf: 16 query rows x one KV head's query-head group per CTA.
-                    self.gpu.launch('euhedral_attention_prefill_fa2_nvfp4', ((rows + 15) // 16) * heads, args,
-                                    block=32 * (query_heads // heads + 2), shared=FA2_SHARED)
-                    capture('prefill_fa2')
+                    # The folded FlashAttention-2 prefill: 16 query rows x one KV head's query-head group per item.
+                    state = self.owned(scope, self.gpu.zeros(attention_fold.state_bytes(rows, heads, query_heads)))
+                    attention_fold.launch(self.gpu, state, 'nvfp4', qp, gp, kt, vt, output, rows, query_heads, heads,
+                                          length, start)
+                    capture('prefill_fold')
                     np.testing.assert_allclose(observed[-1][1], observed[-3][1], rtol=1e-2, atol=1e-4)
                 else:
                     for splits in sorted({1, 3, min(64, (length + 47) // 48), min(64, length)}):
@@ -537,13 +538,20 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                     self.assertEqual(results[0][0], results[1][0], f"partials, rows {rows}, ctas {ctas}")
                     self.assertEqual(results[0][1], results[1][1], f"merged output, rows {rows}, ctas {ctas}")
 
-    def test_fa2_prefill_warp_specialized_equals_single_role_reference_bitwise(self):
-        """The producer/consumer FlashAttention-2 prefill kernel equals, bit for bit, the single-role kernel it replaced
-        (reference_prefill_fa2.cuh): chunk starts inside the cache, partial row tiles, partial last key tiles, page
-        edges, query-head groups of 1, 3 and 6, every finite cache scale."""
+    def fill_pages(self, rng, pages, heads, scales):
+        for page in pages:
+            raw = rng.integers(0, 256, (PAGE_TOKENS * heads, ROW_BYTES), dtype=np.uint8)
+            raw[:, 128:] = rng.integers(scales[0], scales[1], (PAGE_TOKENS * heads, 16))
+            self.gpu.htod(page, C.create_string_buffer(raw.tobytes(), raw.nbytes), raw.nbytes)
+
+    def test_fa2_prefill_fold_of_one_piece_equals_single_role_reference_bitwise(self):
+        """A unit of one key piece (at most 4096 keys) of the folded prefill equals, bit for bit, the single-role
+        FlashAttention-2 reference (reference_prefill_fa2.cuh): chunk starts inside the cache, partial row
+        tiles, partial last key tiles, page edges, query-head groups of 1, 3 and 6, every finite cache scale."""
         rng = np.random.default_rng(0x7e5a)
         for rows, start, heads, query_heads in [(16, 0, 4, 24), (17, 40, 4, 24), (33, 250, 2, 12), (64, 1000, 4, 24),
-                                                (130, 31, 1, 6), (20, 511, 2, 6), (5, 3, 1, 1), (96, 2000, 4, 24)]:
+                                                (130, 31, 1, 6), (20, 511, 2, 6), (5, 3, 1, 1), (96, 2000, 4, 24),
+                                                (1, 4095, 2, 12), (256, 3840, 1, 6)]:
             with self.subTest(rows=rows, start=start, heads=heads, query_heads=query_heads), contextlib.ExitStack() as scope:
                 length = start + rows
                 width = (heads + query_heads) * 256
@@ -551,71 +559,82 @@ extern "C" __global__ void probe_nvfp4_decode(float* fp32, unsigned short* fp16)
                 gbits, _ = bf16(rng.normal(0, .2, (rows, width)))
                 kt, kp = self.paged(scope, length + 8, heads)
                 vt, vp = self.paged(scope, length + 8, heads)
-                for page in kp + vp:
-                    raw = rng.integers(0, 256, (PAGE_TOKENS * heads, ROW_BYTES), dtype=np.uint8)
-                    raw[:, 128:] = rng.integers(0, 0x7f, (PAGE_TOKENS * heads, 16))
-                    self.gpu.htod(page, C.create_string_buffer(raw.tobytes(), raw.nbytes), raw.nbytes)
-                qp = self.owned(scope, self.gpu.upload(qbits.tobytes()))
-                gp = self.owned(scope, self.gpu.upload(gbits.tobytes()))
-                outputs = []
-                for name, block, shared in [('euhedral_attention_prefill_fa2_nvfp4_reference', 32 * (query_heads // heads), 0),
-                                            ('euhedral_attention_prefill_fa2_nvfp4', 32 * (query_heads // heads + 2), FA2_SHARED)]:
-                    out = self.owned(scope, self.gpu.zeros(rows * query_heads * 512, 0x5A))
-                    self.gpu.launch(name, ((rows + 15) // 16) * heads,
-                                    [P(qp), P(gp), P(kt), P(vt), P(out), U(rows), U(query_heads), U(heads), U(256),
-                                     U(length), P(start)], block=block, shared=shared)
-                    outputs.append(self.gpu.download(out, rows * query_heads * 512))
-                self.assertEqual(outputs[0], outputs[1])
-
-    def test_fa2_key_split_matches_unsplit_kernel_and_is_deterministic_for_every_grid(self):
-        """The key-split prefill and its combine equal the unsplit kernel within the relaxed-numerics tolerance for
-        every CTA count: one CTA over the whole axis, a CTA owning several one-tile units (short context), a unit
-        shared by dozens of CTAs (few rows, long context), partial row tiles, partial last tiles, page edges and
-        query-head groups of 1, 3 and 6. The same launch twice gives the same bits."""
-        rng = np.random.default_rng(0x51c7)
-        for rows, start, heads, query_heads in [(16, 4000, 4, 24), (512, 0, 4, 24), (130, 31, 1, 6), (33, 250, 2, 12),
-                                                (96, 2000, 4, 24), (17, 40, 4, 12), (5, 3, 1, 1), (48, 700, 2, 6)]:
-            group = query_heads // heads
-            length = start + rows
-            qtiles = (rows + 15) // 16
-            tiles = [(min(length, start + min(16 * (q + 1), rows)) + 31) // 32 for q in range(qtiles)]
-            total = sum(tiles) * heads
-            units = qtiles * heads
-            with self.subTest(rows=rows, start=start, heads=heads, query_heads=query_heads), contextlib.ExitStack() as scope:
-                width = (heads + query_heads) * 256
-                qbits, _ = bf16(rng.normal(0, .3, (rows, width)))
-                gbits, _ = bf16(rng.normal(0, .2, (rows, width)))
-                kt, kp = self.paged(scope, length + 8, heads)
-                vt, vp = self.paged(scope, length + 8, heads)
-                for page in kp + vp:
-                    raw = rng.integers(0, 256, (PAGE_TOKENS * heads, ROW_BYTES), dtype=np.uint8)
-                    raw[:, 128:] = rng.integers(0x20, 0x48, (PAGE_TOKENS * heads, 16))
-                    self.gpu.htod(page, C.create_string_buffer(raw.tobytes(), raw.nbytes), raw.nbytes)
+                self.fill_pages(rng, kp + vp, heads, (0, 0x7f))
                 qp = self.owned(scope, self.gpu.upload(qbits.tobytes()))
                 gp = self.owned(scope, self.gpu.upload(gbits.tobytes()))
                 size = rows * query_heads * 512
-                unsplit = self.owned(scope, self.gpu.zeros(size, 0x5A))
-                self.gpu.launch('euhedral_attention_prefill_fa2_nvfp4', units,
-                                [P(qp), P(gp), P(kt), P(vt), P(unsplit), U(rows), U(query_heads), U(heads), U(256),
-                                 U(length), P(start)], block=32 * (group + 2), shared=FA2_SHARED)
-                expected = (np.frombuffer(self.gpu.download(unsplit, size), np.uint16).astype(np.uint32) << 16).view(np.float32)
-                for grid in sorted({1, 2, 3, 5, 17, 64, min(total, 170)}):
-                    if grid > total:
-                        continue
-                    partials = self.owned(scope, self.gpu.zeros((units + grid) * group * 16 * 258 * 4, 0xFF))
-                    runs = []
-                    for _ in range(2):
-                        out = self.owned(scope, self.gpu.zeros(size, 0x5A))
-                        self.gpu.launch('euhedral_attention_prefill_fa2_split_nvfp4', grid,
-                                        [P(qp), P(kt), P(vt), P(partials), U(rows), U(query_heads), U(heads), U(length),
-                                         P(start), P(total)], block=32 * (group + 2), shared=FA2_SHARED)
-                        self.gpu.launch('euhedral_attention_prefill_fa2_combine_nvfp4', (units, group),
-                                        [P(gp), P(partials), P(out), U(rows), U(query_heads), U(heads), U(length),
-                                         P(start), P(total), U(grid)], block=128)
-                        runs.append(self.gpu.download(out, size))
-                    self.assertEqual(runs[0], runs[1], f"grid {grid}: not deterministic")
-                    actual = (np.frombuffer(runs[0], np.uint16).astype(np.uint32) << 16).view(np.float32)
-                    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=1e-3, err_msg=f"grid {grid}")
+                reference = self.owned(scope, self.gpu.zeros(size, 0x5A))
+                self.gpu.launch('euhedral_attention_prefill_fa2_nvfp4_reference', ((rows + 15) // 16) * heads,
+                                [P(qp), P(gp), P(kt), P(vt), P(reference), U(rows), U(query_heads), U(heads), U(256),
+                                 U(length), P(start)], block=32 * (query_heads // heads))
+                expected = self.gpu.download(reference, size)
+                state = self.owned(scope, self.gpu.zeros(attention_fold.state_bytes(rows, heads, query_heads), 0xFF))
+                out = self.owned(scope, self.gpu.zeros(size, 0x5A))
+                attention_fold.launch(self.gpu, state, 'nvfp4', qp, gp, kt, vt, out, rows, query_heads, heads, length,
+                                      start)
+                self.assertEqual(expected, self.gpu.download(out, size))
+
+    def test_fa2_prefill_fold_rows_are_bit_equal_under_every_grid_aligned_cut(self):
+        """A query row's output depends on its absolute position and the cache alone: a prompt of three key pieces
+        prefilled in one chunk equals, bit for bit, the same prompt cut into chunks that start on the 256-token grid
+        (2048-row chunks, short and long chunks, tails of 1, 8, 9, 64, 65, 127 and 128 rows) and a last row run alone
+        off the grid; the same launch twice gives the same bits. The uncut result agrees with the single-role reference within the relaxed
+        numerics of a fold of several pieces."""
+        rng = np.random.default_rng(0xc07)
+        body = 8448  # 33 pages; three 4096-key pieces once the tail is added
+        for heads, query_heads, tails in [(2, 12, [1, 8, 9, 64, 65, 127, 128]), (1, 1, [1, 64, 65])]:
+            with contextlib.ExitStack() as scope:
+                group = query_heads // heads
+                width = (heads + query_heads) * 256
+                total = body + 128
+                qbits, _ = bf16(rng.normal(0, .3, (total, width)))
+                gbits, _ = bf16(rng.normal(0, .2, (total, width)))
+                kt, kp = self.paged(scope, total, heads)
+                vt, vp = self.paged(scope, total, heads)
+                self.fill_pages(rng, kp + vp, heads, (0x20, 0x48))
+                row_bytes = query_heads * 512
+                state = self.owned(scope, self.gpu.zeros(attention_fold.state_bytes(total, heads, query_heads), 0xFF))
+                for tail in tails:
+                    length = body + tail
+                    plans = {'2048-row chunks': [0, 2048, 4096, 6144, 8192],
+                             'one long chunk and the tail': [0, 8448],
+                             'short then long': [0, 256, 4352, 8448],
+                             'the last row alone': [0, length - 1]}
+
+                    def run(cuts):
+                        result = bytearray()
+                        for i, first in enumerate(cuts):
+                            rows = (cuts[i + 1] if i + 1 < len(cuts) else length) - first
+                            qp = self.owned(scope, self.gpu.upload(qbits[first:first + rows].tobytes()))
+                            gp = self.owned(scope, self.gpu.upload(gbits[first:first + rows].tobytes()))
+                            out = self.owned(scope, self.gpu.zeros(rows * row_bytes, 0x5A))
+                            attention_fold.launch(self.gpu, state, 'nvfp4', qp, gp, kt, vt, out, rows, query_heads,
+                                                  heads, first + rows, first)
+                            result += self.gpu.download(out, rows * row_bytes)
+                            self.gpu.free(out); self.gpu.free(gp); self.gpu.free(qp)
+                        return np.frombuffer(bytes(result), np.uint16).reshape(length, query_heads * 256)
+
+                    uncut = run([0])
+                    with self.subTest(heads=heads, query_heads=query_heads, tail=tail, plan='uncut, again'):
+                        np.testing.assert_array_equal(run([0]), uncut)
+                    for label, cuts in plans.items():
+                        with self.subTest(heads=heads, query_heads=query_heads, tail=tail, plan=label):
+                            actual = run(cuts)
+                            differing = np.flatnonzero((actual != uncut).any(axis=1))
+                            self.assertEqual(0, differing.size, f'first differing rows {differing[:8].tolist()}')
+                if tails[-1] == 128:
+                    with self.subTest(heads=heads, query_heads=query_heads, plan='reference'):
+                        length = body + 128
+                        qp = self.owned(scope, self.gpu.upload(qbits.tobytes()))
+                        gp = self.owned(scope, self.gpu.upload(gbits.tobytes()))
+                        out = self.owned(scope, self.gpu.zeros(length * row_bytes, 0x5A))
+                        self.gpu.launch('euhedral_attention_prefill_fa2_nvfp4_reference', ((length + 15) // 16) * heads,
+                                        [P(qp), P(gp), P(kt), P(vt), P(out), U(length), U(query_heads), U(heads),
+                                         U(256), U(length), P(0)], block=32 * group)
+                        expected = (np.frombuffer(self.gpu.download(out, length * row_bytes), np.uint16)
+                                    .astype(np.uint32) << 16).view(np.float32)
+                        observed = (uncut.reshape(-1).astype(np.uint32) << 16).view(np.float32)
+                        np.testing.assert_allclose(observed, expected, rtol=2e-2, atol=1e-3)
 
     def test_split_append_and_prefill_preserve_cache_and_continuation(self):
         rows, heads, query_heads = 261, 1, 6

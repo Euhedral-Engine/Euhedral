@@ -32,7 +32,9 @@ use euhedral_memory::SlotArena;
 use crate::generation::{Address, Mailbox, Spawn, Turn};
 use crate::handoff::Handoff;
 use crate::prefix::copy::{CopyJob, Direction, Ended, HostArena, Link, Piece, Resolve, cut};
-use crate::prefix::{CheckpointLayout, Match, NodeId, PrefixTree, ReserveError, SlotCopy, Speculation};
+use crate::prefix::{
+    CheckpointLayout, Match, NodeId, POSITION_GRANULE, PrefixTree, ReserveError, SlotCopy, Speculation,
+};
 use crate::state::SequenceId;
 
 /// Slots in a chunk of the cache's inbox.
@@ -98,7 +100,7 @@ pub enum RestoreError {
 pub enum OpenError {
     #[error("the arena's slots are {arena} bytes and a checkpoint's are {layout}")]
     SlotBytes { arena: u64, layout: u64 },
-    #[error("the checkpoint interval must be a positive multiple of the chunk")]
+    #[error("the checkpoint interval must be a positive multiple of the checkpoint granule")]
     Interval,
     /// The arena cannot hold a node of one interval, in base state, that does not start at 0 (the most slots a
     /// node of one interval takes). A node that spans more intervals, after a skipped capture, takes more.
@@ -171,7 +173,6 @@ impl Drop for Hit {
 #[derive(Debug)]
 struct Shared {
     interval: u32,
-    chunk: u32,
     limit: AtomicU32,
     lookups: AtomicU64,
     hits: AtomicU64,
@@ -241,8 +242,6 @@ pub struct CacheParts {
     pub format: KvFormat,
     /// Tokens between checkpoints.
     pub interval: u32,
-    /// Tokens a prefill chunk takes.
-    pub chunk: u32,
     /// The draft state the requests' checkpoints hold beside the base state: the kind of the requests that draft, and
     /// `None` when no request does.
     pub drafting: Option<Speculation>,
@@ -269,7 +268,6 @@ impl PrefixCache {
             host,
             format,
             interval,
-            chunk,
             drafting,
             piece_bytes,
             first_serial,
@@ -280,7 +278,7 @@ impl PrefixCache {
                 layout: layout.slot_bytes(),
             });
         }
-        if interval == 0 || chunk == 0 || !interval.is_multiple_of(chunk) {
+        if interval == 0 || !interval.is_multiple_of(POSITION_GRANULE) {
             return Err(OpenError::Interval);
         }
         // Refuses an arena that cannot hold a node of one interval.
@@ -308,7 +306,6 @@ impl PrefixCache {
         let root = tree.root();
         let shared = Arc::new(Shared {
             interval,
-            chunk,
             limit: AtomicU32::new(u32::MAX),
             lookups: AtomicU64::new(0),
             hits: AtomicU64::new(0),
@@ -701,18 +698,35 @@ impl PrefixCacheHandle {
         self.root
     }
 
-    /// Whether a checkpoint at `end` tokens of a prompt of `len` is wanted: on the interval, or at the last chunk
-    /// before the prompt ends; never past the limit.
+    /// Whether a checkpoint at `end` tokens of a prompt of `len` is wanted; never past the limit. The rule does not
+    /// depend on how the prompt is cut into prefill chunks: a checkpoint is wanted on the interval, and at the last
+    /// multiple of [`POSITION_GRANULE`] short of the prompt's end, so that a repeat of the prompt restores all but its
+    /// last granule or less. [`next_checkpoint`](Self::next_checkpoint) is where the chunks end to take them.
     pub fn wants_checkpoint(&self, end: u32, len: u32) -> bool {
-        let shared = &self.shared;
-        end <= shared.limit.load(Ordering::Relaxed)
-            && (end.is_multiple_of(shared.interval) || (end < len && len - end <= shared.chunk))
+        end <= self.shared.limit.load(Ordering::Relaxed)
+            && (end.is_multiple_of(self.shared.interval)
+                || (end < len && end.is_multiple_of(POSITION_GRANULE) && len - end <= POSITION_GRANULE))
     }
 
-    /// Whether a prompt of `len` tokens can match a checkpoint: the smallest is one chunk long, and a match leaves a
-    /// token to prefill.
+    /// The first position after `after` at which a checkpoint of a prompt of `len` is wanted (see
+    /// [`wants_checkpoint`](Self::wants_checkpoint)), at most `len`; `None` when there is none. A prefill chunk that starts at `after`
+    /// ends there at the latest.
+    pub fn next_checkpoint(&self, after: u32, len: u32) -> Option<u32> {
+        let interval = self.shared.interval;
+        let on_interval = (after / interval).checked_add(1)?.checked_mul(interval)?;
+        let tail = (len.saturating_sub(1) / POSITION_GRANULE) * POSITION_GRANULE;
+        let end = if tail > after {
+            on_interval.min(tail)
+        } else {
+            on_interval
+        };
+        (end <= len && self.wants_checkpoint(end, len)).then_some(end)
+    }
+
+    /// Whether a prompt of `len` tokens can match a checkpoint: the smallest is one granule long, and a match leaves
+    /// a token to prefill.
     pub fn can_match(&self, len: usize) -> bool {
-        u32::try_from(len).map_or(true, |len| len > self.shared.chunk)
+        u32::try_from(len).map_or(true, |len| len > POSITION_GRANULE)
     }
 
     /// Stops checkpoints past `tokens`: the pages beyond it are not on the device (a sequence whose cache spills to the

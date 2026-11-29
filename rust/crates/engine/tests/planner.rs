@@ -517,7 +517,7 @@ fn the_automatic_headroom_grows_with_the_device_multiprocessors_and_never_falls_
 }
 
 #[test]
-fn a_plan_without_the_device_counts_the_widest_prefill_partials_and_none_where_the_split_cannot_run() {
+fn a_plans_prefill_fold_state_is_the_same_on_every_device_and_none_under_exact_numerics() {
     let partials = |multiprocessors: Option<u32>, exact_numerics: bool| {
         let mut inputs = inputs(64 * GIB);
         inputs.multiprocessors = multiprocessors;
@@ -529,7 +529,7 @@ fn a_plan_without_the_device_counts_the_widest_prefill_partials_and_none_where_t
     let unknown = partials(None, false);
     assert!(unknown > 0);
     for count in [1, 70, 170, 256, 1000] {
-        assert!(unknown >= partials(Some(count), false), "{count} multiprocessors");
+        assert_eq!(partials(Some(count), false), unknown, "{count} multiprocessors");
     }
     assert_eq!(partials(None, true), 0);
     assert_eq!(partials(Some(170), true), 0);

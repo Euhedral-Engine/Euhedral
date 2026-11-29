@@ -30,18 +30,18 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
 use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
 /// The tokens each request generates.
 const GENERATED: u32 = 96;
-/// The prompt's length: a checkpoint falls at 1024, and the prompt with its generated tokens stays inside the
-/// drafter's window, so no row of the rings is overwritten by a later position.
+/// The prompt's length: a checkpoint falls at 1280 (the last granule boundary before the end), and the prompt with its
+/// generated tokens stays inside the drafter's window, so no row of the rings is overwritten by a later position.
 const LENGTH: usize = 1300;
 /// The position the second run of the prompt is expected to restore.
-const RESTORED: usize = 1024;
+const RESTORED: usize = 1280;
 
 struct Machine {
     artifact: PathBuf,
@@ -64,7 +64,6 @@ fn settings(artifact: &Path, cache: ByteSize) -> Settings {
         name: "test".to_string(),
     });
     settings.context.max_tokens = 4096;
-    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
     // One sequence: the rings read back are the only sequence's.
     settings.batching.max_sequences = 1;
     settings.prefix_cache.size = cache;

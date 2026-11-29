@@ -247,6 +247,7 @@ impl World {
             Arc::new(TrellisLinear::from_settings(
                 &TrellisKernelSettings::default(),
                 library.device().sm_count,
+                residency.rows.rows as usize,
             )),
             Arc::new(Nvfp4Linear::new(&library)),
         );
@@ -368,7 +369,17 @@ impl World {
             )
             .unwrap()
         };
-        let scratch = AttentionScratch::allocate(&self.library, config, 8, true, self.residency.rows.rows).unwrap();
+        // Prompt quanta take the folded attention: the scratch holds its state at the chunk's rows, as the engine's does.
+        let scratch = AttentionScratch::allocate(&self.library, config, 8, true, self.residency.rows.rows)
+            .and_then(|scratch| {
+                scratch.with_prefill_partials(
+                    &self.library,
+                    config,
+                    self.residency.rows.rows,
+                    self.library.exact_numerics(),
+                )
+            })
+            .unwrap();
         SequenceState::from_parts(
             kv(config.attention_layers()),
             Some(kv(1)),
@@ -562,6 +573,7 @@ impl Run {
         let mode = SubmitMode {
             pdl: self.pdl && matches!(kind, QuantumKind::Decode | QuantumKind::Verify) && start < 1024,
             row_exact: kind == QuantumKind::Verify,
+            prompt: kind == QuantumKind::Prefill,
         };
         let tokens: Vec<u32> = (0..rows as u64).map(|row| token(start + row)).collect();
         let mut quantum = Quantum::new(
@@ -1171,6 +1183,7 @@ impl Light {
             SubmitMode {
                 pdl: false,
                 row_exact: row_exact_mode,
+                prompt: kind == QuantumKind::Prefill,
             },
             Arc::clone(&self.config),
             self.table.clone(),
@@ -1459,6 +1472,7 @@ fn the_capture_key_of_each_kind_of_quantum_is_pinned() {
         input_record: 0,
         token_from: None,
         row_exact: false,
+        prompt: false,
         programmatic: false,
         split_geometry: geometry,
         reserved_host_pages: [0, 0],

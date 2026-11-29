@@ -1,7 +1,7 @@
 //! The key of a captured graph: everything its submissions bake in.
 //!
 //! A graph repeats the launches of one quantum, so it can serve another only when every launch parameter that is not
-//! read from device memory is the same. The key holds the kind, rows, logits, selection, draft seed and token slots, the split counts of decode
+//! read from device memory is the same. The key holds the kind, rows, routes (row-exact and prompt), logits, selection, draft seed and token slots, the split counts of decode
 //! attention, and a fingerprint of the workspace and the sequence's device allocations, each with its allocation's
 //! identity, and the allocation serials of the page tables (a table the cache outgrew is
 //! another allocation), the host pages the staging copies span, and the rows each GDN layer replays first.
@@ -41,6 +41,9 @@ pub struct CaptureKey {
     pub token_from: Option<AllocationId>,
     /// Whether the quantum runs row-exact (a verification): the Linear stages take other routes.
     pub row_exact: bool,
+    /// Whether the quantum's rows are prompt rows: attention, the linears, the norm and GDN take the routes that do
+    /// not depend on the row count.
+    pub prompt: bool,
     /// Whether the launches the catalog marks overlap their predecessors (programmatic dependent launch): a recording
     /// bakes the launch attribute.
     pub programmatic: bool,
@@ -81,6 +84,7 @@ impl CaptureKey {
             input_record,
             token_from,
             row_exact,
+            prompt,
             programmatic,
             split_geometry,
             reserved_host_pages,
@@ -130,6 +134,7 @@ impl CaptureKey {
         bytes.push(*input_record);
         push_option(&mut bytes, token_from.map(|id| id.0.to_le_bytes()));
         bytes.push(u8::from(*row_exact));
+        bytes.push(u8::from(*prompt));
         bytes.push(u8::from(*programmatic));
         bytes.extend_from_slice(&split_geometry.to_le_bytes());
         for pages in reserved_host_pages {
@@ -297,6 +302,7 @@ mod tests {
             input_record: 1,
             token_from: Some(AllocationId(7)),
             row_exact: true,
+            prompt: false,
             programmatic: true,
             split_geometry: 64,
             reserved_host_pages: [3, 5],
@@ -340,6 +346,7 @@ mod tests {
             ("token_from", |k| k.token_from = Some(AllocationId(8))),
             ("token_from absent", |k| k.token_from = None),
             ("row_exact", |k| k.row_exact = false),
+            ("prompt", |k| k.prompt = true),
             ("programmatic", |k| k.programmatic = false),
             ("split_geometry", |k| k.split_geometry = 65),
             ("reserved_host_pages first", |k| k.reserved_host_pages = [4, 5]),
@@ -378,6 +385,18 @@ mod tests {
         let mut decode = sampled.clone();
         decode.copies_rows = Some(SelectedRows::Last);
         assert_ne!(sampled.digest(), decode.digest());
+    }
+
+    #[test]
+    fn a_prompt_context_update_is_keyed_apart_from_a_decode_one_of_the_same_rows() {
+        let mut decode = key();
+        decode.view = View::Context { rows: 3 };
+        decode.kind = QuantumKind::Context;
+        decode.rows = 3;
+        let mut prompt = decode.clone();
+        prompt.prompt = true;
+        assert_ne!(prompt, decode);
+        assert_ne!(prompt.digest(), decode.digest());
     }
 
     #[test]
@@ -526,6 +545,7 @@ mod tests {
                 Modes {
                     row_exact: false,
                     exact_numerics: false,
+                    prompt: false,
                 },
                 170,
                 &mut |launch| launches.push(launch),

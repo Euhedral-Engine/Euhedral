@@ -3,6 +3,7 @@
 //! decode or reference kernels where the native route declines. The route is a function of the rows, the shape, the
 //! weight layout, the numerics mode and the device, so a stage settles it when it builds its operations.
 
+use euhedral_inference_cuda::launch::Modes;
 use euhedral_inference_cuda::launch::nvfp4::{
     NATIVE_MIN_ROWS, Nvfp4Route, SKINNY_MAX_ROWS, nvfp4_native_scratch_bytes, route, skinny_target_ctas,
 };
@@ -83,8 +84,7 @@ impl Nvfp4Device {
             in_features,
             out_features,
             weight.sd4,
-            false,
-            false,
+            Modes::default(),
             self.native_available,
         );
         let native = if matches!(routed, Nvfp4Route::Native { .. }) {

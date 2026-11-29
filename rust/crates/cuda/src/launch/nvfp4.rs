@@ -9,9 +9,9 @@
 //! [`Arguments`], in front of the words; the queue encodes them when it enqueues the launch.
 
 use crate::DevicePtr;
-use crate::launch::PlanError;
 use crate::launch::catalog::{Arguments, KernelId, Launch, find_const};
 pub use crate::launch::catalog::{TensorMapPlan, TensorMapSwizzle};
+use crate::launch::{Modes, PlanError};
 
 /// The most rows of the decode kernels.
 pub const DECODE_MAX_ROWS: u32 = 8;
@@ -332,29 +332,40 @@ pub enum Nvfp4Route {
 /// The route of a launch of `rows` rows over a weight of `out_features` by `in_features`.
 ///
 /// `native_available` is whether the device has the native route; the native route is taken from 9 rows, never by a
-/// verification (`row_exact`) and never under `exact_numerics`. The native part is the engine's policy over the
-/// native route's own checks.
+/// verification (`row_exact`) and never under `exact_numerics`. A prompt's rows (`prompt`, when neither `row_exact`
+/// nor `exact_numerics` holds) take the native tile kernel at any rows, so each output row's bits do not depend on
+/// how many rows share the launch; where the tile kernel cannot take the shape they take the scalar reference. The
+/// native part is the engine's policy over the native route's own checks.
 pub fn route(
     rows: u32,
     in_features: u32,
     out_features: u32,
     sd4: bool,
-    row_exact: bool,
-    exact_numerics: bool,
+    modes: Modes,
     native_available: bool,
 ) -> Nvfp4Route {
-    let native = rows >= NATIVE_MIN_ROWS
+    let Modes {
+        row_exact,
+        exact_numerics,
+        ..
+    } = modes;
+    let prompt = prompt_rows(modes);
+    let native = (rows >= NATIVE_MIN_ROWS || prompt)
         && !row_exact
         && !exact_numerics
         && in_features.is_multiple_of(128)
         && native_available
-        && native_accepts(rows, in_features, sd4);
+        && if prompt {
+            in_features.is_multiple_of(tile_scale_unit(sd4))
+        } else {
+            native_accepts(rows, in_features, sd4)
+        };
     if native {
         return Nvfp4Route::Native {
-            skinny: skinny_route(u64::from(rows), u64::from(in_features)),
+            skinny: !prompt && skinny_route(u64::from(rows), u64::from(in_features)),
         };
     }
-    if exact_numerics || !decode_qualified(rows, in_features, out_features) {
+    if exact_numerics || prompt || !decode_qualified(rows, in_features, out_features) {
         Nvfp4Route::Reference
     } else if rows > DECODE_MAX_ROWS {
         Nvfp4Route::DecodeGroups {
@@ -368,7 +379,18 @@ pub fn route(
 /// Whether the native route takes the shape: the skinny kernels any multiple of 256 inputs; the tile kernels' tensor
 /// maps need whole scale rows.
 fn native_accepts(rows: u32, in_features: u32, sd4: bool) -> bool {
-    skinny_route(u64::from(rows), u64::from(in_features)) || in_features.is_multiple_of(if sd4 { 512 } else { 256 })
+    skinny_route(u64::from(rows), u64::from(in_features)) || in_features.is_multiple_of(tile_scale_unit(sd4))
+}
+
+/// The inputs the tile kernels' scale rows come in: 512 for the SD4 layout, else 256.
+const fn tile_scale_unit(sd4: bool) -> u32 {
+    if sd4 { 512 } else { 256 }
+}
+
+/// Whether a launch's rows are a prompt's rows that take the tile kernel at any count: [`Modes::prompt`] when neither
+/// `row_exact` nor `exact_numerics` holds.
+const fn prompt_rows(modes: Modes) -> bool {
+    modes.prompt && !modes.row_exact && !modes.exact_numerics
 }
 
 /// The operands of the unchecked planners.
@@ -427,6 +449,7 @@ fn native_launches(
     out_features: u32,
     layout: Nvfp4Layout,
     target_ctas: u64,
+    skinny: bool,
     at: &Pointers,
 ) -> Nvfp4Plan {
     let (rows64, inputs, outputs) = (u64::from(rows), u64::from(in_features), u64::from(out_features));
@@ -443,7 +466,7 @@ fn native_launches(
             .u32(in_features),
     );
     let mut plan = Nvfp4Plan::single(quantize);
-    if skinny_route(rows64, inputs) {
+    if skinny {
         // `index`: the 16, 32 or 64 row kernel.
         let index = if rows <= 16 {
             0
@@ -569,9 +592,10 @@ fn prepare(operands: &Nvfp4Operands) -> Result<Nvfp4Layout, PlanError> {
 }
 
 /// The launch of `linear_nvfp4_bf16`: 1 to 8 rows on the decode kernels, 9
-/// to 32 on their grouped twins, and under exact numerics or for a shape they do not take, the scalar reference.
-/// `target_ctas` is [`skinny_target_ctas`] of the device; it picks the rows per CTA of the 4-warp tile.
-pub fn plan_linear(operands: &Nvfp4Operands, exact_numerics: bool, target_ctas: u64) -> Result<Nvfp4Plan, PlanError> {
+/// to 32 on their grouped twins, and under exact numerics, for a prompt's rows (see [`route`]) or for a shape they do
+/// not take, the scalar reference. `target_ctas` is [`skinny_target_ctas`] of the device; it picks the rows per CTA
+/// of the 4-warp tile.
+pub fn plan_linear(operands: &Nvfp4Operands, modes: Modes, target_ctas: u64) -> Result<Nvfp4Plan, PlanError> {
     let layout = prepare(operands)?;
     let Nvfp4Operands {
         input,
@@ -588,7 +612,7 @@ pub fn plan_linear(operands: &Nvfp4Operands, exact_numerics: bool, target_ctas: 
         output,
         scratch: DevicePtr::NULL,
     };
-    let launch = if exact_numerics || !decode_qualified(rows, in_features, out_features) {
+    let launch = if modes.exact_numerics || prompt_rows(modes) || !decode_qualified(rows, in_features, out_features) {
         reference_launch(rows, in_features, out_features, layout, &at)
     } else {
         decode_launch(rows, in_features, out_features, layout, target_ctas, &at)
@@ -600,14 +624,15 @@ pub fn plan_linear(operands: &Nvfp4Operands, exact_numerics: bool, target_ctas: 
 /// activations into `scratch`, then the skinny kernel (and its finish when split over K) or the tile kernel.
 ///
 /// `scratch_byte_size` is the scratch's size, and `target_ctas` the blocks a skinny launch splits over K to reach
-/// ([`skinny_target_ctas`] of the device). Where the native route declines, the refusal is
-/// [`PlanError::RouteUnavailable`] and the caller runs [`plan_linear`] instead.
+/// ([`skinny_target_ctas`] of the device). A prompt's rows (see [`route`]) take the tile kernel at any rows. Where
+/// the native route declines, the refusal is [`PlanError::RouteUnavailable`] and the caller runs [`plan_linear`]
+/// instead.
 pub fn plan_native(
     operands: &Nvfp4Operands,
     scratch: DevicePtr,
     scratch_byte_size: u64,
     target_ctas: u64,
-    exact_numerics: bool,
+    modes: Modes,
 ) -> Result<Nvfp4Plan, PlanError> {
     let Nvfp4Operands {
         input,
@@ -619,14 +644,14 @@ pub fn plan_native(
         ..
     } = *operands;
     // Activations are quantized, so exact numerics keep the scalar reference.
-    if !in_features.is_multiple_of(128) || exact_numerics {
+    if !in_features.is_multiple_of(128) || modes.exact_numerics {
         return Err(PlanError::RouteUnavailable);
     }
     let layout = prepare(operands)?;
     let (rows64, inputs, outputs) = (u64::from(rows), u64::from(in_features), u64::from(out_features));
-    let skinny = skinny_route(rows64, inputs);
+    let skinny = !prompt_rows(modes) && skinny_route(rows64, inputs);
     // The tile kernels' maps need 16-byte strides: the scale rows and an aligned scratch.
-    let scale_unit = if layout == Nvfp4Layout::Sd4 { 512 } else { 256 };
+    let scale_unit = tile_scale_unit(layout == Nvfp4Layout::Sd4);
     if !skinny && (!in_features.is_multiple_of(scale_unit) || !scratch.get().is_multiple_of(16)) {
         return Err(PlanError::RouteUnavailable);
     }
@@ -653,6 +678,7 @@ pub fn plan_native(
         out_features,
         layout,
         target_ctas,
+        skinny,
         &at,
     ))
 }
@@ -686,7 +712,9 @@ impl Nvfp4Route {
                 &at,
             )),
             Nvfp4Route::Reference => Nvfp4Plan::single(reference_launch(rows, in_features, out_features, layout, &at)),
-            Nvfp4Route::Native { .. } => native_launches(rows, in_features, out_features, layout, target_ctas, &at),
+            Nvfp4Route::Native { skinny } => {
+                native_launches(rows, in_features, out_features, layout, target_ctas, skinny, &at)
+            }
         };
         plan.launches()
             .iter()

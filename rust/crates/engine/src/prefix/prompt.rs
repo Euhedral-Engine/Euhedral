@@ -98,7 +98,7 @@ impl Debug for PromptCheckpoints {
 
 impl PromptCheckpoints {
     /// Asks the cache for the longest checkpoint of `tokens`; `looked` receives the answer (and the owner then calls
-    /// [`looked`](Self::looked)). A prompt that cannot match one (at most a chunk long) is not looked up: `looked` is
+    /// [`looked`](Self::looked)). A prompt that cannot match one (at most one checkpoint granule long) is not looked up: `looked` is
     /// never called, and the request starts at once ([`holds`](Self::holds) is false). A request that drafts passes the
     /// `kind` of the state its drafts read: only checkpoints that hold it match, and its own hold it.
     pub fn begin(
@@ -198,6 +198,20 @@ impl PromptCheckpoints {
             .ok()
             .zip(u32::try_from(self.tokens.len()).ok())
             .is_some_and(|(end, len)| end <= len && self.cache.wants_checkpoint(end, len))
+    }
+
+    /// The rows of the prompt's next chunk, which starts at `offset` (before the prompt's end): up to `chunk`, and
+    /// ending at the next position the cache wants a checkpoint at when that is sooner, so that the checkpoints do not
+    /// depend on `chunk`. Never more than the prompt has left. A prompt's state does not depend on where its chunks
+    /// end, as long as each starts on the checkpoint grid, so a restored request samples the tokens of a cold one.
+    pub fn chunk_rows(&self, offset: usize, chunk: usize) -> usize {
+        let left = self.tokens.len().saturating_sub(offset);
+        let cut = u32::try_from(offset)
+            .ok()
+            .zip(u32::try_from(self.tokens.len()).ok())
+            .and_then(|(offset, len)| self.cache.next_checkpoint(offset, len))
+            .map_or(left, |end| (end as usize).saturating_sub(offset));
+        chunk.min(cut).min(left)
     }
 
     /// The chunk that ends at `end` is admitted; `refs` are the references it was admitted with.
