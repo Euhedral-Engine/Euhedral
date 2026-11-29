@@ -1873,6 +1873,12 @@ mod tests {
                 .shared_opt_in_bytes,
             67584
         );
+        assert_eq!(
+            kernel!("euhedral_attention_prefill_fold_fp8")
+                .spec()
+                .shared_opt_in_bytes,
+            67584
+        );
         // The fused kernels for 2 and 6 tiles.
         assert_eq!(
             kernel!("euhedral_attention_decode_gqa_nvfp4_fused2")
@@ -1923,7 +1929,7 @@ mod tests {
                 .shared_opt_in_bytes,
             75264
         );
-        assert_eq!(with, 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2);
+        assert_eq!(with, 1 + 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2);
     }
 
     #[test]

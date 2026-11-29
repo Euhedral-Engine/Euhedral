@@ -1071,6 +1071,32 @@ mod tests {
                 "euhedral_attention_prefill_fold_bf16"
             ]
         );
+        let fp8 = causal(CacheFormat::Fp8, &fold_shape(1, 0, u64::MAX), PROMPT).unwrap();
+        assert_eq!(
+            names(&fp8),
+            [
+                "euhedral_attention_prefill_fold_reset",
+                "euhedral_attention_prefill_fold_fp8"
+            ]
+        );
+    }
+
+    #[test]
+    fn fp8_runs_its_own_kernels_with_no_fused_twin_and_no_split_bound() {
+        let decode = causal(CacheFormat::Fp8, &shape(1, 5000), RELAXED).unwrap();
+        assert_eq!(
+            names(&decode),
+            ["euhedral_attention_decode_gqa_fp8", "euhedral_attention_merge_fp8"]
+        );
+        let verify = causal(CacheFormat::Fp8, &shape(5, 59_000), RELAXED).unwrap();
+        assert_eq!(
+            names(&verify),
+            ["euhedral_attention_decode_gqa_fp8_rows", "euhedral_attention_merge_fp8_rows"]
+        );
+        assert_eq!(*verify[0].args.words().last().unwrap(), 0);
+        let append = append(CacheFormat::Fp8, &append_shape(2)).unwrap();
+        assert_eq!(append[0].kernel.name(), "euhedral_attention_kv_append_fp8");
+        assert_eq!(decode_ctas(CacheFormat::Fp8, 170), decode_ctas(CacheFormat::Bf16, 170));
     }
 
     #[test]

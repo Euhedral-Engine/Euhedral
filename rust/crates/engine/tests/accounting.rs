@@ -201,7 +201,7 @@ fn what_the_plan_admits_the_claims_of_the_startup_fit() {
     let (config, table) = (config(), rco_table());
     let mut tried = 0;
     for context in [4096, 131_072, 262_144] {
-        for format in [KvFormat::Nvfp4, KvFormat::Bf16] {
+        for format in [KvFormat::Nvfp4, KvFormat::Fp8, KvFormat::Bf16] {
             for chunk in [512, 2048, 8192] {
                 for sequences in [1, 2] {
                     let mut settings = settings(context);

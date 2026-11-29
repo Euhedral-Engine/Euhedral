@@ -8,7 +8,9 @@ use std::path::Path;
 
 pub use euhedral_inference_edrl::ModelFamily;
 use euhedral_inference_edrl::{DETECT_BYTES, EdrlError};
-use euhedral_inference_settings::{BatchingSettings, KernelSettings, MemorySettings, Settings};
+use euhedral_inference_settings::{
+    Auto, BatchingSettings, ContextSettings, KernelSettings, KvFormat, MemorySettings, Settings,
+};
 
 use crate::error::EngineError;
 use crate::residency::budget::HostBudget;
@@ -47,11 +49,26 @@ pub fn no_single_term(kernels: &KernelSettings) -> Result<(), EngineError> {
     )))
 }
 
+/// Refuses an explicit FP8 attention cache: the Flash-Next sequence stores NVFP4 whatever the setting says, so FP8
+/// would be planned but never used.
+pub fn no_fp8_cache(context: &ContextSettings) -> Result<(), EngineError> {
+    if context.kv_cache_format != Auto::Value(KvFormat::Fp8) {
+        return Ok(());
+    }
+    Err(EngineError::Runtime(
+        "context.kv-cache-format is `fp8`, but a Flash-Next engine's attention stages read only the NVFP4 cache; set it \
+         to `nvfp4` or `auto`"
+            .to_owned(),
+    ))
+}
+
 /// Refuses the settings a Flash-Next engine cannot serve, before anything is opened or allocated: the sequences
-/// ([`one_sequence`]), the single-term mask ([`no_single_term`]) and the streams ([`compute_streams`], returned).
+/// ([`one_sequence`]), the single-term mask ([`no_single_term`]), the cache format ([`no_fp8_cache`]) and the streams
+/// ([`compute_streams`], returned).
 pub fn check_settings(settings: &Settings) -> Result<usize, EngineError> {
     one_sequence(&settings.batching)?;
     no_single_term(&settings.kernels)?;
+    no_fp8_cache(&settings.context)?;
     compute_streams(&settings.memory)
 }
 
@@ -106,7 +123,7 @@ pub fn host_budget(memory: &MemorySettings, available: Option<u64>) -> HostBudge
 
 #[cfg(test)]
 mod tests {
-    use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, SingleTermMask};
+    use euhedral_inference_settings::{ByteSize, ModelSettings, SingleTermMask};
 
     use crate::residency::budget::BudgetSource;
 
@@ -186,6 +203,12 @@ mod tests {
         settings.batching.max_sequences = 2;
         let sequences = check_settings(&settings).expect_err("two sequences").to_string();
         assert!(sequences.contains("max-sequences is 2"), "{sequences}");
+        settings.batching.max_sequences = 1;
+        settings.context.kv_cache_format = Auto::Value(KvFormat::Bf16);
+        assert!(check_settings(&settings).is_ok());
+        settings.context.kv_cache_format = Auto::Value(KvFormat::Fp8);
+        let cache = check_settings(&settings).expect_err("fp8 cache").to_string();
+        assert!(cache.contains("kv-cache-format") && cache.contains("NVFP4"), "{cache}");
     }
 
     #[test]
