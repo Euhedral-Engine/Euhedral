@@ -239,3 +239,11 @@ fn only_the_host_tier_candidate_takes_a_config() {
         assert!(refusal.contains("--config is only for the host-tier"), "{refusal}");
     }
 }
+
+#[test]
+fn the_p99_kl_is_the_value_one_percent_of_the_steps_exceed() {
+    let metrics: Vec<StepMetrics> = (1..=200).map(|n| step(0.06, f64::from(n) * 1e-4, true, 0.0)).collect();
+    // 198 of 200 steps are at or below the 198th value.
+    assert_eq!(summarize(&metrics).p99_kl, 198.0 * 1e-4);
+    assert!(summarize(&[]).p99_kl.is_nan());
+}

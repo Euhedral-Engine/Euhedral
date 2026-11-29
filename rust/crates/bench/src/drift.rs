@@ -266,6 +266,8 @@ pub fn compare(
 pub struct PrefixSummary {
     pub steps: usize,
     pub mean_kl: f64,
+    /// The KL at the 99th percentile of the steps (the smallest step value with 99% of the steps at or below it).
+    pub p99_kl: f64,
     pub top_agreements: usize,
     /// Steps whose top-1 flipped with a lead above [`NEAR_TIE`].
     pub decided_flips: usize,
@@ -301,6 +303,7 @@ pub fn summarize(metrics: &[StepMetrics]) -> PrefixSummary {
     PrefixSummary {
         steps: metrics.len(),
         mean_kl: average(metrics.iter().map(|step| step.kl)),
+        p99_kl: percentile(&metrics.iter().map(|step| step.kl).collect::<Vec<_>>(), 0.99),
         top_agreements: metrics.iter().filter(|step| step.top_agrees).count(),
         decided_flips: metrics
             .iter()
@@ -315,6 +318,16 @@ pub fn summarize(metrics: &[StepMetrics]) -> PrefixSummary {
 /// Whether `value` is at or above `limit`, or not a number: a run that measured nothing must not pass.
 fn exceeds(value: f64, limit: f64) -> bool {
     value.is_nan() || value >= limit
+}
+
+/// The smallest of `values` with at least `fraction` of them at or below it; not a number when there are none.
+fn percentile(values: &[f64], fraction: f64) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    match sorted.len() {
+        0 => f64::NAN,
+        n => sorted[((fraction * n as f64).ceil() as usize).clamp(1, n) - 1],
+    }
 }
 
 fn median(values: &[f64]) -> f64 {
@@ -377,10 +390,11 @@ pub fn report(summaries: &[PrefixSummary], prefixes: &[usize], candidate: Candid
     let mut text = format!("candidate {candidate:?}\n");
     for (summary, prefix) in summaries.iter().zip(prefixes) {
         text += &format!(
-            "prefix {prefix}: peak window hidden error {:.4}, late/early {:.3}, mean KL {:.2e}, top-1 {}/{}, decided flips {}, bitwise {}\n",
+            "prefix {prefix}: peak window hidden error {:.4}, late/early {:.3}, mean KL {:.2e}, p99 KL {:.2e}, top-1 {}/{}, decided flips {}, bitwise {}\n",
             summary.peak,
             summary.growth,
             summary.mean_kl,
+            summary.p99_kl,
             summary.top_agreements,
             summary.steps,
             summary.decided_flips,
