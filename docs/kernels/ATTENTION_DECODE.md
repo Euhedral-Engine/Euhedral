@@ -7,19 +7,25 @@ decode kernel runs; a group of more than 8 query heads also keeps the per-head k
 
 ## Cache formats
 
-A sequence keeps its attention caches in one of two formats, chosen per engine (`InferenceConfig.kvCache`,
+A sequence keeps its attention caches in one of three formats, chosen per engine (`InferenceConfig.kvCache`,
 `context.kv-cache-format`; unset, the artifact's, NVFP4):
 
 - **NVFP4** (`nvfp4_kv.cuh`): 144-byte head rows of the H256-rotated keys and values, 4-bit codes on the INT4 midrise grid
   (magnitudes 0.5 to 7.5) with an E4M3 scale per 16 values (docs/evaluation/QUALITY.md, KV cache). Queries are rotated into the same basis
   and outputs back out of it.
+- **FP8** (`fp8_kv.cuh`): 272-byte head rows, unrotated: 256 E4M3 codes (element d at byte d) then 16 scale bytes, byte g
+  scaling values 16g to 16g+15 by 2^(byte - 127). A scale is the smallest power of two in 2^-14 to 2^7 with the group's largest
+  magnitude within 448 of it, so a code times its scale is exact in FP16 and the product of dequantisation is never rounded
+  twice. Group 16 matches the NVFP4 group and makes each group's codes one 16-byte load. Values saturate at 57344, so
+  every FP16 tile stays finite. A token's codes and scales are a function of that token's values alone. It is selected only
+  by `context.kv-cache-format: fp8`; `auto` stays NVFP4. It has no fused verification kernel (verification runs the row twins).
 - **BF16** (`bf16_kv.cuh`): 512-byte head rows, the keys and values as computed, unrotated.
 
-Both use the same 256-token pages and page tables. Every attention kernel (append, 32-row and FlashAttention-2 prefill, per-head and
+All use the same 256-token pages and page tables. Every attention kernel (append, 32-row and FlashAttention-2 prefill, per-head and
 GQA decode, merge, the verifier's row twins, the `_exact` twins) is one body templated on a cache-format policy (`Nvfp4Kv`,
-`Bf16Kv` in `nvfp4_attention.cuh`), instantiated as `euhedral_attention_*_nvfp4` and `euhedral_attention_*_bf16`; the launch planner picks
+`Fp8Kv`, `Bf16Kv` in `nvfp4_attention.cuh`), instantiated as `euhedral_attention_*_nvfp4`, `euhedral_attention_*_fp8` and `euhedral_attention_*_bf16`; the launch planner picks
 the set by the cache's format and the routes and
-each row takes the one-row decode's split count at its length (NVFP4 bounds it by the device's SM count, BF16 by 64), so every verification row is one-row decode bit for bit in either format. The per-head
+each row takes the one-row decode's split count at its length (NVFP4 bounds it by the device's SM count, FP8 and BF16 by 64), so every verification row is one-row decode bit for bit in either format. The per-head
 kernels read BF16 rows as FP32. The tensor-core kernels widen them to FP16 tiles: exact from 2^-14 to 65504, saturated to
 +-65504 beyond, so the tiles stay finite. A batched quantum's sequences share one format, and a sequence's capture key carries it.
 
@@ -29,7 +35,7 @@ to 32768 keys).
 
 ## Design
 
-One CTA per (KV head, key split): the CTA count is key heads times min(64, ctas / key heads), where `ctas` is the SM count for NVFP4 (one wave of the device) and 0, meaning no bound, for BF16; each split is 32 or more keys. The CTA is three warps with
+One CTA per (KV head, key split): the CTA count is key heads times min(64, ctas / key heads), where `ctas` is the SM count for NVFP4 (one wave of the device) and 0, meaning no bound, for FP8 and BF16; each split is 32 or more keys. The CTA is three warps with
 the arithmetic order of a single-warp loop (the single-warp kernels are kept as test controls in `reference_decode_gqa.cuh`,
 and the exact-numerics oracle runs the `_exact` per-head twins instead of this kernel):
 
@@ -97,7 +103,7 @@ Decode partials per layer, cold KV, 5 rows (MTP depth 4), real head geometry:
 The fused kernel is held back by the tensor pipe (71% active at 64K under Nsight Compute): every product is two mma.sync
 (hi and lo FP16 parts at FP32 accumulation, half rate on this card). Its advantage depends on how fully the rows fill the 8-column
 tiles, so the host launches it from a measured length per row count: 2 rows from 49152 keys, 3 from 16384, 4 from 4096, 5 from
-2048, 6 and 7 from 16384, 8 from 12288. BF16 caches keep the row twin.
+2048, 6 and 7 from 16384, 8 from 12288. BF16 and FP8 caches keep the row twin.
 
 In the model (NVFP4-Trellis-RCO, MTP depth 4, the README scenarios), a verification takes 19.64 ms at 4K, 21.36 ms at 32K,
 22.82 ms at 64K and 26.80 ms at 128K, and decode runs at 135.0, 119.8, 107.5 and 88.1 tok/s.

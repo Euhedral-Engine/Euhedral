@@ -349,7 +349,7 @@ DFlash2 drafter:               Context (committed rows) and Block (the anchor an
 
 Full attention stores K and V in sequence-owned 256-token pages. With the NVFP4 cache format, each D256 head is rotated by
 normalized H256 and encoded as 128 bytes of INT4 midrise codes (magnitudes 0.5 through 7.5) plus 16 E4M3 scales (one per
-contiguous group of 16 values). The BF16 cache keeps unrotated 512-byte head rows; `context.kv-cache-format` chooses the
+contiguous group of 16 values). The FP8 cache keeps unrotated 272-byte head rows (256 E4M3 codes, 16 power-of-two scale bytes, one per 16 values). The BF16 cache keeps unrotated 512-byte head rows; `context.kv-cache-format` chooses the
 format. Device page tables contain raw addresses; growing a sequence allocates new pages without copying existing KV
 payloads, and sequence cleanup releases pages and any decode scratch only after admitted GPU work has drained. Prefill
 attention is the FlashAttention-2 style leaf with producer warps for quanta of 512 or more rows (or 128 or more once the
