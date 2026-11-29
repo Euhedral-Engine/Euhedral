@@ -158,6 +158,9 @@ state only up to the first token where their prompts differ.
 - Only the first prompt of a session uses the cache. The server opens a session per request.
 - Q3, Q4 and Q5 linears still choose their kernel by the chunk's rows, so on an artifact with those formats a restored
   run is not bit-exact with a cold one and can sample other tokens.
+- The cache stays off, with a warning in the log, when the folded prefill attention does not serve the model or the
+  numerics: exact numerics, or more than 6 query heads per KV head. Without the fold, prompt attention depends on where
+  the chunks are cut, so a restore would not be a cold run's.
 
 ## Rejected
 
