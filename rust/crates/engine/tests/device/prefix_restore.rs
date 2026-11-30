@@ -71,7 +71,7 @@ fn settings_in(machine: &Machine, sequences: u32, cache: ByteSize, format: Auto<
     settings.kernels.graphs.captures_per_view = 8;
     settings.batching.max_sequences = sequences;
     settings.prefix_cache.size = cache;
-    settings.kernels.gdn_prompt_recurrence = machine.route;
+    settings.kernels.gdn_prompt_recurrence = Auto::Value(machine.route);
     settings
 }
 

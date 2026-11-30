@@ -67,7 +67,7 @@ use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
 use euhedral_inference_engine::state::released::ReleasedBuffers;
 use euhedral_inference_engine::state::{KvView, SequenceDevice, SequenceState};
 use euhedral_inference_engine::workspace::{BufferSlot, Workspace, WorkspaceRows};
-use euhedral_inference_settings::{GdnPromptRecurrence, KvFormat, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, GdnPromptRecurrence, KvFormat, ModelSettings, Settings};
 
 // The rig.
 
@@ -1759,7 +1759,9 @@ fn gdn_convolution_matches_the_host_reference_and_carries_the_tail() {
 #[ignore = "needs a GPU and the native library"]
 fn gdn_recurrence_matches_the_host_reference() {
     let _light = common::light();
-    let Some(rig) = rig() else { return };
+    let mut rows = Settings::with_model(ModelSettings::default());
+    rows.kernels.gdn_prompt_recurrence = Auto::Value(GdnPromptRecurrence::Rows);
+    let Some(rig) = rig_in(&rows) else { return };
     let (got, got_state, expected, want_state) = recurrence_against_the_host(&rig, 2);
     assert_close("the recurrence output", &got, &expected, 0.0, 0.008);
     assert_close("the recurrent state", &got_state, &want_state, 0.0, 1e-4);
@@ -1773,7 +1775,7 @@ fn gdn_recurrence_matches_the_host_reference() {
 fn the_chunked_gdn_recurrence_matches_the_host_reference() {
     let _light = common::light();
     let mut chunked = Settings::with_model(ModelSettings::default());
-    chunked.kernels.gdn_prompt_recurrence = GdnPromptRecurrence::Chunked;
+    chunked.kernels.gdn_prompt_recurrence = Auto::Value(GdnPromptRecurrence::Chunked);
     let Some(rig) = rig_in(&chunked) else { return };
     let rows = 40usize;
     let (got, got_state, expected, want_state) = recurrence_against_the_host(&rig, rows);

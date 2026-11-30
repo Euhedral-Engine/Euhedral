@@ -259,8 +259,9 @@ fn limits_and_formats() {
     let default = load(MODEL).unwrap().kernels;
     assert_eq!(
         (default.gdn_prompt_recurrence, default.gdn_chunked_warps.get()),
-        (GdnPromptRecurrence::Rows, 4)
+        (Auto::Auto, 4)
     );
+    assert_eq!(default.prompt_recurrence(), GdnPromptRecurrence::Chunked);
     let chunked = load(&format!(
         "{MODEL}kernels:\n  gdn-prompt-recurrence: chunked\n  gdn-chunked-warps: 8\n"
     ))
@@ -268,7 +269,7 @@ fn limits_and_formats() {
     .kernels;
     assert_eq!(
         (chunked.gdn_prompt_recurrence, chunked.gdn_chunked_warps.get()),
-        (GdnPromptRecurrence::Chunked, 8)
+        (Auto::Value(GdnPromptRecurrence::Chunked), 8)
     );
     for (key, bad) in [
         ("gdn-prompt-recurrence", "tiles"),

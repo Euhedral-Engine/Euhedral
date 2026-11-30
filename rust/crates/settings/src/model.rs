@@ -452,10 +452,10 @@ impl Default for HostSettings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GdnPromptRecurrence {
     /// The row kernels: one serial step per row.
-    #[default]
     Rows,
     /// The chunked kernels: one serial step per 16 rows. A prompt launch starts on the 16-row grid, so a stated prefill
     /// chunk is a multiple of 16.
+    #[default]
     Chunked,
 }
 
@@ -509,9 +509,10 @@ pub struct KernelSettings {
     /// The NVFP4 linears whose prompt rows quantize their activations to one term; the default selects none. It
     /// changes the numerics, so the generated tokens, of a prompt.
     pub nvfp4_single_term: SingleTermMask,
-    /// The kernel of a prompt's Gated DeltaNet recurrence. `chunked` changes the prompt's numerics, so the tokens it
-    /// generates, and holds for the whole process.
-    pub gdn_prompt_recurrence: GdnPromptRecurrence,
+    /// The kernel of a prompt's Gated DeltaNet recurrence; `auto` is `chunked` for the dense engine and `rows` for
+    /// Flash-Next, which has no other. The route changes the prompt's numerics, so the tokens it generates, and holds
+    /// for the whole process. Read it through [`KernelSettings::prompt_recurrence`].
+    pub gdn_prompt_recurrence: Auto<GdnPromptRecurrence>,
     /// The warps per block of the chunked recurrence: 1, 2, 4 or 8. It changes placement only, never a result.
     pub gdn_chunked_warps: ChunkedWarps,
     /// The trellis kernels.
@@ -520,6 +521,16 @@ pub struct KernelSettings {
     pub graphs: GraphKernelSettings,
     /// The runtime compilation of kernel sources.
     pub compile: CompileKernelSettings,
+}
+
+impl KernelSettings {
+    /// The recurrence route of the dense engine's prompts: the stated route, or `chunked` for `auto`.
+    pub fn prompt_recurrence(&self) -> GdnPromptRecurrence {
+        match self.gdn_prompt_recurrence {
+            Auto::Auto => GdnPromptRecurrence::Chunked,
+            Auto::Value(route) => route,
+        }
+    }
 }
 
 /// How many verified-row counts [`FusedVerifyFrom`] covers: 0 to 8.

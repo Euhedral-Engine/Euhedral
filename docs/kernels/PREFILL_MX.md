@@ -93,6 +93,19 @@ decode that follows the prompt.
 | 16K | 9.12 s | 1796 tok/s | 60.5 tok/s |
 | 32K | 20.0 s | 1640 tok/s | 59.0 tok/s |
 
+### Gated DeltaNet recurrence
+
+A prompt's GDN recurrence runs the chunked route by default (`kernels.gdn-prompt-recurrence`): one serial step per 16 rows
+instead of one per row. Prefill of the chat corpus document on the 27B NVFP4 DFlash2 artifact (FP8 KV cache,
+`kernels.nvfp4-single-term: mlp@22-63`, prefill-only scenario, warmup 1, 4 iterations, RTX 5090):
+
+| Prompt | `rows` | `chunked` |
+|---|---|---|
+| 4K | 9,735 tok/s | 11,019 tok/s |
+| 32K | 7,072 tok/s | 7,736 tok/s |
+
+The drift of `chunked` against `rows` is in `docs/evaluation/QUALITY.md`.
+
 ### Prefill attention
 
 `euhedral_attention_prefill_fa2_nvfp4` (FlashAttention-2 style over the NVFP4 cache, 16 query rows per CTA, one compute warp per

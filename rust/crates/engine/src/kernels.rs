@@ -29,7 +29,7 @@ pub fn dispatch(sm_count: u32, settings: &KernelSettings) -> Dispatch {
     if let Auto::Value(table) = settings.fused_verify_from {
         dispatch.fused_verify_from = table.0;
     }
-    dispatch.gdn_prompt_recurrence = match settings.gdn_prompt_recurrence {
+    dispatch.gdn_prompt_recurrence = match settings.prompt_recurrence() {
         euhedral_inference_settings::GdnPromptRecurrence::Rows => GdnPromptRecurrence::Rows,
         euhedral_inference_settings::GdnPromptRecurrence::Chunked => GdnPromptRecurrence::Chunked {
             warps: settings.gdn_chunked_warps.get(),
@@ -47,7 +47,13 @@ mod tests {
     #[test]
     fn auto_is_the_measured_value_and_a_setting_replaces_it() {
         let auto = dispatch(70, &KernelSettings::default());
-        assert_eq!(auto, Dispatch::measured(70));
+        assert_eq!(
+            auto,
+            Dispatch {
+                gdn_prompt_recurrence: GdnPromptRecurrence::Chunked { warps: 4 },
+                ..Dispatch::measured(70)
+            }
+        );
         assert_eq!(auto.skinny_target_ctas(), 140);
         let settings = KernelSettings {
             rms_norm_decode_slices: Auto::Value(12),
@@ -63,14 +69,12 @@ mod tests {
     #[test]
     fn the_recurrence_route_follows_the_setting_and_the_warps_ride_with_it() {
         let rows = KernelSettings {
+            gdn_prompt_recurrence: Auto::Value(euhedral_inference_settings::GdnPromptRecurrence::Rows),
             gdn_chunked_warps: ChunkedWarps::Eight,
             ..KernelSettings::default()
         };
         assert_eq!(dispatch(70, &rows).gdn_prompt_recurrence, GdnPromptRecurrence::Rows);
-        let chunked = KernelSettings {
-            gdn_prompt_recurrence: euhedral_inference_settings::GdnPromptRecurrence::Chunked,
-            ..KernelSettings::default()
-        };
+        let chunked = KernelSettings::default();
         assert_eq!(
             dispatch(70, &chunked).gdn_prompt_recurrence,
             GdnPromptRecurrence::Chunked { warps: 4 }

@@ -431,9 +431,10 @@ jobs:
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
     runs-on: arbiter-gpu
     env:
-      # Measured: 5.4 GB on the card (a reduced model), 12.2 GB of host memory, 140 s.
+      # Measured: 5.4 GB on the card (a reduced model), 12.2 GB of host memory, 140 s alone and up to 360 s beside
+      # other device jobs on the card.
       ARBITER_ARGS: "--gpu shared:6 --mem 14G --no-learned-cap"
-      ARBITER_EST: "300"
+      ARBITER_EST: "600"
     steps:
       - uses: actions/checkout@v4
       - name: Download the device tests
@@ -478,9 +479,10 @@ jobs:
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
     runs-on: arbiter-gpu
     env:
-      # Measured: 13.1 GB on the card (a 512 and an 8192 token engine), 2.6 GB of host memory, 57 to 141 s.
+      # Measured: 13.1 GB on the card (a 512 and an 8192 token engine), 2.6 GB of host memory, 57 to 141 s alone and
+      # past 300 s beside other device jobs on the card.
       ARBITER_ARGS: "--gpu shared:14 --mem 6G --no-learned-cap"
-      ARBITER_EST: "300"
+      ARBITER_EST: "600"
     steps:
       - uses: actions/checkout@v4
       - name: Download the device tests

@@ -49,10 +49,10 @@ pub fn no_single_term(kernels: &KernelSettings) -> Result<(), EngineError> {
     )))
 }
 
-/// Refuses the chunked prompt recurrence: a Flash-Next engine submits its recurrence with the row kernels, so the
+/// Refuses a stated `chunked` prompt recurrence (`auto` is `rows` here): a Flash-Next engine submits its recurrence with the row kernels, so the
 /// setting would change nothing.
 pub fn no_chunked_recurrence(kernels: &KernelSettings) -> Result<(), EngineError> {
-    if kernels.gdn_prompt_recurrence == GdnPromptRecurrence::Rows {
+    if kernels.gdn_prompt_recurrence != Auto::Value(GdnPromptRecurrence::Chunked) {
         return Ok(());
     }
     Err(EngineError::Runtime(
@@ -176,8 +176,10 @@ mod tests {
     #[test]
     fn a_flash_next_start_refuses_the_chunked_recurrence_naming_the_setting() {
         let mut settings = Settings::with_model(ModelSettings::default());
+        check_settings(&settings).expect("an unset route is accepted");
+        settings.kernels.gdn_prompt_recurrence = Auto::Value(GdnPromptRecurrence::Rows);
         check_settings(&settings).expect("rows is accepted");
-        settings.kernels.gdn_prompt_recurrence = GdnPromptRecurrence::Chunked;
+        settings.kernels.gdn_prompt_recurrence = Auto::Value(GdnPromptRecurrence::Chunked);
         let refused = check_settings(&settings).expect_err("chunked").to_string();
         assert!(
             refused.contains("kernels.gdn-prompt-recurrence") && refused.contains("`chunked`"),

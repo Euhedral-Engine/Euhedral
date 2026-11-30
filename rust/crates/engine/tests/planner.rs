@@ -1209,6 +1209,11 @@ fn resident_only(device_free: u64) -> PlanInputs {
     }
 }
 
+fn on_rows(mut settings: Settings) -> Settings {
+    settings.kernels.gdn_prompt_recurrence = Auto::Value(GdnPromptRecurrence::Rows);
+    settings
+}
+
 fn with_chunk(mut settings: Settings, chunk: Auto<u32>) -> Settings {
     settings.batching.prefill_chunk_tokens = chunk;
     settings
@@ -1317,11 +1322,11 @@ fn auto_divides_the_checkpoint_interval_and_the_context_bounds_it() {
 fn a_stated_chunk_is_kept_exactly_and_the_prefix_cache_refuses_one_it_cannot_run() {
     let (config, table) = (config(), rco_table());
     for stated in [512, 1024, 2048] {
-        let fixed = with_chunk(settings(32_768), Auto::Value(stated));
+        let fixed = with_chunk(on_rows(settings(32_768)), Auto::Value(stated));
         assert_eq!(resolved(&config, &table, &fixed, 64 * GIB).unwrap(), stated);
     }
     for stated in [100, 1500] {
-        let fixed = without_prefix_cache(with_chunk(settings(32_768), Auto::Value(stated)));
+        let fixed = without_prefix_cache(with_chunk(on_rows(settings(32_768)), Auto::Value(stated)));
         assert_eq!(
             resolved(&config, &table, &fixed, 64 * GIB).unwrap(),
             stated,
@@ -1329,7 +1334,7 @@ fn a_stated_chunk_is_kept_exactly_and_the_prefix_cache_refuses_one_it_cannot_run
         );
     }
     let refused = |stated: u32| {
-        let fixed = with_chunk(settings(32_768), Auto::Value(stated));
+        let fixed = with_chunk(on_rows(settings(32_768)), Auto::Value(stated));
         resolved(&config, &table, &fixed, 64 * GIB).unwrap_err().to_string()
     };
     for (stated, limit) in [(4096, "2048"), (100, "256"), (1500, "256"), (768, "2048")] {
@@ -1341,7 +1346,7 @@ fn a_stated_chunk_is_kept_exactly_and_the_prefix_cache_refuses_one_it_cannot_run
     }
     let (mut config, table) = (dflash2_config(), dflash2_table_without(true, |_| false));
     config.dflash2.as_mut().unwrap().sliding_window = 1024;
-    let beyond = without_prefix_cache(with_chunk(settings(32_768), Auto::Value(2048)));
+    let beyond = without_prefix_cache(with_chunk(on_rows(settings(32_768)), Auto::Value(2048)));
     let error = resolved(&config, &table, &beyond, 64 * GIB).unwrap_err().to_string();
     assert!(
         error.contains("2048") && error.contains("1024") && error.contains("drafter"),
@@ -1352,18 +1357,24 @@ fn a_stated_chunk_is_kept_exactly_and_the_prefix_cache_refuses_one_it_cannot_run
 #[test]
 fn a_stated_chunk_is_a_multiple_of_the_chunked_recurrences_rows_unless_the_rows_route_is_set() {
     let (config, table) = (config(), rco_table());
-    let stated = |rows: u32, route: GdnPromptRecurrence| {
+    let stated = |rows: u32, route: Auto<GdnPromptRecurrence>| {
         let mut settings = without_prefix_cache(with_chunk(settings(32_768), Auto::Value(rows)));
         settings.kernels.gdn_prompt_recurrence = route;
         resolved(&config, &table, &settings, 64 * GIB)
     };
-    let error = stated(1_000, GdnPromptRecurrence::Chunked).unwrap_err().to_string();
+    let error = stated(1_000, Auto::Auto).unwrap_err().to_string();
     assert!(
         error.contains("1000") && error.contains("multiple of 16") && error.contains("kernels.gdn-prompt-recurrence"),
         "{error}"
     );
-    assert_eq!(stated(1_008, GdnPromptRecurrence::Chunked).unwrap(), 1_008);
-    assert_eq!(stated(1_000, GdnPromptRecurrence::Rows).unwrap(), 1_000);
+    assert_eq!(
+        stated(1_000, Auto::Value(GdnPromptRecurrence::Chunked))
+            .unwrap_err()
+            .to_string(),
+        error
+    );
+    assert_eq!(stated(1_008, Auto::Auto).unwrap(), 1_008);
+    assert_eq!(stated(1_000, Auto::Value(GdnPromptRecurrence::Rows)).unwrap(), 1_000);
 }
 
 #[test]

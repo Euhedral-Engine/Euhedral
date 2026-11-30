@@ -441,7 +441,7 @@ pub fn with_prefill_chunk(settings: &Settings, chunk: u32) -> Settings {
 struct ChunkLimits {
     window: Option<u64>,
     interval: Option<u64>,
-    /// The rows a prompt launch's start lies on, when `kernels.gdn-prompt-recurrence` is `chunked`.
+    /// The rows a prompt launch's start lies on, when the prompt recurrence is `chunked` (the default).
     grid: Option<u64>,
 }
 
@@ -458,7 +458,7 @@ impl ChunkLimits {
                 .map(|drafter| drafter.sliding_window as u64),
             interval: (settings.prefix_cache.size.bytes() > 0)
                 .then(|| u64::from(settings.prefix_cache.checkpoint_tokens)),
-            grid: (settings.kernels.gdn_prompt_recurrence == GdnPromptRecurrence::Chunked)
+            grid: (settings.kernels.prompt_recurrence() == GdnPromptRecurrence::Chunked)
                 .then_some(u64::from(CHUNK_ROWS)),
         }
     }
@@ -590,7 +590,7 @@ fn check_stated_chunk(stated: u32, limits: &ChunkLimits) -> Result<(), PlanError
         return Err(PlanError::Setting(format!(
             "batching.prefill-chunk-tokens is {stated}, which is not a multiple of {grid}, the rows of a chunk of the \
              chunked Gated DeltaNet recurrence; set it to a multiple of {grid} or set kernels.gdn-prompt-recurrence \
-             to rows"
+             to rows (its default, auto, is chunked)"
         )));
     }
     if let Some(interval) = limits.interval {
