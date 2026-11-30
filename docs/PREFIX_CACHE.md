@@ -51,7 +51,7 @@ one engine, every part of a prompt's prefill gives a row the same bits whatever 
   the activation terms (`kernels.nvfp4-single-term`) that the linear's kind and layer fix for the life of the process;
 - the trellis linears of a prompt take one route at any rows, chosen by the engine's chunk (the prefill route above
   `kernels.trellis.tensor-core-max-tokens`, else the tensor-core route on 64-row whole-K blocks);
-- the residual norm and the GDN recurrence of a prompt take their many-row kernels at any rows.
+- the residual norm and the GDN recurrence of a prompt take their many-row kernels at any rows; under the chunked recurrence (`kernels.gdn-prompt-recurrence`, the default) a prompt launch starts on a 16-row grid counted from the prompt's first row, so a stated `batching.prefill-chunk-tokens` is a multiple of 16.
 
 Decode and verification keep their own kernels. Two engines with different chunks, or different trellis thresholds, can
 give different bits; the cache belongs to one engine. `rust/crates/engine/tests/device/cut_invariance.rs` checks the

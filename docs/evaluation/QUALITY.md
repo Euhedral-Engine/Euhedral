@@ -300,6 +300,27 @@ where the first run's top-1 logit led the second run's choice by more than 0.25 
 steps, are near-ties: 3 to 17 per 256 positions on the NVFP4 artifacts, depending on the weights), or when the median
 of the peak 32-step hidden-state error reaches 12% or of its late/early ratio exceeds 1.5.
 
+### Chunked GDN recurrence
+
+The chunked recurrence of a prompt (`kernels.gdn-prompt-recurrence`, the default) takes one serial step per 16 rows and
+differs from the row route in its numerics. Drift of `chunked` against `rows`, 27B NVFP4 DFlash2 artifact, FP8 KV cache,
+`kernels.nvfp4-single-term: mlp@22-63`, chat corpus document, teacher-forced, 512 forced steps:
+
+```bash
+euhedral-bench drift --artifact /models/qwen3_8_27b_nvfp4_dflash2.edrl --prefix 4096 --steps 512 \
+    --candidate host-tier --reference-config rows.yaml --config chunked.yaml
+```
+
+`rows.yaml` and `chunked.yaml` differ only in `kernels.gdn-prompt-recurrence`. The reference line is the exact-numerics
+check at 4096 on the same settings (`--candidate exact-numerics`).
+
+| Prefix | Run | Mean KL | Top-1 flips beyond 0.25 lead | Median peak hidden error | Late/early | NLL first / second | dNLL |
+|---|---|---|---|---|---|---|---|
+| 4096 | exact-numerics | 3.57e-3 | 1 | 0.1108 | 1.437 | 1.7037 / 1.7082 | +0.0045 +- 0.0045 |
+| 4096 | chunked | 4.23e-3 | 2 | 0.1222 | 1.389 | 1.7082 / 1.7070 | -0.0012 +- 0.0050 |
+| 32768 | chunked | 4.09e-3 | 1 | 0.1011 | 1.358 | 1.4583 / 1.4681 | +0.0098 +- 0.0049 |
+| 59000 | chunked | 4.90e-3 | 1 | 0.3915 | 1.022 | 0.0225 / 0.0251 | +0.0027 +- 0.0043 |
+
 ## KV cache
 
 The cache stores each key and value row after the H256 rotation as 4-bit codes with an E4M3 scale per 16 elements,

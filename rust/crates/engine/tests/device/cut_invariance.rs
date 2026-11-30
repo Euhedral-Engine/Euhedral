@@ -249,7 +249,7 @@ fn assert_cut_invariant_in(
     settings.prefix_cache.size = ByteSize(0);
     settings.kernels.graphs.captures_per_view = 8;
     settings.kernels.nvfp4_single_term = SingleTermMask::parse(single_term).unwrap();
-    settings.kernels.gdn_prompt_recurrence = route;
+    settings.kernels.gdn_prompt_recurrence = Auto::Value(route);
     let (_card, runtime) = common::engine(&settings, &PathBuf::from(library));
     let lane = Arc::new(Typed::plain(runtime.library(), 1, 4));
     let mut failures = Vec::new();

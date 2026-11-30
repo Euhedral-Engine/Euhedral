@@ -423,7 +423,7 @@ fn gdn_prompt_recurrence(text: &str) -> Result<GdnPromptRecurrence, String> {
     match text.to_ascii_lowercase().as_str() {
         "rows" => Ok(GdnPromptRecurrence::Rows),
         "chunked" => Ok(GdnPromptRecurrence::Chunked),
-        _ => Err(format!("must be rows or chunked: {text}")),
+        _ => Err(format!("must be rows, chunked or auto: {text}")),
     }
 }
 
@@ -643,7 +643,7 @@ fn leaves() -> Vec<Leaf> {
             assign!(s.kernels.nvfp4_single_term, SingleTermMask::parse(t))
         }),
         fixed("kernels.gdn-prompt-recurrence", |s, t| {
-            assign!(s.kernels.gdn_prompt_recurrence, gdn_prompt_recurrence(t))
+            assign!(s.kernels.gdn_prompt_recurrence, auto_or(t, gdn_prompt_recurrence))
         }),
         fixed("kernels.gdn-chunked-warps", |s, t| {
             assign!(s.kernels.gdn_chunked_warps, gdn_chunked_warps(t))

@@ -1352,18 +1352,24 @@ fn a_stated_chunk_is_kept_exactly_and_the_prefix_cache_refuses_one_it_cannot_run
 #[test]
 fn a_stated_chunk_is_a_multiple_of_the_chunked_recurrences_rows_unless_the_rows_route_is_set() {
     let (config, table) = (config(), rco_table());
-    let stated = |rows: u32, route: GdnPromptRecurrence| {
+    let stated = |rows: u32, route: Auto<GdnPromptRecurrence>| {
         let mut settings = without_prefix_cache(with_chunk(settings(32_768), Auto::Value(rows)));
         settings.kernels.gdn_prompt_recurrence = route;
         resolved(&config, &table, &settings, 64 * GIB)
     };
-    let error = stated(1_000, GdnPromptRecurrence::Chunked).unwrap_err().to_string();
+    let error = stated(1_000, Auto::Auto).unwrap_err().to_string();
     assert!(
         error.contains("1000") && error.contains("multiple of 16") && error.contains("kernels.gdn-prompt-recurrence"),
         "{error}"
     );
-    assert_eq!(stated(1_008, GdnPromptRecurrence::Chunked).unwrap(), 1_008);
-    assert_eq!(stated(1_000, GdnPromptRecurrence::Rows).unwrap(), 1_000);
+    assert_eq!(
+        stated(1_000, Auto::Value(GdnPromptRecurrence::Chunked))
+            .unwrap_err()
+            .to_string(),
+        error
+    );
+    assert_eq!(stated(1_008, Auto::Auto).unwrap(), 1_008);
+    assert_eq!(stated(1_000, Auto::Value(GdnPromptRecurrence::Rows)).unwrap(), 1_000);
 }
 
 #[test]
