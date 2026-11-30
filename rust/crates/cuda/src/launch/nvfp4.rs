@@ -727,7 +727,7 @@ pub fn gate_up_swiglu_shape(in_features: u32, out_features: u32, weights_byte_si
 /// value rounded to BF16, then `silu(gate) * up` rounded to BF16, bit for bit the BF16 linear followed by the
 /// elementwise SwiGLU kernel. A row's value does not depend on the other rows.
 ///
-/// Only the tile route has the kernel: a launch whose rows are not a prompt's and take a skinny kernel (9 to 64 rows),
+/// Only a prompt's rows have the kernel: a launch whose rows are not a prompt's (decode, verification, exact numerics),
 /// a shape [`gate_up_swiglu_shape`] declines and an output not aligned to 4 bytes, are refused with
 /// [`PlanError::RouteUnavailable`], and the caller runs [`plan_native`] and the SwiGLU instead. The other arguments are
 /// those of [`plan_native`].
@@ -739,7 +739,8 @@ pub fn plan_native_gate_up_swiglu(
     modes: Modes,
     single_term: bool,
 ) -> Result<Nvfp4Plan, PlanError> {
-    if !gate_up_swiglu_shape(operands.in_features, operands.out_features, operands.weights_byte_size)
+    if !prompt_rows(modes)
+        || !gate_up_swiglu_shape(operands.in_features, operands.out_features, operands.weights_byte_size)
         || !operands.output.get().is_multiple_of(4)
     {
         return Err(PlanError::RouteUnavailable);

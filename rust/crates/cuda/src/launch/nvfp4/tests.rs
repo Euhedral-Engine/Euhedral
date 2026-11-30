@@ -745,7 +745,18 @@ fn the_gate_up_tile_is_a_prompts_alone_and_declines_what_it_cannot_take() {
             "{rows} rows"
         );
     }
-    assert!(gate_up(65, 5120, 512, Nvfp4Layout::Plain, PLAIN, false).is_ok());
+    let verify = Modes {
+        row_exact: true,
+        ..PROMPT
+    };
+    for modes in [PLAIN, verify] {
+        assert_eq!(
+            gate_up(65, 5120, 512, Nvfp4Layout::Plain, modes, false).unwrap_err(),
+            PlanError::RouteUnavailable,
+            "{modes:?}"
+        );
+    }
+    assert!(gate_up(65, 5120, 512, Nvfp4Layout::Plain, PROMPT, false).is_ok());
     assert_eq!(
         gate_up(65, 5120, 512, Nvfp4Layout::Plain, EXACT, false).unwrap_err(),
         PlanError::RouteUnavailable
