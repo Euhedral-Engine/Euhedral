@@ -27,10 +27,11 @@ use std::path::{Path, PathBuf};
 
 pub use loader::{SettingsError, SettingsErrors, known_keys, variable_name};
 pub use model::{
-    Auto, BatchingSettings, ContextSettings, CpuList, FUSED_VERIFY_ROWS, FusedVerifyFrom, GraphKernelSettings,
-    HostLayerCompute, HostLayersSettings, HostSettings, KernelSettings, KvFormat, MIN_TENSOR_CORE_ROWS, MemorySettings,
-    ModelSettings, PrefixCacheSettings, RequestSettings, SamplingSettings, ServerSettings, Settings, SpeculationMode,
-    SpeculationSettings, TrellisKernelSettings, WeightStreamingSettings,
+    Auto, BatchingSettings, ContextSettings, CpuList, DEFAULT_GDN_CHUNKED_WARPS, FUSED_VERIFY_ROWS, FusedVerifyFrom,
+    GdnPromptRecurrence, GraphKernelSettings, HostLayerCompute, HostLayersSettings, HostSettings, KernelSettings,
+    KvFormat, MIN_TENSOR_CORE_ROWS, MemorySettings, ModelSettings, PrefixCacheSettings, RequestSettings,
+    SamplingSettings, ServerSettings, Settings, SpeculationMode, SpeculationSettings, TrellisKernelSettings,
+    WeightStreamingSettings,
 };
 pub use retired::{key_message as retired_key_message, message as retired_message};
 pub use single_term::{ProjectionKind, SingleTermMask};

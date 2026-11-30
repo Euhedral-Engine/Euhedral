@@ -14,8 +14,8 @@ use std::time::Duration;
 use serde_yaml_ng::{Mapping, Value};
 
 use crate::model::{
-    Auto, CpuList, FusedVerifyFrom, HostLayerCompute, KvFormat, MIN_TENSOR_CORE_ROWS, ModelSettings, Settings,
-    SpeculationMode,
+    Auto, CpuList, FusedVerifyFrom, GdnPromptRecurrence, HostLayerCompute, KvFormat, MIN_TENSOR_CORE_ROWS,
+    ModelSettings, Settings, SpeculationMode,
 };
 use crate::retired;
 use crate::single_term::SingleTermMask;
@@ -419,6 +419,21 @@ fn kv_format(text: &str) -> Result<KvFormat, String> {
     }
 }
 
+fn gdn_prompt_recurrence(text: &str) -> Result<GdnPromptRecurrence, String> {
+    match text.to_ascii_lowercase().as_str() {
+        "rows" => Ok(GdnPromptRecurrence::Rows),
+        "chunked" => Ok(GdnPromptRecurrence::Chunked),
+        _ => Err(format!("must be rows or chunked: {text}")),
+    }
+}
+
+fn gdn_chunked_warps(text: &str) -> Result<u32, String> {
+    match int::<u32>(text, 1, 8)? {
+        warps @ (1 | 2 | 4 | 8) => Ok(warps),
+        _ => Err(format!("must be 1, 2, 4 or 8: {text}")),
+    }
+}
+
 fn speculation_mode(text: &str) -> Result<SpeculationMode, String> {
     match text.to_ascii_lowercase().as_str() {
         "artifact" => Ok(SpeculationMode::Artifact),
@@ -629,6 +644,12 @@ fn leaves() -> Vec<Leaf> {
         }),
         fixed("kernels.nvfp4-single-term", |s, t| {
             assign!(s.kernels.nvfp4_single_term, SingleTermMask::parse(t))
+        }),
+        fixed("kernels.gdn-prompt-recurrence", |s, t| {
+            assign!(s.kernels.gdn_prompt_recurrence, gdn_prompt_recurrence(t))
+        }),
+        fixed("kernels.gdn-chunked-warps", |s, t| {
+            assign!(s.kernels.gdn_chunked_warps, gdn_chunked_warps(t))
         }),
         fixed("kernels.trellis.tensor-core-max-tokens", |s, t| {
             assign!(

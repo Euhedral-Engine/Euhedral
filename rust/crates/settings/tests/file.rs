@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use euhedral_inference_settings::{
-    Auto, ByteSize, CpuList, HostLayerCompute, KvFormat, ModelSettings, ProjectionKind, Settings, SettingsErrors,
-    SpeculationMode, load_file, load_for_tool,
+    Auto, ByteSize, CpuList, GdnPromptRecurrence, HostLayerCompute, KvFormat, ModelSettings, ProjectionKind, Settings,
+    SettingsErrors, SpeculationMode, load_file, load_for_tool,
 };
 
 const MODEL: &str = "model:\n  artifact: /m/a.edrl\n  name: q\n";
@@ -256,6 +256,32 @@ fn limits_and_formats() {
         refused[0].contains("kernels.nvfp4-single-term") && refused[0].contains("`dwon`"),
         "{refused:?}"
     );
+    let default = load(MODEL).unwrap().kernels;
+    assert_eq!(
+        (default.gdn_prompt_recurrence, default.gdn_chunked_warps),
+        (GdnPromptRecurrence::Rows, 4)
+    );
+    let chunked = load(&format!(
+        "{MODEL}kernels:\n  gdn-prompt-recurrence: chunked\n  gdn-chunked-warps: 8\n"
+    ))
+    .unwrap()
+    .kernels;
+    assert_eq!(
+        (chunked.gdn_prompt_recurrence, chunked.gdn_chunked_warps),
+        (GdnPromptRecurrence::Chunked, 8)
+    );
+    for (key, bad) in [
+        ("gdn-prompt-recurrence", "tiles"),
+        ("gdn-chunked-warps", "0"),
+        ("gdn-chunked-warps", "3"),
+        ("gdn-chunked-warps", "16"),
+    ] {
+        let refused = problems(&format!("{MODEL}kernels:\n  {key}: {bad}\n"));
+        assert!(
+            refused[0].contains(&format!("kernels.{key}")) && refused[0].contains(bad),
+            "{key} {bad}: {refused:?}"
+        );
+    }
     assert!(problems(&format!("{MODEL}context:\n  kv-cache-format: fp16\n"))[0].contains("nvfp4, fp8, bf16 or auto"));
     assert_eq!(
         load(&format!("{MODEL}context:\n  kv-cache-format: FP8\n"))

@@ -15,10 +15,11 @@
 use std::fmt;
 use std::iter::successors;
 
+use euhedral_inference_cuda::launch::gdn::CHUNK_ROWS;
 use euhedral_inference_cuda::launch::nvfp4::{SKINNY_MAX_ROWS, nvfp4_native_scratch_bytes, skinny_target_ctas};
 use euhedral_inference_cuda::launch::q3::linear_scratch_bytes_upto;
 use euhedral_inference_edrl::{TensorDataType, TensorEntry, TensorTable, WeightFormat, WeightLayout};
-use euhedral_inference_settings::{Auto, BatchingSettings, KvFormat, Settings};
+use euhedral_inference_settings::{Auto, BatchingSettings, GdnPromptRecurrence, KvFormat, Settings};
 
 use euhedral_memory::{
     LocationId, LocationKind, LocationSpec, OwnerSpec, Placed, PlanRequest, Planner, Priority, Scope,
@@ -440,6 +441,8 @@ pub fn with_prefill_chunk(settings: &Settings, chunk: u32) -> Settings {
 struct ChunkLimits {
     window: Option<u64>,
     interval: Option<u64>,
+    /// The rows a prompt launch's start lies on, when `kernels.gdn-prompt-recurrence` is `chunked`.
+    grid: Option<u64>,
 }
 
 const WINDOW: &str = "the drafter's window";
@@ -455,6 +458,8 @@ impl ChunkLimits {
                 .map(|drafter| drafter.sliding_window as u64),
             interval: (settings.prefix_cache.size.bytes() > 0)
                 .then(|| u64::from(settings.prefix_cache.checkpoint_tokens)),
+            grid: (settings.kernels.gdn_prompt_recurrence == GdnPromptRecurrence::Chunked)
+                .then_some(u64::from(CHUNK_ROWS)),
         }
     }
 
@@ -577,6 +582,15 @@ fn check_stated_chunk(stated: u32, limits: &ChunkLimits) -> Result<(), PlanError
     {
         return Err(PlanError::Setting(format!(
             "batching.prefill-chunk-tokens is {stated}, more than {what}; set it at most {rows}"
+        )));
+    }
+    if let Some(grid) = limits.grid
+        && !u64::from(stated).is_multiple_of(grid)
+    {
+        return Err(PlanError::Setting(format!(
+            "batching.prefill-chunk-tokens is {stated}, which is not a multiple of {grid}, the rows of a chunk of the \
+             chunked Gated DeltaNet recurrence; set it to a multiple of {grid} or set kernels.gdn-prompt-recurrence \
+             to rows"
         )));
     }
     if let Some(interval) = limits.interval {

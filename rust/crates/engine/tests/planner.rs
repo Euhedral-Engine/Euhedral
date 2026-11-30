@@ -32,7 +32,7 @@ use euhedral_inference_engine::runtime::{resolve_sequences, sized_settings};
 use euhedral_inference_engine::workspace::{
     BufferSlot, WorkspaceError, WorkspaceRows, input_records, slot_bytes, workspace_bytes, workspace_bytes_with_records,
 };
-use euhedral_inference_settings::{Auto, ByteSize, KvFormat, Settings, SpeculationMode};
+use euhedral_inference_settings::{Auto, ByteSize, GdnPromptRecurrence, KvFormat, Settings, SpeculationMode};
 
 mod common;
 
@@ -1347,6 +1347,23 @@ fn a_stated_chunk_is_kept_exactly_and_the_prefix_cache_refuses_one_it_cannot_run
         error.contains("2048") && error.contains("1024") && error.contains("drafter"),
         "{error}"
     );
+}
+
+#[test]
+fn a_stated_chunk_is_a_multiple_of_the_chunked_recurrences_rows_unless_the_rows_route_is_set() {
+    let (config, table) = (config(), rco_table());
+    let stated = |rows: u32, route: GdnPromptRecurrence| {
+        let mut settings = without_prefix_cache(with_chunk(settings(32_768), Auto::Value(rows)));
+        settings.kernels.gdn_prompt_recurrence = route;
+        resolved(&config, &table, &settings, 64 * GIB)
+    };
+    let error = stated(1_000, GdnPromptRecurrence::Chunked).unwrap_err().to_string();
+    assert!(
+        error.contains("1000") && error.contains("multiple of 16") && error.contains("kernels.gdn-prompt-recurrence"),
+        "{error}"
+    );
+    assert_eq!(stated(1_008, GdnPromptRecurrence::Chunked).unwrap(), 1_008);
+    assert_eq!(stated(1_000, GdnPromptRecurrence::Rows).unwrap(), 1_000);
 }
 
 #[test]

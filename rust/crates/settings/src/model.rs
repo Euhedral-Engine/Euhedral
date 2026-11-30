@@ -448,8 +448,22 @@ impl Default for HostSettings {
     }
 }
 
+/// The kernel of a prompt's Gated DeltaNet recurrence (`kernels.gdn-prompt-recurrence`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GdnPromptRecurrence {
+    /// The row kernels: one serial step per row.
+    #[default]
+    Rows,
+    /// The chunked kernels: one serial step per 16 rows. A prompt launch starts on the 16-row grid, so a stated prefill
+    /// chunk is a multiple of 16.
+    Chunked,
+}
+
+/// The warps per block the chunked recurrence launches with when `kernels.gdn-chunked-warps` is not set.
+pub const DEFAULT_GDN_CHUNKED_WARPS: u32 = 4;
+
 /// Kernel thresholds (`kernels`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KernelSettings {
     /// Slices of the output pass of a one-row RMS norm (a decode step); `auto` is 40 on every card, the value chosen with the
     /// sliced kernel; 1 to 65535.
@@ -460,12 +474,32 @@ pub struct KernelSettings {
     /// The NVFP4 linears whose prompt rows quantize their activations to one term; the default selects none. It
     /// changes the numerics, so the generated tokens, of a prompt.
     pub nvfp4_single_term: SingleTermMask,
+    /// The kernel of a prompt's Gated DeltaNet recurrence. `chunked` changes the prompt's numerics, so the tokens it
+    /// generates, and holds for the whole process.
+    pub gdn_prompt_recurrence: GdnPromptRecurrence,
+    /// The warps per block of the chunked recurrence: 1, 2, 4 or 8. It changes placement only, never a result.
+    pub gdn_chunked_warps: u32,
     /// The trellis kernels.
     pub trellis: TrellisKernelSettings,
     /// The CUDA graphs of captured quanta.
     pub graphs: GraphKernelSettings,
     /// The runtime compilation of kernel sources.
     pub compile: CompileKernelSettings,
+}
+
+impl Default for KernelSettings {
+    fn default() -> Self {
+        Self {
+            rms_norm_decode_slices: Auto::default(),
+            fused_verify_from: Auto::default(),
+            nvfp4_single_term: SingleTermMask::default(),
+            gdn_prompt_recurrence: GdnPromptRecurrence::default(),
+            gdn_chunked_warps: DEFAULT_GDN_CHUNKED_WARPS,
+            trellis: TrellisKernelSettings::default(),
+            graphs: GraphKernelSettings::default(),
+            compile: CompileKernelSettings::default(),
+        }
+    }
 }
 
 /// How many verified-row counts [`FusedVerifyFrom`] covers: 0 to 8.

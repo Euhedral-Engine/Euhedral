@@ -2,8 +2,8 @@
 //! the settings' compile stack.
 
 use euhedral_inference_cuda::CudaLibrary;
-use euhedral_inference_cuda::launch::Dispatch;
 use euhedral_inference_cuda::launch::load::{KernelSources, LoadError};
+use euhedral_inference_cuda::launch::{Dispatch, GdnPromptRecurrence};
 use euhedral_inference_settings::{Auto, KernelSettings, Settings};
 
 /// The kernel sources installed beside `library`, to be compiled on a thread with `kernels.compile.stack` bytes of
@@ -29,6 +29,12 @@ pub fn dispatch(sm_count: u32, settings: &KernelSettings) -> Dispatch {
     if let Auto::Value(table) = settings.fused_verify_from {
         dispatch.fused_verify_from = table.0;
     }
+    dispatch.gdn_prompt_recurrence = match settings.gdn_prompt_recurrence {
+        euhedral_inference_settings::GdnPromptRecurrence::Rows => GdnPromptRecurrence::Rows,
+        euhedral_inference_settings::GdnPromptRecurrence::Chunked => GdnPromptRecurrence::Chunked {
+            warps: settings.gdn_chunked_warps,
+        },
+    };
     dispatch
 }
 
@@ -52,5 +58,30 @@ mod tests {
         assert_eq!(set.rms_norm_decode_slices, 12);
         assert_eq!(set.fused_verify_from, [1; 9]);
         assert_eq!(set.skinny_target_ctas(), 256);
+    }
+
+    #[test]
+    fn the_recurrence_route_follows_the_setting_and_the_warps_ride_with_it() {
+        let rows = KernelSettings {
+            gdn_chunked_warps: 8,
+            ..KernelSettings::default()
+        };
+        assert_eq!(dispatch(70, &rows).gdn_prompt_recurrence, GdnPromptRecurrence::Rows);
+        let chunked = KernelSettings {
+            gdn_prompt_recurrence: euhedral_inference_settings::GdnPromptRecurrence::Chunked,
+            ..KernelSettings::default()
+        };
+        assert_eq!(
+            dispatch(70, &chunked).gdn_prompt_recurrence,
+            GdnPromptRecurrence::Chunked { warps: 4 }
+        );
+        let wide = KernelSettings {
+            gdn_chunked_warps: 8,
+            ..chunked
+        };
+        assert_eq!(
+            dispatch(70, &wide).gdn_prompt_recurrence,
+            GdnPromptRecurrence::Chunked { warps: 8 }
+        );
     }
 }
