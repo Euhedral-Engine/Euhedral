@@ -24,6 +24,8 @@ fn step(hidden: f64, kl: f64, agrees: bool, lead: f64) -> StepMetrics {
         top_agrees: agrees,
         flip_lead: lead,
         bitwise: false,
+        nll_first: 2.0,
+        nll_second: 2.0,
     }
 }
 
@@ -139,7 +141,7 @@ fn the_identical_candidate_must_agree_bitwise() {
 fn two_equal_rows_compare_equal_and_a_changed_row_does_not() {
     let a = bf16(&[3.0, 1.0, 0.0, -2.0]);
     let hidden = bf16(&[1.0, -2.0, 0.5, 4.0]);
-    let same = compare_step(&a, &a, &hidden, &hidden);
+    let same = compare_step(&a, &a, &hidden, &hidden, 0);
     assert_eq!(
         (
             same.hidden_relative,
@@ -154,7 +156,7 @@ fn two_equal_rows_compare_equal_and_a_changed_row_does_not() {
     // The second run prefers token 1: the first run's lead of its top over the second's top is 3 - 1 = 2.
     let b = bf16(&[2.0, 3.0, 0.0, -2.0]);
     let other_hidden = bf16(&[1.0, -2.0, 0.5, 3.0]);
-    let changed = compare_step(&a, &b, &hidden, &other_hidden);
+    let changed = compare_step(&a, &b, &hidden, &other_hidden, 0);
     assert!(!changed.top_agrees && !changed.bitwise);
     assert_eq!(changed.flip_lead, 2.0);
     assert!(changed.kl > 0.0);
@@ -246,4 +248,54 @@ fn the_p99_kl_is_the_value_one_percent_of_the_steps_exceed() {
     // 198 of 200 steps are at or below the 198th value.
     assert_eq!(summarize(&metrics).p99_kl, 198.0 * 1e-4);
     assert!(summarize(&[]).p99_kl.is_nan());
+}
+
+#[test]
+fn a_step_scores_the_forced_token_under_each_row() {
+    // Equal logits over four tokens: every token has probability 1/4.
+    let uniform = bf16(&[0.0, 0.0, 0.0, 0.0]);
+    let hidden = bf16(&[1.0]);
+    let even = compare_step(&uniform, &uniform, &hidden, &hidden, 2);
+    assert!((even.nll_first - 4.0f64.ln()).abs() < 1e-12);
+    assert_eq!(even.nll_first, even.nll_second);
+
+    // Logits [0, 0, -16]: token 2 has probability e^-16 / (2 + e^-16), so its NLL is 16 + ln(2 + e^-16); token 0's is
+    // ln(2 + e^-16). The second row gives token 2 -8 instead.
+    let first = bf16(&[0.0, 0.0, -16.0]);
+    let second = bf16(&[0.0, 0.0, -8.0]);
+    let rare = compare_step(&first, &second, &hidden, &hidden, 2);
+    assert!((rare.nll_first - (16.0 + (2.0 + (-16.0f64).exp()).ln())).abs() < 1e-12);
+    assert!((rare.nll_second - (8.0 + (2.0 + (-8.0f64).exp()).ln())).abs() < 1e-12);
+    let likely = compare_step(&first, &second, &hidden, &hidden, 0);
+    assert!((likely.nll_first - (2.0 + (-16.0f64).exp()).ln()).abs() < 1e-12);
+
+    // A token outside the row has no likelihood.
+    let outside = compare_step(&first, &second, &hidden, &hidden, 3);
+    assert!(outside.nll_first.is_nan() && outside.nll_second.is_nan());
+}
+
+#[test]
+fn a_summary_gives_the_mean_nll_of_each_arm_and_the_standard_error_of_their_difference() {
+    // Differences second - first: 1, 3, 2, 2 (mean 2, sample variance 2/3, standard error sqrt(1/6)).
+    let nlls = [(1.0, 2.0), (2.0, 5.0), (4.0, 6.0), (1.0, 3.0)];
+    let metrics: Vec<StepMetrics> = nlls
+        .iter()
+        .map(|&(first, second)| StepMetrics {
+            nll_first: first,
+            nll_second: second,
+            ..step(0.06, 1e-4, true, 0.0)
+        })
+        .collect();
+    let summary = summarize(&metrics);
+    assert_eq!((summary.mean_nll_first, summary.mean_nll_second), (2.0, 4.0));
+    assert_eq!(summary.mean_nll_diff, 2.0);
+    assert!((summary.nll_diff_se - (1.0f64 / 6.0).sqrt()).abs() < 1e-12);
+
+    // The mean and the error are over the rows given: dropping the first row moves them.
+    let tail = summarize(&metrics[1..]);
+    assert!((tail.mean_nll_diff - 7.0 / 3.0).abs() < 1e-12);
+    assert!((tail.nll_diff_se - 1.0f64 / 3.0).abs() < 1e-12);
+
+    // One step has a mean difference but no error estimate.
+    assert!(summarize(&metrics[..1]).nll_diff_se.is_nan());
 }
