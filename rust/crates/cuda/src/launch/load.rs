@@ -216,6 +216,12 @@ impl KernelTable {
     /// A table in which no kernel is available.
     #[cfg(test)]
     pub(crate) fn all_unavailable(architecture_target: bool) -> Self {
+        Self::all_unavailable_with(architecture_target, Dispatch::measured(70))
+    }
+
+    /// A table in which no kernel is available, planning with `dispatch`.
+    #[cfg(test)]
+    pub(crate) fn all_unavailable_with(architecture_target: bool, dispatch: Dispatch) -> Self {
         Self {
             slots: KERNELS
                 .iter()
@@ -224,7 +230,7 @@ impl KernelTable {
             timings: Vec::new(),
             architecture_target,
             maps: TensorMapCache::default(),
-            dispatch: Dispatch::measured(70),
+            dispatch,
         }
     }
 

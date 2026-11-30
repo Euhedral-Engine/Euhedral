@@ -448,6 +448,55 @@ impl Default for HostSettings {
     }
 }
 
+/// The kernel of a prompt's Gated DeltaNet recurrence (`kernels.gdn-prompt-recurrence`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GdnPromptRecurrence {
+    /// The row kernels: one serial step per row.
+    #[default]
+    Rows,
+    /// The chunked kernels: one serial step per 16 rows. A prompt launch starts on the 16-row grid, so a stated prefill
+    /// chunk is a multiple of 16.
+    Chunked,
+}
+
+/// The warps per block of the chunked recurrence: only 1, 2, 4 or 8 exist, so a value of this type is one the launch
+/// takes. It changes placement only, never a result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChunkedWarps {
+    /// One warp.
+    One,
+    /// Two warps.
+    Two,
+    /// Four warps (the default).
+    #[default]
+    Four,
+    /// Eight warps.
+    Eight,
+}
+
+impl ChunkedWarps {
+    /// The warps per block, one of 1, 2, 4 or 8.
+    pub const fn get(self) -> u32 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Four => 4,
+            Self::Eight => 8,
+        }
+    }
+
+    /// The type of `warps`, or `None` when it is not 1, 2, 4 or 8.
+    pub const fn new(warps: u32) -> Option<Self> {
+        match warps {
+            1 => Some(Self::One),
+            2 => Some(Self::Two),
+            4 => Some(Self::Four),
+            8 => Some(Self::Eight),
+            _ => None,
+        }
+    }
+}
+
 /// Kernel thresholds (`kernels`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KernelSettings {
@@ -460,6 +509,11 @@ pub struct KernelSettings {
     /// The NVFP4 linears whose prompt rows quantize their activations to one term; the default selects none. It
     /// changes the numerics, so the generated tokens, of a prompt.
     pub nvfp4_single_term: SingleTermMask,
+    /// The kernel of a prompt's Gated DeltaNet recurrence. `chunked` changes the prompt's numerics, so the tokens it
+    /// generates, and holds for the whole process.
+    pub gdn_prompt_recurrence: GdnPromptRecurrence,
+    /// The warps per block of the chunked recurrence: 1, 2, 4 or 8. It changes placement only, never a result.
+    pub gdn_chunked_warps: ChunkedWarps,
     /// The trellis kernels.
     pub trellis: TrellisKernelSettings,
     /// The CUDA graphs of captured quanta.

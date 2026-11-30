@@ -18,7 +18,7 @@ use euhedral_graph::Marker;
 
 use crate::error::CudaError;
 use crate::launch::attention::Partials;
-use crate::launch::gdn::{ConvolutionRecord, RecurrenceRecord};
+use crate::launch::gdn::{ChunkControl, ConvolutionRecord, RecurrenceRecord};
 use crate::memory::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
 
 /// How a quantum launches.
@@ -401,6 +401,10 @@ pub trait KernelOps {
     /// `gdn_recurrence_bf16` that also records into `record` the state it reads and the alpha and beta rows it
     /// consumes, so that a replay can run them again. `record` is all set or `NONE` (the planner refuses a partial
     /// record); a set record's buffers do not overlap the inputs or the state and hold `rows` rows.
+    ///
+    /// `control` is the chunk control workspace, its size and the position in its sequence of the first row; it is read
+    /// only by a prompt launch on the chunked route, which refuses a null or small workspace and a start row off the
+    /// 16-row grid.
     fn gdn_recurrence_recording_bf16(
         &mut self,
         convolved: DevicePtr,
@@ -415,6 +419,7 @@ pub trait KernelOps {
         value_head_dim: u32,
         output_scale: f32,
         record: RecurrenceRecord,
+        control: ChunkControl,
     ) -> Result<(), CudaError>;
     fn gdn_gated_rms_norm_bf16(
         &mut self,

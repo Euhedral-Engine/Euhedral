@@ -16,7 +16,7 @@
 )]
 
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{Auto, ByteSize, KvFormat, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, GdnPromptRecurrence, KvFormat, ModelSettings, Settings};
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
@@ -42,6 +42,8 @@ const LENGTH: usize = 2600;
 struct Machine {
     artifact: PathBuf,
     library: PathBuf,
+    /// The prompt recurrence the engines of a test run.
+    route: GdnPromptRecurrence,
 }
 
 fn machine() -> Option<Machine> {
@@ -51,13 +53,17 @@ fn machine() -> Option<Machine> {
         println!("skipped: euhedral.qwen.rco-artifact names no file");
         return None;
     }
-    Some(Machine { artifact, library })
+    Some(Machine {
+        artifact,
+        library,
+        route: GdnPromptRecurrence::Rows,
+    })
 }
 
 /// The settings of a test engine over an attention cache of `format`.
-fn settings_in(artifact: &Path, sequences: u32, cache: ByteSize, format: Auto<KvFormat>) -> Settings {
+fn settings_in(machine: &Machine, sequences: u32, cache: ByteSize, format: Auto<KvFormat>) -> Settings {
     let mut settings = Settings::with_model(ModelSettings {
-        artifact: artifact.to_path_buf(),
+        artifact: machine.artifact.clone(),
         name: "test".to_string(),
     });
     settings.context.max_tokens = 4096;
@@ -65,15 +71,13 @@ fn settings_in(artifact: &Path, sequences: u32, cache: ByteSize, format: Auto<Kv
     settings.kernels.graphs.captures_per_view = 8;
     settings.batching.max_sequences = sequences;
     settings.prefix_cache.size = cache;
+    settings.kernels.gdn_prompt_recurrence = machine.route;
     settings
 }
 
 /// The engine without a prefix cache, from the cache of engines: it holds nothing a test could find, so tests share it.
 fn cold_in(machine: &Machine, format: Auto<KvFormat>) -> (common::Card, Arc<EngineRuntime>) {
-    common::engine(
-        &settings_in(&machine.artifact, 1, ByteSize(0), format),
-        &machine.library,
-    )
+    common::engine(&settings_in(machine, 1, ByteSize(0), format), &machine.library)
 }
 
 /// Starts the engine with `sequences` sequences and a prefix cache of `cache` bytes (0: off).
@@ -88,10 +92,7 @@ fn start_in(
     cache: ByteSize,
     format: Auto<KvFormat>,
 ) -> (Closer, Arc<EngineRuntime>) {
-    common::start_engine(
-        &settings_in(&machine.artifact, sequences, cache, format),
-        &machine.library,
-    )
+    common::start_engine(&settings_in(machine, sequences, cache, format), &machine.library)
 }
 
 /// A prompt of `LENGTH` tokens whose first `shared` tokens are those of every prompt of `seed` 0 and whose others
@@ -217,18 +218,27 @@ fn cases() -> Vec<(&'static str, Vec<u32>, SamplingConfig, usize)> {
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_restored_prefix_gives_the_tokens_of_a_cold_run() {
-    restored_prefix_equals_cold(Auto::Auto);
+    restored_prefix_equals_cold(Auto::Auto, GdnPromptRecurrence::Rows);
 }
 
 /// The captured checkpoint pages and the restore copy move the FP8 rows and scales whole.
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_restored_prefix_gives_the_tokens_of_a_cold_run_over_an_fp8_cache() {
-    restored_prefix_equals_cold(Auto::Value(KvFormat::Fp8));
+    restored_prefix_equals_cold(Auto::Value(KvFormat::Fp8), GdnPromptRecurrence::Rows);
 }
 
-fn restored_prefix_equals_cold(format: Auto<KvFormat>) {
-    let Some(machine) = machine() else { return };
+/// The checkpoints a prompt leaves lie on the chunked recurrence's grid: a prefix restored from them continues to the
+/// tokens of the uncut cold run.
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_restored_prefix_gives_the_tokens_of_a_cold_run_under_the_chunked_recurrence() {
+    restored_prefix_equals_cold(Auto::Auto, GdnPromptRecurrence::Chunked);
+}
+
+fn restored_prefix_equals_cold(format: Auto<KvFormat>, route: GdnPromptRecurrence) {
+    let Some(mut machine) = machine() else { return };
+    machine.route = route;
     // The cold references: the cache is off.
     let (card, runtime) = cold_in(&machine, format);
     let cold: Vec<Recording> = cases()

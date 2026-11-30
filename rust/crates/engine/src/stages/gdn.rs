@@ -10,7 +10,7 @@
 //! admitted: the stage only reads them.
 
 use euhedral_graph::{Stage, StageCx, StageError, Submitted};
-use euhedral_inference_cuda::{ConvolutionRecord, CudaError, DevicePtr, KernelOps, RecurrenceRecord};
+use euhedral_inference_cuda::{ChunkControl, ConvolutionRecord, CudaError, DevicePtr, KernelOps, RecurrenceRecord};
 
 use super::{Launch, Quantum, QuantumKind, Segment, eager, fatal, launch_u32};
 use crate::state::gdn::{GdnSpeculative, GdnState};
@@ -261,16 +261,25 @@ pub struct GdnRecurrence {
     convolved: BufferSlot,
     alpha: BufferSlot,
     beta: BufferSlot,
+    control: BufferSlot,
     output: BufferSlot,
 }
 
 impl GdnRecurrence {
-    pub fn new(layer: usize, convolved: BufferSlot, alpha: BufferSlot, beta: BufferSlot, output: BufferSlot) -> Self {
+    pub fn new(
+        layer: usize,
+        convolved: BufferSlot,
+        alpha: BufferSlot,
+        beta: BufferSlot,
+        control: BufferSlot,
+        output: BufferSlot,
+    ) -> Self {
         Self {
             layer,
             convolved,
             alpha,
             beta,
+            control,
             output,
         }
     }
@@ -284,9 +293,15 @@ impl Launch for GdnRecurrence {
         for segment in quantum.segments() {
             let state = layer_state(segment, self.layer)?;
             let offset = segment.row_offset as u64;
-            let control = offset * u64::from(value_heads) * 4;
-            let alpha = quantum.slot(self.alpha).offset(control);
-            let beta = quantum.slot(self.beta).offset(control);
+            let (rows_bytes, control) = segment_arguments(
+                offset,
+                segment.start_position,
+                value_heads,
+                quantum.slot(self.control),
+                quantum.slot_bytes(self.control),
+            );
+            let alpha = quantum.slot(self.alpha).offset(rows_bytes);
+            let beta = quantum.slot(self.beta).offset(rows_bytes);
             // A verification records the state and the control rows the kernel reads, for the replay of a partial
             // acceptance.
             let record = if quantum.kind == QuantumKind::Verify {
@@ -313,6 +328,7 @@ impl Launch for GdnRecurrence {
                     launch_u32(config.linear_value_head_dim, "the value head dimension")?,
                     output_scale(config.linear_key_head_dim),
                     record,
+                    control,
                 )
                 .map_err(fatal)?;
         }
@@ -358,11 +374,48 @@ impl Launch for GdnGatedRmsNorm {
     }
 }
 
+/// What a segment's launch reads at its place: the bytes into the alpha and beta slots of its first row (4 bytes a
+/// value head, from the segment's row offset among the quantum's rows), and the chunk control, which is the whole
+/// control slot whatever the segment's rows and the position in its sequence of its first row (not its row offset). A
+/// quantum's segments launch in order on one lane, so each one's control is written and read before the next one's
+/// launch begins.
+fn segment_arguments(
+    row_offset: u64,
+    start_position: u64,
+    value_heads: u32,
+    control_base: DevicePtr,
+    control_bytes: u64,
+) -> (u64, ChunkControl) {
+    let control = ChunkControl {
+        pointer: control_base,
+        bytes: control_bytes,
+        start_row: start_position,
+    };
+    (row_offset * u64::from(value_heads) * 4, control)
+}
+
 eager!(GdnProjectControl, GdnConvolution, GdnRecurrence, GdnGatedRmsNorm);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn address(address: u64) -> DevicePtr {
+        // SAFETY: the address is only compared, never dereferenced.
+        unsafe { DevicePtr::from_raw(address) }
+    }
+
+    #[test]
+    fn each_segment_gets_the_whole_control_slot_at_its_start_position_and_its_rows_scalars() {
+        // (row offset, start position): the offset counts rows of the quantum, the position rows of the sequence.
+        for (row_offset, start_position) in [(0, 4096), (7, 0), (40, 16)] {
+            let (scalars, control) = segment_arguments(row_offset, start_position, 48, address(0x4000), 48 * 3328 * 3);
+            assert_eq!(scalars, row_offset * 48 * 4);
+            assert_eq!(control.pointer, address(0x4000));
+            assert_eq!(control.bytes, 48 * 3328 * 3);
+            assert_eq!(control.start_row, start_position);
+        }
+    }
 
     #[test]
     fn the_recurrence_scale_is_the_float_of_the_double_root() {

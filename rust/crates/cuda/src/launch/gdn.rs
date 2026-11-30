@@ -7,18 +7,68 @@
 use crate::DevicePtr;
 use crate::kernel;
 use crate::launch::catalog::{Arguments, KernelId, Launch};
-use crate::launch::{Modes, PlanError};
+use crate::launch::{Dispatch, GdnPromptRecurrence, Modes, PlanError};
 
 const PROJECT_CONTROL: KernelId = kernel!("euhedral_gdn_project_control_fp32");
 const PROJECT_CONTROL_TILED: KernelId = kernel!("euhedral_gdn_project_control_8x4_fp32");
 const CONVOLUTION: KernelId = kernel!("euhedral_gdn_convolution_bf16");
 const RECURRENCE: KernelId = kernel!("euhedral_gdn_recurrence_bf16");
 const RECURRENCE_C8: KernelId = kernel!("euhedral_gdn_recurrence_c8_bf16");
+const CHUNK_PREPARE: KernelId = kernel!("euhedral_gdn_chunk_prepare_bf16");
+const CHUNK_RECURRENCE: KernelId = kernel!("euhedral_gdn_chunk_recurrence_bf16");
 const GATED_RMS_NORM: KernelId = kernel!("euhedral_gdn_gated_rms_norm_bf16");
 
 /// The fewest rows at which the 8-row by 4-head kernel runs (`gdn_project_control_fp32`). Below it
 /// the per-row kernel's one block per row and head fills the device better.
 const TILED_FROM_ROWS: u32 = 48;
+
+/// Rows per chunk of the chunked recurrence; a prompt launch starts on a multiple of it.
+pub const CHUNK_ROWS: u32 = 16;
+/// Bytes of one control block (one chunk of one value head) the chunk prepare kernel writes.
+pub const CONTROL_BLOCK_BYTES: u64 = 3328;
+/// Threads per block of the chunk prepare kernel.
+const CHUNK_PREPARE_THREADS: u32 = 256;
+/// The most value heads per key head the chunk prepare kernel solves (one warp each).
+const CHUNK_MAX_GROUP: u32 = 8;
+/// The value-column tiles of 16 columns per value head; the chunk recurrence launches one warp per tile.
+const CHUNK_TILES_PER_HEAD: u64 = 8;
+
+/// The bytes of control a launch of `rows` rows over `value_heads` value heads needs: one block per chunk and head.
+/// `None` when the product does not fit 64 bits.
+pub const fn control_bytes(rows: u32, value_heads: u32) -> Option<u64> {
+    match (rows.div_ceil(CHUNK_ROWS) as u64).checked_mul(value_heads as u64) {
+        Some(blocks) => blocks.checked_mul(CONTROL_BLOCK_BYTES),
+        None => None,
+    }
+}
+
+/// What the chunked route reads of a launch besides the buffers of the row kernels: the control workspace, its size
+/// and the position of the launch's first row in its sequence. The row routes ignore all of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkControl {
+    /// The control workspace the chunked route writes and reads.
+    pub pointer: DevicePtr,
+    /// The bytes `pointer` holds.
+    pub bytes: u64,
+    /// The position in its sequence of the launch's first row; the chunked route takes only a multiple of
+    /// [`CHUNK_ROWS`].
+    pub start_row: u64,
+}
+
+impl ChunkControl {
+    /// No control workspace: a launch the chunked route refuses.
+    pub const NONE: ChunkControl = ChunkControl {
+        pointer: DevicePtr::NULL,
+        bytes: 0,
+        start_row: 0,
+    };
+}
+
+/// Dynamic shared bytes of the chunk recurrence at `warps` warps per block: two stages of the chunk's keys, queries
+/// and control block, plus each warp's value rows.
+const fn chunk_recurrence_shared_bytes(warps: u32) -> u32 {
+    2 * (11_520 + 512 * warps)
+}
 
 /// The shape of `gdn_project_control_fp32`.
 #[derive(Clone, Copy, Debug)]
@@ -174,6 +224,14 @@ pub struct RecurrenceShape {
     pub output_scale: f32,
     /// Where the kernel records the state it reads and the control rows it consumes, or [`RecurrenceRecord::NONE`].
     pub record: RecurrenceRecord,
+    /// The chunk control workspace the chunked route writes and reads, [`control_bytes`]`(rows, value_heads)` bytes at
+    /// least; ignored (and may be null) on the row routes.
+    pub control: DevicePtr,
+    /// The bytes `control` holds.
+    pub control_bytes: u64,
+    /// The position in its sequence of the launch's first row. The chunked route takes only a multiple of
+    /// [`CHUNK_ROWS`].
+    pub start_row: u64,
 }
 
 /// The buffers a recurrence launch records its state and control rows into, for a replay: all null or all set.
@@ -198,11 +256,25 @@ impl RecurrenceRecord {
     }
 }
 
-/// One launch of `value_heads * 128 / 8` blocks of 32
-/// threads. The column-owned kernel (c8) runs for two or more rows, or a prompt's rows at any count (`modes.prompt`),
-/// not row-exact, not exact, when the convolved, state and recorded-state pointers are 16-byte aligned
-/// (`gdn_recurrence_bf16`); the warp kernel runs otherwise.
-pub fn plan_recurrence(shape: &RecurrenceShape, modes: Modes, sink: &mut impl FnMut(Launch)) -> Result<(), PlanError> {
+/// The route of the recurrence, in this order. Row-exact execution and exact numerics take the row kernels. A prompt
+/// under `dispatch.gdn_prompt_recurrence == Chunked` takes the chunked route: the prepare launch, then the
+/// recurrence launch that reads its control blocks, two launches that must run in order on one stream. Anything else
+/// takes one launch of `value_heads * 128 / 8` blocks of 32 threads: the column-owned kernel (c8) for two or more
+/// rows (a prompt's rows at any count), when the convolved, state and recorded-state pointers are 16-byte aligned
+/// (`gdn_recurrence_bf16`), the warp kernel otherwise.
+///
+/// Refuses with [`PlanError::InvalidArgument`] a null pointer, a zero count, heads that do not divide, a head
+/// dimension other than 128, a bad scale, a partial record and, on the chunked route only: a set record, a group of
+/// more than 8 value heads per key head, an off-grid `start_row`, a null or too small `control`, a `convolved`,
+/// `control` or state pointer that is not 16-byte aligned, an `output` that is not 2-byte aligned, an `alpha` or
+/// `beta` that is not 4-byte aligned, and `warps` other than 1, 2, 4 or 8. Refuses with [`PlanError::SizeOverflow`] a
+/// grid that does not fit `u32`. A refusal pushes no launch.
+pub fn plan_recurrence(
+    shape: &RecurrenceShape,
+    modes: Modes,
+    dispatch: &Dispatch,
+    sink: &mut impl FnMut(Launch),
+) -> Result<(), PlanError> {
     let s = shape;
     if s.convolved.is_null()
         || s.alpha.is_null()
@@ -224,6 +296,13 @@ pub fn plan_recurrence(shape: &RecurrenceShape, modes: Modes, sink: &mut impl Fn
     let rows_count = u64::from(s.value_heads) * u64::from(s.value_head_dim);
     if rows_count > u64::from(u32::MAX) {
         return Err(PlanError::SizeOverflow);
+    }
+    if !modes.exact_numerics
+        && !modes.row_exact
+        && modes.prompt
+        && let GdnPromptRecurrence::Chunked { warps } = dispatch.gdn_prompt_recurrence
+    {
+        return plan_chunked_recurrence(s, warps, sink);
     }
     let args = Arguments::new()
         .pointer(s.convolved)
@@ -252,6 +331,64 @@ pub fn plan_recurrence(shape: &RecurrenceShape, modes: Modes, sink: &mut impl Fn
         [32, 1, 1],
         0,
         args,
+    ));
+    Ok(())
+}
+
+/// The prepare launch and the recurrence launch of the chunked route, for a shape whose common fields the caller has
+/// checked. Neither kernel checks the grid, the dynamic shared bytes, the alignment or the control size, so every
+/// one is settled here before the first launch is pushed.
+fn plan_chunked_recurrence(s: &RecurrenceShape, warps: u32, sink: &mut impl FnMut(Launch)) -> Result<(), PlanError> {
+    if !matches!(warps, 1 | 2 | 4 | 8)
+        || s.record != RecurrenceRecord::NONE
+        || s.value_heads / s.key_heads > CHUNK_MAX_GROUP
+        || !s.start_row.is_multiple_of(u64::from(CHUNK_ROWS))
+        || s.control.is_null()
+        || (s.convolved.get() | s.control.get() | s.recurrent_state.get()) & 15 != 0
+        || s.output.get() & 1 != 0
+        || (s.alpha.get() | s.beta.get()) & 3 != 0
+    {
+        return Err(PlanError::InvalidArgument);
+    }
+    let needed = control_bytes(s.rows, s.value_heads).ok_or(PlanError::SizeOverflow)?;
+    if s.control_bytes < needed {
+        return Err(PlanError::InvalidArgument);
+    }
+    let chunks = s.rows.div_ceil(CHUNK_ROWS);
+    let prepare_blocks =
+        u32::try_from(u64::from(chunks) * u64::from(s.key_heads)).map_err(|_| PlanError::SizeOverflow)?;
+    let recurrence_blocks = u32::try_from(u64::from(s.value_heads) * CHUNK_TILES_PER_HEAD / u64::from(warps))
+        .map_err(|_| PlanError::SizeOverflow)?;
+    let prepare_args = Arguments::new()
+        .pointer(s.convolved)
+        .pointer(s.alpha)
+        .pointer(s.beta)
+        .pointer(s.control)
+        .u32(s.rows)
+        .u32(s.key_heads)
+        .u32(s.value_heads)
+        .f32(s.output_scale);
+    let recurrence_args = Arguments::new()
+        .pointer(s.convolved)
+        .pointer(s.control)
+        .pointer(s.recurrent_state)
+        .pointer(s.output)
+        .u32(s.rows)
+        .u32(s.key_heads)
+        .u32(s.value_heads);
+    sink(Launch::new(
+        CHUNK_PREPARE,
+        [prepare_blocks, 1, 1],
+        [CHUNK_PREPARE_THREADS, 1, 1],
+        0,
+        prepare_args,
+    ));
+    sink(Launch::new(
+        CHUNK_RECURRENCE,
+        [recurrence_blocks, 1, 1],
+        [32 * warps, 1, 1],
+        chunk_recurrence_shared_bytes(warps),
+        recurrence_args,
     ));
     Ok(())
 }
@@ -624,6 +761,9 @@ mod tests {
             value_head_dim: 128,
             output_scale: 0.088_388_35,
             record: RecurrenceRecord::NONE,
+            control: DevicePtr::NULL,
+            control_bytes: 0,
+            start_row: 0,
         }
     }
 
@@ -638,7 +778,10 @@ mod tests {
             exact_numerics,
             prompt: false,
         };
-        (plan_recurrence(shape, modes, &mut |l| launches.push(l)), launches)
+        (
+            plan_recurrence(shape, modes, &Dispatch::measured(70), &mut |l| launches.push(l)),
+            launches,
+        )
     }
 
     const C8: KernelId = kernel!("euhedral_gdn_recurrence_c8_bf16");
@@ -696,7 +839,9 @@ mod tests {
                 prompt: true,
             };
             let mut launches = Vec::new();
-            let result = plan_recurrence(&recurrence(rows), modes, &mut |l| launches.push(l));
+            let result = plan_recurrence(&recurrence(rows), modes, &Dispatch::measured(70), &mut |l| {
+                launches.push(l)
+            });
             one(result, launches).kernel
         };
         assert_eq!(kernel_of(1, false, false), C8);
@@ -712,7 +857,7 @@ mod tests {
             prompt: true,
             ..Modes::default()
         };
-        let result = plan_recurrence(&unaligned, modes, &mut |l| launches.push(l));
+        let result = plan_recurrence(&unaligned, modes, &Dispatch::measured(70), &mut |l| launches.push(l));
         assert_eq!(one(result, launches).kernel, WARP);
     }
 
@@ -943,6 +1088,369 @@ mod tests {
         ] {
             let (result, launches) = plan_gated(&bad);
             assert_eq!((result, launches.len()), (Err(PlanError::InvalidArgument), 0));
+        }
+    }
+
+    const PREPARE: KernelId = kernel!("euhedral_gdn_chunk_prepare_bf16");
+    const CHUNKED: KernelId = kernel!("euhedral_gdn_chunk_recurrence_bf16");
+
+    const PROMPT: Modes = Modes {
+        row_exact: false,
+        exact_numerics: false,
+        prompt: true,
+    };
+
+    fn chunked(warps: u32) -> Dispatch {
+        Dispatch {
+            gdn_prompt_recurrence: GdnPromptRecurrence::Chunked { warps },
+            ..Dispatch::measured(70)
+        }
+    }
+
+    /// A shape the chunked route takes: 48 value heads over 16 key heads, aligned, on the grid, with a whole control.
+    fn chunked_shape(rows: u32) -> RecurrenceShape {
+        RecurrenceShape {
+            control: ptr(0x10000),
+            control_bytes: control_bytes(rows, 48).unwrap(),
+            start_row: 32,
+            alpha: ptr(0x2004),
+            beta: ptr(0x3004),
+            output: ptr(0x5002),
+            ..recurrence(rows)
+        }
+    }
+
+    fn plan_with(shape: &RecurrenceShape, modes: Modes, dispatch: &Dispatch) -> (Result<(), PlanError>, Vec<Launch>) {
+        let mut launches = Vec::new();
+        (
+            plan_recurrence(shape, modes, dispatch, &mut |l| launches.push(l)),
+            launches,
+        )
+    }
+
+    fn refused(shape: &RecurrenceShape, error: PlanError) {
+        let (result, launches) = plan_with(shape, PROMPT, &chunked(4));
+        assert_eq!((result, launches.len()), (Err(error), 0));
+    }
+
+    #[test]
+    fn chunked_route_refuses_an_off_grid_start_row() {
+        for start_row in [1, 15, 17, 4097] {
+            refused(
+                &RecurrenceShape {
+                    start_row,
+                    ..chunked_shape(64)
+                },
+                PlanError::InvalidArgument,
+            );
+        }
+        let (result, launches) = plan_with(
+            &RecurrenceShape {
+                start_row: 0,
+                ..chunked_shape(64)
+            },
+            PROMPT,
+            &chunked(4),
+        );
+        assert_eq!((result, launches.len()), (Ok(()), 2));
+    }
+
+    #[test]
+    fn chunked_route_refuses_a_null_control() {
+        refused(
+            &RecurrenceShape {
+                control: DevicePtr::NULL,
+                ..chunked_shape(64)
+            },
+            PlanError::InvalidArgument,
+        );
+    }
+
+    #[test]
+    fn chunked_route_refuses_a_control_smaller_than_one_block_per_chunk_and_head() {
+        let shape = chunked_shape(17);
+        assert_eq!(shape.control_bytes, 2 * 48 * 3328);
+        refused(
+            &RecurrenceShape {
+                control_bytes: shape.control_bytes - 1,
+                ..shape
+            },
+            PlanError::InvalidArgument,
+        );
+        // 208 bytes per row per head is too small for a launch that is not a multiple of 16 rows.
+        refused(
+            &RecurrenceShape {
+                control_bytes: 17 * 48 * 208,
+                ..shape
+            },
+            PlanError::InvalidArgument,
+        );
+        let (result, launches) = plan_with(&shape, PROMPT, &chunked(4));
+        assert_eq!((result, launches.len()), (Ok(()), 2));
+    }
+
+    #[test]
+    fn chunked_route_refuses_an_unaligned_control() {
+        refused(
+            &RecurrenceShape {
+                control: ptr(0x10008),
+                ..chunked_shape(64)
+            },
+            PlanError::InvalidArgument,
+        );
+    }
+
+    #[test]
+    fn chunked_route_refuses_an_unaligned_convolved() {
+        refused(
+            &RecurrenceShape {
+                convolved: ptr(0x1008),
+                ..chunked_shape(64)
+            },
+            PlanError::InvalidArgument,
+        );
+    }
+
+    #[test]
+    fn chunked_route_refuses_an_unaligned_state() {
+        refused(
+            &RecurrenceShape {
+                recurrent_state: ptr(0x4008),
+                ..chunked_shape(64)
+            },
+            PlanError::InvalidArgument,
+        );
+    }
+
+    #[test]
+    fn chunked_route_refuses_an_unaligned_output() {
+        refused(
+            &RecurrenceShape {
+                output: ptr(0x5001),
+                ..chunked_shape(64)
+            },
+            PlanError::InvalidArgument,
+        );
+    }
+
+    #[test]
+    fn chunked_route_refuses_an_unaligned_alpha_or_beta() {
+        refused(
+            &RecurrenceShape {
+                alpha: ptr(0x2002),
+                ..chunked_shape(64)
+            },
+            PlanError::InvalidArgument,
+        );
+        refused(
+            &RecurrenceShape {
+                beta: ptr(0x3002),
+                ..chunked_shape(64)
+            },
+            PlanError::InvalidArgument,
+        );
+    }
+
+    #[test]
+    fn chunked_route_refuses_a_recording_launch() {
+        let record = RecurrenceRecord {
+            state: ptr(0x6000),
+            alpha: ptr(0x7000),
+            beta: ptr(0x8000),
+        };
+        refused(
+            &RecurrenceShape {
+                record,
+                ..chunked_shape(64)
+            },
+            PlanError::InvalidArgument,
+        );
+    }
+
+    #[test]
+    fn chunked_route_refuses_more_than_eight_value_heads_per_key_head() {
+        let shape = |value_heads| RecurrenceShape {
+            key_heads: 1,
+            value_heads,
+            control_bytes: control_bytes(64, value_heads).unwrap(),
+            ..chunked_shape(64)
+        };
+        refused(&shape(9), PlanError::InvalidArgument);
+        let (result, launches) = plan_with(&shape(8), PROMPT, &chunked(4));
+        assert_eq!((result, launches.len()), (Ok(()), 2));
+    }
+
+    #[test]
+    fn chunked_route_refuses_warps_other_than_1_2_4_8() {
+        for warps in [0, 3, 5, 6, 7, 9, 16, u32::MAX] {
+            let (result, launches) = plan_with(&chunked_shape(64), PROMPT, &chunked(warps));
+            assert_eq!(
+                (result, launches.len()),
+                (Err(PlanError::InvalidArgument), 0),
+                "warps {warps}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_route_refuses_a_grid_that_overflows_u32() {
+        // 2^28 chunks of 16 key heads is 2^32 prepare blocks.
+        let shape = RecurrenceShape {
+            control_bytes: u64::MAX,
+            ..chunked_shape(u32::MAX)
+        };
+        refused(&shape, PlanError::SizeOverflow);
+    }
+
+    #[test]
+    fn chunked_route_refuses_a_control_size_that_overflows_64_bits() {
+        // 2^28 chunks of 2^25 - 8 value heads of 3,328 bytes is more than 2^64; the grids themselves fit u32.
+        assert_eq!(control_bytes(u32::MAX, (1 << 25) - 8), None);
+        let shape = RecurrenceShape {
+            key_heads: ((1 << 25) - 8) / 8,
+            value_heads: (1 << 25) - 8,
+            control_bytes: u64::MAX,
+            ..chunked_shape(u32::MAX)
+        };
+        refused(&shape, PlanError::SizeOverflow);
+    }
+
+    #[test]
+    fn the_row_routes_ignore_what_only_the_chunked_route_needs() {
+        // The same inputs the chunked route refuses, under every route that is not it.
+        let bad = RecurrenceShape {
+            control: DevicePtr::NULL,
+            control_bytes: 0,
+            start_row: 7,
+            ..chunked_shape(64)
+        };
+        let route = [
+            (PROMPT, Dispatch::measured(70)),
+            (
+                Modes {
+                    row_exact: true,
+                    ..PROMPT
+                },
+                chunked(4),
+            ),
+            (
+                Modes {
+                    exact_numerics: true,
+                    ..PROMPT
+                },
+                chunked(4),
+            ),
+            (Modes::default(), chunked(4)),
+            (
+                Modes {
+                    prompt: true,
+                    row_exact: true,
+                    exact_numerics: true,
+                },
+                chunked(3),
+            ),
+        ];
+        for (modes, dispatch) in route {
+            let (result, launches) = plan_with(&bad, modes, &dispatch);
+            assert_ne!(one(result, launches).kernel, CHUNKED);
+        }
+    }
+
+    #[test]
+    fn the_route_is_chunked_only_for_a_prompt_that_is_neither_row_exact_nor_exact_under_chunked() {
+        for bits in 0..16u32 {
+            let modes = Modes {
+                row_exact: bits & 1 != 0,
+                exact_numerics: bits & 2 != 0,
+                prompt: bits & 4 != 0,
+            };
+            let dispatch = if bits & 8 != 0 {
+                chunked(4)
+            } else {
+                Dispatch::measured(70)
+            };
+            let (result, launches) = plan_with(&chunked_shape(64), modes, &dispatch);
+            assert_eq!(result, Ok(()), "bits {bits}");
+            let takes_chunked = modes.prompt && !modes.row_exact && !modes.exact_numerics && bits & 8 != 0;
+            let kernels: Vec<_> = launches.iter().map(|l| l.kernel).collect();
+            if takes_chunked {
+                assert_eq!(kernels, [PREPARE, CHUNKED], "bits {bits}");
+            } else {
+                assert_eq!(kernels.len(), 1, "bits {bits}");
+                assert!(kernels[0] == C8 || kernels[0] == WARP, "bits {bits}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_one_row_prompt_launch_takes_the_chunked_route() {
+        let (result, launches) = plan_with(&chunked_shape(1), PROMPT, &chunked(4));
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            launches.iter().map(|l| l.kernel).collect::<Vec<_>>(),
+            [PREPARE, CHUNKED]
+        );
+        assert_eq!(launches[0].grid, [16, 1, 1]);
+        // A one-row launch that is not a prompt keeps the warp kernel.
+        let (result, launches) = plan_with(&chunked_shape(1), Modes::default(), &chunked(4));
+        assert_eq!(one(result, launches).kernel, WARP);
+    }
+
+    #[test]
+    fn the_chunked_launches_have_the_grid_block_and_shared_bytes_of_each_warp_count() {
+        // (warps, recurrence blocks, recurrence shared bytes): 48 * 8 / W blocks, 2 * (11520 + 512 W) bytes.
+        for (warps, blocks, shared) in [(1, 384, 24_064), (2, 192, 25_088), (4, 96, 27_136), (8, 48, 31_232)] {
+            for rows in [1u32, 16, 17, 2048] {
+                let shape = chunked_shape(rows);
+                let (result, launches) = plan_with(&shape, PROMPT, &chunked(warps));
+                assert_eq!(result, Ok(()));
+                let [prepare, recurrence] = launches[..] else {
+                    panic!("two launches expected")
+                };
+                let chunks = rows.div_ceil(16);
+                assert_eq!(prepare.kernel, PREPARE);
+                assert_eq!(
+                    (prepare.grid, prepare.block, prepare.shared_bytes),
+                    ([chunks * 16, 1, 1], [256, 1, 1], 0)
+                );
+                assert_eq!(recurrence.kernel, CHUNKED);
+                assert_eq!(
+                    (recurrence.grid, recurrence.block, recurrence.shared_bytes),
+                    ([blocks, 1, 1], [32 * warps, 1, 1], shared),
+                    "warps {warps}"
+                );
+                // Both launches carry the rows and heads the other one sees, and the same control block.
+                assert_eq!(prepare.args.words()[3], shape.control.get());
+                assert_eq!(recurrence.args.words()[1], shape.control.get());
+                assert_eq!(prepare.args.words()[4..7], recurrence.args.words()[4..7]);
+                assert_eq!(prepare.args.words()[4..7], [u64::from(rows), 16, 48]);
+                assert_eq!(prepare.args.f32_at(7), Some(0.088_388_35));
+                assert!(!prepare.programmatic && !recurrence.programmatic);
+            }
+        }
+    }
+
+    #[test]
+    fn the_chunked_recurrence_shared_bytes_fit_the_catalog_opt_in() {
+        let opt_in = CHUNK_RECURRENCE.spec().shared_opt_in_bytes;
+        for warps in [1, 2, 4, 8] {
+            assert!(chunk_recurrence_shared_bytes(warps) <= opt_in);
+        }
+        assert_eq!(chunk_recurrence_shared_bytes(8), opt_in);
+    }
+
+    #[test]
+    fn under_rows_the_launches_are_the_same_whatever_the_control_fields_hold() {
+        for modes in [PROMPT, Modes::default()] {
+            let (result, launches) = plan_with(&recurrence(64), modes, &Dispatch::measured(70));
+            let expected = one(result, launches);
+            let (result, launches) = plan_with(&chunked_shape(64), modes, &Dispatch::measured(70));
+            let with_control = one(result, launches);
+            assert_eq!(expected.kernel, C8);
+            assert_eq!(
+                (expected.grid, expected.block, expected.shared_bytes),
+                (with_control.grid, with_control.block, with_control.shared_bytes)
+            );
         }
     }
 }

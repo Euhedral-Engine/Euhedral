@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use euhedral_inference_cuda::launch::gdn::{CHUNK_ROWS, CONTROL_BLOCK_BYTES};
 use euhedral_inference_cuda::{AllocationId, CudaError, CudaLibrary, DeviceBuffer, DevicePtr};
 use euhedral_memory::Claim;
 use thiserror::Error;
@@ -59,13 +60,16 @@ pub enum BufferSlot {
     MtpNormed,
     /// MTP stem scratch: the packed `[embedding; hidden]` rows.
     MtpPacked,
+    /// The chunked recurrence's control blocks: [`CONTROL_BLOCK_BYTES`] per 16-row chunk per value head, so a row
+    /// holds 208 bytes per value head and the rows are counted on the 16-row grid ([`slot_rows`]).
+    GdnChunkControl,
     /// The quantum's input record: its token ids (32-bit), then its start positions (64-bit, 8-byte aligned).
     TokenIds,
 }
 
 impl BufferSlot {
     /// Every slot, in allocation order.
-    pub const ALL: [BufferSlot; 25] = [
+    pub const ALL: [BufferSlot; 26] = [
         BufferSlot::HiddenState,
         BufferSlot::MixerHidden,
         BufferSlot::FinalHiddenState,
@@ -90,6 +94,7 @@ impl BufferSlot {
         BufferSlot::Logits,
         BufferSlot::MtpNormed,
         BufferSlot::MtpPacked,
+        BufferSlot::GdnChunkControl,
         BufferSlot::TokenIds,
     ];
 
@@ -133,6 +138,8 @@ impl BufferSlot {
             BufferSlot::Swiglu => (intermediate, Element::Bf16),
             BufferSlot::Logits => (config.vocab_size as u64, Element::Bf16),
             BufferSlot::MtpPacked => (2 * hidden, Element::Bf16),
+            // One FP32 per 4 bytes of a control block's 3,328 per 16 rows.
+            BufferSlot::GdnChunkControl => (heads * CONTROL_BLOCK_BYTES / u64::from(CHUNK_ROWS) / 4, Element::Fp32),
             BufferSlot::TokenIds => return None,
         })
     }
@@ -182,18 +189,21 @@ pub fn input_record_bytes(rows: u64) -> u64 {
 /// step's quanta together, one record each (`Workspace::allocate_with_records`).
 pub const INPUT_RECORDS: u64 = 2;
 
+/// The rows `slot` holds for a launch of `rows` rows (`logits_rows` for the logits): the control blocks are counted
+/// on the 16-row grid, every other slot holds its rows as they are.
+pub fn slot_rows(slot: BufferSlot, rows: u64, logits_rows: u64) -> u64 {
+    match slot {
+        BufferSlot::Logits => logits_rows,
+        BufferSlot::GdnChunkControl => rows.div_ceil(u64::from(CHUNK_ROWS)) * u64::from(CHUNK_ROWS),
+        _ => rows,
+    }
+}
+
 /// Bytes of `slot` in a workspace of `rows`.
 pub fn slot_bytes(config: &ModelConfig, slot: BufferSlot, rows: WorkspaceRows) -> u64 {
     match slot.row(config) {
         None => input_record_bytes(rows.rows),
-        Some((width, element)) => {
-            let slot_rows = if slot == BufferSlot::Logits {
-                rows.logits_rows
-            } else {
-                rows.rows
-            };
-            slot_rows * width * element.bytes()
-        }
+        Some((width, element)) => slot_rows(slot, rows.rows, rows.logits_rows) * width * element.bytes(),
     }
 }
 
@@ -383,12 +393,7 @@ impl WorkspaceView<'_> {
         match slot.row(config) {
             None => input_record_bytes(self.rows),
             Some((width, element)) => {
-                let rows = if slot == BufferSlot::Logits {
-                    self.workspace.rows.logits_rows
-                } else {
-                    self.rows
-                };
-                rows * width * element.bytes()
+                slot_rows(slot, self.rows, self.workspace.rows.logits_rows) * width * element.bytes()
             }
         }
     }

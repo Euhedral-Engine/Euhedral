@@ -33,8 +33,9 @@ use crate::stages::transfer::{DiskTier, DiskTransfer, WeightTransfer};
 use crate::stages::{Launch, Quantum, StageLaunch};
 use crate::workspace::BufferSlot::{
     self, AttentionContext, AttentionQkNormalized, FfnDelta, FinalHiddenState, FinalNormalized, GateUp, GdnAlpha,
-    GdnBeta, GdnConvolved, GdnNormalized, GdnRecurrent, HiddenState, InputNormalized, Logits, MixerDelta, MixerHidden,
-    MtpNormed, MtpPacked, PostMixerNormalized, QkProjected, Swiglu as SwigluSlot, ValueZProjected,
+    GdnBeta, GdnChunkControl, GdnConvolved, GdnNormalized, GdnRecurrent, HiddenState, InputNormalized, Logits,
+    MixerDelta, MixerHidden, MtpNormed, MtpPacked, PostMixerNormalized, QkProjected, Swiglu as SwigluSlot,
+    ValueZProjected,
 };
 
 /// The weights of a model, found by layer and role: what the plan reads, whether they sit on a device or are only
@@ -382,7 +383,10 @@ impl Make {
                 input, output, swiglu, ..
             } => (vec![*input], once(*output).chain(*swiglu).collect()),
             Make::GdnConvolution { .. } => (vec![QkProjected, ValueZProjected], vec![GdnConvolved]),
-            Make::GdnRecurrence { .. } => (vec![GdnConvolved, GdnAlpha, GdnBeta], vec![GdnRecurrent]),
+            Make::GdnRecurrence { .. } => (
+                vec![GdnConvolved, GdnAlpha, GdnBeta],
+                vec![GdnRecurrent, GdnChunkControl],
+            ),
             Make::GdnGatedRmsNorm { .. } => (vec![GdnRecurrent, ValueZProjected], vec![GdnNormalized]),
             Make::QkNormRope { .. } => (vec![QkProjected], vec![AttentionQkNormalized]),
             Make::KvAppend { .. } => (vec![AttentionQkNormalized, ValueZProjected], vec![]),
@@ -518,7 +522,7 @@ impl Make {
             ),
             Make::GdnRecurrence { layer } => entry(
                 self.kind(),
-                GdnRecurrence::new(layer, GdnConvolved, GdnAlpha, GdnBeta, GdnRecurrent),
+                GdnRecurrence::new(layer, GdnConvolved, GdnAlpha, GdnBeta, GdnChunkControl, GdnRecurrent),
             ),
             Make::GdnGatedRmsNorm { weight } => entry(
                 self.kind(),

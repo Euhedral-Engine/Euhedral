@@ -50,6 +50,17 @@ pub(crate) fn advance(pointer: DevicePtr, bytes: u64) -> DevicePtr {
     unsafe { DevicePtr::from_raw(pointer.get().wrapping_add(bytes)) }
 }
 
+/// The kernel of a prompt's Gated DeltaNet recurrence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GdnPromptRecurrence {
+    /// The row kernels: one serial step per row.
+    #[default]
+    Rows,
+    /// The chunked kernels: one serial step per 16 rows. `warps` is the warps per block of the recurrence launch
+    /// (1, 2, 4 or 8; the planner refuses any other) and changes placement only, never a result.
+    Chunked { warps: u32 },
+}
+
 /// The launch choices that depend on the card: sized from the device, or measured on one card and set by the
 /// operator. Every launch is planned here and goes through `RusteeOps`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +73,8 @@ pub struct Dispatch {
     /// The fewest keys at which the fused verifier kernel serves each count of verified rows
     /// (`kernels.fused-verify-from`).
     pub fused_verify_from: [u32; FUSED_ROWS],
+    /// The recurrence kernel of a prompt (`kernels.gdn-prompt-recurrence`); other launches keep the row kernels.
+    pub gdn_prompt_recurrence: GdnPromptRecurrence,
 }
 
 impl Dispatch {
@@ -71,6 +84,7 @@ impl Dispatch {
             sm_count,
             rms_norm_decode_slices: DEFAULT_RMS_NORM_DECODE_SLICES,
             fused_verify_from: DEFAULT_FUSED_VERIFY_FROM,
+            gdn_prompt_recurrence: GdnPromptRecurrence::Rows,
         }
     }
 

@@ -18,6 +18,7 @@
 
 use std::path::Path;
 
+use euhedral_inference_cuda::launch::gdn::control_bytes;
 use euhedral_inference_cuda::launch::nvfp4::{nvfp4_native_scratch_bytes, skinny_target_ctas};
 use euhedral_inference_edrl::{TensorTable, WeightFormat};
 use euhedral_inference_engine::error::PlanError;
@@ -31,7 +32,7 @@ use euhedral_inference_engine::runtime::{resolve_sequences, sized_settings};
 use euhedral_inference_engine::workspace::{
     BufferSlot, WorkspaceError, WorkspaceRows, input_records, slot_bytes, workspace_bytes, workspace_bytes_with_records,
 };
-use euhedral_inference_settings::{Auto, ByteSize, KvFormat, Settings, SpeculationMode};
+use euhedral_inference_settings::{Auto, ByteSize, GdnPromptRecurrence, KvFormat, Settings, SpeculationMode};
 
 mod common;
 
@@ -47,7 +48,7 @@ const RCO_KV_32768: u64 = 603_979_776;
 const RCO_PAGE_BYTES: u64 = 294_912;
 const RCO_TRELLIS_SCRATCH_512: u64 = 160_669_696;
 /// The workspace at 512 rows, which holds one input record; this engine holds two (`INPUT_RECORDS`).
-const WORKSPACE_512: u64 = 172_140_552 + (512 * 4 + 8);
+const WORKSPACE_512: u64 = 172_140_552 + (512 * 4 + 8) + 512 * 48 * 208;
 /// The same for a sequence that drafts 4 tokens a step: each quantum of a step reads a record, 5 in all.
 const WORKSPACE_512_MTP4: u64 = WORKSPACE_512 + 3 * (512 * 4 + 8);
 
@@ -274,6 +275,23 @@ fn kv_spills_beyond_kv_cache_on_gpu_tokens_when_short() {
 }
 
 #[test]
+fn the_chunk_control_slot_holds_whole_chunks_of_16_rows() {
+    let config = config();
+    let bytes = |rows| {
+        let rows = WorkspaceRows { rows, logits_rows: 1 };
+        slot_bytes(&config, BufferSlot::GdnChunkControl, rows)
+    };
+    // One 3,328-byte block per chunk per value head (48): a launch of 17 rows needs two chunks, not 17 * 208 bytes.
+    assert_eq!(bytes(1), 48 * 3328);
+    assert_eq!(bytes(16), 48 * 3328);
+    assert_eq!(bytes(17), 2 * 48 * 3328);
+    assert_eq!(bytes(2048), 128 * 48 * 3328);
+    for rows in [1, 16, 17, 2048] {
+        assert_eq!(bytes(rows), control_bytes(rows as u32, 48).unwrap());
+    }
+}
+
+#[test]
 fn workspace_sized_for_prefill_chunk() {
     let config = config();
     // The buffers at 512 rows, the logits at a verification's rows (8), and the input record
@@ -287,6 +305,7 @@ fn workspace_sized_for_prefill_chunk() {
     assert_eq!(slot_bytes(&config, BufferSlot::GdnAlpha, rows), 512 * 48 * 4);
     assert_eq!(slot_bytes(&config, BufferSlot::Logits, rows), 8 * 248_320 * 2);
     assert_eq!(slot_bytes(&config, BufferSlot::TokenIds, rows), 512 * 4 + 8);
+    assert_eq!(slot_bytes(&config, BufferSlot::GdnChunkControl, rows), 32 * 48 * 3328);
     // The plan sizes the workspace from batching.prefill-chunk-tokens.
     let mut settings = settings(32_768);
     settings.batching.prefill_chunk_tokens = Auto::Value(256);
@@ -1328,6 +1347,23 @@ fn a_stated_chunk_is_kept_exactly_and_the_prefix_cache_refuses_one_it_cannot_run
         error.contains("2048") && error.contains("1024") && error.contains("drafter"),
         "{error}"
     );
+}
+
+#[test]
+fn a_stated_chunk_is_a_multiple_of_the_chunked_recurrences_rows_unless_the_rows_route_is_set() {
+    let (config, table) = (config(), rco_table());
+    let stated = |rows: u32, route: GdnPromptRecurrence| {
+        let mut settings = without_prefix_cache(with_chunk(settings(32_768), Auto::Value(rows)));
+        settings.kernels.gdn_prompt_recurrence = route;
+        resolved(&config, &table, &settings, 64 * GIB)
+    };
+    let error = stated(1_000, GdnPromptRecurrence::Chunked).unwrap_err().to_string();
+    assert!(
+        error.contains("1000") && error.contains("multiple of 16") && error.contains("kernels.gdn-prompt-recurrence"),
+        "{error}"
+    );
+    assert_eq!(stated(1_008, GdnPromptRecurrence::Chunked).unwrap(), 1_008);
+    assert_eq!(stated(1_000, GdnPromptRecurrence::Rows).unwrap(), 1_000);
 }
 
 #[test]
