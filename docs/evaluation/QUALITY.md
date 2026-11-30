@@ -287,6 +287,14 @@ cargo run --release --manifest-path rust/Cargo.toml -p euhedral-inference-bench 
     --prefix 512 --steps 512 --candidate host-tier --config host-tier.yaml
 ```
 
+Each prefix line ends with the forced-token likelihood, read from the same rows as the KL (step 0, the prefill's row,
+is left out): `NLL first` and `NLL second` are the mean negative log likelihood (nats per token, `log Z - logit` of the
+forced token) under the first and the second run, and `dNLL +d +- e` is the mean of the per-step difference second
+minus first with its standard error (the sample standard deviation of the differences over the square root of the
+number of steps; not a number below two steps). A positive dNLL means the second run finds the forced text less likely.
+The steps of one prefix are neighbours in one document, so the error is a guide to the size of a difference, not a
+confidence interval. These columns are reported only: they take no part in the exit status.
+
 It exits 1 when the mean KL reaches 1e-2, when more than 2% of the steps flip the top-1 token
 where the first run's top-1 logit led the second run's choice by more than 0.25 (flips within that lead, two BF16
 steps, are near-ties: 3 to 17 per 256 positions on the NVFP4 artifacts, depending on the weights), or when the median
