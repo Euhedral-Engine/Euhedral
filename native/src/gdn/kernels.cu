@@ -2,4 +2,5 @@
 #include "control.cuh"
 #include "convolution.cuh"
 #include "recurrence.cuh"
+#include "chunked.cuh"
 #include "gated_norm.cuh"
