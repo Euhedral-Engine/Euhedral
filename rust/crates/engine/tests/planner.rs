@@ -287,7 +287,7 @@ fn the_chunk_control_slot_holds_whole_chunks_of_16_rows() {
     assert_eq!(bytes(17), 2 * 48 * 3328);
     assert_eq!(bytes(2048), 128 * 48 * 3328);
     for rows in [1, 16, 17, 2048] {
-        assert_eq!(bytes(rows), control_bytes(rows as u32, 48));
+        assert_eq!(bytes(rows), control_bytes(rows as u32, 48).unwrap());
     }
 }
 

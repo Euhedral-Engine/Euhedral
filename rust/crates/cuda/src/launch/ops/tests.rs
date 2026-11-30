@@ -1,6 +1,7 @@
 use euhedral_gpu::{Args, GpuError, Launch as Geometry};
 
 use super::*;
+use crate::launch::GdnPromptRecurrence;
 
 /// What the recording queue was asked, in order.
 #[derive(Debug, PartialEq, Eq)]
@@ -405,4 +406,67 @@ fn a_mode_without_pdl_launches_a_registered_kernel_without_overlap() {
     assert!(!ops.overlaps(&unregistered));
     let ops = ops.with_pdl(true);
     assert!(ops.overlaps(&registered));
+}
+
+fn recurrence(ops: &mut RusteeOps<'_, Recording>, start_row: u64) -> Result<(), CudaError> {
+    let control = ChunkControl {
+        pointer: ptr(0x10000),
+        bytes: 2 * 48 * 3328,
+        start_row,
+    };
+    ops.gdn_recurrence_recording_bf16(
+        ptr(0x1000),
+        ptr(0x2004),
+        ptr(0x3004),
+        ptr(0x4000),
+        ptr(0x5002),
+        17,
+        16,
+        48,
+        128,
+        128,
+        0.088_388_35,
+        RecurrenceRecord::NONE,
+        control,
+    )
+}
+
+#[test]
+fn the_recurrence_plans_the_route_of_the_tables_dispatch() {
+    let prompt = Modes {
+        prompt: true,
+        ..Modes::default()
+    };
+    let named = |dispatch| {
+        let table = KernelTable::all_unavailable_with(false, dispatch);
+        let mut queue = Recording::default();
+        let mut ops = RusteeOps::new(&mut queue, &table, prompt);
+        let error = recurrence(&mut ops, 16).expect_err("no kernel is loaded");
+        assert!(queue.calls.is_empty());
+        error.to_string()
+    };
+    // The first launch the route plans is the kernel the unavailable-kernel error names.
+    assert!(named(Dispatch::measured(70)).contains("euhedral_gdn_recurrence_c8_bf16"));
+    let chunked = Dispatch {
+        gdn_prompt_recurrence: GdnPromptRecurrence::Chunked { warps: 4 },
+        ..Dispatch::measured(70)
+    };
+    assert!(named(chunked).contains("euhedral_gdn_chunk_prepare_bf16"));
+}
+
+#[test]
+fn the_chunked_route_refuses_an_off_grid_start_row_and_the_row_route_does_not() {
+    let prompt = Modes {
+        prompt: true,
+        ..Modes::default()
+    };
+    let chunked = Dispatch {
+        gdn_prompt_recurrence: GdnPromptRecurrence::Chunked { warps: 4 },
+        ..Dispatch::measured(70)
+    };
+    let table = KernelTable::all_unavailable_with(false, chunked);
+    let mut queue = Recording::default();
+    let mut ops = RusteeOps::new(&mut queue, &table, prompt);
+    assert_eq!(status(recurrence(&mut ops, 17)), INVALID_ARGUMENT);
+    assert!(queue.calls.is_empty());
 }

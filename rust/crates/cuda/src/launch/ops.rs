@@ -37,8 +37,8 @@ use crate::launch::elementwise::{
 };
 use crate::launch::embedding::{EmbedShape, plan_embed_bf16, plan_embed_q3, plan_embed_q3_p2e2};
 use crate::launch::gdn::{
-    ConvolutionRecord, ConvolutionShape, GatedRmsNormShape, ProjectControlShape, RecurrenceRecord, RecurrenceShape,
-    plan_convolution, plan_gated_rms_norm, plan_project_control, plan_recurrence,
+    ChunkControl, ConvolutionRecord, ConvolutionShape, GatedRmsNormShape, ProjectControlShape, RecurrenceRecord,
+    RecurrenceShape, plan_convolution, plan_gated_rms_norm, plan_project_control, plan_recurrence,
 };
 use crate::launch::load::KernelTable;
 use crate::launch::nvfp4::{Nvfp4Operands, plan_linear, plan_native};
@@ -1004,9 +1004,7 @@ where
             value_head_dim,
             output_scale,
             RecurrenceRecord::NONE,
-            DevicePtr::NULL,
-            0,
-            0,
+            ChunkControl::NONE,
         )
     }
 
@@ -1024,9 +1022,7 @@ where
         value_head_dim: u32,
         output_scale: f32,
         record: RecurrenceRecord,
-        control: DevicePtr,
-        control_bytes: u64,
-        start_row: u64,
+        control: ChunkControl,
     ) -> Result<(), CudaError> {
         let shape = RecurrenceShape {
             convolved,
@@ -1041,9 +1037,9 @@ where
             value_head_dim,
             output_scale,
             record,
-            control,
-            control_bytes,
-            start_row,
+            control: control.pointer,
+            control_bytes: control.bytes,
+            start_row: control.start_row,
         };
         let modes = self.modes;
         let dispatch = *self.table.dispatch();

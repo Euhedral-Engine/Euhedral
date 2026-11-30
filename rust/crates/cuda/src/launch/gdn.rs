@@ -34,8 +34,34 @@ const CHUNK_MAX_GROUP: u32 = 8;
 const CHUNK_TILES_PER_HEAD: u64 = 8;
 
 /// The bytes of control a launch of `rows` rows over `value_heads` value heads needs: one block per chunk and head.
-pub const fn control_bytes(rows: u32, value_heads: u32) -> u64 {
-    (rows.div_ceil(CHUNK_ROWS) as u64) * (value_heads as u64) * CONTROL_BLOCK_BYTES
+/// `None` when the product does not fit 64 bits.
+pub const fn control_bytes(rows: u32, value_heads: u32) -> Option<u64> {
+    match (rows.div_ceil(CHUNK_ROWS) as u64).checked_mul(value_heads as u64) {
+        Some(blocks) => blocks.checked_mul(CONTROL_BLOCK_BYTES),
+        None => None,
+    }
+}
+
+/// What the chunked route reads of a launch besides the buffers of the row kernels: the control workspace, its size
+/// and the position of the launch's first row in its sequence. The row routes ignore all of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkControl {
+    /// The control workspace the chunked route writes and reads.
+    pub pointer: DevicePtr,
+    /// The bytes `pointer` holds.
+    pub bytes: u64,
+    /// The position in its sequence of the launch's first row; the chunked route takes only a multiple of
+    /// [`CHUNK_ROWS`].
+    pub start_row: u64,
+}
+
+impl ChunkControl {
+    /// No control workspace: a launch the chunked route refuses.
+    pub const NONE: ChunkControl = ChunkControl {
+        pointer: DevicePtr::NULL,
+        bytes: 0,
+        start_row: 0,
+    };
 }
 
 /// Dynamic shared bytes of the chunk recurrence at `warps` warps per block: two stages of the chunk's keys, queries
@@ -321,8 +347,11 @@ fn plan_chunked_recurrence(s: &RecurrenceShape, warps: u32, sink: &mut impl FnMu
         || (s.convolved.get() | s.control.get() | s.recurrent_state.get()) & 15 != 0
         || s.output.get() & 1 != 0
         || (s.alpha.get() | s.beta.get()) & 3 != 0
-        || s.control_bytes < control_bytes(s.rows, s.value_heads)
     {
+        return Err(PlanError::InvalidArgument);
+    }
+    let needed = control_bytes(s.rows, s.value_heads).ok_or(PlanError::SizeOverflow)?;
+    if s.control_bytes < needed {
         return Err(PlanError::InvalidArgument);
     }
     let chunks = s.rows.div_ceil(CHUNK_ROWS);
@@ -1082,7 +1111,7 @@ mod tests {
     fn chunked_shape(rows: u32) -> RecurrenceShape {
         RecurrenceShape {
             control: ptr(0x10000),
-            control_bytes: control_bytes(rows, 48),
+            control_bytes: control_bytes(rows, 48).unwrap(),
             start_row: 32,
             alpha: ptr(0x2004),
             beta: ptr(0x3004),
@@ -1243,7 +1272,7 @@ mod tests {
         let shape = |value_heads| RecurrenceShape {
             key_heads: 1,
             value_heads,
-            control_bytes: control_bytes(64, value_heads),
+            control_bytes: control_bytes(64, value_heads).unwrap(),
             ..chunked_shape(64)
         };
         refused(&shape(9), PlanError::InvalidArgument);
@@ -1267,6 +1296,19 @@ mod tests {
     fn chunked_route_refuses_a_grid_that_overflows_u32() {
         // 2^28 chunks of 16 key heads is 2^32 prepare blocks.
         let shape = RecurrenceShape {
+            control_bytes: u64::MAX,
+            ..chunked_shape(u32::MAX)
+        };
+        refused(&shape, PlanError::SizeOverflow);
+    }
+
+    #[test]
+    fn chunked_route_refuses_a_control_size_that_overflows_64_bits() {
+        // 2^28 chunks of 2^25 - 8 value heads of 3,328 bytes is more than 2^64; the grids themselves fit u32.
+        assert_eq!(control_bytes(u32::MAX, (1 << 25) - 8), None);
+        let shape = RecurrenceShape {
+            key_heads: ((1 << 25) - 8) / 8,
+            value_heads: (1 << 25) - 8,
             control_bytes: u64::MAX,
             ..chunked_shape(u32::MAX)
         };

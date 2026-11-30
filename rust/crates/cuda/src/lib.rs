@@ -44,7 +44,7 @@ pub mod sys;
 
 pub use device::DeviceInfo;
 pub use error::CudaError;
-pub use launch::gdn::{ConvolutionRecord, RecurrenceRecord};
+pub use launch::gdn::{ChunkControl, ConvolutionRecord, RecurrenceRecord};
 pub use library::CudaLibrary;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub use memory::PinnedRange;
