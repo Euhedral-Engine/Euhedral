@@ -459,11 +459,46 @@ pub enum GdnPromptRecurrence {
     Chunked,
 }
 
-/// The warps per block the chunked recurrence launches with when `kernels.gdn-chunked-warps` is not set.
-pub const DEFAULT_GDN_CHUNKED_WARPS: u32 = 4;
+/// The warps per block of the chunked recurrence: only 1, 2, 4 or 8 exist, so a value of this type is one the launch
+/// takes. It changes placement only, never a result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChunkedWarps {
+    /// One warp.
+    One,
+    /// Two warps.
+    Two,
+    /// Four warps (the default).
+    #[default]
+    Four,
+    /// Eight warps.
+    Eight,
+}
+
+impl ChunkedWarps {
+    /// The warps per block, one of 1, 2, 4 or 8.
+    pub const fn get(self) -> u32 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Four => 4,
+            Self::Eight => 8,
+        }
+    }
+
+    /// The type of `warps`, or `None` when it is not 1, 2, 4 or 8.
+    pub const fn new(warps: u32) -> Option<Self> {
+        match warps {
+            1 => Some(Self::One),
+            2 => Some(Self::Two),
+            4 => Some(Self::Four),
+            8 => Some(Self::Eight),
+            _ => None,
+        }
+    }
+}
 
 /// Kernel thresholds (`kernels`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KernelSettings {
     /// Slices of the output pass of a one-row RMS norm (a decode step); `auto` is 40 on every card, the value chosen with the
     /// sliced kernel; 1 to 65535.
@@ -478,28 +513,13 @@ pub struct KernelSettings {
     /// generates, and holds for the whole process.
     pub gdn_prompt_recurrence: GdnPromptRecurrence,
     /// The warps per block of the chunked recurrence: 1, 2, 4 or 8. It changes placement only, never a result.
-    pub gdn_chunked_warps: u32,
+    pub gdn_chunked_warps: ChunkedWarps,
     /// The trellis kernels.
     pub trellis: TrellisKernelSettings,
     /// The CUDA graphs of captured quanta.
     pub graphs: GraphKernelSettings,
     /// The runtime compilation of kernel sources.
     pub compile: CompileKernelSettings,
-}
-
-impl Default for KernelSettings {
-    fn default() -> Self {
-        Self {
-            rms_norm_decode_slices: Auto::default(),
-            fused_verify_from: Auto::default(),
-            nvfp4_single_term: SingleTermMask::default(),
-            gdn_prompt_recurrence: GdnPromptRecurrence::default(),
-            gdn_chunked_warps: DEFAULT_GDN_CHUNKED_WARPS,
-            trellis: TrellisKernelSettings::default(),
-            graphs: GraphKernelSettings::default(),
-            compile: CompileKernelSettings::default(),
-        }
-    }
 }
 
 /// How many verified-row counts [`FusedVerifyFrom`] covers: 0 to 8.

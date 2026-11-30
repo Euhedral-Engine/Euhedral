@@ -9,7 +9,7 @@ use std::path::Path;
 pub use euhedral_inference_edrl::ModelFamily;
 use euhedral_inference_edrl::{DETECT_BYTES, EdrlError};
 use euhedral_inference_settings::{
-    Auto, BatchingSettings, ContextSettings, KernelSettings, KvFormat, MemorySettings, Settings,
+    Auto, BatchingSettings, ContextSettings, GdnPromptRecurrence, KernelSettings, KvFormat, MemorySettings, Settings,
 };
 
 use crate::error::EngineError;
@@ -49,6 +49,19 @@ pub fn no_single_term(kernels: &KernelSettings) -> Result<(), EngineError> {
     )))
 }
 
+/// Refuses the chunked prompt recurrence: a Flash-Next engine submits its recurrence with the row kernels, so the
+/// setting would change nothing.
+pub fn no_chunked_recurrence(kernels: &KernelSettings) -> Result<(), EngineError> {
+    if kernels.gdn_prompt_recurrence == GdnPromptRecurrence::Rows {
+        return Ok(());
+    }
+    Err(EngineError::Runtime(
+        "kernels.gdn-prompt-recurrence is `chunked`, but a Flash-Next engine runs only the row recurrence; set it to \
+         `rows`"
+            .to_owned(),
+    ))
+}
+
 /// Refuses an explicit FP8 attention cache: the Flash-Next sequence stores NVFP4 whatever the setting says, so FP8
 /// would be planned but never used.
 pub fn no_fp8_cache(context: &ContextSettings) -> Result<(), EngineError> {
@@ -63,11 +76,12 @@ pub fn no_fp8_cache(context: &ContextSettings) -> Result<(), EngineError> {
 }
 
 /// Refuses the settings a Flash-Next engine cannot serve, before anything is opened or allocated: the sequences
-/// ([`one_sequence`]), the single-term mask ([`no_single_term`]), the cache format ([`no_fp8_cache`]) and the streams
+/// ([`one_sequence`]), the single-term mask ([`no_single_term`]), the chunked recurrence ([`no_chunked_recurrence`]), the cache format ([`no_fp8_cache`]) and the streams
 /// ([`compute_streams`], returned).
 pub fn check_settings(settings: &Settings) -> Result<usize, EngineError> {
     one_sequence(&settings.batching)?;
     no_single_term(&settings.kernels)?;
+    no_chunked_recurrence(&settings.kernels)?;
     no_fp8_cache(&settings.context)?;
     compute_streams(&settings.memory)
 }
@@ -155,6 +169,18 @@ mod tests {
         let refused = no_single_term(&kernels).expect_err("a mask").to_string();
         assert!(
             refused.contains("`mlp@22-63`") && refused.contains("no single-term kernels"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_flash_next_start_refuses_the_chunked_recurrence_naming_the_setting() {
+        let mut settings = Settings::with_model(ModelSettings::default());
+        check_settings(&settings).expect("rows is accepted");
+        settings.kernels.gdn_prompt_recurrence = GdnPromptRecurrence::Chunked;
+        let refused = check_settings(&settings).expect_err("chunked").to_string();
+        assert!(
+            refused.contains("kernels.gdn-prompt-recurrence") && refused.contains("`chunked`"),
             "{refused}"
         );
     }

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 pub use loader::{SettingsError, SettingsErrors, known_keys, variable_name};
 pub use model::{
-    Auto, BatchingSettings, ContextSettings, CpuList, DEFAULT_GDN_CHUNKED_WARPS, FUSED_VERIFY_ROWS, FusedVerifyFrom,
+    Auto, BatchingSettings, ChunkedWarps, ContextSettings, CpuList, FUSED_VERIFY_ROWS, FusedVerifyFrom,
     GdnPromptRecurrence, GraphKernelSettings, HostLayerCompute, HostLayersSettings, HostSettings, KernelSettings,
     KvFormat, MIN_TENSOR_CORE_ROWS, MemorySettings, ModelSettings, PrefixCacheSettings, RequestSettings,
     SamplingSettings, ServerSettings, Settings, SpeculationMode, SpeculationSettings, TrellisKernelSettings,

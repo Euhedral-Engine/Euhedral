@@ -14,8 +14,8 @@ use std::time::Duration;
 use serde_yaml_ng::{Mapping, Value};
 
 use crate::model::{
-    Auto, CpuList, FusedVerifyFrom, GdnPromptRecurrence, HostLayerCompute, KvFormat, MIN_TENSOR_CORE_ROWS,
-    ModelSettings, Settings, SpeculationMode,
+    Auto, ChunkedWarps, CpuList, FusedVerifyFrom, GdnPromptRecurrence, HostLayerCompute, KvFormat,
+    MIN_TENSOR_CORE_ROWS, ModelSettings, Settings, SpeculationMode,
 };
 use crate::retired;
 use crate::single_term::SingleTermMask;
@@ -427,11 +427,8 @@ fn gdn_prompt_recurrence(text: &str) -> Result<GdnPromptRecurrence, String> {
     }
 }
 
-fn gdn_chunked_warps(text: &str) -> Result<u32, String> {
-    match int::<u32>(text, 1, 8)? {
-        warps @ (1 | 2 | 4 | 8) => Ok(warps),
-        _ => Err(format!("must be 1, 2, 4 or 8: {text}")),
-    }
+fn gdn_chunked_warps(text: &str) -> Result<ChunkedWarps, String> {
+    ChunkedWarps::new(int::<u32>(text, 1, 8)?).ok_or_else(|| format!("must be 1, 2, 4 or 8: {text}"))
 }
 
 fn speculation_mode(text: &str) -> Result<SpeculationMode, String> {

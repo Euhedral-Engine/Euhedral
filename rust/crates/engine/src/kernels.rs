@@ -32,7 +32,7 @@ pub fn dispatch(sm_count: u32, settings: &KernelSettings) -> Dispatch {
     dispatch.gdn_prompt_recurrence = match settings.gdn_prompt_recurrence {
         euhedral_inference_settings::GdnPromptRecurrence::Rows => GdnPromptRecurrence::Rows,
         euhedral_inference_settings::GdnPromptRecurrence::Chunked => GdnPromptRecurrence::Chunked {
-            warps: settings.gdn_chunked_warps,
+            warps: settings.gdn_chunked_warps.get(),
         },
     };
     dispatch
@@ -40,7 +40,7 @@ pub fn dispatch(sm_count: u32, settings: &KernelSettings) -> Dispatch {
 
 #[cfg(test)]
 mod tests {
-    use euhedral_inference_settings::FusedVerifyFrom;
+    use euhedral_inference_settings::{ChunkedWarps, FusedVerifyFrom};
 
     use super::*;
 
@@ -63,7 +63,7 @@ mod tests {
     #[test]
     fn the_recurrence_route_follows_the_setting_and_the_warps_ride_with_it() {
         let rows = KernelSettings {
-            gdn_chunked_warps: 8,
+            gdn_chunked_warps: ChunkedWarps::Eight,
             ..KernelSettings::default()
         };
         assert_eq!(dispatch(70, &rows).gdn_prompt_recurrence, GdnPromptRecurrence::Rows);
@@ -76,7 +76,7 @@ mod tests {
             GdnPromptRecurrence::Chunked { warps: 4 }
         );
         let wide = KernelSettings {
-            gdn_chunked_warps: 8,
+            gdn_chunked_warps: ChunkedWarps::Eight,
             ..chunked
         };
         assert_eq!(

@@ -469,4 +469,10 @@ fn the_chunked_route_refuses_an_off_grid_start_row_and_the_row_route_does_not() 
     let mut ops = RusteeOps::new(&mut queue, &table, prompt);
     assert_eq!(status(recurrence(&mut ops, 17)), INVALID_ARGUMENT);
     assert!(queue.calls.is_empty());
+    // The row route has no grid: the same start row reaches its kernel, which the table does not have.
+    let rows = KernelTable::all_unavailable_with(false, Dispatch::measured(70));
+    let mut queue = Recording::default();
+    let mut ops = RusteeOps::new(&mut queue, &rows, prompt);
+    let error = recurrence(&mut ops, 17).expect_err("no kernel is loaded").to_string();
+    assert!(error.contains("euhedral_gdn_recurrence_c8_bf16"), "{error}");
 }
