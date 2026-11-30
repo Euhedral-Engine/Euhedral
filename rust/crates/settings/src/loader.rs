@@ -642,7 +642,7 @@ fn leaves() -> Vec<Leaf> {
         fixed("kernels.nvfp4-single-term", |s, t| {
             assign!(s.kernels.nvfp4_single_term, SingleTermMask::parse(t))
         }),
-        fixed("kernels.gdn-prompt-recurrence", |s, t| {
+        optional("kernels.gdn-prompt-recurrence", |s, t| {
             assign!(s.kernels.gdn_prompt_recurrence, auto_or(t, gdn_prompt_recurrence))
         }),
         fixed("kernels.gdn-chunked-warps", |s, t| {
