@@ -1979,7 +1979,7 @@ mod tests {
         ] {
             assert_eq!(lookup(name).unwrap().spec().shared_opt_in_bytes, bytes, "{name}");
         }
-                assert_eq!(
+        assert_eq!(
             kernel!("euhedral_gdn_chunk_recurrence_bf16").spec().shared_opt_in_bytes,
             31232
         );
