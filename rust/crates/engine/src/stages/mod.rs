@@ -1516,6 +1516,11 @@ impl Quantum {
         self.workspace.buffer(slot).ptr()
     }
 
+    /// The bytes of the workspace's `slot`.
+    pub(crate) fn slot_bytes(&self, slot: BufferSlot) -> u64 {
+        self.workspace.buffer(slot).bytes() as u64
+    }
+
     /// The device address of the start position of segment `index` in the input record: the positions follow the
     /// token ids, one slot per segment.
     pub(crate) fn position_of(&self, index: usize) -> DevicePtr {

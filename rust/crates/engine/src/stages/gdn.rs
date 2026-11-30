@@ -10,6 +10,7 @@
 //! admitted: the stage only reads them.
 
 use euhedral_graph::{Stage, StageCx, StageError, Submitted};
+use euhedral_inference_cuda::launch::gdn::{CHUNK_ROWS, CONTROL_BLOCK_BYTES};
 use euhedral_inference_cuda::{ConvolutionRecord, CudaError, DevicePtr, KernelOps, RecurrenceRecord};
 
 use super::{Launch, Quantum, QuantumKind, Segment, eager, fatal, launch_u32};
@@ -261,16 +262,25 @@ pub struct GdnRecurrence {
     convolved: BufferSlot,
     alpha: BufferSlot,
     beta: BufferSlot,
+    control: BufferSlot,
     output: BufferSlot,
 }
 
 impl GdnRecurrence {
-    pub fn new(layer: usize, convolved: BufferSlot, alpha: BufferSlot, beta: BufferSlot, output: BufferSlot) -> Self {
+    pub fn new(
+        layer: usize,
+        convolved: BufferSlot,
+        alpha: BufferSlot,
+        beta: BufferSlot,
+        control: BufferSlot,
+        output: BufferSlot,
+    ) -> Self {
         Self {
             layer,
             convolved,
             alpha,
             beta,
+            control,
             output,
         }
     }
@@ -299,6 +309,12 @@ impl Launch for GdnRecurrence {
             } else {
                 RecurrenceRecord::NONE
             };
+            let (control, control_bytes) = segment_control(
+                quantum.slot(self.control),
+                quantum.slot_bytes(self.control),
+                offset,
+                value_heads,
+            );
             kernels
                 .gdn_recurrence_recording_bf16(
                     quantum.slot(self.convolved).offset(offset * u64::from(channels) * 2),
@@ -313,8 +329,8 @@ impl Launch for GdnRecurrence {
                     launch_u32(config.linear_value_head_dim, "the value head dimension")?,
                     output_scale(config.linear_key_head_dim),
                     record,
-                    DevicePtr::NULL,
-                    0,
+                    control,
+                    control_bytes,
                     segment.start_position,
                 )
                 .map_err(fatal)?;
@@ -361,11 +377,38 @@ impl Launch for GdnGatedRmsNorm {
     }
 }
 
+/// The control workspace of a segment whose rows start at row `row_offset` of the quantum: the slot's base moved on by
+/// 208 bytes per row per value head, and the bytes of the slot from there. The slot holds the whole quantum's chunks
+/// (`slot_bytes`), so a segment's control never reaches past it.
+fn segment_control(base: DevicePtr, slot_bytes: u64, row_offset: u64, value_heads: u32) -> (DevicePtr, u64) {
+    let skipped = (row_offset * u64::from(value_heads) * CONTROL_BLOCK_BYTES / u64::from(CHUNK_ROWS)).min(slot_bytes);
+    (base.offset(skipped), slot_bytes - skipped)
+}
+
 eager!(GdnProjectControl, GdnConvolution, GdnRecurrence, GdnGatedRmsNorm);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn address(address: u64) -> DevicePtr {
+        // SAFETY: the address is only compared, never dereferenced.
+        unsafe { DevicePtr::from_raw(address) }
+    }
+
+    #[test]
+    fn a_segment_at_row_zero_gets_the_whole_control_slot() {
+        let bytes = 48 * 3328 * 3;
+        assert_eq!(segment_control(address(0x4000), bytes, 0, 48), (address(0x4000), bytes));
+    }
+
+    #[test]
+    fn a_segment_further_in_gets_the_slot_past_208_bytes_per_row_per_head() {
+        let bytes = 48 * 3328 * 4;
+        let (pointer, remaining) = segment_control(address(0x4000), bytes, 32, 48);
+        assert_eq!(pointer, address(0x4000 + 32 * 48 * 208));
+        assert_eq!(remaining, bytes - 32 * 48 * 208);
+    }
 
     #[test]
     fn the_recurrence_scale_is_the_float_of_the_double_root() {

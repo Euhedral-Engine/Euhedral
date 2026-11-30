@@ -744,6 +744,7 @@ impl<'r> GdnRig<'r> {
                 BufferSlot::GdnConvolved,
                 BufferSlot::GdnAlpha,
                 BufferSlot::GdnBeta,
+                BufferSlot::GdnChunkControl,
                 BufferSlot::GdnRecurrent,
             ),
             _weights: weights,
@@ -1784,6 +1785,7 @@ fn gdn_recurrence_matches_the_host_reference() {
         BufferSlot::GdnConvolved,
         BufferSlot::GdnAlpha,
         BufferSlot::GdnBeta,
+        BufferSlot::GdnChunkControl,
         BufferSlot::GdnRecurrent,
     );
     let quantum = rig.quantum(QuantumKind::Prefill, rows, 0, &workspace, &sequence, &config);
@@ -2152,6 +2154,7 @@ fn every_stage_launches_eagerly_on_a_lane_and_the_selection_is_made() {
                 BufferSlot::GdnConvolved,
                 BufferSlot::GdnAlpha,
                 BufferSlot::GdnBeta,
+                BufferSlot::GdnChunkControl,
                 BufferSlot::GdnRecurrent,
             )),
         ),
