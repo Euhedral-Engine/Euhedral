@@ -5,7 +5,8 @@
 //! The first run is kept in memory ([`RowStore`]); the second compares each row with the first's in a frame of the
 //! `host` lake (the quantization library's `rows`). Per step: the relative error of the final hidden state (before the final norm), the
 //! KL divergence of the first run's distribution from the second's, whether the top-1 token agrees, the first run's
-//! logit lead of its top-1 over the second's when they differ, and whether both rows are bitwise equal.
+//! logit lead of its top-1 over the second's when they differ, whether both rows are bitwise equal, and each row's negative
+//! log likelihood of the forced token the row predicts.
 
 use std::sync::{Arc, OnceLock};
 
@@ -79,9 +80,13 @@ pub struct StepMetrics {
     pub top_agrees: bool,
     pub flip_lead: f64,
     pub bitwise: bool,
+    /// The first run's negative log likelihood of the forced token; not a number when the token is outside the row.
+    pub nll_first: f64,
+    /// The second run's negative log likelihood of the forced token; not a number when the token is outside the row.
+    pub nll_second: f64,
 }
 
-const METRICS: usize = 5;
+const METRICS: usize = 7;
 
 impl StepMetrics {
     fn from_values(values: &[f64]) -> StepMetrics {
@@ -91,6 +96,8 @@ impl StepMetrics {
             top_agrees: values[2] != 0.0,
             flip_lead: values[3],
             bitwise: values[4] != 0.0,
+            nll_first: values[5],
+            nll_second: values[6],
         }
     }
 }
@@ -121,8 +128,19 @@ fn log_z(row: &[u8], max: f64) -> f64 {
         .ln()
 }
 
-/// One step's comparison of the first run's rows (`a`, the oracle) with the second's (`b`).
-pub fn compare_step(a_logits: &[u8], b_logits: &[u8], a_hidden: &[u8], b_hidden: &[u8]) -> StepMetrics {
+/// The negative log likelihood `log Z - logit[token]` of `token` under a BF16 row of maximum `max`; not a number when
+/// `token` is not an index of the row.
+fn token_nll(row: &[u8], max: f64, token: u32) -> f64 {
+    let index = token as usize;
+    if index >= row.len() / 2 {
+        return f64::NAN;
+    }
+    log_z(row, max) - bf16(row, index)
+}
+
+/// One step's comparison of the first run's rows (`a`, the oracle) with the second's (`b`); `forced` is the token both
+/// rows predict, scored by each row's negative log likelihood.
+pub fn compare_step(a_logits: &[u8], b_logits: &[u8], a_hidden: &[u8], b_hidden: &[u8], forced: u32) -> StepMetrics {
     let (mut norm, mut difference) = (0.0, 0.0);
     for index in 0..a_hidden.len() / 2 {
         let (x, y) = (bf16(a_hidden, index), bf16(b_hidden, index));
@@ -142,6 +160,8 @@ pub fn compare_step(a_logits: &[u8], b_logits: &[u8], a_hidden: &[u8], b_hidden:
         top_agrees: top_a == top_b,
         flip_lead: max_a - bf16(a_logits, top_b),
         bitwise: a_logits == b_logits && a_hidden == b_hidden,
+        nll_first: token_nll(a_logits, max_a, forced),
+        nll_second: token_nll(b_logits, max_b, forced),
     }
 }
 
@@ -197,13 +217,15 @@ impl RowTask for Compare {
         let Some((logits, hidden)) = self.store.rows[input.step].get() else {
             return;
         };
-        let metrics = compare_step(logits, &input.logits, hidden, &input.hidden);
+        let metrics = compare_step(logits, &input.logits, hidden, &input.hidden, input.forced);
         out.copy_from_slice(&[
             metrics.hidden_relative,
             metrics.kl,
             f64::from(u8::from(metrics.top_agrees)),
             metrics.flip_lead,
             f64::from(u8::from(metrics.bitwise)),
+            metrics.nll_first,
+            metrics.nll_second,
         ]);
     }
 }
@@ -276,11 +298,32 @@ pub struct PrefixSummary {
     /// Late over early mean hidden error after the burn-in.
     pub growth: f64,
     pub bitwise: bool,
+    /// The mean negative log likelihood of the forced tokens under the first run.
+    pub mean_nll_first: f64,
+    /// The mean negative log likelihood of the forced tokens under the second run.
+    pub mean_nll_second: f64,
+    /// The mean over the steps of the second run's NLL minus the first's.
+    pub mean_nll_diff: f64,
+    /// The standard error of [`Self::mean_nll_diff`]: the sample standard deviation of the per-step differences over
+    /// the square root of their number; not a number below two steps.
+    pub nll_diff_se: f64,
 }
 
 fn average(values: impl Iterator<Item = f64>) -> f64 {
     let (sum, count) = values.fold((0.0, 0usize), |(sum, count), value| (sum + value, count + 1));
     sum / count as f64
+}
+
+/// The standard error of the mean of `values`: the sample (n - 1) standard deviation over the square root of n; not a
+/// number below two values.
+fn standard_error(values: &[f64]) -> f64 {
+    let n = values.len();
+    if n < 2 {
+        return f64::NAN;
+    }
+    let mean = average(values.iter().copied());
+    let variance = values.iter().map(|value| (value - mean) * (value - mean)).sum::<f64>() / (n - 1) as f64;
+    (variance / n as f64).sqrt()
 }
 
 /// The summary of `metrics`, the steps of one starting position.
@@ -300,6 +343,7 @@ pub fn summarize(metrics: &[StepMetrics]) -> PrefixSummary {
     let half = settled.len() / 2;
     let early = average(settled[..half].iter().map(|step| step.hidden_relative));
     let late = average(settled[half..].iter().map(|step| step.hidden_relative));
+    let nll_diffs: Vec<f64> = metrics.iter().map(|step| step.nll_second - step.nll_first).collect();
     PrefixSummary {
         steps: metrics.len(),
         mean_kl: average(metrics.iter().map(|step| step.kl)),
@@ -312,6 +356,10 @@ pub fn summarize(metrics: &[StepMetrics]) -> PrefixSummary {
         peak,
         growth: late / (early + 1.0e-4),
         bitwise: metrics.iter().all(|step| step.bitwise),
+        mean_nll_first: average(metrics.iter().map(|step| step.nll_first)),
+        mean_nll_second: average(metrics.iter().map(|step| step.nll_second)),
+        mean_nll_diff: average(nll_diffs.iter().copied()),
+        nll_diff_se: standard_error(&nll_diffs),
     }
 }
 
@@ -390,7 +438,7 @@ pub fn report(summaries: &[PrefixSummary], prefixes: &[usize], candidate: Candid
     let mut text = format!("candidate {candidate:?}\n");
     for (summary, prefix) in summaries.iter().zip(prefixes) {
         text += &format!(
-            "prefix {prefix}: peak window hidden error {:.4}, late/early {:.3}, mean KL {:.2e}, p99 KL {:.2e}, top-1 {}/{}, decided flips {}, bitwise {}\n",
+            "prefix {prefix}: peak window hidden error {:.4}, late/early {:.3}, mean KL {:.2e}, p99 KL {:.2e}, top-1 {}/{}, decided flips {}, bitwise {}, NLL first {:.4}, NLL second {:.4}, dNLL {:+.4} +- {:.4}\n",
             summary.peak,
             summary.growth,
             summary.mean_kl,
@@ -398,7 +446,11 @@ pub fn report(summaries: &[PrefixSummary], prefixes: &[usize], candidate: Candid
             summary.top_agreements,
             summary.steps,
             summary.decided_flips,
-            summary.bitwise
+            summary.bitwise,
+            summary.mean_nll_first,
+            summary.mean_nll_second,
+            summary.mean_nll_diff,
+            summary.nll_diff_se
         );
     }
     text += &format!(

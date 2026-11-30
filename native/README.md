@@ -81,6 +81,8 @@ NumPy. `gpu_harness.py` is the shared harness (NVRTC compilation, module loading
 | `test_nvfp4_native.py` | The native FP4 route: quantizer, linear, paired gate/up and skinny kernels against FP64, determinism, SD4 (`sm_12x`). |
 | `test_attention_nvfp4.py` | NVFP4 KV format and attention against a mathematical oracle, the GQA decode kernel and the row twins bit for bit. |
 | `test_gdn_convolution.py`, `test_gdn_recurrence.py` | GDN convolution and recurrence against the frozen reference kernels. |
+| `test_gdn_chunk_recurrence.py` | The chunked GDN recurrence against the float64 row recurrence on four input regimes (state error, share of outputs equal to the rounded reference), and its bit invariance under the block size, under cuts on the 16-row chunk grid, for prompts ending mid-chunk, and for a one-row launch (needs NumPy). |
+| `test_gdn_chunk_prepare.py` | The chunked GDN recurrence's control blocks (T, M and the per-row scalars) against a float64 host computation: a full chunk, partial chunks with their padding rules, and an alpha of exactly 0. |
 | `test_qwen_regions.py` | Fused regions (control, residual norm, row-owned QK norm/RoPE) against the unfused numerical boundaries. |
 | `test_sampling_argmax.py` | Device greedy selection against the host argmax, and the scored selection against the host log-softmax. |
 | `test_products.py` | The installed CUDA products against `native-products.json`. |
