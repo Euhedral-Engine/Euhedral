@@ -257,7 +257,7 @@ static __device__ __forceinline__ unsigned int swizzled(unsigned int r, unsigned
     return r * 64u + ((c16 ^ ((r >> 1) & 3u)) << 4);
 }
 
-// kPaired: `cols` weight rows are gate rows then up rows; output[M][cols / 2] = SwiGLU(gate, up), with
+// kPaired: `cols` weight rows (a multiple of 4, `output` 4-byte aligned) are gate rows then up rows; output[M][cols / 2] = SwiGLU(gate, up), with
 // gate and up rounded to BF16 first, as the BF16 regions do. A paired tile holds 64 gate rows and the
 // matching 64 up rows; its warps' fragments 0 and 1 are 16 gate columns, fragments 2 and 3 the same up columns.
 // The maps: tm_a over the code planes (K / 2 bytes, rows, terms), tm_b over the weight codes (K / 2, cols), tm_bs
@@ -398,14 +398,18 @@ static __device__ __forceinline__ void linear(
                 const float scale = row_globals[row] * weight_global;
 #pragma unroll
                 for (int nf = 0; nf < 2; ++nf) {
+                    // The thread's two adjacent output columns, stored as one 32-bit word.
+                    const unsigned int col = n0 + wn / 2u + nf * 8u + 2u * t;
+                    if (col >= out_cols) continue;
+                    __nv_bfloat16 swiglu[2];
 #pragma unroll
                     for (int i = 0; i < 2; ++i) {
-                        const unsigned int col = n0 + wn / 2u + nf * 8u + 2u * t + i;
-                        if (col >= out_cols) continue;
                         const float gate = __bfloat162float(__float2bfloat16_rn(acc[mf][nf][2 * half + i] * scale));
                         const float up = __bfloat162float(__float2bfloat16_rn(acc[mf][nf + 2][2 * half + i] * scale));
-                        output[(unsigned long long)row * out_cols + col] = __float2bfloat16_rn((gate / (1.0f + expf(-gate))) * up);
+                        swiglu[i] = __float2bfloat16_rn((gate / (1.0f + expf(-gate))) * up);
                     }
+                    *reinterpret_cast<__nv_bfloat162*>(output + (unsigned long long)row * out_cols + col) =
+                            __halves2bfloat162(swiglu[0], swiglu[1]);
                 }
             }
         }

@@ -73,10 +73,12 @@ class Nvfp4NativeKernelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.gpu = Gpu(b'#include "nvfp4_native/kernels.cu"\n', architecture=ARCH)
+        cls.elementwise = Gpu(b'#include "elementwise/kernels.cu"\n', architecture=ARCH)
         cls.rng = np.random.default_rng(0xF4F4)
 
     @classmethod
     def tearDownClass(cls):
+        cls.elementwise.close()
         cls.gpu.close()
 
     def run_native(self, x, weights, rows, k, cols, terms, paired=False, variant=""):
@@ -140,6 +142,30 @@ class Nvfp4NativeKernelTest(unittest.TestCase):
                 up = bf16(projected[:, cols // 2:].astype(np.float32)).astype(np.float64)
                 expected = gate / (1.0 + np.exp(-gate)) * up
                 self.assertLess(np.abs(y - expected).max(), 2.0 ** -7 * np.abs(expected).max())
+
+    def swiglu(self, gate_up, rows, half):
+        """euhedral_swiglu_bf16 over a BF16 [rows, 2 * half] gate/up tensor."""
+        with contextlib.ExitStack() as stack:
+            din = self.elementwise.upload(to_bf16_bytes(gate_up)); stack.callback(self.elementwise.free, din)
+            dout = self.elementwise.zeros(rows * half * 2, fill=0xA5); stack.callback(self.elementwise.free, dout)
+            count = rows * half
+            self.elementwise.launch("euhedral_swiglu_bf16", (count + 255) // 256,
+                                    [C.c_uint64(din), C.c_uint64(dout), C.c_uint(rows), C.c_uint(half)], block=256)
+            return self.elementwise.download(dout, count * 2)
+
+    def test_paired_gate_up_swiglu_is_bitwise_the_linear_followed_by_swiglu(self):
+        """The fused tile replaces the plain tile plus the separate SwiGLU launch, so its output must be the same bits
+        for either activation depth, either weight layout, and row counts that leave a partial tile."""
+        for terms in (1, 2):
+            for rows, k, cols in ((70, 2048, 384), (130, 5120, 256), (257, 2048, 200)):
+                for sd4 in (False, True):
+                    variant = "_sd4" if sd4 else ""
+                    with self.subTest(terms=terms, rows=rows, k=k, cols=cols, sd4=sd4):
+                        weights = (sd4_tensor if sd4 else tensor)(self.rng, cols, k)[0]
+                        x = bf16(self.rng.standard_normal((rows, k)).astype(np.float32))
+                        _, linear = self.run_native(x, weights, rows, k, cols, terms, False, variant)
+                        _, fused = self.run_native(x, weights, rows, k, cols, terms, True, variant)
+                        self.assertEqual(to_bf16_bytes(fused), self.swiglu(linear, rows, cols // 2))
 
     def test_skinny_linear_matches_float64_over_its_operands(self):
         for terms in (2,):

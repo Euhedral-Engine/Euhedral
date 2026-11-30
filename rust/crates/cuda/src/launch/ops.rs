@@ -41,7 +41,7 @@ use crate::launch::gdn::{
     plan_convolution, plan_gated_rms_norm, plan_project_control, plan_recurrence,
 };
 use crate::launch::load::KernelTable;
-use crate::launch::nvfp4::{Nvfp4Operands, plan_linear, plan_native};
+use crate::launch::nvfp4::{Nvfp4Operands, plan_linear, plan_native, plan_native_gate_up_swiglu};
 use crate::launch::q3::{
     Bits, Q3Operands, plan_linear_q3, plan_linear_q45, plan_mx, plan_mx_gate_up_swiglu, plan_p2e2_decode,
     plan_p2e2_expand,
@@ -481,6 +481,41 @@ where
             weights_byte_size: weights_bytes,
         };
         let plan = plan_native(
+            &operands,
+            scratch,
+            scratch_bytes,
+            self.table.dispatch().skinny_target_ctas(),
+            self.modes,
+            single_term,
+        )
+        .map_err(|error| refused(CALL, error))?;
+        self.enqueue_all(plan.launches())
+    }
+
+    fn linear_nvfp4_native_gate_up_swiglu_bf16(
+        &mut self,
+        input: DevicePtr,
+        weights: DevicePtr,
+        output: DevicePtr,
+        scratch: DevicePtr,
+        rows: u32,
+        in_features: u32,
+        out_features: u32,
+        weights_bytes: u64,
+        scratch_bytes: u64,
+        single_term: bool,
+    ) -> Result<(), CudaError> {
+        const CALL: &str = "euhedral_cuda_linear_nvfp4_native_gate_up_swiglu_bf16";
+        let operands = Nvfp4Operands {
+            input,
+            weights,
+            output,
+            rows,
+            in_features,
+            out_features,
+            weights_byte_size: weights_bytes,
+        };
+        let plan = plan_native_gate_up_swiglu(
             &operands,
             scratch,
             scratch_bytes,

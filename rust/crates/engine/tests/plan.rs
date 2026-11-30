@@ -22,7 +22,7 @@ use euhedral_graph::{
     RetryCounts, Stage, StageCx, StageError, StageGraph, Submitted,
 };
 use euhedral_inference_cuda::DevicePtr;
-use euhedral_inference_edrl::TensorTable;
+use euhedral_inference_edrl::{TensorTable, WeightFormat, WeightLayout};
 use euhedral_inference_engine::Handoff;
 use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
 use euhedral_inference_engine::lattice_config;
@@ -65,6 +65,11 @@ fn built_with_drafter() -> &'static Built {
 }
 
 fn build(config: ModelConfig, table: &TensorTable, budget: u64) -> Built {
+    build_with(config, table, budget, |_| {})
+}
+
+/// [`build`] with `adjust` applied to each weight of the lookup first.
+fn build_with(config: ModelConfig, table: &TensorTable, budget: u64, adjust: impl Fn(&mut WeightRef)) -> Built {
     let config = Arc::new(config);
     let residency = residency(&config, table, &settings(8192), budget).unwrap();
     let weights = Described(
@@ -73,20 +78,19 @@ fn build(config: ModelConfig, table: &TensorTable, budget: u64) -> Built {
             .iter()
             .filter_map(|placement| {
                 let key = object_key(&placement.name, 64)?;
-                Some((
-                    key,
-                    WeightRef {
-                        name: placement.name.clone(),
-                        shape: placement.shape.clone(),
-                        dtype: placement.dtype,
-                        format: placement.format,
-                        layout: placement.layout,
-                        ptr: DevicePtr::NULL,
-                        bytes: placement.bytes,
-                        residence: Residence::Device,
-                        trellis: None,
-                    },
-                ))
+                let mut weight = WeightRef {
+                    name: placement.name.clone(),
+                    shape: placement.shape.clone(),
+                    dtype: placement.dtype,
+                    format: placement.format,
+                    layout: placement.layout,
+                    ptr: DevicePtr::NULL,
+                    bytes: placement.bytes,
+                    residence: Residence::Device,
+                    trellis: None,
+                };
+                adjust(&mut weight);
+                Some((key, weight))
             })
             .collect(),
     );
@@ -107,8 +111,9 @@ fn build(config: ModelConfig, table: &TensorTable, budget: u64) -> Built {
 }
 
 use StageKind::{
-    Argmax, AttentionCausal, CopyRows, Embed, GdnConvolution, GdnGatedRmsNorm, GdnProjectControl, GdnRecurrence,
-    KvAppend, Linear, MtpStem, QkNormRope, ResidualAdd, ResidualRmsNorm, RmsNormUnitOffset, SelectedToken, Swiglu,
+    Argmax, AttentionCausal, CopyRows, Embed, GateUpSwiglu, GdnConvolution, GdnGatedRmsNorm, GdnProjectControl,
+    GdnRecurrence, KvAppend, Linear, MtpStem, QkNormRope, ResidualAdd, ResidualRmsNorm, RmsNormUnitOffset,
+    SelectedToken, Swiglu,
 };
 
 /// The stages of one layer of the fused views, as `prefillView` leaves them: the layer's last stage is the residual
@@ -130,6 +135,29 @@ fn fused_layer(gdn: bool, last: bool) -> Vec<StageKind> {
     stages.extend([ResidualRmsNorm, Linear, Swiglu, Linear]);
     stages.push(if last { ResidualAdd } else { ResidualRmsNorm });
     stages
+}
+
+/// An NVFP4 gate/up weight and its SwiGLU are one node of every base view, and a weight of another format keeps its
+/// linear and its SwiGLU as two.
+#[test]
+fn an_nvfp4_gate_up_projection_is_one_node_with_its_swiglu() {
+    let built = build_with(config(), &rco_table(), 15 << 30, |weight| {
+        if weight.name.ends_with("/mlp/gate_up") {
+            weight.format = WeightFormat::Nvfp4;
+            weight.layout = WeightLayout::RowSplitK128V1;
+        }
+    });
+    for view in [View::Decode, View::PrefillChunk, View::Verify { rows: 5 }] {
+        let kinds = built.plan.kinds(view).unwrap();
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == GateUpSwiglu).count(),
+            64,
+            "{view:?}"
+        );
+        assert!(!kinds.contains(&Swiglu), "{view:?}");
+    }
+    let kinds = self::built().plan.kinds(View::PrefillChunk).unwrap();
+    assert!(!kinds.contains(&GateUpSwiglu));
 }
 
 #[test]

@@ -203,6 +203,16 @@ const TILE_T1: [KernelId; 2] = [
     find_const("euhedral_nvfp4n_linear_128x128_sd4_t1"),
 ];
 
+const GATE_UP: [KernelId; 2] = [
+    find_const("euhedral_nvfp4n_gate_up_swiglu_128x64"),
+    find_const("euhedral_nvfp4n_gate_up_swiglu_128x64_sd4"),
+];
+
+const GATE_UP_T1: [KernelId; 2] = [
+    find_const("euhedral_nvfp4n_gate_up_swiglu_128x64_t1"),
+    find_const("euhedral_nvfp4n_gate_up_swiglu_128x64_sd4_t1"),
+];
+
 const QUANTIZE: KernelId = find_const("euhedral_nvfp4n_quantize_rows");
 const QUANTIZE_T1: KernelId = find_const("euhedral_nvfp4n_quantize_rows_t1");
 const FINISH: KernelId = find_const("euhedral_nvfp4n_skinny_finish");
@@ -474,7 +484,17 @@ impl NativeKernel {
     }
 }
 
+/// What a tile kernel writes: the projection, or the SwiGLU of a gate/up projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TileOutput {
+    /// `out_features` values a row.
+    Projection,
+    /// The weight rows are the gate rows, then the up rows; `out_features / 2` values a row.
+    GateUpSwiglu,
+}
+
 /// The native launches once the checks have passed.
+#[allow(clippy::too_many_arguments, reason = "the launches' own inputs; each is used once")]
 fn native_launches(
     rows: u32,
     in_features: u32,
@@ -482,6 +502,7 @@ fn native_launches(
     layout: Nvfp4Layout,
     target_ctas: u64,
     kernel: NativeKernel,
+    output: TileOutput,
     at: &Pointers,
 ) -> Nvfp4Plan {
     let (rows64, inputs, outputs) = (u64::from(rows), u64::from(in_features), u64::from(out_features));
@@ -552,7 +573,8 @@ fn native_launches(
     let row_bytes = inputs / 2;
     let row_scales = inputs / if layout == Nvfp4Layout::Sd4 { 32 } else { 16 };
     let scale_offset = align256(outputs * row_bytes);
-    let b_rows = 128;
+    let paired = output == TileOutput::GateUpSwiglu;
+    let b_rows = if paired { 64 } else { 128 };
     let maps = [
         TensorMapPlan {
             address: scratch.get(),
@@ -582,7 +604,12 @@ fn native_launches(
     plan.maps = Some(maps);
     let grid = rows64.div_ceil(128) * outputs.div_ceil(128);
     plan.push(Launch::new(
-        if single { TILE_T1 } else { TILE }[layout.index()],
+        match (output, single) {
+            (TileOutput::Projection, false) => TILE,
+            (TileOutput::Projection, true) => TILE_T1,
+            (TileOutput::GateUpSwiglu, false) => GATE_UP,
+            (TileOutput::GateUpSwiglu, true) => GATE_UP_T1,
+        }[layout.index()],
         [grid as u32, 1, 1],
         [NATIVE_TILE_THREADS, 1, 1],
         if single {
@@ -674,6 +701,70 @@ pub fn plan_native(
     modes: Modes,
     single_term: bool,
 ) -> Result<Nvfp4Plan, PlanError> {
+    plan_native_output(
+        operands,
+        scratch,
+        scratch_byte_size,
+        target_ctas,
+        modes,
+        single_term,
+        TileOutput::Projection,
+    )
+}
+
+/// Whether the gate/up tile kernel takes a weight of `out_features` rows of `in_features` values stored in
+/// `weights_byte_size` bytes: the tile route's input multiple (see [`plan_native`]) and an `out_features` that is a
+/// multiple of 4. False for a byte size that is neither layout's.
+pub fn gate_up_swiglu_shape(in_features: u32, out_features: u32, weights_byte_size: u64) -> bool {
+    nvfp4_layout(out_features, in_features, weights_byte_size).is_some_and(|layout| {
+        in_features.is_multiple_of(tile_scale_unit(layout == Nvfp4Layout::Sd4)) && out_features.is_multiple_of(4)
+    })
+}
+
+/// The launches of `linear_nvfp4_native_gate_up_swiglu_bf16`: the quantization of the activations into `scratch`,
+/// then the tile kernel whose epilogue is the SwiGLU. `operands.weights` holds the gate rows, then the up rows
+/// (`out_features` of them, a multiple of 4), and the output is `out_features / 2` values a row: the gate and the up
+/// value rounded to BF16, then `silu(gate) * up` rounded to BF16, bit for bit the BF16 linear followed by the
+/// elementwise SwiGLU kernel. A row's value does not depend on the other rows.
+///
+/// Only a prompt's rows have the kernel: a launch whose rows are not a prompt's (decode, verification, exact numerics),
+/// a shape [`gate_up_swiglu_shape`] declines and an output not aligned to 4 bytes, are refused with
+/// [`PlanError::RouteUnavailable`], and the caller runs [`plan_native`] and the SwiGLU instead. The other arguments are
+/// those of [`plan_native`].
+pub fn plan_native_gate_up_swiglu(
+    operands: &Nvfp4Operands,
+    scratch: DevicePtr,
+    scratch_byte_size: u64,
+    target_ctas: u64,
+    modes: Modes,
+    single_term: bool,
+) -> Result<Nvfp4Plan, PlanError> {
+    if !prompt_rows(modes)
+        || !gate_up_swiglu_shape(operands.in_features, operands.out_features, operands.weights_byte_size)
+        || !operands.output.get().is_multiple_of(4)
+    {
+        return Err(PlanError::RouteUnavailable);
+    }
+    plan_native_output(
+        operands,
+        scratch,
+        scratch_byte_size,
+        target_ctas,
+        modes,
+        single_term,
+        TileOutput::GateUpSwiglu,
+    )
+}
+
+fn plan_native_output(
+    operands: &Nvfp4Operands,
+    scratch: DevicePtr,
+    scratch_byte_size: u64,
+    target_ctas: u64,
+    modes: Modes,
+    single_term: bool,
+    output_kind: TileOutput,
+) -> Result<Nvfp4Plan, PlanError> {
     let Nvfp4Operands {
         input,
         weights,
@@ -690,6 +781,9 @@ pub fn plan_native(
     let layout = prepare(operands)?;
     let (rows64, inputs, outputs) = (u64::from(rows), u64::from(in_features), u64::from(out_features));
     let skinny = !prompt_rows(modes) && skinny_route(rows64, inputs);
+    if skinny && output_kind == TileOutput::GateUpSwiglu {
+        return Err(PlanError::RouteUnavailable);
+    }
     // The tile kernels' maps need 16-byte strides: the scale rows and an aligned scratch.
     let scale_unit = tile_scale_unit(layout == Nvfp4Layout::Sd4);
     if !skinny && (!in_features.is_multiple_of(scale_unit) || !scratch.get().is_multiple_of(16)) {
@@ -719,6 +813,7 @@ pub fn plan_native(
         layout,
         target_ctas,
         NativeKernel::of(skinny, single_term && prompt_rows(modes)),
+        output_kind,
         &at,
     ))
 }
@@ -767,6 +862,7 @@ impl Nvfp4Route {
                 layout,
                 target_ctas,
                 NativeKernel::of(skinny, single_term),
+                TileOutput::Projection,
                 &at,
             ),
         };

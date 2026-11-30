@@ -688,11 +688,11 @@ impl<W: WeightLookup + ?Sized> Nodes<'_, W> {
     }
 
     /// The gate/up projection of `layer` with the SwiGLU after it: one node whose stage runs the pair as one launch
-    /// where the weight's format has one, and the two
-    /// launches where it has none. Any other weight keeps its linear and its SwiGLU as two nodes.
+    /// where the weight's format has one (Q3 and NVFP4), and the two launches where the device or the launch has
+    /// none. Any other weight keeps its linear and its SwiGLU as two nodes.
     fn gate_up_swiglu(&mut self, layer: LayerIndex, deps: &[usize]) -> Result<usize, PlanBuildError> {
         let weight = self.weight(layer, Role::GateUp)?;
-        let fused = weight.format == WeightFormat::Q3G64Fp16;
+        let fused = matches!(weight.format, WeightFormat::Q3G64Fp16 | WeightFormat::Nvfp4);
         let gate_up = self.push(
             Make::Linear {
                 weight,
