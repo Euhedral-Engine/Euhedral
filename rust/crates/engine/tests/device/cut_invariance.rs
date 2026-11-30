@@ -29,7 +29,9 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::state::kv::KvCache;
 use euhedral_inference_engine::{EngineRuntime, Handoff};
-use euhedral_inference_settings::{Auto, ByteSize, KvFormat, ModelSettings, Settings, SingleTermMask};
+use euhedral_inference_settings::{
+    Auto, ByteSize, GdnPromptRecurrence, KvFormat, ModelSettings, Settings, SingleTermMask,
+};
 use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
@@ -47,18 +49,30 @@ const TAILS: [usize; 7] = [1, 8, 9, 64, 65, 127, 128];
 /// first chunks, each starting on the grid, the stated chunk after them. Each cuts the tail off alone: in chunks of
 /// `chunk`, of half of it, and in chunks of `chunk` after one of 256 rows.
 fn plans(chunk: usize) -> [Vec<usize>; 3] {
-    let up_to_body = |first: &[usize], size: usize| {
-        let mut plan = first.to_vec();
-        while plan.iter().sum::<usize>() < BODY {
-            let left = BODY - plan.iter().sum::<usize>();
-            plan.push(size.min(left));
-        }
-        plan
-    };
     [
         up_to_body(&[], chunk),
         up_to_body(&[], chunk / 2),
         up_to_body(&[256], chunk),
+    ]
+}
+
+/// `first` and then chunks of `size` up to the body's end.
+fn up_to_body(first: &[usize], size: usize) -> Vec<usize> {
+    let mut plan = first.to_vec();
+    while plan.iter().sum::<usize>() < BODY {
+        let left = BODY - plan.iter().sum::<usize>();
+        plan.push(size.min(left));
+    }
+    plan
+}
+
+/// The plans of the chunked recurrence, whose chunks are 16 rows: every cut after the first on the 16-row grid and
+/// off the 256-row one, in chunks of `chunk` after a first cut of 16, of 1,008, and of 112 and 528 rows.
+fn chunked_plans(chunk: usize) -> [Vec<usize>; 3] {
+    [
+        up_to_body(&[16], chunk),
+        up_to_body(&[1008], chunk),
+        up_to_body(&[112, 528], chunk / 2),
     ]
 }
 
@@ -198,7 +212,14 @@ fn prompt_of(length: usize) -> Vec<u32> {
 /// `single_term`, asserts each plan leaves the state of the stated chunk's own cuts, and returns what the first tail's
 /// prompt left under them (`None` when the test skips).
 fn assert_cut_invariant(artifact_key: &str, chunk: usize, single_term: &str, tails: &[usize]) -> Option<Left> {
-    assert_cut_invariant_in(artifact_key, chunk, single_term, tails, Auto::Auto)
+    assert_cut_invariant_in(
+        artifact_key,
+        chunk,
+        single_term,
+        tails,
+        Auto::Auto,
+        GdnPromptRecurrence::Rows,
+    )
 }
 
 /// [`assert_cut_invariant`] over an attention cache of `format`.
@@ -208,6 +229,7 @@ fn assert_cut_invariant_in(
     single_term: &str,
     tails: &[usize],
     format: Auto<KvFormat>,
+    route: GdnPromptRecurrence,
 ) -> Option<Left> {
     let library = test_support::require_property("euhedral.cuda.library")?;
     let artifact = test_support::require_property(artifact_key)?;
@@ -227,6 +249,7 @@ fn assert_cut_invariant_in(
     settings.prefix_cache.size = ByteSize(0);
     settings.kernels.graphs.captures_per_view = 8;
     settings.kernels.nvfp4_single_term = SingleTermMask::parse(single_term).unwrap();
+    settings.kernels.gdn_prompt_recurrence = route;
     let (_card, runtime) = common::engine(&settings, &PathBuf::from(library));
     let lane = Arc::new(Typed::plain(runtime.library(), 1, 4));
     let mut failures = Vec::new();
@@ -235,7 +258,11 @@ fn assert_cut_invariant_in(
         let prompt = prompt_of(BODY + tail);
         let reference = run(&runtime, &lane, &prompt, &[]);
         assert_eq!(reference.tokens.len(), GENERATED as usize);
-        for plan in plans(chunk) {
+        let compared = match route {
+            GdnPromptRecurrence::Rows => plans(chunk),
+            GdnPromptRecurrence::Chunked => chunked_plans(chunk),
+        };
+        for plan in compared {
             if let Some(difference) = first_difference(&reference, &run(&runtime, &lane, &prompt, &plan)) {
                 failures.push(format!("chunk {chunk}, tail {tail}, plan {plan:?}: {difference}"));
             }
@@ -269,6 +296,7 @@ fn a_dflash2_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid_o
         "none",
         &TAILS,
         Auto::Value(KvFormat::Fp8),
+        GdnPromptRecurrence::Rows,
     );
 }
 
@@ -281,6 +309,7 @@ fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid_of_a
         "none",
         &TAILS,
         Auto::Value(KvFormat::Fp8),
+        GdnPromptRecurrence::Rows,
     );
 }
 
@@ -309,5 +338,20 @@ fn a_dflash2_prompts_state_is_the_same_under_every_cut_with_single_term_mlp_line
     assert!(
         first_difference(&two_terms, &one_term).is_some(),
         "the mask left the prompt's state bit-equal to two terms: no linear ran single-term"
+    );
+}
+
+/// The chunked recurrence's chunks are 16 rows from the prompt's first row: a cut on that grid, off the cache's 256-row
+/// one, and a prompt ending mid-chunk leave the state, the rows and the tokens bit-equal to the stated chunk's own cuts.
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_16_row_grid_with_the_chunked_recurrence() {
+    assert_cut_invariant_in(
+        "euhedral.qwen.rco-artifact",
+        2048,
+        "none",
+        &TAILS,
+        Auto::Auto,
+        GdnPromptRecurrence::Chunked,
     );
 }

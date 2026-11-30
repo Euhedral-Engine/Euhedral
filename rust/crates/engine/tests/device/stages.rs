@@ -67,7 +67,7 @@ use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
 use euhedral_inference_engine::state::released::ReleasedBuffers;
 use euhedral_inference_engine::state::{KvView, SequenceDevice, SequenceState};
 use euhedral_inference_engine::workspace::{BufferSlot, Workspace, WorkspaceRows};
-use euhedral_inference_settings::{KvFormat, ModelSettings, Settings};
+use euhedral_inference_settings::{GdnPromptRecurrence, KvFormat, ModelSettings, Settings};
 
 // The rig.
 
@@ -138,8 +138,13 @@ struct Rig {
 }
 
 fn rig() -> Option<Rig> {
+    rig_in(&Settings::with_model(ModelSettings::default()))
+}
+
+/// The rig with the kernels loaded under `kernels`.
+fn rig_in(kernels: &Settings) -> Option<Rig> {
     let library = library()?;
-    let typed = typed::Typed::open(&library, 1, 256);
+    let typed = typed::Typed::open_in(&library, 1, 256, kernels);
     LANE.with(|slot| *slot.borrow_mut() = Some((typed.table.clone(), Arc::clone(typed.lane(0)))));
     let pool = Arc::clone(&typed.queues);
     let settings = Settings::with_model(ModelSettings::default());
@@ -1755,10 +1760,52 @@ fn gdn_convolution_matches_the_host_reference_and_carries_the_tail() {
 fn gdn_recurrence_matches_the_host_reference() {
     let _light = common::light();
     let Some(rig) = rig() else { return };
+    let (got, got_state, expected, want_state) = recurrence_against_the_host(&rig, 2);
+    assert_close("the recurrence output", &got, &expected, 0.0, 0.008);
+    assert_close("the recurrent state", &got_state, &want_state, 0.0, 1e-4);
+}
+
+/// The chunked recurrence over 40 rows (two chunks and a partial one) against the float64 row recurrence: each
+/// head's state within a relative norm error of 2e-6, and all but one output in a thousand equal to the reference
+/// rounded to bf16.
+#[test]
+#[ignore = "needs a GPU and the native library"]
+fn the_chunked_gdn_recurrence_matches_the_host_reference() {
+    let _light = common::light();
+    let mut chunked = Settings::with_model(ModelSettings::default());
+    chunked.kernels.gdn_prompt_recurrence = GdnPromptRecurrence::Chunked;
+    let Some(rig) = rig_in(&chunked) else { return };
+    let rows = 40usize;
+    let (got, got_state, expected, want_state) = recurrence_against_the_host(&rig, rows);
+    let equal = got
+        .iter()
+        .zip(&expected)
+        .filter(|(got, want)| **got == from_bf16(to_bf16(**want)))
+        .count();
+    let share = equal as f64 / got.len() as f64;
+    println!("chunked recurrence: outputs equal to the rounded reference {share:.5}");
+    assert!(share >= 0.999, "outputs equal to the rounded reference: {share:.5}");
+    let heads = config(vec![LayerType::GatedDeltaNet]).linear_num_value_heads;
+    let block = got_state.len() / heads;
+    for head in 0..heads {
+        let span = head * block..(head + 1) * block;
+        let norm = |values: &[f32]| values.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+        let difference: Vec<f32> = got_state[span.clone()]
+            .iter()
+            .zip(&want_state[span.clone()])
+            .map(|(got, want)| got - want)
+            .collect();
+        let error = norm(&difference) / norm(&want_state[span]);
+        assert!(error <= 2e-6, "head {head}: state error {error:.3e}");
+    }
+}
+
+/// Runs one prefill quantum of `rows` rows of the recurrence stage on random inputs on `rig` and returns what the
+/// device left (the output rows, the state) with the float64 row recurrence's.
+fn recurrence_against_the_host(rig: &Rig, rows: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
     let config = config(vec![LayerType::GatedDeltaNet, LayerType::FullAttention]);
     let (sequence, _retained) = rig.sequence(&config, 0, KvFormat::Nvfp4, 0);
-    let workspace = rig.workspace(&config, 8, 8, &[]);
-    let rows = 2usize;
+    let workspace = rig.workspace(&config, rows as u64 + 8, 8, &[]);
     let (key_heads, value_heads, dim) = (
         config.linear_num_key_heads,
         config.linear_num_value_heads,
@@ -1822,7 +1869,6 @@ fn gdn_recurrence_matches_the_host_reference() {
         }
     }
     let got = bf16_values(&get(&workspace, BufferSlot::GdnRecurrent, 0, rows * value_width * 2));
-    assert_close("the recurrence output", &got, &expected, 0.0, 0.008);
     let got_state: Vec<f32> = download(state)
         .as_chunks::<4>()
         .0
@@ -1830,7 +1876,7 @@ fn gdn_recurrence_matches_the_host_reference() {
         .map(|word| f32::from_ne_bytes(*word))
         .collect();
     let want_state: Vec<f32> = state_ref.iter().map(|x| *x as f32).collect();
-    assert_close("the recurrent state", &got_state, &want_state, 0.0, 1e-4);
+    (got, got_state, expected, want_state)
 }
 
 #[test]

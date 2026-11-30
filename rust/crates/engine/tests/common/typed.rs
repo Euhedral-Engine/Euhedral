@@ -32,9 +32,13 @@ pub struct Typed {
 impl Typed {
     /// Opens the device `library` bound, loads the kernels and opens the lanes, each with `ring` markers.
     pub fn open(library: &Arc<CudaLibrary>, compute: usize, ring: usize) -> Typed {
+        Typed::open_in(library, compute, ring, &Settings::with_model(ModelSettings::default()))
+    }
+
+    /// As `open`, with the kernels loaded under `settings`.
+    pub fn open_in(library: &Arc<CudaLibrary>, compute: usize, ring: usize, settings: &Settings) -> Typed {
         let gpu = open_device(library).expect("the device opens through RustEE");
-        let settings = Settings::with_model(ModelSettings::default());
-        let sources = kernel_sources(library, &settings).expect("kernel sources");
+        let sources = kernel_sources(library, settings).expect("kernel sources");
         let kernels = Arc::new(load(&gpu, &sources).expect("the kernels load"));
         let set = open_lane_set(&gpu, compute, ring, 1).expect("the lanes open");
         Typed {
