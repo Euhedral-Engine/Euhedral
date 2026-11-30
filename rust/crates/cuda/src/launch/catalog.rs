@@ -239,7 +239,7 @@ const QWEN4_TABLE_LEN: usize = 36;
 /// reads each entry's size as one word.
 const DFLASH_ATTENTION_SHARED_BYTES: u32 = 32 * 276 * 4 + 2 * 32 * 280 * 2 + 16 * 136 * 2 + 64 * 4;
 
-const SPECS: [KernelSpec; 241] = [
+const SPECS: [KernelSpec; 242] = [
     spec(
         Family::LinearTable,
         "euhedral_trellis_prepass",
@@ -541,6 +541,14 @@ const SPECS: [KernelSpec; 241] = [
     spec(Family::Gdn, "euhedral_gdn_recurrence_bf16", Module::Gdn, 0, true),
     spec(Family::Gdn, "euhedral_gdn_recurrence_c8_bf16", Module::Gdn, 0, true),
     spec(Family::Gdn, "euhedral_gdn_chunk_prepare_bf16", Module::Gdn, 0, false),
+    // Two stages of the widest block (eight warps): 2 * (11,520 + 512 * 8) bytes.
+    spec(
+        Family::Gdn,
+        "euhedral_gdn_chunk_recurrence_bf16",
+        Module::Gdn,
+        31232,
+        false,
+    ),
     spec(Family::Gdn, "euhedral_gdn_gated_rms_norm_bf16", Module::Gdn, 0, true),
     spec(
         Family::Attention,
@@ -1930,7 +1938,11 @@ mod tests {
                 .shared_opt_in_bytes,
             75264
         );
-        assert_eq!(with, 1 + 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2);
+        assert_eq!(
+            kernel!("euhedral_gdn_chunk_recurrence_bf16").spec().shared_opt_in_bytes,
+            2 * (11520 + 512 * 8)
+        );
+        assert_eq!(with, 1 + 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2 + 1);
     }
 
     #[test]
