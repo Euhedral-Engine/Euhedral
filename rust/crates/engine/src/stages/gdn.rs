@@ -313,6 +313,9 @@ impl Launch for GdnRecurrence {
                     launch_u32(config.linear_value_head_dim, "the value head dimension")?,
                     output_scale(config.linear_key_head_dim),
                     record,
+                    DevicePtr::NULL,
+                    0,
+                    segment.start_position,
                 )
                 .map_err(fatal)?;
         }

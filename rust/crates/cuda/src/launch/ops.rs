@@ -1004,6 +1004,9 @@ where
             value_head_dim,
             output_scale,
             RecurrenceRecord::NONE,
+            DevicePtr::NULL,
+            0,
+            0,
         )
     }
 
@@ -1021,6 +1024,9 @@ where
         value_head_dim: u32,
         output_scale: f32,
         record: RecurrenceRecord,
+        control: DevicePtr,
+        control_bytes: u64,
+        start_row: u64,
     ) -> Result<(), CudaError> {
         let shape = RecurrenceShape {
             convolved,
@@ -1035,10 +1041,14 @@ where
             value_head_dim,
             output_scale,
             record,
+            control,
+            control_bytes,
+            start_row,
         };
         let modes = self.modes;
+        let dispatch = *self.table.dispatch();
         self.planned("euhedral_cuda_gdn_recurrence_bf16", |sink| {
-            plan_recurrence(&shape, modes, &mut |launch| sink(launch))
+            plan_recurrence(&shape, modes, &dispatch, &mut |launch| sink(launch))
         })
     }
 
