@@ -139,6 +139,26 @@ pub trait KernelOps {
         scratch_bytes: u64,
         single_term: bool,
     ) -> Result<(), CudaError>;
+
+    /// The native route's gate/up projection with its SwiGLU as one tile launch: `weights` holds the gate rows, then
+    /// the up rows (`out_features` of them, a multiple of 4), and `output` takes `out_features / 2` values per row, bit
+    /// for bit [`linear_nvfp4_native_bf16`](KernelOps::linear_nvfp4_native_bf16) followed by the SwiGLU.
+    /// `single_term` is as there.
+    /// [`ROUTE_UNAVAILABLE`](crate::sys::EUHEDRAL_CUDA_ROUTE_UNAVAILABLE) where the route declines the launch (rows that
+    /// take a skinny kernel, exact numerics, a shape without the kernel).
+    fn linear_nvfp4_native_gate_up_swiglu_bf16(
+        &mut self,
+        input: DevicePtr,
+        weights: DevicePtr,
+        output: DevicePtr,
+        scratch: DevicePtr,
+        rows: u32,
+        in_features: u32,
+        out_features: u32,
+        weights_bytes: u64,
+        scratch_bytes: u64,
+        single_term: bool,
+    ) -> Result<(), CudaError>;
     fn linear_q3_bf16(
         &mut self,
         input: DevicePtr,

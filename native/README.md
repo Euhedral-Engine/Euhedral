@@ -78,7 +78,7 @@ NumPy. `gpu_harness.py` is the shared harness (NVRTC compilation, module loading
 | `test_q3_p2e2.py` | P2E2 decode, expansion and embedding kernels bit for bit against the row-split routes. |
 | `test_trellis.py` | The NumPy decoder against the golden tiles, device decode bit for bit, the prepass bit for bit, the tensor-core route and the prefill route against float64, n rows bitwise equal to n one-row launches, the scalar reference, and the FP16 range of the prepass (`trellis_reference.py` is the oracle). |
 | `test_nvfp4.py` | NVFP4 decode at both tiles (rows bitwise one-row), the scalar reference, and the SD4 kernels against the plain kernels. |
-| `test_nvfp4_native.py` | The native FP4 route: quantizer, linear, paired gate/up and skinny kernels against FP64, determinism, SD4 (`sm_12x`). |
+| `test_nvfp4_native.py` | The native FP4 route: quantizer, linear, paired gate/up and skinny kernels against FP64, the paired tile bit for bit the linear plus the elementwise SwiGLU, determinism, SD4 (`sm_12x`). |
 | `test_attention_nvfp4.py` | NVFP4 KV format and attention against a mathematical oracle, the GQA decode kernel and the row twins bit for bit. |
 | `test_gdn_convolution.py`, `test_gdn_recurrence.py` | GDN convolution and recurrence against the frozen reference kernels. |
 | `test_gdn_chunk_recurrence.py` | The chunked GDN recurrence against the float64 row recurrence on four input regimes (state error, share of outputs equal to the rounded reference), and its bit invariance under the block size, under cuts on the 16-row chunk grid, for prompts ending mid-chunk, and for a one-row launch (needs NumPy). |

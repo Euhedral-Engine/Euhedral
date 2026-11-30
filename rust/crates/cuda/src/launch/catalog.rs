@@ -239,7 +239,7 @@ const QWEN4_TABLE_LEN: usize = 36;
 /// reads each entry's size as one word.
 const DFLASH_ATTENTION_SHARED_BYTES: u32 = 32 * 276 * 4 + 2 * 32 * 280 * 2 + 16 * 136 * 2 + 64 * 4;
 
-const SPECS: [KernelSpec; 242] = [
+const SPECS: [KernelSpec; 246] = [
     spec(
         Family::LinearTable,
         "euhedral_trellis_prepass",
@@ -1283,6 +1283,34 @@ const SPECS: [KernelSpec; 242] = [
     ),
     spec(
         Family::Nvfp4,
+        "euhedral_nvfp4n_gate_up_swiglu_128x64",
+        Module::Nvfp4Native,
+        85040,
+        false,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4n_gate_up_swiglu_128x64_t1",
+        Module::Nvfp4Native,
+        57392,
+        false,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4n_gate_up_swiglu_128x64_sd4",
+        Module::Nvfp4Native,
+        85040,
+        false,
+    ),
+    spec(
+        Family::Nvfp4,
+        "euhedral_nvfp4n_gate_up_swiglu_128x64_sd4_t1",
+        Module::Nvfp4Native,
+        57392,
+        false,
+    ),
+    spec(
+        Family::Nvfp4,
         "euhedral_nvfp4n_skinny_16_sd4",
         Module::Nvfp4Native,
         61440,
@@ -1634,7 +1662,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_kernels_that_take_tensor_maps_are_the_native_nvfp4_linears() {
+    fn the_kernels_that_take_tensor_maps_are_the_native_nvfp4_tiles() {
         let names: BTreeSet<&str> = KERNELS
             .iter()
             .filter(|kernel| kernel.tensor_map_arguments())
@@ -1645,6 +1673,10 @@ mod tests {
             "euhedral_nvfp4n_linear_128x128_sd4",
             "euhedral_nvfp4n_linear_128x128_t1",
             "euhedral_nvfp4n_linear_128x128_sd4_t1",
+            "euhedral_nvfp4n_gate_up_swiglu_128x64",
+            "euhedral_nvfp4n_gate_up_swiglu_128x64_sd4",
+            "euhedral_nvfp4n_gate_up_swiglu_128x64_t1",
+            "euhedral_nvfp4n_gate_up_swiglu_128x64_sd4_t1",
         ]);
         assert_eq!(names, expected);
     }
@@ -1938,11 +1970,20 @@ mod tests {
                 .shared_opt_in_bytes,
             75264
         );
+        // The gate/up tile kernels of the native route share the projection tile's pipeline.
+        for (name, bytes) in [
+            ("euhedral_nvfp4n_gate_up_swiglu_128x64", 85040),
+            ("euhedral_nvfp4n_gate_up_swiglu_128x64_sd4", 85040),
+            ("euhedral_nvfp4n_gate_up_swiglu_128x64_t1", 57392),
+            ("euhedral_nvfp4n_gate_up_swiglu_128x64_sd4_t1", 57392),
+        ] {
+            assert_eq!(lookup(name).unwrap().spec().shared_opt_in_bytes, bytes, "{name}");
+        }
         assert_eq!(
             kernel!("euhedral_gdn_chunk_recurrence_bf16").spec().shared_opt_in_bytes,
             31232
         );
-        assert_eq!(with, 1 + 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2 + 1);
+        assert_eq!(with, 1 + 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2 + 4 + 1);
     }
 
     #[test]
