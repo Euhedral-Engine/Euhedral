@@ -1940,7 +1940,7 @@ mod tests {
         );
         assert_eq!(
             kernel!("euhedral_gdn_chunk_recurrence_bf16").spec().shared_opt_in_bytes,
-            2 * (11520 + 512 * 8)
+            31232
         );
         assert_eq!(with, 1 + 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2 + 1);
     }

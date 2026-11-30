@@ -88,7 +88,7 @@ class GdnChunkRecurrenceTest(unittest.TestCase):
         buffers = [gpu.upload(np.ascontiguousarray(a).tobytes()) for a in (convolved, alpha, beta)]
         state_ptr = gpu.upload(np.ascontiguousarray(state, dtype=np.float32).tobytes())
         control = gpu.zeros(chunks * VH * CONTROL_BYTES, 0xa5)
-        output = gpu.zeros(rows * VH * D * 2, 0xa5)
+        output = gpu.zeros((rows + 16) * VH * D * 2, 0xa5)  # 16 sentinel rows past the launch's last row
         try:
             gpu.launch('euhedral_gdn_chunk_prepare_bf16', chunks * KH,
                        [C.c_uint64(buffers[0]), C.c_uint64(buffers[1]), C.c_uint64(buffers[2]), C.c_uint64(control),
@@ -98,7 +98,9 @@ class GdnChunkRecurrenceTest(unittest.TestCase):
                         C.c_uint(rows), C.c_uint(KH), C.c_uint(VH)],
                        block=32 * warps, shared=2 * (STAGE_BYTES + 512 * warps))
             new_state = np.frombuffer(gpu.download(state_ptr, VH * D * D * 4), dtype=np.float32).reshape(VH, D, D)
-            out = np.frombuffer(gpu.download(output, rows * VH * D * 2), dtype=np.uint16).reshape(rows, VH, D)
+            raw = gpu.download(output, (rows + 16) * VH * D * 2)
+            self.assertEqual(raw[rows * VH * D * 2:], b'\xa5' * (16 * VH * D * 2), 'rows past the launch were written')
+            out = np.frombuffer(raw[:rows * VH * D * 2], dtype=np.uint16).reshape(rows, VH, D)
             return new_state.copy(), out.copy()
         finally:
             for pointer in buffers + [state_ptr, control, output]:
@@ -169,6 +171,26 @@ class GdnChunkRecurrenceTest(unittest.TestCase):
             short_inputs = tuple(a[:rows] for a in inputs)
             _, out = self.run_cuts(start, short_inputs, (rows,))
             self.assertTrue(np.array_equal(out, longer[:rows]), f'rows differ for a tail of {tail}')
+
+    def test_refused_shapes_write_nothing(self):
+        gpu = self.gpu
+        rows = 32
+        sizes = (rows * WIDTH * 2, 4 * VH * CONTROL_BYTES, VH * D * D * 4, rows * VH * D * 2)
+        shapes = {'three warps': (16, 96, VH, KH, rows), 'block not a multiple of 32': (16, 48, VH, KH, rows),
+                  'nine warps': (6, 288, VH, KH, rows), 'valueHeads not a multiple of keyHeads': (16, 128, 5, KH, rows),
+                  'zero key heads': (12, 128, VH, 0, rows), 'zero rows': (12, 128, VH, KH, 0)}
+        for name, (grid, block, value_heads, key_heads, count) in shapes.items():
+            buffers = [gpu.zeros(size, 0xa5) for size in sizes]
+            try:
+                gpu.launch('euhedral_gdn_chunk_recurrence_bf16', grid,
+                           [C.c_uint64(buffers[0]), C.c_uint64(buffers[1]), C.c_uint64(buffers[2]),
+                            C.c_uint64(buffers[3]), C.c_uint(count), C.c_uint(key_heads), C.c_uint(value_heads)],
+                           block=block, shared=2 * (STAGE_BYTES + 512 * 8))
+                for size, pointer in zip(sizes, buffers):
+                    self.assertEqual(gpu.download(pointer, size), b'\xa5' * size, f'{name}: a buffer was written')
+            finally:
+                for pointer in buffers:
+                    gpu.free(pointer)
 
     def test_one_row_launch(self):
         inputs = make_inputs(32, 24, 'short')

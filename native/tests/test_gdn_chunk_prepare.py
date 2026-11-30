@@ -154,6 +154,25 @@ class GdnChunkPrepareTest(unittest.TestCase):
                         self.assertAlmostEqual(g[i], w[i], delta=1e-6 * abs(w[i]), msg=f'{where}: {name}[{i}]')
                 self.assertAlmostEqual(got[5], want[5], delta=1e-6 * abs(want[5]), msg=f'{where}: decay')
 
+    def test_refused_shapes_write_nothing(self):
+        gpu = self.gpu
+        rows = 32
+        shapes = {'block of 128 threads': (128, KEY_HEADS, VALUE_HEADS), 'block of 64 threads': (64, KEY_HEADS, VALUE_HEADS),
+                  'nine value heads per key head': (256, 1, 9), 'valueHeads not a multiple of keyHeads': (256, 2, 5),
+                  'zero key heads': (256, 0, VALUE_HEADS)}
+        for name, (block, key_heads, value_heads) in shapes.items():
+            sizes = (rows * WIDTH * 2, rows * VALUE_HEADS * 4, rows * VALUE_HEADS * 4, 2 * VALUE_HEADS * CONTROL_BYTES)
+            buffers = [gpu.zeros(size, 0xa5) for size in sizes]
+            try:
+                gpu.launch('euhedral_gdn_chunk_prepare_bf16', 4,
+                           [C.c_uint64(buffers[0]), C.c_uint64(buffers[1]), C.c_uint64(buffers[2]),
+                            C.c_uint64(buffers[3]), C.c_uint(rows), C.c_uint(key_heads), C.c_uint(value_heads),
+                            C.c_float(SCALE)], block=block)
+                self.assertEqual(gpu.download(buffers[3], sizes[3]), b'\xa5' * sizes[3], f'{name}: control was written')
+            finally:
+                for pointer in buffers:
+                    gpu.free(pointer)
+
     def test_full_chunk_matches_float64(self):
         self.check(16, 1)
 

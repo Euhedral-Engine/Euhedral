@@ -1,5 +1,5 @@
 #pragma once
-// Chunked Gated DeltaNet prompt recurrence, first kernel: the per-chunk control blocks.
+// Chunked Gated DeltaNet prompt recurrence: the per-chunk control blocks and the tensor-core chunk recurrence.
 #include "reductions.cuh"
 
 /// Rows of one chunk. A launch's chunk grid starts at its first row.
@@ -242,6 +242,7 @@ struct GdnChunkStage {
 /// Bytes of dynamic shared memory of `euhedral_gdn_chunk_recurrence_bf16` launched with `warps` warps per block.
 #define QWEN_GDN_CHUNK_STAGE_BYTES(warps) (sizeof(GdnChunkStage) + 512 * (warps))
 #define QWEN_GDN_CHUNK_SHARED_BYTES(warps) (2 * QWEN_GDN_CHUNK_STAGE_BYTES(warps))
+static_assert(QWEN_GDN_CHUNK_SHARED_BYTES(8) == 31232, "the catalog's dynamic shared memory of the recurrence");
 
 /// The recurrence body. TP, TH: BF16 terms of the state in the prediction and the history products; TX: terms of R
 /// and T in W = T R; TM: terms of W and M in the outputs; TU: terms of the scaled W in the state update.
@@ -466,8 +467,10 @@ static __device__ __forceinline__ void gdn_chunk_recurrence(
 /// `[row][valueHead * 128 + column]`. Warp `w` of the grid owns value head `w / 8` and its columns
 /// `16 (w % 8) .. + 15` over all 128 keys; no value depends on the block size or on which warp ran, only on the
 /// state, the rows and the control blocks, so the same rows give the same bits under any launch cut on the 16-row
-/// chunk grid. Output rows are written only for real rows. `convolved` and `control` are 16-byte aligned.
-/// Launch: grid `valueHeads * 8 / W`, block `32 W` threads with `W` in {1, 2, 4, 8}, dynamic shared memory
+/// chunk grid. Output rows are written only for real rows. `convolved` and `control` are 16-byte aligned and
+/// `state` is 8-byte aligned.
+/// Launch: grid `valueHeads * 8 / W` blocks (one warp per value head and 16-column tile), block `32 W` threads
+/// with `W` in {1, 2, 4, 8}, dynamic shared memory
 /// `QWEN_GDN_CHUNK_SHARED_BYTES(W)`. Requires rows > 0, keyHeads non-zero and valueHeads a multiple of keyHeads;
 /// a launch that breaks this returns without writing.
 extern "C" __global__ void euhedral_gdn_chunk_recurrence_bf16(
