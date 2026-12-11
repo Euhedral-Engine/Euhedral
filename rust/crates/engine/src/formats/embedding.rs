@@ -9,9 +9,9 @@
 use euhedral_inference_cuda::{CudaError, DevicePtr, KernelOps};
 use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
 
-use crate::formats::shapes::{KernelArguments, LinearKernel};
 use crate::model::WeightRef;
 use crate::residency::planner::nvfp4;
+use euhedral_inference_cuda::shapes::{KernelArguments, LinearKernel};
 
 /// The token embedding lookup of a Q3, a plain NVFP4 or a BF16 table.
 #[derive(Clone, Copy, Debug, Default)]

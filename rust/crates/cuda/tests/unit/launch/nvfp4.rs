@@ -1,6 +1,7 @@
 //! Host tests of the NVFP4 planner. Every expected value is worked by hand, not taken from the planner.
 
 use super::*;
+use crate::types::skinny_target_ctas;
 
 const INPUT: u64 = 0x1000;
 const WEIGHTS: u64 = 0x2000;

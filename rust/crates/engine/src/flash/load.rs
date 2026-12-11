@@ -19,11 +19,11 @@ use euhedral_inference_edrl::{ComponentGroup, FlashTensor, WeightLayout};
 use super::linear::Nvfp4Weight;
 use super::moe::ops::{nvfp4_bytes, nvfp4_pad_k};
 use super::{FlashError, Weight};
-use crate::formats::shapes::Launch;
 use crate::residency::flash::{FlashPlan, StorageClass};
 use crate::residency::loader::{self, Piece};
 use crate::residency::offload::HOST_ALIGNMENT;
 use crate::residency::planner::{ARENA_ALIGNMENT, Placement, PlacementSource, Tier};
+use euhedral_inference_cuda::shapes::Launch;
 
 const OP: &str = "flash weights";
 

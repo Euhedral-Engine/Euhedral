@@ -9,9 +9,9 @@ use euhedral_inference_cuda::{CudaError, DevicePtr, KernelOps};
 use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
 
 use crate::formats::row_exact::{argument, row_exact_bf16};
-use crate::formats::shapes::Launch;
 use crate::formats::{LinearFormat, LinearMode, ScratchRegion};
 use crate::model::WeightRef;
+use euhedral_inference_cuda::shapes::Launch;
 
 /// The BF16 projections.
 #[derive(Clone, Copy, Debug, Default)]

@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use euhedral_gpu::cuda::CudaGpu;
+use euhedral_graph::{LaneId, LanePool, Timeline};
 use euhedral_inference_cuda::CudaLibrary;
+use euhedral_inference_cuda::lanes::{LaneTable, LaneTableError, open_device, open_lane_set};
 use euhedral_inference_cuda::launch::catalog::{KERNELS, MAX_ARGUMENTS, MAX_TENSOR_MAPS};
 use euhedral_inference_cuda::launch::load::{KernelSources, Slot, Unavailable, load};
 
@@ -166,4 +168,37 @@ fn every_catalog_kernel_resolves_with_the_parameters_a_plan_passes() {
     if gpu.arch().0 == 12 {
         assert_eq!(ready, KERNELS.len());
     }
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library and NVRTC"]
+fn a_lane_table_refuses_one_queue_held_as_two_lanes() {
+    let Some(library) = library() else { return };
+    if !compiler_available(&library) {
+        println!("skipped: no bundled NVRTC beside the library");
+        return;
+    }
+    let gpu = open_device(&library).expect("the device opens through RustEE");
+    let sources = KernelSources::beside(&library).expect("the product directory");
+    let kernels = Arc::new(load(&gpu, &sources).expect("every module compiles and loads"));
+    let queue = Arc::clone(
+        open_lane_set(&gpu, 1, 8, 1, 4)
+            .expect("the lanes open")
+            .lanes
+            .pool
+            .lane(LaneId(0))
+            .expect("lane 0"),
+    );
+    let doubled = Arc::new(LanePool::typed(vec![Arc::clone(&queue), Arc::clone(&queue)]).expect("two lanes"));
+
+    let refusal = LaneTable::new(doubled, kernels, library).expect_err("one queue is two lanes");
+
+    assert_eq!(
+        refusal,
+        LaneTableError::DuplicateQueue {
+            first: LaneId(0),
+            second: LaneId(1),
+            queue: Timeline::id(&*queue),
+        }
+    );
 }

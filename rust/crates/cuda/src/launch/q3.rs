@@ -15,7 +15,7 @@
 use crate::DevicePtr;
 use crate::launch::catalog::{Arguments, KernelId, Launch, find_const};
 use crate::launch::embedding::{align256, p2e2_geometry};
-use crate::launch::{PlanError, advance};
+use crate::types::{PlanError, advance};
 
 /// The most rows of the contiguous decode kernels.
 pub const DECODE_MAX_ROWS: u32 = 8;
@@ -844,4 +844,5 @@ fn plan_mx_with(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/launch/q3.rs"]
 mod tests;

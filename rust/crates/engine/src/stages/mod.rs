@@ -29,7 +29,6 @@ mod place_probe;
 mod retired;
 pub mod sampling;
 pub mod transfer;
-pub mod unmarked;
 
 use std::fmt::{self, Display};
 use std::iter::repeat_n;
@@ -38,15 +37,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use euhedral_gpu::cuda::CudaQueue;
 use euhedral_gpu::{GpuError, Lane};
 use euhedral_graph::{
     DeviceQueue, LaneId, LanePool, Marker, QuantumOutcome, Slot, Stage, StageCx, StageError, Submitted,
 };
-use euhedral_inference_cuda::launch::Modes;
-use euhedral_inference_cuda::launch::load::KernelTable;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
-use euhedral_inference_cuda::{AllocationId, CudaLibrary, DevicePtr, KernelOps, LaneOps, PooledPinned, SubmitMode};
+use euhedral_inference_cuda::{AllocationId, DevicePtr, KernelOps, LaneOps, PooledPinned, SubmitMode};
 use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
@@ -60,12 +56,12 @@ use crate::state::attention::DRAFT_TOKEN_SLOTS;
 use crate::state::{FlightGuard, KvView, SequenceDevice, SequenceId};
 use crate::workspace::{BufferSlot, Workspace, WorkspaceError, input_record_bytes};
 use attention::KvSource;
+pub use euhedral_inference_cuda::lanes::{LaneTable, SubmitError, Unmarked};
 use euhedral_inference_settings::KvFormat;
 #[cfg(feature = "test-oracles")]
 pub use place_probe::{PlaceProbe, ProbePlace};
 pub(crate) use retired::{Kept, Retired, Retirement};
 use sampling::{RowReadback, Selection, SelectionLease};
-pub use unmarked::Unmarked;
 
 /// What a quantum is, which sets the routes of its stages (`Quantum.ExecutionKind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,120 +125,6 @@ pub struct DraftTokenWrite {
     pub slot: usize,
     /// The draft head's row ids (int32), mapping a row of the head to its token; null when a row is the token.
     pub ids: DevicePtr,
-}
-
-/// The device lanes the stage graphs run on, by lane id: the typed pool of RustEE's shared lanes (the stage runs on the
-/// lane the graph chose, which is a position in the pool), the kernels loaded for them, and the C library whose process
-/// state the launches' modes come from.
-#[derive(Clone, Debug)]
-pub struct LaneTable {
-    lanes: Arc<LanePool<CudaQueue>>,
-    kernels: Arc<KernelTable>,
-    library: Arc<CudaLibrary>,
-}
-
-impl LaneTable {
-    /// The table of `lanes`, whose kernels `kernels` launch.
-    pub fn new(lanes: Arc<LanePool<CudaQueue>>, kernels: Arc<KernelTable>, library: Arc<CudaLibrary>) -> Self {
-        Self {
-            lanes,
-            kernels,
-            library,
-        }
-    }
-
-    /// The lane `id`.
-    pub fn get(&self, id: LaneId) -> Option<&Arc<CudaQueue>> {
-        (usize::from(id.0) < self.lanes.len()).then(|| self.lanes.lane(id))
-    }
-
-    /// The number of lanes.
-    pub fn len(&self) -> usize {
-        self.lanes.len()
-    }
-
-    /// Whether the table has no lane.
-    pub fn is_empty(&self) -> bool {
-        self.lanes.is_empty()
-    }
-
-    /// The loaded kernels.
-    pub fn kernels(&self) -> &Arc<KernelTable> {
-        &self.kernels
-    }
-
-    /// The C library.
-    pub fn library(&self) -> &Arc<CudaLibrary> {
-        &self.library
-    }
-
-    /// The modes a submission of the table's lanes launches in: `row_exact` and `prompt` as the quantum says, exact
-    /// numerics as the library has them selected for the process.
-    pub fn modes(&self, row_exact: bool, prompt: bool) -> Modes {
-        Modes {
-            row_exact,
-            exact_numerics: self.library.exact_numerics(),
-            prompt,
-        }
-    }
-
-    /// Runs `work` on `lane` as one marked submission, with the table's kernels and the lane's stream-ordered
-    /// allocation: what it enqueues, and what it allocates and frees, are ordered on `lane`, and the marker is the
-    /// submission's. Nothing waits: a lane with no free marker answers [`SubmitError::Busy`] and `work` has not run.
-    /// `work` that fails gives its marker up.
-    pub fn submit_ops<R, E: Display>(
-        &self,
-        lane: &CudaQueue,
-        row_exact: bool,
-        work: impl FnOnce(&mut dyn LaneOps) -> Result<R, E>,
-    ) -> Result<(R, Marker), SubmitError> {
-        let home = Marker::new(DeviceQueue::id(lane), Lane::lane(lane), 0);
-        let modes = self.modes(row_exact, false);
-        let mut refused = None;
-        let made = lane.submit_marked(|queue| {
-            let mut ops = RusteeOps::new(queue, &self.kernels, modes).on_lane(&self.library, home);
-            work(&mut ops).map_err(|error| {
-                refused = Some(error.to_string());
-                GpuError::Invalid("the work on the lane was refused".to_string())
-            })
-        });
-        match made {
-            Ok(made) => Ok(made),
-            Err(GpuError::Busy) => Err(SubmitError::Busy),
-            Err(error) => Err(refused.take().map_or(SubmitError::Lane(error), SubmitError::Work)),
-        }
-    }
-
-    /// Runs `call`, which uses the C library's synchronous calls (a host copy, an allocation), as one marked submission
-    /// of `lane`: the library's stream is the lane's for the call, so the call is ordered with the lane's work before
-    /// and after it. For code that has no kernel to queue, such as a test reading a buffer back.
-    pub fn submit_host<R>(&self, lane: &CudaQueue, call: impl FnOnce() -> R) -> Result<(R, Marker), SubmitError> {
-        let home = Marker::new(DeviceQueue::id(lane), Lane::lane(lane), 0);
-        let modes = self.modes(false, false);
-        let made = lane.submit_marked(|queue| {
-            let ops = RusteeOps::new(queue, &self.kernels, modes).on_lane(&self.library, home);
-            ops.on_lent_stream(|_| call())
-                .map_err(|error| GpuError::Invalid(error.to_string()))
-        });
-        made.map_err(|error| match error {
-            GpuError::Busy => SubmitError::Busy,
-            other => SubmitError::Lane(other),
-        })
-    }
-}
-
-/// Why a submission on a lane was not made.
-#[derive(Debug, Error)]
-pub enum SubmitError {
-    /// The lane has no free marker: nothing was submitted, and the caller tries again once the lane has completed more.
-    #[error("the lane has no free marker")]
-    Busy,
-    /// The work refused: its error.
-    #[error("{0}")]
-    Work(String),
-    /// The lane failed.
-    #[error("the lane failed: {0}")]
-    Lane(GpuError),
 }
 
 impl From<SubmitError> for EngineError {
@@ -1673,11 +1555,11 @@ pub fn submit_on<L: Lane>(
     match (made, ran) {
         (Ok((_, marker)), Some(Ok(Ok(())))) => Ok(marker),
         (Ok((_, marker)), Some(Ok(Err(error)))) => {
-            unmarked.record(marker);
+            log_unrecorded(unmarked.record(marker));
             Err(error)
         }
         (Ok((_, marker)), Some(Err(panic))) => {
-            unmarked.record(marker);
+            log_unrecorded(unmarked.record(marker));
             resume_unwind(panic)
         }
         (Err(GpuError::Busy), None) => Err(StageError::Retry),
@@ -1779,9 +1661,12 @@ impl Stage<Quantum> for Placed {
     }
 
     fn abandoned(&self, quantum: &Quantum, home: &(dyn DeviceQueue + 'static)) {
-        quantum
+        for error in quantum
             .unmarked
-            .await_on(home, |lane| quantum.lanes.get(lane).map(|queue| queue.id()));
+            .await_on(home, |lane| quantum.lanes.get(lane).map(|queue| queue.id()))
+        {
+            log::error!("{error}");
+        }
     }
 }
 
@@ -1975,5 +1860,12 @@ mod tests {
     fn a_quantum_is_what_a_stage_graph_runs() {
         fn runs_in_a_graph<Q: Send + Sync + 'static>() {}
         runs_in_a_graph::<Quantum>();
+    }
+}
+
+/// Logs a marker the quantum's record could not keep: the retirement is then not ordered behind that work.
+fn log_unrecorded(recorded: Result<(), euhedral_inference_cuda::lanes::UnmarkedError>) {
+    if let Err(error) = recorded {
+        log::error!("{error}");
     }
 }

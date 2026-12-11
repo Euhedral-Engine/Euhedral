@@ -1,7 +1,7 @@
 use euhedral_gpu::{Args, GpuError, Launch as Geometry};
 
 use super::*;
-use crate::launch::GdnPromptRecurrence;
+use crate::types::GdnPromptRecurrence;
 
 /// What the recording queue was asked, in order.
 #[derive(Debug, PartialEq, Eq)]

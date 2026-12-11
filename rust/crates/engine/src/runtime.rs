@@ -18,8 +18,7 @@ use std::time::{Duration, Instant};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
-use euhedral_gpu::{Gpu, GpuError, Stream, StreamOptions, open_shared_lanes};
-use euhedral_graph::{Completions, DeviceQueue, Lake, LaneId, LanePool, UnitGuard};
+use euhedral_graph::{Completions, Lake, LaneId, LanePool, UnitGuard};
 use euhedral_inference_cuda::launch::load::{KernelTable, load};
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
 use euhedral_inference_edrl::ModelFamily;
@@ -46,7 +45,6 @@ use crate::residency::planner::{
     LocationBytes, PlanInputs, ResidencyPlan, TierSummary, forced_rows_of, pass_rows_limit, resolve_prefill_chunk,
     sequences_for, with_prefill_chunk,
 };
-use crate::stages::LaneTable;
 use crate::startup;
 use crate::state::SequenceState;
 use crate::state::released::ReleasedBuffers;
@@ -55,6 +53,7 @@ use crate::warmup::Warmed;
 use crate::workspace::Workspace;
 #[cfg(feature = "test-oracles")]
 use euhedral_gpu::GraphStats;
+use euhedral_inference_cuda::lanes::{LaneTable, open_device, open_lane_set};
 use euhedral_inference_edrl::{ArtifactGuard, GuardError};
 use euhedral_inference_runtime::{Handoff, lattice_config};
 
@@ -318,15 +317,16 @@ impl Core {
         let chains = startup::transfer_lanes(&self.settings, self.library.max_lanes(), compute);
         let ring = stage_ring(quanta_for(sequences));
         let before = self.library.free_bytes().map_err(EngineError::from)?;
-        let set = open_lane_set(&self.gpu, compute, ring, chains)
+        let set = open_lane_set(&self.gpu, compute, ring, chains, TRANSFER_RING)
             .map_err(|error| runtime("the lanes would not open", &error))?;
         let after = self.library.free_bytes().map_err(EngineError::from)?;
         let bytes = before.saturating_sub(after);
         log::info!(
             "lanes opened: rings of {ring} events for {sequences} sequences took {bytes} bytes of device memory"
         );
-        let lanes = set.queues;
-        let lane_table = LaneTable::new(set.typed, Arc::clone(&self.kernels), Arc::clone(&self.library));
+        let lanes = set.lanes.queues;
+        let lane_table = LaneTable::new(set.lanes.pool, Arc::clone(&self.kernels), Arc::clone(&self.library))
+            .map_err(|error| runtime("the lane table would not build", &error))?;
         let completions = Completions::new(&lanes);
         self.lattice
             .add_upstream(Arc::clone(&completions) as Arc<dyn LatticeSource>)
@@ -1229,75 +1229,6 @@ impl EngineRuntime {
     }
 }
 
-/// The device the native library bound, opened through RustEE. The library reports the device's properties and not its
-/// ordinal, so the device is the first whose compute capability is the library's.
-pub fn open_device(library: &CudaLibrary) -> Result<Arc<CudaGpu>, EngineError> {
-    let (major, minor) = library.device().compute_capability;
-    let wanted = (i32::try_from(major).unwrap_or(0), i32::try_from(minor).unwrap_or(0));
-    for ordinal in 0.. {
-        let Ok(candidate) = CudaGpu::open(ordinal) else { break };
-        if candidate.arch() == wanted {
-            return Ok(candidate);
-        }
-    }
-    Err(EngineError::Runtime(
-        "RustEE found no device of the library's compute capability".into(),
-    ))
-}
-
-/// The lanes of an engine, typed for the engine's own submissions and as queues for the graph runtime and the
-/// completions.
-#[derive(Debug)]
-pub struct LaneSet<L: DeviceQueue> {
-    /// The lanes as the engine submits on them.
-    pub typed: Arc<LanePool<L>>,
-    /// The lanes as queues.
-    pub queues: Arc<LanePool>,
-}
-
-/// Opens the lanes of an engine on shared RustEE lanes: `compute` lanes for the stage graphs (ids `0..`), the
-/// owner's lane, then `transfers` transfer lanes. The lanes after the compute lanes are
-/// reserved in both pools, so no run of a graph is ever homed on them.
-pub fn open_lane_set<G: Gpu>(
-    gpu: &Arc<G>,
-    compute: usize,
-    ring: usize,
-    transfers: usize,
-) -> Result<LaneSet<<G::Stream as Stream>::Lane>, GpuError> {
-    let stage = StreamOptions {
-        markers: ring as u32,
-        spans: 0,
-        ..StreamOptions::default()
-    };
-    let transfer = StreamOptions {
-        markers: TRANSFER_RING as u32,
-        spans: 0,
-        ..StreamOptions::default()
-    };
-    let mut specs: Vec<(&str, StreamOptions)> = Vec::with_capacity(compute + 1 + transfers);
-    specs.extend((0..compute + 1).map(|_| ("stage", stage)));
-    // The last transfer lane is the one the staging transfers run on: it records a marker for each, as a stage lane does.
-    specs.extend((0..transfers).map(|index| match index + 1 == transfers {
-        true => ("staging", stage),
-        false => ("transfer", transfer),
-    }));
-    let shared = open_shared_lanes(gpu, &specs)?;
-    let reserved: Vec<LaneId> = (compute..compute + 1 + transfers)
-        .map(|lane| LaneId(lane as u16))
-        .collect();
-    let solely = || GpuError::Invalid("the lane pools are shared before they are reserved".into());
-    let typed = Arc::try_unwrap(shared.pool)
-        .map_err(|_| solely())?
-        .with_reserved_lanes(&reserved);
-    let queues = Arc::try_unwrap(shared.queues)
-        .map_err(|_| solely())?
-        .with_reserved_lanes(&reserved);
-    Ok(LaneSet {
-        typed: Arc::new(typed),
-        queues: Arc::new(queues),
-    })
-}
-
 /// The hold on `base` and on the source of each replacement of `composite`: every file the engine serves. Refuses with
 /// the path of the first that cannot be held (missing, held by a writer, replaced meanwhile, or on a file system
 /// without locks); the holds taken before it are released.
@@ -1357,7 +1288,7 @@ fn build_composite(
     let io = AsyncIo::open().map_err(|error| EngineError::io("the asynchronous file I/O would not open", error))?;
 
     // The device RustEE's lanes and kernels are on: the one the native library bound.
-    let gpu = open_device(&library)?;
+    let gpu = open_device(&library).map_err(EngineError::from)?;
     let loading = Instant::now();
     let sources = kernel_sources(&library, settings).map_err(|error| runtime("the kernels would not load", &error))?;
     let kernels = Arc::new(load(&gpu, &sources).map_err(|error| runtime("the kernels would not compile", &error))?);
