@@ -19,11 +19,11 @@ use checkpoint_support::World;
 use euhedral_inference_edrl::tiny::{DRAFTER_PROJECTION, PROJECTIONS, TOKENIZER, TinyArtifact};
 use euhedral_inference_edrl::{ArtifactGuard, GuardError};
 use euhedral_inference_edrl::{MAX_DRAFT_DEPTH, TokenizerTexts};
-use euhedral_inference_runtime::Handoff;
 use euhedral_inference_quantization::assemble::{
     ArtifactFile, AssembleError, Done, Request, SourceSet, View, run, view, write,
 };
 use euhedral_inference_quantization::mixed::{Allocation, QuantOption, Sources};
+use euhedral_inference_runtime::Handoff;
 use euhedral_inference_runtime::Handoff;
 use tempfile::TempDir;
 
