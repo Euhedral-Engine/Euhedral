@@ -62,3 +62,19 @@ fn library_target_does_not_take_the_unit_modules_as_data() -> Result<(), String>
     assert!(!text.contains(UNIT_MODULES), "{text}");
     Ok(())
 }
+
+#[test]
+fn linux_dependency_is_selected_on_linux_and_android_only() -> Result<(), String> {
+    let mut sample = package(true, &[]);
+    sample.deps.push(Dep {
+        label: "@euhedral_crates//:io-uring".to_owned(),
+        applies: Applies::Linux,
+        dev: false,
+    });
+    let text = rule(sample, "sample")?;
+    assert!(text.contains("\"@platforms//os:linux\": ["), "{text}");
+    assert!(text.contains("\"@platforms//os:android\": ["), "{text}");
+    assert!(text.contains("\"//conditions:default\": []"), "{text}");
+    assert!(!text.contains("@platforms//os:windows"), "{text}");
+    Ok(())
+}

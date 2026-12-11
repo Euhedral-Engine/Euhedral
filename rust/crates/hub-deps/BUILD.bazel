@@ -31,10 +31,13 @@ rust_library(
         "@euhedral_crates//:rustls-pki-types",
         "@euhedral_crates//:rustls-webpki",
     ] + select({
-        "@platforms//os:windows": [],
-        "//conditions:default": [
+        "@platforms//os:linux": [
             "@euhedral_crates//:io-uring",
         ],
+        "@platforms//os:android": [
+            "@euhedral_crates//:io-uring",
+        ],
+        "//conditions:default": [],
     }) + select({
         "@platforms//os:windows": [
             "@euhedral_crates//:windows-sys",

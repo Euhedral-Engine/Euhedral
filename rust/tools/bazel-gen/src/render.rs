@@ -190,6 +190,7 @@ fn deps(lib: Option<&str>, deps: &[&Dep]) -> Option<Value> {
         always.insert(0, lib.to_owned());
     }
     let unix = pick(Applies::Unix);
+    let linux = pick(Applies::Linux);
     let windows = pick(Applies::Windows);
     let mut parts = Vec::new();
     if !always.is_empty() {
@@ -199,6 +200,12 @@ fn deps(lib: Option<&str>, deps: &[&Dep]) -> Option<Value> {
         parts.push(format!(
             "select({{\n    \"@platforms//os:windows\": [],\n    \"//conditions:default\": {},\n}})",
             labels_at(&unix, 1)
+        ));
+    }
+    if !linux.is_empty() {
+        let labels = labels_at(&linux, 1);
+        parts.push(format!(
+            "select({{\n    \"@platforms//os:linux\": {labels},\n    \"@platforms//os:android\": {labels},\n    \"//conditions:default\": [],\n}})"
         ));
     }
     if !windows.is_empty() {
