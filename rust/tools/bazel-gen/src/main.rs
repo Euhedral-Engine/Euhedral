@@ -303,9 +303,9 @@ fn version_problems(module: &str, commits: &BTreeSet<String>) -> Vec<String> {
 mod tests {
     use super::*;
 
-    const COMMIT: &str = "c10b3c34ba5c5cd7f7f070111d83071a61a29f75";
+    const COMMIT: &str = "bfe720061d3ba3d5fbf2635db06dde0756bc7131";
     const OTHER_COMMIT: &str = "2d11a4aff4064a2b8c1e9f0d3b7a5c6e8f9012ab";
-    const VERSION: &str = "0.0.0-20261126223154+c10b3c34ba5c";
+    const VERSION: &str = "0.0.0-20261210134751+bfe720061d3b";
 
     fn cargo(rev: &str) -> String {
         format!(
@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn missing_euhedral_rustee_bazel_dep_fails_even_when_another_dep_has_a_matching_stamp() {
         let module = format!(
-            "bazel_dep(name = \"other\", version = \"0.0.0-1+c10b3c34ba5c\")\ngit_override(\n    module_name = \"euhedral_rustee\",\n    commit = \"{COMMIT}\",\n)\n"
+            "bazel_dep(name = \"other\", version = \"0.0.0-1+bfe720061d3b\")\ngit_override(\n    module_name = \"euhedral_rustee\",\n    commit = \"{COMMIT}\",\n)\n"
         );
         let problems = rustee_problems(&cargo(COMMIT), &module);
         let [problem] = &problems[..] else {
