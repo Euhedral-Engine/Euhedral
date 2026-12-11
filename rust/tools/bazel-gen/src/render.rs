@@ -119,6 +119,12 @@ fn glob(include: &[&str], exclude: &[&str], allow_empty: bool) -> Value {
     Value::Raw(out)
 }
 
+/// The unit test modules under `tests/unit/`, which the sources include with `#[path = "../tests/unit/..."]`: the unit
+/// test targets compile them, so they are part of the targets' `compile_data` (a sandbox holds only declared files).
+fn unit_test_files() -> Value {
+    glob(&["tests/unit/**/*.rs"], &[], true)
+}
+
 /// `value` with the labels appended (`glob(...) + [...]`).
 fn plus(value: Value, labels: &[String]) -> Value {
     if labels.is_empty() {
@@ -184,6 +190,7 @@ fn deps(lib: Option<&str>, deps: &[&Dep]) -> Option<Value> {
         always.insert(0, lib.to_owned());
     }
     let unix = pick(Applies::Unix);
+    let linux = pick(Applies::Linux);
     let windows = pick(Applies::Windows);
     let mut parts = Vec::new();
     if !always.is_empty() {
@@ -193,6 +200,12 @@ fn deps(lib: Option<&str>, deps: &[&Dep]) -> Option<Value> {
         parts.push(format!(
             "select({{\n    \"@platforms//os:windows\": [],\n    \"//conditions:default\": {},\n}})",
             labels_at(&unix, 1)
+        ));
+    }
+    if !linux.is_empty() {
+        let labels = labels_at(&linux, 1);
+        parts.push(format!(
+            "select({{\n    \"@platforms//os:linux\": {labels},\n    \"@platforms//os:android\": {labels},\n    \"//conditions:default\": [],\n}})"
         ));
     }
     if !windows.is_empty() {
@@ -368,7 +381,8 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         claim("unit_test")?;
         let mut rule = Rule::new("rust_test", "unit_test");
         common(&mut rule);
-        rule.text("crate", &format!(":{}", package.lib_name()));
+        rule.text("crate", &format!(":{}", package.lib_name()))
+            .set("compile_data", unit_test_files());
         if let Some(found) = deps(None, &dev) {
             rule.set("deps", found);
         }
@@ -416,7 +430,8 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         claim(&test_name)?;
         let mut rule = Rule::new("rust_test", &test_name);
         common(&mut rule);
-        rule.text("crate", &format!(":{name}"));
+        rule.text("crate", &format!(":{name}"))
+            .set("compile_data", unit_test_files());
         if let Some(found) = deps(None, &dev) {
             rule.set("deps", found);
         }
@@ -533,3 +548,7 @@ fn test_sources(package: &Package, test: &Target) -> Value {
     }
     glob(&include, &[], true)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/render.rs"]
+mod tests;

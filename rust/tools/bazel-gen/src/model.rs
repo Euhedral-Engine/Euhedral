@@ -8,12 +8,25 @@ use serde_json::Value;
 
 use crate::scan::{includes, modules, normalize, rust_files};
 
-/// Where a dependency applies: everywhere, or only on one family of operating systems.
+/// Where a dependency applies: everywhere, or only on one family of operating systems. `Unix` is every platform but
+/// Windows, `Linux` is Linux and Android only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Applies {
     Always,
     Unix,
+    Linux,
     Windows,
+}
+
+/// Where a dependency with the given `target` applies, or why that target is not modelled.
+pub fn applies(target: Option<&str>) -> Result<Applies, String> {
+    match target {
+        None => Ok(Applies::Always),
+        Some("cfg(unix)") => Ok(Applies::Unix),
+        Some("cfg(any(target_os = \"linux\", target_os = \"android\"))") => Ok(Applies::Linux),
+        Some("cfg(windows)") => Ok(Applies::Windows),
+        Some(other) => Err(format!("the target `{other}` is not modelled")),
+    }
 }
 
 /// One dependency edge of a package.
@@ -181,12 +194,8 @@ pub fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
             if dep.get("optional").and_then(Value::as_bool) == Some(true) {
                 return Err(format!("{name}: the optional dependency {dep_name} is not modelled"));
             }
-            let applies = match dep.get("target").and_then(Value::as_str) {
-                None => Applies::Always,
-                Some("cfg(unix)") => Applies::Unix,
-                Some("cfg(windows)") => Applies::Windows,
-                Some(other) => return Err(format!("{name}: the target `{other}` of {dep_name} is not modelled")),
-            };
+            let applies = applies(dep.get("target").and_then(Value::as_str))
+                .map_err(|why| format!("{name}: {dep_name}: {why}"))?;
             let dev = dep.get("kind").and_then(Value::as_str) == Some("dev");
             let label = if names.contains(dep_name) {
                 if dep_name == name {
@@ -339,3 +348,7 @@ fn resolve_features(
     }
     Ok(on)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/model.rs"]
+mod tests;

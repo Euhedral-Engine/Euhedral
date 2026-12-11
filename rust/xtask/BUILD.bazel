@@ -36,6 +36,12 @@ rust_binary(
 # The unit tests of the binary xtask.
 rust_test(
     name = "xtask_bin_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":xtask",
     deps = [
         "@euhedral_crates//:tempfile",

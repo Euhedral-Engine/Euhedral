@@ -53,6 +53,12 @@ rust_library(
 # The library's unit tests (#[cfg(test)]).
 rust_test(
     name = "unit_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":euhedral_inference_bench",
     deps = [
         "//rust/crates/test-support:test_support",
@@ -110,6 +116,12 @@ rust_binary(
 # The unit tests of the binary euhedral-bench.
 rust_test(
     name = "euhedral-bench_bin_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":euhedral-bench",
     deps = [
         "//rust/crates/test-support:test_support",

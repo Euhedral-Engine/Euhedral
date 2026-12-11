@@ -34,6 +34,12 @@ rust_library(
 # The library's unit tests (#[cfg(test)]).
 rust_test(
     name = "unit_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":euhedral_inference_host_gemv",
     edition = "2024",
     version = "0.1.0",
@@ -68,6 +74,12 @@ rust_binary(
 # The unit tests of the binary gemv-probe.
 rust_test(
     name = "gemv-probe_bin_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":gemv-probe",
     edition = "2024",
     version = "0.1.0",

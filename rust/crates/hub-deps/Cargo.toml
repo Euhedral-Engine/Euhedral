@@ -6,15 +6,32 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+# Each entry repeats RustEE's own declaration (euhedral-io, euhedral-net, euhedral-memory, euhedral-core), feature set
+# and platform included, so that the workspace's one crate hub holds the copy RustEE's build files name.
 [dependencies]
-libc = { version = "0.2", default-features = false }
+bytes = { version = "1", default-features = false, features = ["std"] }
+libc = "0.2.174"
 log.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging", "aws_lc_rs"] }
+rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std", "aws-lc-rs"] }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs"] }
 
-[target.'cfg(unix)'.dependencies]
-io-uring = { version = "0.7", default-features = false }
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+io-uring = "=0.7.15"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", default-features = false }
+windows-sys = { version = "0.61.2", default-features = false, features = [
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true

@@ -1,7 +1,7 @@
 //! Environment variables (and file keys) that once configured the server and no longer do. Setting one fails
 //! startup, so a stale environment or configuration file is caught instead of silently ignored.
 
-use crate::loader::variable_name;
+use crate::variable::variable_name;
 
 /// Why a variable no longer configures anything.
 enum Retirement {
@@ -86,6 +86,7 @@ const RETIRED: &[(&str, Retirement)] = &[
     ("EUHEDRAL_QWEN4_TIER_ADMISSION", Settled),
     ("EUHEDRAL_QWEN4_GROUP", Settled),
     ("EUHEDRAL_QWEN4_DIRECT_READS", Settled),
+    ("EUHEDRAL_HOST_IDLE_RELEASE", Settled),
 ];
 
 fn renamed(key: &str) -> String {
@@ -115,30 +116,5 @@ pub fn variables() -> impl Iterator<Item = &'static str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::loader::known_keys;
-
-    #[test]
-    fn every_retired_message_is_removed_or_names_a_key() {
-        let keys = known_keys();
-        for variable in variables() {
-            let message = message(variable).expect("listed variable has a message");
-            let names_key = keys
-                .iter()
-                .any(|key| message.starts_with(&format!("renamed to {key} (")));
-            assert!(message.starts_with("removed") || names_key, "{variable}: {message}");
-        }
-        assert!(message("EUHEDRAL_MODEL_ARTIFACT").is_none());
-        assert!(message("EUHEDRAL_HOST_MEMORY_MIB").unwrap().contains("with a unit"));
-    }
-
-    #[test]
-    fn a_retired_key_reads_through_its_variable() {
-        assert_eq!(
-            key_message("model.tokenizer").as_deref(),
-            Some("removed: the artifact carries its tokenizer")
-        );
-        assert_eq!(key_message("model.name"), None);
-    }
-}
+#[path = "../tests/unit/retired.rs"]
+mod tests;

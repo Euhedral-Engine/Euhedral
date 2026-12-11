@@ -67,6 +67,12 @@ rust_library(
 # The library's unit tests (#[cfg(test)]).
 rust_test(
     name = "unit_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":euhedral_inference_quantization",
     crate_features = ["test-hooks"],
     deps = [

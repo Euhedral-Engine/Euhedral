@@ -35,6 +35,12 @@ rust_binary(
 # The unit tests of the binary bazel-gen.
 rust_test(
     name = "bazel-gen_bin_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":bazel-gen",
     edition = "2024",
     version = "0.1.0",

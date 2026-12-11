@@ -47,6 +47,12 @@ rust_library(
 # The library's unit tests (#[cfg(test)]).
 rust_test(
     name = "unit_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":euhedral_inference_quantize",
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
@@ -100,6 +106,12 @@ rust_binary(
 # The unit tests of the binary quantization.
 rust_test(
     name = "quantization_bin_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":quantization",
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
