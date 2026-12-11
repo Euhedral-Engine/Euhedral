@@ -1,8 +1,18 @@
 //! The merge of tensor tables: the objects a replacement names, with their companions, come from its table, in the
 //! base's order, and what cannot be merged is refused by name.
 
-use super::*;
-use crate::format::{TensorDataType, WeightLayout};
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test file: a failed unwrap is the failure"
+)]
+
+use std::path::Path;
+
+use euhedral_inference_edrl::{
+    ComposedTable, TableReplacement, TensorDataType, TensorEntry, TensorTable, WeightFormat, WeightLayout,
+    companion_name, compose_tables,
+};
 
 const OBJECT: &str = "text/layers/0/mlp/down";
 const OTHER: &str = "text/layers/1/mlp/down";
@@ -246,4 +256,15 @@ fn an_object_named_twice_or_by_two_sources_is_refused() {
     .unwrap_err()
     .to_string();
     assert!(refused.contains("more than one"), "{refused}");
+}
+
+#[test]
+fn a_companion_cannot_be_taken_on_its_own() {
+    let base = table(trellis(OBJECT, 0));
+    let companion = format!("{OBJECT}.suh");
+    let message = refusal(&base, table(trellis(OBJECT, 100)), &[&companion]);
+    assert!(
+        message.contains("companion") && message.contains(&companion),
+        "{message}"
+    );
 }

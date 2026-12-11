@@ -42,7 +42,7 @@ fn logical_shape(entry: &TensorEntry) -> Vec<u64> {
 /// entry of that replacement's table (and its companions there, if it has any). The result keeps the base's order: an
 /// object's entries stand where the base's object stood.
 ///
-/// Refuses, naming the object: an object the base does not hold, one the replacement's table does not hold, one whose
+/// Refuses, naming the object: a companion (an object ends in no companion suffix), an object the base does not hold, one the replacement's table does not hold, one whose
 /// logical shape differs between the two tables (both shapes are named), and one named by more than one replacement or
 /// twice. A merged table that is not a valid table (a name twice) is refused. Pure: reads only its arguments.
 pub fn compose_tables(base: &TensorTable, replacements: &[TableReplacement<'_>]) -> Result<ComposedTable, EdrlError> {
@@ -50,6 +50,11 @@ pub fn compose_tables(base: &TensorTable, replacements: &[TableReplacement<'_>])
     for (index, replacement) in replacements.iter().enumerate() {
         for name in replacement.objects {
             let name = name.as_str();
+            if TrellisCompanions::SUFFIXES.iter().any(|suffix| name.ends_with(suffix)) {
+                return Err(EdrlError::invalid(format!(
+                    "'{name}' is a companion: name its object, which brings its companions"
+                )));
+            }
             let Some(mine) = base.get(name) else {
                 return Err(EdrlError::invalid(format!("unknown object '{name}'")));
             };
@@ -97,7 +102,3 @@ pub fn compose_tables(base: &TensorTable, replacements: &[TableReplacement<'_>])
     let table = TensorTable::from_entries(entries)?;
     Ok(ComposedTable { table, source_of })
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/composite.rs"]
-mod tests;
