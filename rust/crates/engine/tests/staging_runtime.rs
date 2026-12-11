@@ -561,7 +561,7 @@ fn rig(view: View) -> Rig {
         .unwrap()
         .kernel("combine")
         .unwrap();
-    let lanes = open_lane_set(&gpu, compute, 4096, 2, 4).unwrap();
+    let lanes = open_lane_set(&gpu, compute, 4096, 2, 4).unwrap().lanes;
     let staging_lane = LaneId((compute + 2) as u16);
     let plan = Arc::new(fixture.staged(&fixture.selection(), staging_lane));
     let completions = Completions::new(&lanes.queues);

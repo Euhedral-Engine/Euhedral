@@ -43,26 +43,41 @@ pub fn open_device(library: &CudaLibrary) -> Result<Arc<CudaGpu>, CudaError> {
     Err(CudaError::DeviceNotFound { compute_capability })
 }
 
-/// The lane ids a stage graph reserves so that no run is ever homed on them: the owner's lane, which follows the
-/// `compute` stage lanes (ids `0..compute`), and the `transfers` transfer lanes after it.
-pub fn reserved_lanes(compute: usize, transfers: usize) -> Vec<LaneId> {
-    (compute..compute + 1 + transfers)
-        .filter_map(|lane| u16::try_from(lane).ok().map(LaneId))
-        .collect()
+/// The most lanes one RustEE pool holds.
+const MAX_LANES: usize = 64;
+
+/// The lanes of an engine and the lane ids its stage graphs must reserve.
+#[derive(Debug)]
+#[must_use = "the reserved lanes go to the stage graph's `set_reserved_lanes`"]
+pub struct OpenedLanes<L: Lane> {
+    /// The shared lanes, typed and as queues.
+    pub lanes: SharedLanes<L>,
+    /// The lanes no run of a graph may be homed on: the owner's lane and the transfer lanes, the ids after the compute
+    /// lanes. The engine passes them to `StageGraphSpec::set_reserved_lanes`.
+    pub reserved: Vec<LaneId>,
 }
 
-/// Opens the lanes of an engine on shared RustEE lanes: `compute` lanes for the stage graphs (ids `0..`), the owner's
-/// lane, then `transfers` transfer lanes ([`reserved_lanes`] names the last two groups). The stage lanes, the owner's
-/// and the last transfer lane (the one the staging transfers run on) record a marker for each submission in a ring of
-/// `ring` markers; the other transfer lanes use rings of `transfer_ring`. `Err` when the pool would hold none or more
-/// than 64 lanes, or when a ring does not fit 32 bits.
+/// Opens the lanes of an engine on shared RustEE lanes: `compute` lanes for the stage graphs (ids `0..compute`), the
+/// owner's lane, then `transfers` transfer lanes. The stage lanes, the owner's and the last transfer lane (the one the
+/// staging transfers run on) record a marker for each submission in a ring of `ring` markers; the other transfer lanes
+/// use rings of `transfer_ring`. Nothing is opened when the total `compute + 1 + transfers` overflows, exceeds the 64
+/// lanes of a pool, or when a ring does not fit 32 bits: `Err(Invalid)` names the values.
 pub fn open_lane_set<G: Gpu>(
     gpu: &Arc<G>,
     compute: usize,
     ring: usize,
     transfers: usize,
     transfer_ring: usize,
-) -> Result<SharedLanes<<G::Stream as Stream>::Lane>, GpuError> {
+) -> Result<OpenedLanes<<G::Stream as Stream>::Lane>, GpuError> {
+    let total = compute
+        .checked_add(1)
+        .and_then(|lanes| lanes.checked_add(transfers))
+        .filter(|&lanes| lanes <= MAX_LANES)
+        .ok_or_else(|| {
+            GpuError::Invalid(format!(
+                "{compute} compute lanes, the owner's lane and {transfers} transfer lanes do not fit a pool of {MAX_LANES} lanes"
+            ))
+        })?;
     let invalid =
         |name: &str, value: usize| GpuError::Invalid(format!("the {name} ring of {value} markers is too large"));
     let stage = StreamOptions {
@@ -75,13 +90,19 @@ pub fn open_lane_set<G: Gpu>(
         spans: 0,
         ..StreamOptions::default()
     };
-    let mut specs: Vec<(&str, StreamOptions)> = Vec::with_capacity(compute + 1 + transfers);
+    let mut specs: Vec<(&str, StreamOptions)> = Vec::with_capacity(total);
     specs.extend((0..=compute).map(|_| ("stage", stage)));
     specs.extend((0..transfers).map(|index| match index + 1 == transfers {
         true => ("staging", stage),
         false => ("transfer", transfer),
     }));
-    open_shared_lanes(gpu, &specs)
+    let reserved = (compute..total)
+        .filter_map(|lane| u16::try_from(lane).ok().map(LaneId))
+        .collect();
+    Ok(OpenedLanes {
+        lanes: open_shared_lanes(gpu, &specs)?,
+        reserved,
+    })
 }
 
 /// What [`Unmarked::await_on`] could not do for a lane.
@@ -90,6 +111,13 @@ pub enum UnmarkedError {
     /// `queue_of` named no queue for the lane: its kept marker cannot be awaited and stays kept.
     #[error("lane {} of a failed quantum is not in its lane table", .lane.0)]
     MissingQueue { lane: LaneId },
+    /// The home lane has no control side (a query-only lane), so no marker was ordered: the kept markers stay kept and
+    /// the quantum's work on other lanes is not ordered before its retirement.
+    #[error("the home lane {queue} cannot be ordered behind anything, and the quantum kept markers")]
+    NoControl { queue: QueueId },
+    /// A marker names lane `lane`, but the record covers `lanes` lanes: the marker was not kept.
+    #[error("a marker of lane {} was not kept: the record covers {lanes} lanes", .lane.0)]
+    OutOfRange { lane: LaneId, lanes: usize },
     /// The home lane refused to order itself behind the lane's kept marker (only a poisoned device or an invalid marker
     /// does that): the marker stays kept, and retirement proceeds without it.
     #[error(
@@ -115,11 +143,18 @@ impl Unmarked {
     }
 
     /// A submission on `marker`'s lane failed after it may have queued work: the marker covers that work. The record
-    /// keeps the highest value of a lane; a marker of a lane beyond the record's is ignored.
-    pub fn record(&self, marker: Marker) {
-        if let Some(slot) = self.lanes.get(usize::from(marker.lane.0)) {
-            slot.fetch_max(marker.value, Ordering::AcqRel);
-        }
+    /// keeps the highest value of a lane. `Err(OutOfRange)` when the lane is beyond the record's: the marker is not
+    /// kept, and nothing orders the retirement behind its work.
+    pub fn record(&self, marker: Marker) -> Result<(), UnmarkedError> {
+        let slot = self
+            .lanes
+            .get(usize::from(marker.lane.0))
+            .ok_or(UnmarkedError::OutOfRange {
+                lane: marker.lane,
+                lanes: self.lanes.len(),
+            })?;
+        slot.fetch_max(marker.value, Ordering::AcqRel);
+        Ok(())
     }
 
     /// The kept marker of `lane`, if any.
@@ -134,11 +169,16 @@ impl Unmarked {
     /// queue of a lane. A marker that was ordered is dropped from the record; the home lane's own marker is dropped
     /// without an order (its work is behind the retirement already). Every lane is swept: the errors of the lanes that
     /// could not be ordered are returned, in lane order, and their markers stay kept. A home lane that cannot order
-    /// anything (a query-only lane) leaves all markers kept and returns none.
+    /// anything (a query-only lane) leaves all markers kept and returns [`UnmarkedError::NoControl`] when any is kept.
     #[must_use]
     pub fn await_on(&self, home: &dyn Timeline, queue_of: impl Fn(LaneId) -> Option<QueueId>) -> Vec<UnmarkedError> {
         let Some(control) = home.control() else {
-            return Vec::new();
+            let kept = self.lanes.iter().any(|slot| slot.load(Ordering::Acquire) != 0);
+            return if kept {
+                vec![UnmarkedError::NoControl { queue: home.id() }]
+            } else {
+                Vec::new()
+            };
         };
         let mut errors = Vec::new();
         for (index, slot) in self.lanes.iter().enumerate() {

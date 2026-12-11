@@ -37,15 +37,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use euhedral_gpu::cuda::CudaQueue;
 use euhedral_gpu::{GpuError, Lane};
 use euhedral_graph::{
     DeviceQueue, LaneId, LanePool, Marker, QuantumOutcome, Slot, Stage, StageCx, StageError, Submitted,
 };
-use euhedral_inference_cuda::launch::load::KernelTable;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
-use euhedral_inference_cuda::types::Modes;
-use euhedral_inference_cuda::{AllocationId, CudaLibrary, DevicePtr, KernelOps, LaneOps, PooledPinned, SubmitMode};
+use euhedral_inference_cuda::{AllocationId, DevicePtr, KernelOps, LaneOps, PooledPinned, SubmitMode};
 use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
@@ -1558,11 +1555,11 @@ pub fn submit_on<L: Lane>(
     match (made, ran) {
         (Ok((_, marker)), Some(Ok(Ok(())))) => Ok(marker),
         (Ok((_, marker)), Some(Ok(Err(error)))) => {
-            unmarked.record(marker);
+            log_unrecorded(unmarked.record(marker));
             Err(error)
         }
         (Ok((_, marker)), Some(Err(panic))) => {
-            unmarked.record(marker);
+            log_unrecorded(unmarked.record(marker));
             resume_unwind(panic)
         }
         (Err(GpuError::Busy), None) => Err(StageError::Retry),
@@ -1863,5 +1860,12 @@ mod tests {
     fn a_quantum_is_what_a_stage_graph_runs() {
         fn runs_in_a_graph<Q: Send + Sync + 'static>() {}
         runs_in_a_graph::<Quantum>();
+    }
+}
+
+/// Logs a marker the quantum's record could not keep: the retirement is then not ordered behind that work.
+fn log_unrecorded(recorded: Result<(), euhedral_inference_cuda::lanes::UnmarkedError>) {
+    if let Err(error) = recorded {
+        log::error!("{error}");
     }
 }

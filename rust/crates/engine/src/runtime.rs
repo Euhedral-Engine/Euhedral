@@ -20,8 +20,7 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
-use euhedral_gpu::{Gpu, GpuError, Stream, StreamOptions, open_shared_lanes};
-use euhedral_graph::{Completions, DeviceQueue, Lake, LaneId, LanePool, UnitGuard};
+use euhedral_graph::{Completions, Lake, LaneId, LanePool, UnitGuard};
 use euhedral_hardware_utils::util::CpuSet;
 use euhedral_inference_cuda::launch::load::{KernelTable, load};
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
@@ -344,8 +343,8 @@ impl Core {
         log::info!(
             "lanes opened: rings of {ring} events for {sequences} sequences took {bytes} bytes of device memory"
         );
-        let lanes = set.queues;
-        let lane_table = LaneTable::new(set.pool, Arc::clone(&self.kernels), Arc::clone(&self.library))
+        let lanes = set.lanes.queues;
+        let lane_table = LaneTable::new(set.lanes.pool, Arc::clone(&self.kernels), Arc::clone(&self.library))
             .map_err(|error| runtime("the lane table would not build", &error))?;
         let completions = Completions::new(&lanes);
         self.lattice

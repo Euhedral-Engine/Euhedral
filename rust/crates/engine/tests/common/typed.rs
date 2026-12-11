@@ -40,7 +40,7 @@ impl Typed {
         let gpu = open_device(library).expect("the device opens through RustEE");
         let sources = kernel_sources(library, settings).expect("kernel sources");
         let kernels = Arc::new(load(&gpu, &sources).expect("the kernels load"));
-        let set = open_lane_set(&gpu, compute, ring, 1, 4).expect("the lanes open");
+        let set = open_lane_set(&gpu, compute, ring, 1, 4).expect("the lanes open").lanes;
         Typed {
             table: LaneTable::new(set.pool, kernels, Arc::clone(library)).expect("the lanes are distinct queues"),
             queues: set.queues,

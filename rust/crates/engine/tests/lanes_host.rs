@@ -473,7 +473,7 @@ fn abandonment_orders_the_home_lane_behind_the_marker_of_a_failed_submission_on_
     assert!(matches!(failed, Err(StageError::Fatal(_))), "{failed:?}");
     let kept = unmarked.latest(LaneId(1)).unwrap();
     let queue_of = |lane: LaneId| Some(lanes.pool.lane(lane).id());
-    unmarked.await_on(&*home, queue_of);
+    assert_eq!(unmarked.await_on(&*home, queue_of), Vec::new());
     assert_eq!(unmarked.latest(LaneId(1)), None, "an awaited marker is not kept");
     gpu.run_until_idle();
     let log = gpu.log();
@@ -487,7 +487,7 @@ fn abandonment_orders_the_home_lane_behind_the_marker_of_a_failed_submission_on_
         .expect("the home lane waits for the marker of the failed submission");
     assert!(mark_at < await_at, "{log:?}");
     // A second abandonment orders nothing more.
-    unmarked.await_on(&*home, queue_of);
+    assert_eq!(unmarked.await_on(&*home, queue_of), Vec::new());
     gpu.run_until_idle();
     let awaits = gpu
         .log()
@@ -521,7 +521,10 @@ fn abandonment_awaits_the_latest_failed_marker_of_every_other_lane() {
     fail(&one);
     fail(&two);
     let (latest_one, latest_two) = (unmarked.latest(LaneId(1)).unwrap(), unmarked.latest(LaneId(2)).unwrap());
-    unmarked.await_on(&*home, |lane| Some(lanes.pool.lane(lane).id()));
+    assert_eq!(
+        unmarked.await_on(&*home, |lane| Some(lanes.pool.lane(lane).id())),
+        Vec::new()
+    );
     gpu.run_until_idle();
     let awaited: Vec<FakeOp> = gpu
         .log()
@@ -553,7 +556,7 @@ fn abandonment_awaits_the_latest_failed_marker_of_every_other_lane() {
 fn the_owner_and_transfer_lanes_are_never_a_runs_home() {
     let gpu = FakeGpu::new();
     let (compute, transfers) = (3, 4);
-    let set = open_lane_set(&gpu, compute, 8, transfers, 4).unwrap();
+    let set = open_lane_set(&gpu, compute, 8, transfers, 4).unwrap().lanes;
     assert_eq!(set.pool.len(), compute + 1 + transfers);
     assert_eq!(set.queues.len(), compute + 1 + transfers);
     let mut seen = [false; 3];
@@ -651,7 +654,7 @@ fn a_chain_keeps_its_lane_branches_stay_distinct_and_reserved_lanes_are_never_ch
     }
     // RustEE's own rotation (it homes each run's retirement) is limited to the same lanes.
     let gpu = FakeGpu::new();
-    let set = open_lane_set(&gpu, compute, 8, transfers, 4).unwrap();
+    let set = open_lane_set(&gpu, compute, 8, transfers, 4).unwrap().lanes;
     assert_eq!(set.pool.len(), compute + 1 + transfers);
 }
 
