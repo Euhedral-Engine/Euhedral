@@ -298,9 +298,8 @@ Every piece of host work a request needs runs as frames on the lattice's workers
   waits out such a park. nvfp4-compressed through the API, 32K prompt, 256 tokens, six requests in a row (measured on the
   earlier host implementation): with 4 worker CPUs 83.9-86.6 tok/s against 101.1-101.8 with fixed timing; with 32 worker CPUs
   three requests at 101-103 and then 77.7-77.9, as long prefills had left fewer workers awake, against 101.5-102.9
-  throughout. A lake attaches its sinks to the lattice for a busy period: beside them it attaches an idle watch, and when no
-  unit has been admitted for `host.idle-release` (0 keeps them attached) the watch detaches both; the next unit attaches a
-  fresh set. A frame is published only while a unit it belongs to is admitted, so none is in flight when the sinks go.
+  throughout. A lake attaches its sinks to the lattice for a busy period and detaches them when it goes idle; the next unit
+  attaches a fresh set. A frame is published only while a unit it belongs to is admitted, so none is in flight when the sinks go.
 - **Waking a thread outside the lattice per token is expensive.** When a blocked caller drained each token's text from a
   queue, the wake-up sat between a verify quantum's retirement and the next admission: the median gap after a 4-row verify quantum was 276 us,
   229 us when nothing outside the workers was woken (measured on the earlier host implementation). The benchmark therefore
