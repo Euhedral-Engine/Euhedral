@@ -5,10 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use euhedral_inference_cuda::CudaError;
-use euhedral_inference_edrl::EdrlError;
+use euhedral_inference_edrl::{EdrlError, GuardError};
 use thiserror::Error;
-
-use crate::artifact_guard::GuardError;
 
 /// What a refusal says is too large: one context, or the contexts of several sequences.
 fn what_does_not_fit(sequences: usize) -> String {

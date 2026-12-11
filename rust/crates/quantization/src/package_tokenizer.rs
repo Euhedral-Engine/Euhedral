@@ -29,8 +29,8 @@ use std::sync::Arc;
 
 use euhedral_core::generics::LatticeSource;
 use euhedral_graph::{Lake, UnitGuard};
+use euhedral_inference_edrl::WriteClaim;
 use euhedral_inference_edrl::{FOOTER_BYTES, HEADER_BYTES, Header, TensorTable};
-use euhedral_inference_engine::WriteClaim;
 use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, Create, IoBuf, OpenSpec, RawFile};
 

@@ -27,7 +27,6 @@ use euhedral_inference_edrl::TensorTable;
 use euhedral_inference_settings::{Auto, BatchingSettings, Settings};
 use euhedral_io::AsyncIo;
 
-use crate::artifact_guard::{ArtifactGuard, GuardError};
 use crate::composite::Composite;
 use crate::error::{EngineError, PlanError};
 use crate::flash::start::{family_name, host_budget};
@@ -56,6 +55,7 @@ use crate::warmup::Warmed;
 use crate::workspace::Workspace;
 #[cfg(feature = "test-oracles")]
 use euhedral_gpu::GraphStats;
+use euhedral_inference_edrl::{ArtifactGuard, GuardError};
 use euhedral_inference_runtime::{Handoff, lattice_config};
 
 /// The markers a transfer lane's ring holds: a chain has two copies in flight, and the next waits for the completion of
@@ -1332,7 +1332,7 @@ fn build_composite(
 ) -> Result<Arc<Core>, EngineError> {
     let started = Instant::now();
     // First, before the engine's own opens of the artifact: it holds every file it serves for its life, and each later
-    // open of one is checked against the hold (`artifact_guard::admit_held`).
+    // open of one is checked against the hold (`admit_held`).
     let guards = hold_artifacts(&settings.model.artifact, composite)?;
     // Before anything is opened: a stated count the passes cannot hold is refused.
     check_stated_sequences(&settings.batching)?;
@@ -1422,10 +1422,10 @@ mod tests {
     use euhedral_inference_settings::ModelSettings;
 
     use super::*;
-    use crate::artifact_guard::WriteClaim;
     use crate::composite::Replacement;
     use crate::residency::disk::{DiskUse, ReadDone, ReadPort, ReadSpec};
     use crate::residency::offload::WindowGeometry;
+    use euhedral_inference_edrl::WriteClaim;
 
     fn composite_of(sources: &[&Path]) -> Composite {
         Composite {

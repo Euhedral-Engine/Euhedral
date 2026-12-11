@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use euhedral_graph::{Lake, UnitGuard};
+use euhedral_inference_edrl::WriteClaim;
 use euhedral_inference_edrl::{
     ArtifactPlan, EdrlError, ObjectSpec, PAYLOAD_ALIGNMENT, TOKENIZER_ENTRIES, TokenizerTexts, encode_metadata,
     encode_tokenizer_section,
 };
-use euhedral_inference_engine::WriteClaim;
 use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, Create, IoBuf, IoDone, OpenSpec, OwnedFile};
 

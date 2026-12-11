@@ -314,6 +314,21 @@ fn trellis_size(shape: &[u64], dtype: TensorDataType) -> Result<u64, Refusal> {
     mul(mul(mul(*k_tiles, *n_tiles)?, *words)?, 2)
 }
 
+/// The logical `[n, k]` of a trellis payload `[k/16, n/16, w]`; `None` for a shape that is not three positive dimensions.
+pub fn trellis_logical(shape: &[u64]) -> Option<(u64, u64)> {
+    match shape {
+        [tiles_k, tiles_n, width] if *tiles_k > 0 && *tiles_n > 0 && *width > 0 => {
+            Some((tiles_n.checked_mul(16)?, tiles_k.checked_mul(16)?))
+        }
+        _ => None,
+    }
+}
+
+/// The name of a trellis object's companion: `suffix` is one of [`TrellisCompanions::SUFFIXES`].
+pub fn companion_name(object: &str, suffix: &str) -> String {
+    format!("{object}{suffix}")
+}
+
 /// Whether `w` words per tile is a stored width.
 fn words_valid(w: u64) -> bool {
     (16..=128).contains(&w) && (w.is_multiple_of(16) || (w % 16 == 8 && w <= 120))
@@ -325,6 +340,8 @@ fn words_valid(w: u64) -> bool {
 pub struct TrellisCompanions;
 
 impl TrellisCompanions {
+    /// The suffixes of an object's companions, in the order its format lists them.
+    pub const SUFFIXES: [&str; 3] = [".suh", ".svh", ".segments"];
     /// The most segments one object carries.
     pub const MAX_SEGMENTS: usize = 8;
     /// Every segment end, `n` and `k` are multiples of this.
@@ -386,22 +403,5 @@ impl TrellisCompanions {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{TensorDataType, WeightFormat, WeightLayout};
-
-    #[test]
-    fn every_ordinal_reads_back_as_its_variant() {
-        for ordinal in 0..7 {
-            assert_eq!(TensorDataType::from_ordinal(ordinal).unwrap().ordinal(), ordinal);
-        }
-        for ordinal in 0..9 {
-            assert_eq!(WeightFormat::from_ordinal(ordinal).unwrap().ordinal(), ordinal);
-        }
-        for ordinal in 0..6 {
-            assert_eq!(WeightLayout::from_ordinal(ordinal).unwrap().ordinal(), ordinal);
-        }
-        assert!(TensorDataType::from_ordinal(7).is_err());
-        assert!(WeightFormat::from_ordinal(9).is_err());
-        assert!(WeightLayout::from_ordinal(6).is_err());
-    }
-}
+#[path = "../tests/unit/format.rs"]
+mod tests;
