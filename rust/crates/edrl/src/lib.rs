@@ -32,7 +32,7 @@ pub mod tiny_flash;
 mod tokenizer_section;
 mod writer;
 
-pub use error::EdrlError;
+pub use error::{EdrlError, InventoryProblem};
 pub use family::{DETECT_BYTES, ModelFamily};
 pub use flash::artifact::FlashArtifact;
 pub use flash::config::{
@@ -42,9 +42,7 @@ pub use flash::config::{
 pub use flash::header::{
     ARCHITECTURE_QWEN4_EXP, DATA_ALIGNMENT, FLASH_HEADER_BYTES, FLASH_VERSION, FlashHeader, OBJECT_ALIGNMENT,
 };
-pub use flash::inventory::{
-    ExpectedBank, ExpectedInventory, ExpectedTensor, InventoryProblem, InventoryReport, shard_name,
-};
+pub use flash::inventory::{ExpectedBank, ExpectedInventory, ExpectedTensor, InventoryReport, shard_name};
 pub use flash::metadata::{FlashMetadata, MetadataReader, MetadataValue};
 pub use flash::ngram::NgramLayout;
 pub use flash::tables::{
