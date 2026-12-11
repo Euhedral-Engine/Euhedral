@@ -19,7 +19,8 @@
 use std::path::Path;
 
 use euhedral_inference_cuda::launch::gdn::control_bytes;
-use euhedral_inference_cuda::launch::nvfp4::{nvfp4_native_scratch_bytes, skinny_target_ctas};
+use euhedral_inference_cuda::launch::nvfp4::nvfp4_native_scratch_bytes;
+use euhedral_inference_cuda::types::skinny_target_ctas;
 use euhedral_inference_edrl::{TensorTable, WeightFormat};
 use euhedral_inference_engine::error::PlanError;
 use euhedral_inference_engine::model::{ArtifactProfile, ModelConfig, Quantization, Speculation};

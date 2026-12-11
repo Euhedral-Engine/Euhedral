@@ -19,9 +19,9 @@ use euhedral_gpu::{Args, GpuError, LaneEnqueue, LaneStream, Launch as GpuLaunch,
 use euhedral_graph::Marker;
 
 use crate::error::{CudaError, check};
-use crate::launch::Dispatch;
+use crate::types::Dispatch;
 use crate::launch::attention::{
-    AppendShape, CacheFormat, CausalShape, Partials, RopeShape, plan_causal_with, plan_kv_append, plan_qk_norm_rope,
+    AppendShape, CacheFormat, CausalShape, RopeShape, plan_causal_with, plan_kv_append, plan_qk_norm_rope,
 };
 use crate::launch::catalog::{Launch, linear_table, lookup};
 use crate::launch::dflash::{
@@ -37,7 +37,7 @@ use crate::launch::elementwise::{
 };
 use crate::launch::embedding::{EmbedShape, plan_embed_bf16, plan_embed_q3, plan_embed_q3_p2e2};
 use crate::launch::gdn::{
-    ChunkControl, ConvolutionRecord, ConvolutionShape, GatedRmsNormShape, ProjectControlShape, RecurrenceRecord,
+    ConvolutionShape, GatedRmsNormShape, ProjectControlShape,
     RecurrenceShape, plan_convolution, plan_gated_rms_norm, plan_project_control, plan_recurrence,
 };
 use crate::launch::load::KernelTable;
@@ -48,7 +48,7 @@ use crate::launch::q3::{
 };
 use crate::launch::queue::{EnqueueError, enqueue_overlapping};
 use crate::launch::table::{Geometry, plan_linear_launch, plan_qwen4_launch};
-use crate::launch::{Modes, PlanError};
+use crate::types::{ChunkControl, ConvolutionRecord, Modes, Partials, PlanError, RecurrenceRecord};
 use crate::library::CudaLibrary;
 use crate::memory::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
 use crate::ops::{KernelOps, LaneOps, range_start};

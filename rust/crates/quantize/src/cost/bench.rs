@@ -16,7 +16,7 @@ use std::time::Duration;
 use euhedral_gpu::cuda::{CudaGpu, CudaStream};
 use euhedral_gpu::{Gpu, GpuError, Stream, StreamOptions};
 use euhedral_graph::DeviceQueue;
-use euhedral_inference_cuda::launch::Modes;
+use euhedral_inference_cuda::types::Modes;
 use euhedral_inference_cuda::launch::load::{KernelTable, load};
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, KernelOps};

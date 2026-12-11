@@ -43,7 +43,7 @@ use euhedral_gpu::{GpuError, Lane};
 use euhedral_graph::{
     DeviceQueue, LaneId, LanePool, Marker, QuantumOutcome, Slot, Stage, StageCx, StageError, Submitted,
 };
-use euhedral_inference_cuda::launch::Modes;
+use euhedral_inference_cuda::types::Modes;
 use euhedral_inference_cuda::launch::load::KernelTable;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::{AllocationId, CudaLibrary, DevicePtr, KernelOps, LaneOps, PooledPinned, SubmitMode};

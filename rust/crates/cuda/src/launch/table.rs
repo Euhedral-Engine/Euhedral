@@ -8,7 +8,7 @@
 //! (both an invalid argument), and a kernel the device lacks when the planner is told the device has no architecture
 //! target.
 
-use crate::launch::PlanError;
+use crate::types::PlanError;
 use crate::launch::catalog::{Arguments, KernelSpec, Launch, MAX_ARGUMENTS, linear_table, lookup, qwen4_table};
 
 /// The kernel tables a launch can go to.

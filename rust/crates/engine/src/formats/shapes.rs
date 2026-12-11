@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::fmt::Write;
 
-use euhedral_inference_cuda::launch::PlanError;
+use euhedral_inference_cuda::types::PlanError;
 use euhedral_inference_cuda::launch::catalog::{Arguments, Launch as PlannedLaunch};
 use euhedral_inference_cuda::launch::table::{Geometry, plan_table_launch};
 use euhedral_inference_cuda::{CudaError, DevicePtr, KernelOps};

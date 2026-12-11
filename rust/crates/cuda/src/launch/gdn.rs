@@ -7,7 +7,7 @@
 use crate::DevicePtr;
 use crate::kernel;
 use crate::launch::catalog::{Arguments, KernelId, Launch};
-use crate::launch::{Dispatch, GdnPromptRecurrence, Modes, PlanError};
+use crate::types::{ConvolutionRecord, Dispatch, GdnPromptRecurrence, Modes, PlanError, RecurrenceRecord};
 
 const PROJECT_CONTROL: KernelId = kernel!("euhedral_gdn_project_control_fp32");
 const PROJECT_CONTROL_TILED: KernelId = kernel!("euhedral_gdn_project_control_8x4_fp32");
@@ -40,28 +40,6 @@ pub const fn control_bytes(rows: u32, value_heads: u32) -> Option<u64> {
         Some(blocks) => blocks.checked_mul(CONTROL_BLOCK_BYTES),
         None => None,
     }
-}
-
-/// What the chunked route reads of a launch besides the buffers of the row kernels: the control workspace, its size
-/// and the position of the launch's first row in its sequence. The row routes ignore all of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChunkControl {
-    /// The control workspace the chunked route writes and reads.
-    pub pointer: DevicePtr,
-    /// The bytes `pointer` holds.
-    pub bytes: u64,
-    /// The position in its sequence of the launch's first row; the chunked route takes only a multiple of
-    /// [`CHUNK_ROWS`].
-    pub start_row: u64,
-}
-
-impl ChunkControl {
-    /// No control workspace: a launch the chunked route refuses.
-    pub const NONE: ChunkControl = ChunkControl {
-        pointer: DevicePtr::NULL,
-        bytes: 0,
-        start_row: 0,
-    };
 }
 
 /// Dynamic shared bytes of the chunk recurrence at `warps` warps per block: two stages of the chunk's keys, queries
@@ -143,28 +121,6 @@ pub struct ConvolutionShape {
     pub record: ConvolutionRecord,
 }
 
-/// The buffers a convolution launch records its state and inputs into, for a replay: all null or all set.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ConvolutionRecord {
-    pub state: DevicePtr,
-    pub query_key: DevicePtr,
-    pub value_z: DevicePtr,
-}
-
-impl ConvolutionRecord {
-    /// No recording.
-    pub const NONE: ConvolutionRecord = ConvolutionRecord {
-        state: DevicePtr::NULL,
-        query_key: DevicePtr::NULL,
-        value_z: DevicePtr::NULL,
-    };
-
-    fn partial(&self) -> bool {
-        let set = [self.state, self.query_key, self.value_z].map(|pointer| !pointer.is_null());
-        set.contains(&true) && set.contains(&false)
-    }
-}
-
 /// One launch of (channels / 128, rows / 32) blocks.
 pub fn plan_convolution(shape: &ConvolutionShape, sink: &mut impl FnMut(Launch)) -> Result<(), PlanError> {
     let s = shape;
@@ -232,28 +188,6 @@ pub struct RecurrenceShape {
     /// The position in its sequence of the launch's first row. The chunked route takes only a multiple of
     /// [`CHUNK_ROWS`].
     pub start_row: u64,
-}
-
-/// The buffers a recurrence launch records its state and control rows into, for a replay: all null or all set.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RecurrenceRecord {
-    pub state: DevicePtr,
-    pub alpha: DevicePtr,
-    pub beta: DevicePtr,
-}
-
-impl RecurrenceRecord {
-    /// No recording.
-    pub const NONE: RecurrenceRecord = RecurrenceRecord {
-        state: DevicePtr::NULL,
-        alpha: DevicePtr::NULL,
-        beta: DevicePtr::NULL,
-    };
-
-    fn partial(&self) -> bool {
-        let set = [self.state, self.alpha, self.beta].map(|pointer| !pointer.is_null());
-        set.contains(&true) && set.contains(&false)
-    }
 }
 
 /// The route of the recurrence, in this order. Row-exact execution and exact numerics take the row kernels. A prompt

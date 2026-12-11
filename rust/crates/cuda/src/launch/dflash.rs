@@ -5,7 +5,7 @@
 
 use crate::DevicePtr;
 use crate::kernel;
-use crate::launch::PlanError;
+use crate::types::{PlanError, advance};
 use crate::launch::catalog::{Arguments, KernelId, Launch};
 
 const LINEAR: KernelId = kernel!("euhedral_dflash_linear_bf16");
@@ -419,7 +419,7 @@ pub fn plan_topk(shape: &TopkShape, sink: &mut impl FnMut(Launch)) -> Result<(),
         return Err(PlanError::InvalidArgument);
     }
     let partial_values = s.scratch;
-    let partial_indices = super::advance(
+    let partial_indices = advance(
         s.scratch,
         u64::from(s.rows) * u64::from(TOPK_SPLITS) * u64::from(TOPK_WIDTH) * 4,
     );

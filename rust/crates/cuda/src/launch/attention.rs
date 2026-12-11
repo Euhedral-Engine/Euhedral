@@ -8,7 +8,7 @@
 use crate::DevicePtr;
 use crate::kernel;
 use crate::launch::catalog::{Arguments, KernelId, Launch};
-use crate::launch::{Modes, PlanError, advance};
+use crate::types::{DEFAULT_FUSED_VERIFY_FROM, FUSED_ROWS, Modes, Partials, PlanError, advance};
 
 /// The format of the KV cache pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,15 +119,6 @@ const HEAD_DIM: u32 = 256;
 const fn fused_shared_bytes(tiles: u32) -> u32 {
     2 * 16 * 264 * 2 + tiles * 1024 + tiles * 768 + 2 * 4 * 16 * 144 + 1024 + 8 * (12 + 4 * tiles)
 }
-
-/// The verified-row counts the fused verifier table covers (0 to 8).
-pub const FUSED_ROWS: usize = 9;
-
-/// The fewest keys at which the fused verifier kernel beats the row twins, by verified rows (6 query heads per KV
-/// head): the default of `kernels.fused-verify-from`, measured on an RTX 5070 Ti. Rows that fill their 8-column mma
-/// tiles win from 2048 keys, the others only on longer caches; `u32::MAX` is never.
-pub const DEFAULT_FUSED_VERIFY_FROM: [u32; FUSED_ROWS] =
-    [u32::MAX, u32::MAX, 49152, 16384, 4096, 2048, 16384, 16384, 12288];
 
 /// The most key splits a verified row holds partials for (`query_heads * 64 * 258` floats per row).
 pub const MAX_VERIFY_SPLITS: u32 = 64;
@@ -322,22 +313,6 @@ fn plan_rope(
         sink(launch(QK_NORM_ROPE, [blocks as u32, 1, 1], s.head_dim, 0, args));
     }
     Ok(())
-}
-
-/// Device memory for the fold state of the folded prefill ([`prefill_partials_bytes`] bytes serve every chunk of up to
-/// the rows it was sized for). A launch resets the counters it uses first, so the memory needs no initial value.
-#[derive(Clone, Copy, Debug)]
-pub struct Partials {
-    pub ptr: DevicePtr,
-    pub bytes: u64,
-}
-
-impl Partials {
-    /// No memory: rows that are not a prompt's run the 32-row tile kernel; a prompt's rows the fold serves are refused.
-    pub const NONE: Partials = Partials {
-        ptr: DevicePtr::NULL,
-        bytes: 0,
-    };
 }
 
 /// The shape of `attention_causal_{nvfp4,fp8,bf16}`.

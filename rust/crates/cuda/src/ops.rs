@@ -17,8 +17,8 @@
 use euhedral_graph::Marker;
 
 use crate::error::CudaError;
-use crate::launch::attention::Partials;
-use crate::launch::gdn::{ChunkControl, ConvolutionRecord, RecurrenceRecord};
+use crate::types::Partials;
+use crate::types::{ChunkControl, ConvolutionRecord, RecurrenceRecord};
 use crate::memory::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
 
 /// How a quantum launches.
@@ -29,7 +29,7 @@ pub struct SubmitMode {
     /// Row-exact execution (speculative verification): every operator whose kernel changes with the row count runs
     /// each row through its single-row path.
     pub row_exact: bool,
-    /// The rows are a prompt's ([`Modes::prompt`](crate::launch::Modes::prompt)): their bits do not depend on how the
+    /// The rows are a prompt's ([`Modes::prompt`](crate::types::Modes::prompt)): their bits do not depend on how the
     /// prompt is cut into quanta.
     pub prompt: bool,
 }
@@ -125,7 +125,7 @@ pub trait KernelOps {
         weights_bytes: u64,
     ) -> Result<(), CudaError>;
     /// The native route's linear. `single_term` quantizes the activations to one term instead of two; it takes effect
-    /// only for a prompt's rows on the tile kernel ([`Modes::prompt`](crate::launch::Modes::prompt)).
+    /// only for a prompt's rows on the tile kernel ([`Modes::prompt`](crate::types::Modes::prompt)).
     fn linear_nvfp4_native_bf16(
         &mut self,
         input: DevicePtr,

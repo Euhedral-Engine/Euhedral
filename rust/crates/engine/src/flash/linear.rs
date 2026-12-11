@@ -3,10 +3,8 @@
 //! decode or reference kernels where the native route declines. The route is a function of the rows, the shape, the
 //! weight layout, the numerics mode and the device, so a stage settles it when it builds its operations.
 
-use euhedral_inference_cuda::launch::Modes;
-use euhedral_inference_cuda::launch::nvfp4::{
-    NATIVE_MIN_ROWS, Nvfp4Route, SKINNY_MAX_ROWS, nvfp4_native_scratch_bytes, route, skinny_target_ctas,
-};
+use euhedral_inference_cuda::launch::nvfp4::{NATIVE_MIN_ROWS, Nvfp4Route, SKINNY_MAX_ROWS, nvfp4_native_scratch_bytes, route};
+use euhedral_inference_cuda::types::{Modes, skinny_target_ctas};
 use euhedral_inference_cuda::{CudaLibrary, DevicePtr};
 
 use super::sequence::Op;

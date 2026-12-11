@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use euhedral_gpu::cuda::{CudaGpu, CudaModule, CudaQueue};
 use euhedral_gpu::{GpuError, Lane, SharedLanes, StreamOptions, open_shared_lanes};
 use euhedral_graph::{DeviceQueue, LaneId, Marker};
-use euhedral_inference_cuda::launch::Modes;
+use euhedral_inference_cuda::types::Modes;
 use euhedral_inference_cuda::launch::load::{KernelSources, KernelTable, load};
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::{LaneHandles, MathLibraries};

@@ -252,9 +252,10 @@ mod tests {
     use super::*;
     use crate::DevicePtr;
     use crate::kernel;
-    use crate::launch::Modes;
+    use crate::types::Modes;
     use crate::launch::catalog::Arguments;
-    use crate::launch::nvfp4::{Nvfp4Layout, Nvfp4Operands, nvfp4_byte_size, plan_native, skinny_target_ctas};
+    use crate::launch::nvfp4::{Nvfp4Layout, Nvfp4Operands, nvfp4_byte_size, plan_native};
+    use crate::types::skinny_target_ctas;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 

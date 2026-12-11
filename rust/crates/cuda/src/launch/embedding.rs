@@ -3,7 +3,7 @@
 
 use crate::DevicePtr;
 use crate::kernel;
-use crate::launch::PlanError;
+use crate::types::PlanError;
 use crate::launch::catalog::{Arguments, KernelId, Launch};
 
 const EMBEDDING: KernelId = kernel!("euhedral_q3_embedding");

@@ -27,7 +27,7 @@ use euhedral_gpu::{CompileOptions, GpuError, Kernel, KernelOptions, Module as _,
 use thiserror::Error;
 
 use crate::CudaLibrary;
-use crate::launch::Dispatch;
+use crate::types::Dispatch;
 use crate::launch::catalog::{KERNELS, KernelId, Module, TensorMapPlan, ids};
 
 /// The stack of the thread that compiles a module, in bytes unless the caller sets another: the native loader's own

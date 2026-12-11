@@ -8,7 +8,8 @@
 
 use euhedral_hashing::hasher_api::hash_bytes_with_seed;
 use euhedral_inference_cuda::AllocationId;
-use euhedral_inference_cuda::launch::attention::{CacheFormat, FUSED_ROWS, decode_ctas, verify_splits};
+use euhedral_inference_cuda::launch::attention::{CacheFormat, decode_ctas, verify_splits};
+use euhedral_inference_cuda::types::FUSED_ROWS;
 
 use crate::plan::View;
 use crate::stages::QuantumKind;
@@ -247,8 +248,9 @@ pub(crate) fn trimmed(replay: &[u32]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use euhedral_inference_cuda::DevicePtr;
-    use euhedral_inference_cuda::launch::Modes;
-    use euhedral_inference_cuda::launch::attention::{CausalShape, DEFAULT_FUSED_VERIFY_FROM, Partials, plan_causal};
+    use euhedral_inference_cuda::types::Modes;
+    use euhedral_inference_cuda::launch::attention::{CausalShape, plan_causal};
+    use euhedral_inference_cuda::types::{DEFAULT_FUSED_VERIFY_FROM, Partials};
 
     use super::*;
 

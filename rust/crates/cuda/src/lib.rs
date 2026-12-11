@@ -28,6 +28,7 @@ mod memory;
 pub mod ops;
 mod pool;
 pub mod released;
+pub mod types;
 
 /// The generated declarations of the C ABI (`cargo xtask bindings` rewrites this file).
 #[rustfmt::skip]
@@ -44,7 +45,7 @@ pub mod sys;
 
 pub use device::DeviceInfo;
 pub use error::CudaError;
-pub use launch::gdn::{ChunkControl, ConvolutionRecord, RecurrenceRecord};
+pub use types::{ChunkControl, ConvolutionRecord, RecurrenceRecord};
 pub use library::CudaLibrary;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub use memory::PinnedRange;
