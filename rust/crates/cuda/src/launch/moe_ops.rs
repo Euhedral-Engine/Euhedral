@@ -2,12 +2,11 @@
 //! per-expert gate-up and down kernels, the ordered combine and the finish.
 //! Each refuses what its kernel cannot take, with the value in the message, and returns the [`Launch`] without queueing it.
 
-use euhedral_inference_cuda::DevicePtr;
-
-use crate::flash::FlashError;
-use crate::flash::kernels::Qwen4Kernel;
-use crate::flash::ops::{aligned, blocks, positive};
-use crate::formats::shapes::{KernelArguments, Launch};
+use crate::DevicePtr;
+use crate::flash_error::FlashError;
+use crate::launch::flash_kernels::Qwen4Kernel;
+use crate::launch::flash_ops::{aligned, blocks, positive};
+use crate::shapes::{KernelArguments, Launch};
 
 /// The block of the element-wise kernels, the router and the finish.
 const WIDE_BLOCK: u32 = 256;
@@ -347,4 +346,5 @@ pub fn expert_combine(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/launch/moe_ops.rs"]
 mod tests;

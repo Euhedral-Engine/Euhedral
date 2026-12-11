@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 
 use super::linear::Expansion;
 use crate::formats::nvfp4::ROUTE_UNAVAILABLE;
-use crate::formats::shapes::Launch;
+use euhedral_inference_cuda::shapes::Launch;
 
 /// One device operation.
 #[allow(

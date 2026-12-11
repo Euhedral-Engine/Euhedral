@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use euhedral_inference_cuda::launch::attention::Partials;
+use euhedral_inference_cuda::types::Partials;
 use euhedral_inference_cuda::{AllocationId, CudaError, CudaLibrary, DeviceBuffer, DevicePtr};
 
 use crate::model::ModelConfig;

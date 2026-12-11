@@ -12,7 +12,7 @@
 //! the cache's page tables and the tail slot come with the call ([`ChunkAt`]), because the sequence's owner moves them
 //! between chunks.
 
-pub mod ops;
+pub use euhedral_inference_cuda::launch::qsa_ops as ops;
 pub mod state;
 
 use euhedral_inference_cuda::DevicePtr;

@@ -17,9 +17,9 @@
 use euhedral_graph::Marker;
 
 use crate::error::CudaError;
-use crate::launch::attention::Partials;
-use crate::launch::gdn::{ChunkControl, ConvolutionRecord, RecurrenceRecord};
 use crate::memory::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
+use crate::types::Partials;
+use crate::types::{ChunkControl, ConvolutionRecord, RecurrenceRecord};
 
 /// How a quantum launches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,7 +29,7 @@ pub struct SubmitMode {
     /// Row-exact execution (speculative verification): every operator whose kernel changes with the row count runs
     /// each row through its single-row path.
     pub row_exact: bool,
-    /// The rows are a prompt's ([`Modes::prompt`](crate::launch::Modes::prompt)): their bits do not depend on how the
+    /// The rows are a prompt's ([`Modes::prompt`](crate::types::Modes::prompt)): their bits do not depend on how the
     /// prompt is cut into quanta.
     pub prompt: bool,
 }
@@ -125,7 +125,7 @@ pub trait KernelOps {
         weights_bytes: u64,
     ) -> Result<(), CudaError>;
     /// The native route's linear. `single_term` quantizes the activations to one term instead of two; it takes effect
-    /// only for a prompt's rows on the tile kernel ([`Modes::prompt`](crate::launch::Modes::prompt)).
+    /// only for a prompt's rows on the tile kernel ([`Modes::prompt`](crate::types::Modes::prompt)).
     fn linear_nvfp4_native_bf16(
         &mut self,
         input: DevicePtr,
@@ -689,31 +689,5 @@ pub trait LaneOps: KernelOps {
 }
 
 #[cfg(test)]
-mod range_tests {
-    use super::*;
-
-    #[test]
-    fn a_range_starts_at_its_offset_and_may_end_at_the_end() {
-        let base = 0x1000 as *mut u8;
-        assert_eq!(range_start(base, 64, 0, 64, "buffer").unwrap() as usize, 0x1000);
-        assert_eq!(range_start(base, 64, 16, 48, "buffer").unwrap() as usize, 0x1010);
-        assert_eq!(range_start(base, 64, 64, 0, "buffer").unwrap() as usize, 0x1040);
-    }
-
-    #[test]
-    fn a_range_past_the_end_or_overflowing_is_refused() {
-        let base = 0x1000 as *mut u8;
-        assert!(matches!(
-            range_start(base, 64, 16, 49, "buffer"),
-            Err(CudaError::Argument(_))
-        ));
-        assert!(matches!(
-            range_start(base, 64, 65, 0, "buffer"),
-            Err(CudaError::Argument(_))
-        ));
-        assert!(matches!(
-            range_start(base, 64, usize::MAX, 2, "buffer"),
-            Err(CudaError::Argument(_))
-        ));
-    }
-}
+#[path = "../tests/unit/ops.rs"]
+mod range_tests;

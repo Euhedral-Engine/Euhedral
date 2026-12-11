@@ -25,12 +25,12 @@ use euhedral_inference_edrl::WeightFormat;
 use euhedral_inference_settings::{Auto, TrellisKernelSettings};
 
 use crate::formats::row_exact::{argument, dim, row_exact_bf16};
-use crate::formats::shapes::{KernelArguments, Launch, LinearKernel, ShapeRecorder};
 use crate::formats::{LinearFormat, LinearMode, ScratchRegion};
 use crate::model::{WeightRef, trellis_logical};
 use crate::residency::scratch::{
     MAX_SEGMENTS, TRELLIS_BLOCK, TrellisThresholds, splits, trellis_mma_bytes, trellis_prefill_bytes,
 };
+use euhedral_inference_cuda::shapes::{KernelArguments, Launch, LinearKernel, ShapeRecorder};
 
 /// The most rows the launch grids' Y extent holds.
 const MAX_GRID_ROWS: u64 = 65535;

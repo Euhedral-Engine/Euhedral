@@ -3,7 +3,7 @@
 
 use euhedral_inference_cuda::CudaLibrary;
 use euhedral_inference_cuda::launch::load::{KernelSources, LoadError};
-use euhedral_inference_cuda::launch::{Dispatch, GdnPromptRecurrence};
+use euhedral_inference_cuda::types::{Dispatch, GdnPromptRecurrence};
 use euhedral_inference_settings::{Auto, KernelSettings, Settings};
 
 /// The kernel sources installed beside `library`, to be compiled on a thread with `kernels.compile.stack` bytes of

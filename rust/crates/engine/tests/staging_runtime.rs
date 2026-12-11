@@ -28,6 +28,7 @@ use euhedral_graph::{
     QuantumOutcome, QuantumRef, Stage, StageCx, StageError, StageGraph, StageId, Submitted, UnitGuard,
 };
 use euhedral_inference_cuda::DevicePtr;
+use euhedral_inference_cuda::lanes::open_lane_set;
 use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
 use euhedral_inference_engine::generation::{check_marker_rings, markers_in_flight, staging_ring};
 use euhedral_inference_engine::lattice_config;
@@ -36,7 +37,7 @@ use euhedral_inference_engine::plan::{Formats, Plan, PlanBuildError, StageKind, 
 use euhedral_inference_engine::quantum::{Dependency, Predecessor, external_edges};
 use euhedral_inference_engine::residency::offload::StagingGeometry;
 use euhedral_inference_engine::residency::planner::{ResidencyPlan, plan as residency};
-use euhedral_inference_engine::runtime::{open_lane_set, stage_ring_for};
+use euhedral_inference_engine::runtime::stage_ring_for;
 use euhedral_inference_engine::stages::{Unmarked, submit_on};
 use euhedral_inference_settings::{ModelSettings, Settings, TrellisKernelSettings};
 
@@ -560,11 +561,11 @@ fn rig(view: View) -> Rig {
         .unwrap()
         .kernel("combine")
         .unwrap();
-    let lanes = open_lane_set(&gpu, compute, 4096, 2).unwrap();
+    let lanes = open_lane_set(&gpu, compute, 4096, 2, 4).unwrap().lanes;
     let staging_lane = LaneId((compute + 2) as u16);
     let plan = Arc::new(fixture.staged(&fixture.selection(), staging_lane));
     let completions = Completions::new(&lanes.queues);
-    let keep: Box<dyn Any> = Box::new((Arc::clone(&lanes.queues), Arc::clone(&lanes.typed)));
+    let keep: Box<dyn Any> = Box::new((Arc::clone(&lanes.queues), Arc::clone(&lanes.pool)));
     let lattice = ControlPlaneLattice::new(lattice_config(&Settings::with_model(ModelSettings::default()))).unwrap();
     let lake = Lake::new(
         Arc::clone(&lattice),
@@ -602,7 +603,7 @@ fn rig(view: View) -> Rig {
                 traffic: Arc::clone(&traffic),
             }),
             completions: Arc::clone(&completions),
-            lanes: Arc::clone(&lanes.typed),
+            lanes: Arc::clone(&lanes.pool),
             retries: Arc::default(),
             retry_backstop: DEFAULT_RETRY_BACKSTOP,
         },

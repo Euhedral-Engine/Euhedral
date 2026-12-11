@@ -4,11 +4,10 @@
 //!
 //! A function returns the [`Launch`] and queues nothing: what a test records is what the device runs.
 
-use euhedral_inference_cuda::DevicePtr;
-
-use super::FlashError;
-use super::kernels::Qwen4Kernel;
-use crate::formats::shapes::{KernelArguments, Launch};
+use crate::DevicePtr;
+use crate::flash_error::FlashError;
+use crate::launch::flash_kernels::Qwen4Kernel;
+use crate::shapes::{KernelArguments, Launch};
 
 const WARP_BLOCK: u32 = 256;
 const TC_BLOCK: u32 = 128;
@@ -470,4 +469,5 @@ pub fn embedding(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/launch/flash_ops.rs"]
 mod tests;

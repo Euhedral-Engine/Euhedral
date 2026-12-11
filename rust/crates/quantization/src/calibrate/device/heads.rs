@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 use euhedral_gpu::cuda::CudaLaneEnqueue;
 use euhedral_gpu::{Lane, LaneEnqueue};
-use euhedral_inference_cuda::launch::Modes;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::LaneHandles;
+use euhedral_inference_cuda::types::Modes;
 use euhedral_inference_cuda::{DeviceBuffer, KernelOps, LaneOps, PinnedBuffer, PinnedRange};
 use euhedral_inference_engine::Handoff;
 

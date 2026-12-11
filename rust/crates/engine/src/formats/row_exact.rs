@@ -3,7 +3,7 @@
 
 use euhedral_inference_cuda::{CudaError, DevicePtr};
 
-use crate::formats::shapes::{KernelArguments, Launch, Table};
+use euhedral_inference_cuda::shapes::{KernelArguments, Launch, Table};
 
 /// The row-exact BF16 GEMMs of the Flash-Next table, at their table positions (`RowExactBf16.Kernel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

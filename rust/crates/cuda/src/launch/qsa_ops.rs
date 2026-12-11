@@ -1,14 +1,13 @@
 //! The launches of the sparse attention's kernels: the same kernel, grid, block, shared bytes and argument
 //! order, with the geometry each kernel is written for checked. Each returns the
-//! [`Launch`] and queues nothing, as the dense part's [`ops`](crate::flash::ops) do. A launch that has nothing to do
+//! [`Launch`] and queues nothing, as the dense part's [`ops`](crate::launch::flash_ops) do. A launch that has nothing to do
 //! (no block completed) returns `None`.
 
-use euhedral_inference_cuda::DevicePtr;
-
-use crate::flash::FlashError;
-use crate::flash::kernels::Qwen4Kernel;
-use crate::flash::ops::{aligned, blocks, positive};
-use crate::formats::shapes::{KernelArguments, Launch};
+use crate::DevicePtr;
+use crate::flash_error::FlashError;
+use crate::launch::flash_kernels::Qwen4Kernel;
+use crate::launch::flash_ops::{aligned, blocks, positive};
+use crate::shapes::{KernelArguments, Launch};
 
 /// Tokens per indexer block.
 pub const BLOCK_TOKENS: u32 = 4;
@@ -420,4 +419,5 @@ pub fn kv_append(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/launch/qsa_ops.rs"]
 mod tests;

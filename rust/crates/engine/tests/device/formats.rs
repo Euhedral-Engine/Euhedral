@@ -27,8 +27,9 @@
 use crate::common;
 use crate::linear_gpu;
 
-use euhedral_inference_cuda::launch::nvfp4::{DecodeTile, decode_tile, skinny_target_ctas};
+use euhedral_inference_cuda::launch::nvfp4::{DecodeTile, decode_tile};
 use euhedral_inference_cuda::launch::q3::P2E2_EXPAND_LIMIT;
+use euhedral_inference_cuda::types::skinny_target_ctas;
 use euhedral_inference_cuda::{DeviceBuffer, HostWeightsArena};
 use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
 use euhedral_inference_engine::formats::{

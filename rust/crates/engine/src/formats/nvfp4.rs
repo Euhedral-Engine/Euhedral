@@ -20,18 +20,16 @@
 
 use std::collections::HashSet;
 
-use euhedral_inference_cuda::launch::Modes;
-use euhedral_inference_cuda::launch::nvfp4::{
-    NATIVE_MIN_ROWS, SKINNY_MAX_ROWS, gate_up_swiglu_shape, skinny_target_ctas,
-};
+use euhedral_inference_cuda::launch::nvfp4::{NATIVE_MIN_ROWS, SKINNY_MAX_ROWS, gate_up_swiglu_shape};
 pub use euhedral_inference_cuda::launch::nvfp4::{Nvfp4Route, nvfp4_native_scratch_bytes, route};
+use euhedral_inference_cuda::types::{Modes, skinny_target_ctas};
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, KernelOps};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 use euhedral_inference_settings::{ProjectionKind, SingleTermMask};
 
-use crate::formats::shapes::ShapeRecorder;
 use crate::formats::{LinearFormat, LinearMode, ScratchRegion};
 use crate::model::WeightRef;
+use euhedral_inference_cuda::shapes::ShapeRecorder;
 
 /// The library's status for a route that declines a launch (`EUHEDRAL_CUDA_ROUTE_UNAVAILABLE`).
 pub(crate) const ROUTE_UNAVAILABLE: i32 = -5;

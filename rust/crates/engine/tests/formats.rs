@@ -11,8 +11,8 @@ mod formats {
     use std::sync::Arc;
 
     use euhedral_inference_cuda::DevicePtr;
-    use euhedral_inference_cuda::launch::Modes;
-    use euhedral_inference_cuda::launch::nvfp4::skinny_target_ctas;
+    use euhedral_inference_cuda::types::Modes;
+    use euhedral_inference_cuda::types::skinny_target_ctas;
     use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
     use euhedral_inference_engine::formats::{
         Launch, LinearMode, Nvfp4Linear, Nvfp4Route, ScratchRegion, TrellisLinear, TrellisOperands, TrellisShape,

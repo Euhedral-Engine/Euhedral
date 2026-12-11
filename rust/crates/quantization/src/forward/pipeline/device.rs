@@ -12,10 +12,10 @@ use euhedral_core::frames::Frame;
 use euhedral_gpu::cuda::CudaQueue;
 use euhedral_gpu::{GpuError, Lane, LaneEnqueue};
 use euhedral_graph::{Completions, ControlError, DeviceQueue, Lake, LaneControl, Marker};
-use euhedral_inference_cuda::launch::Modes;
 use euhedral_inference_cuda::launch::load::KernelTable;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::LaneHandles;
+use euhedral_inference_cuda::types::Modes;
 use euhedral_inference_cuda::{CudaLibrary, DevicePtr};
 use euhedral_inference_engine::Handoff;
 
