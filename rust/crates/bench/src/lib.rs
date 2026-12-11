@@ -25,7 +25,7 @@ pub mod tools;
 
 use std::time::Duration;
 
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 
 /// The longest a benchmark waits for one hand-off: a request, or the startup. Past it a holder lost its sending end.
 const LONGEST_WAIT: Duration = Duration::from_secs(24 * 60 * 60);

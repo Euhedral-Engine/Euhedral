@@ -22,6 +22,7 @@ euhedral-inference-api-protocol = { path = "../api-protocol" }
 euhedral-inference-cuda = { path = "../cuda" }
 euhedral-inference-edrl = { path = "../edrl" }
 euhedral-inference-engine = { path = "../engine" }
+euhedral-inference-runtime = { path = "../runtime" }
 euhedral-inference-settings = { path = "../settings" }
 euhedral-inference-tokenizer = { path = "../tokenizer" }
 euhedral-io.workspace = true

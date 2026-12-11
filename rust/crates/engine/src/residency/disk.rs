@@ -59,9 +59,9 @@ use euhedral_io::{AsyncIo, IoDoneOwned, IoMemory, MAX_PIECE, OwnedFile, ReadOpti
 
 use crate::frames::{Kind, step};
 use crate::generation::{Address, Mailbox, Spawn, Turn};
-use crate::handoff::Handoff;
 use crate::residency::offload::{HOST_ALIGNMENT, WindowGeometry};
-use crate::runtime::raw_file;
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::raw_file;
 
 /// What the owner tells the quantum whose read failed (the text says which object and why). It must not block: it runs
 /// where the read's arrival is handled, and the gate of the quantum's copy is released after it.

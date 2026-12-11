@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use checkpoint_support::World;
-use euhedral_inference_engine::{Composite, EngineRuntime, Handoff, Replacement};
+use euhedral_inference_engine::{Composite, EngineRuntime, Replacement};
 use euhedral_inference_quantization::assemble::{AssembleError, Done, SourceSet, view, write};
 use euhedral_inference_quantization::kld::{self, Reference};
 use euhedral_inference_quantization::mixed::{Allocation, QuantOption};
@@ -33,6 +33,7 @@ use euhedral_inference_quantization::reference::Forcer;
 use euhedral_inference_quantization::score::device::Geometry;
 use euhedral_inference_quantization::score::summary::FIELDS;
 use euhedral_inference_quantization::score::{Scorer, Source, score};
+use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{ByteSize, ModelSettings, Settings, SpeculationMode};
 
 const WAIT: Duration = Duration::from_secs(20 * 60);

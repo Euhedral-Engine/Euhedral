@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
-use euhedral_inference_engine::lattice_config;
 use euhedral_inference_quantization::kld::{KldError, Reference, open_records};
+use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{ByteSize, ModelSettings, Settings, load_file, process_env};
 use euhedral_io::{AsyncIo, OwnedFile};
 

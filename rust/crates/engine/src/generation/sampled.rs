@@ -425,8 +425,8 @@ mod tests {
 
     use super::*;
     use crate::generation::ConstraintError;
-    use crate::handoff::Handoff;
     use crate::sampling::SamplingConfig;
+    use euhedral_inference_runtime::Handoff;
 
     /// What the frames under test posted: the first answer and how many came.
     #[derive(Clone)]

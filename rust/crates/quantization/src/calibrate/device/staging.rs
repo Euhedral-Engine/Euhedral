@@ -15,7 +15,7 @@ use std::slice;
 use std::sync::Arc;
 
 use euhedral_inference_cuda::{CudaError, CudaLibrary, PinnedBuffer, PinnedRange};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 
 use crate::calibrate::CalibrateError;
 

@@ -644,7 +644,7 @@ mod tests {
     use std::path::PathBuf;
 
     use euhedral_inference_engine::runtime::Teardown;
-    use euhedral_inference_engine::{Handoff, lattice_config};
+    use euhedral_inference_runtime::{Handoff, lattice_config};
     use euhedral_inference_settings::ModelSettings;
 
     use euhedral_inference_edrl::{FOOTER_BYTES, TOKENIZER_ENTRIES, TokenizerFooter};
@@ -910,9 +910,9 @@ mod flash_device {
     use std::path::PathBuf;
     use std::time::Instant;
 
-    use euhedral_inference_engine::Handoff;
     use euhedral_inference_engine::generation::{GenerationListener, GenerationOutcome, QuantumEvent};
     use euhedral_inference_engine::sampling::SamplingConfig;
+    use euhedral_inference_runtime::Handoff;
     use euhedral_inference_settings::{Auto, ByteSize, ModelSettings};
 
     use super::*;

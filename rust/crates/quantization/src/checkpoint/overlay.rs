@@ -19,7 +19,7 @@ use std::path::{self, Path, PathBuf};
 use std::sync::Arc;
 
 use euhedral_graph::Lake;
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::AsyncIo;
 use serde_json::Value;
 

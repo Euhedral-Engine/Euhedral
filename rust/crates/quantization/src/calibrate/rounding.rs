@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use euhedral_graph::Lake;
 use euhedral_inference_cuda::DeviceBuffer;
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::AsyncIo;
 use euhedral_memory::{LocationId, OwnerId, Planner};
 

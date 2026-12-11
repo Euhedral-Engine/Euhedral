@@ -30,11 +30,11 @@ use euhedral_memory::{LocationKind, LocationSpec, OwnerSpec, Planner, Priority, 
 use super::host::{CopyJob, CopyLane, DeviceSlots, Frames, SubmitFailure};
 use super::owner::{Reply, Request};
 use super::{CacheConfig, CacheError, ExpertCache, ExpertLease, Listener, Outcome};
-use crate::handoff::Handoff;
 use crate::residency::experts::{
     ExpertError, ExpertId, ExpertLayout, ExpertStore, FileRecordSource, HostArena, PartPort, RamTier, WritePart,
 };
-use crate::runtime::lattice_config;
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::lattice_config;
 
 const RECORD: u64 = 4096;
 const EXPERTS: u32 = 6;

@@ -40,7 +40,6 @@ use super::start::{check_settings, family_of};
 use super::{FlashError, Weight};
 use crate::error::EngineError;
 use crate::frames::{Kind, step};
-use crate::handoff::Handoff;
 use crate::model::flash_config::FlashModelConfig;
 use crate::residency::accounting::{Consumer, PlanReservation};
 use crate::residency::budget::{BudgetSource, HostBudget};
@@ -55,6 +54,7 @@ use crate::residency::flash::{ExpertStoreMode, FlashMode, FlashPlan, FlashPlanIn
 use crate::residency::loader::{self, LoadOutcome, Ring};
 use crate::runtime::{Core, RuntimeOwner, Units, build};
 use crate::startup::{self, control, device, host as host_lake, read_region};
+use euhedral_inference_runtime::Handoff;
 
 /// What a Flash-Next start delivers: the model on the device, or why it did not start.
 pub type FlashReady = Arc<Handoff<Result<FlashModel, EngineError>>>;

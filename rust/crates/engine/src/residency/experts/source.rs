@@ -31,7 +31,7 @@ use super::layout::{ExpertError, ExpertId, ExpertLayout};
 use crate::frames::{Kind, step};
 use crate::residency::disk::{ArtifactFile, DiskReadPiece, refuses_alignment};
 use crate::residency::offload::HOST_ALIGNMENT;
-use crate::runtime::raw_file;
+use euhedral_inference_runtime::raw_file;
 
 /// Where a part's read goes: the artifact and the ring that reads it. A fake stands in for it in tests.
 pub trait PartPort: Send + Sync + 'static {

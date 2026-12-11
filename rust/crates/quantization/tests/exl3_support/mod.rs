@@ -15,12 +15,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_quantization::checkpoint::CheckpointError;
 use euhedral_inference_quantization::checkpoint::objects::Qwen38Objects;
 use euhedral_inference_quantization::checkpoint::safetensors::Safetensors;
 use euhedral_inference_quantization::exl3::Quantized;
 use euhedral_inference_quantization::exl3::{Done, Exl3Settings, Exl3Writer, Listing};
+use euhedral_inference_runtime::Handoff;
 
 use euhedral_io::AsyncIo;
 use serde_json::Value;

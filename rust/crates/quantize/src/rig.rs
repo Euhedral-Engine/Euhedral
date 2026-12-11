@@ -8,7 +8,7 @@ use std::time::Duration;
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
 use euhedral_graph::Lake;
-use euhedral_inference_engine::lattice_config;
+use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::Settings;
 use euhedral_io::AsyncIo;
 

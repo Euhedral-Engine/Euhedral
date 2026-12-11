@@ -30,7 +30,8 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::model::{TRELLIS_COMPANIONS, is_companion};
 use euhedral_inference_engine::sampling::SamplingConfig;
-use euhedral_inference_engine::{Composite, EngineRuntime, Handoff, Replacement};
+use euhedral_inference_engine::{Composite, EngineRuntime, Replacement};
+use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{ModelSettings, Settings};
 
 /// The longest a device test waits for one hand-off; past it the test fails.

@@ -23,11 +23,11 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
 use euhedral_graph::Lake;
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, LogitsSink};
-use euhedral_inference_engine::lattice_config;
 use euhedral_inference_quantization::kld::{Reference, encode_head};
 use euhedral_inference_quantization::reference::{
     Forcer, Options, ReferenceError, Written, encode_record, partial::partial_path, write,
 };
+use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIo;
 

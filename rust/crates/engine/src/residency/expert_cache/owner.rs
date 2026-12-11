@@ -36,11 +36,11 @@ use super::shard::{Claimed, Reserved, Shard};
 use super::source::Inbox;
 use super::stats::{CacheStats, Cause};
 use crate::frames::{Kind, id_hash, step};
-use crate::handoff::Handoff;
 use crate::residency::experts::{
     ExpertError, ExpertId, ExpertLayout, ExpertStore, HostArena, LoadEnd, RamTierShard, ReadOutcome, Started,
     StoreLoad, TierDirective, TierSettle, shard_of,
 };
+use euhedral_inference_runtime::Handoff;
 
 /// What a request came to.
 #[derive(Debug)]

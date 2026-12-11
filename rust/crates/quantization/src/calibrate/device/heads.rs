@@ -19,7 +19,7 @@ use euhedral_inference_cuda::launch::Modes;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::LaneHandles;
 use euhedral_inference_cuda::{DeviceBuffer, KernelOps, LaneOps, PinnedBuffer, PinnedRange};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 
 use super::staging::{HeadMemory, PartReader, read_parts};
 use super::trellis::mtp_tensors;

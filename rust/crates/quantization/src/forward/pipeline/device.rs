@@ -17,7 +17,7 @@ use euhedral_inference_cuda::launch::load::KernelTable;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::LaneHandles;
 use euhedral_inference_cuda::{CudaLibrary, DevicePtr};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 
 use super::{Attempt, Done, LaneRef, Scheduler, Stages};
 use crate::forward::{ForwardError, ForwardKernels, LaneContext, LayerForward, LayerWeights, Observation, Slot};

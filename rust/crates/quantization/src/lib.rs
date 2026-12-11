@@ -1,8 +1,6 @@
 //! The quantization library: everything the quantization commands share, apart from argument parsing, which the
 //! `euhedral-inference-quantize` binary owns.
 //!
-//! - [`java_random`]: seeded generators in the style of `java.util.Random` and `java.util.SplittableRandom`. A
-//!   consumer that needs the exact sequence of a seed adds its own test of it.
 //! - [`kernels`]: the quantization kernels as NVRTC modules, their kernel names and the loader that compiles them.
 //! - [`training`]: the drafter's training operations: launch planners for the kernels and the FP32 products, and
 //!   their enqueue on a lane.
@@ -44,7 +42,6 @@ pub mod exl3;
 pub mod forward;
 pub mod generate;
 pub mod gptq;
-pub mod java_random;
 pub mod kernels;
 pub mod kld;
 pub mod memory;

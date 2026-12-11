@@ -33,6 +33,7 @@ use crate::common;
 use euhedral_inference_edrl::{ReadPlan, Region, TokenizerFooter, TokenizerSection};
 
 use common::Card;
+use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     AdmissionError, CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, LogitsSink,
     QuantumEvent, Speculation, Verification,
@@ -40,7 +41,7 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_engine::runtime::stage_ring_for;
 use euhedral_inference_engine::sampling::{SamplingConfig, TokenSampler};
 use euhedral_inference_engine::stages::QuantumKind;
-use euhedral_inference_engine::{EngineRuntime, Handoff};
+use euhedral_inference_runtime::Handoff;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);

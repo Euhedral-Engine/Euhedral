@@ -31,7 +31,7 @@ use super::option::QuantOption;
 use super::priors::Priors;
 use super::search_state::Measured;
 use super::space::sorted_by_layer;
-use crate::java_random::Random;
+use euhedral_inference_runtime::java_random::Random;
 
 /// The default number of bands per family.
 pub const DEFAULT_BANDS: usize = 8;

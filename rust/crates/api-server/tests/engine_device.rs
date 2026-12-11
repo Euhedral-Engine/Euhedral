@@ -25,12 +25,12 @@ use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_inference_api_protocol::json::JsonValue;
 use euhedral_inference_api_server::engine_backend::start;
 use euhedral_inference_api_server::{ApiConfig, Limits, RequestDefaults, once, start as start_server};
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
 use euhedral_inference_engine::runtime::EngineRuntime;
 use euhedral_inference_engine::sampling::SamplingConfig;
+use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_inference_tokenizer::{Tokenizer, read_artifact_tokenizer};
 use euhedral_io::AsyncIo;

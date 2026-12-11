@@ -30,12 +30,12 @@ use euhedral_inference_settings::KvFormat;
 use euhedral_memory::SlotArena;
 
 use crate::generation::{Address, Mailbox, Spawn, Turn};
-use crate::handoff::Handoff;
 use crate::prefix::copy::{CopyJob, Direction, Ended, HostArena, Link, Piece, Resolve, cut};
 use crate::prefix::{
     CheckpointLayout, Match, NodeId, POSITION_GRANULE, PrefixTree, ReserveError, SlotCopy, Speculation,
 };
 use crate::state::SequenceId;
+use euhedral_inference_runtime::Handoff;
 
 /// Slots in a chunk of the cache's inbox.
 const INBOX_CHUNK: usize = 16;

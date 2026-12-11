@@ -8,7 +8,7 @@
 use euhedral_inference_tokenizer::TokenizerError;
 
 use super::{Built, PromptError};
-use euhedral_inference_quantization::java_random::SplittableRandom;
+use euhedral_inference_runtime::java_random::SplittableRandom;
 
 pub const GENERATOR: &str = "euhedral-words-v1";
 

@@ -5,8 +5,8 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_engine::generation::{GenerationOutcome, LogitsSink};
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, IoDoneOwned, OwnedFile};
 
 use super::chunk::ChunkScore;

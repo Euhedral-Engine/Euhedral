@@ -28,12 +28,13 @@ use std::time::Instant;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{Lake, UnitGuard};
+use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, HiddenSink, QuantumEvent,
     Speculation,
 };
 use euhedral_inference_engine::sampling::{SamplingConfig, TokenSampler};
-use euhedral_inference_engine::{EngineRuntime, Handoff};
+use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::SamplingSettings;
 
 use super::{GenerateError, Prompt, answers_greedily, seed};

@@ -21,9 +21,9 @@ use std::time::Instant;
 use checkpoint_support::World;
 use euhedral_core::frames::{Frame, FrameError, FrameHeader};
 use euhedral_hashing::hasher_api;
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_quantization::forward::ForwardError;
 use euhedral_inference_quantization::forward::pipeline::{Attempt, LaneRef, Scheduler, Stages};
+use euhedral_inference_runtime::Handoff;
 
 const LONGEST: Duration = Duration::from_secs(8);
 

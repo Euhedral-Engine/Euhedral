@@ -36,7 +36,7 @@ use std::os::windows::io::AsRawHandle;
 
 use euhedral_core::frames::Frame;
 use euhedral_graph::{Lake, UnitGuard};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, Continuation, Create, IoBuf, IoDone, OpenSpec, OwnedFile, RawFile};
 use thiserror::Error;
 

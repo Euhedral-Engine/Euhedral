@@ -18,9 +18,9 @@ use super::{
     PrefixCacheHandle, PrefixCacheStats, Resolve, RestoreError, Speculation, Submit,
 };
 use crate::generation::Spawn;
-use crate::handoff::Handoff;
 use crate::stages::Retirement;
 use crate::state::SequenceId;
+use euhedral_inference_runtime::Handoff;
 
 pub(super) const FORMAT: KvFormat = KvFormat::Nvfp4;
 pub(super) const CHUNK: u32 = 512;

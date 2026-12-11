@@ -9,26 +9,23 @@ use std::cell::Cell;
 use std::fmt;
 use std::iter;
 use std::mem::{self, ManuallyDrop};
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
-use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
 use euhedral_gpu::{Gpu, GpuError, Stream, StreamOptions, open_shared_lanes};
 use euhedral_graph::{Completions, DeviceQueue, Lake, LaneId, LanePool, UnitGuard};
-use euhedral_hardware_utils::util::CpuSet;
 use euhedral_inference_cuda::launch::load::{KernelTable, load};
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
 use euhedral_inference_edrl::ModelFamily;
 use euhedral_inference_edrl::TensorTable;
 use euhedral_inference_settings::{Auto, BatchingSettings, Settings};
-use euhedral_io::{AsyncIo, OwnedFile, RawFile};
+use euhedral_io::AsyncIo;
 
 use crate::artifact_guard::{ArtifactGuard, GuardError};
 use crate::composite::Composite;
@@ -36,7 +33,6 @@ use crate::error::{EngineError, PlanError};
 use crate::flash::start::{family_name, host_budget};
 use crate::generation::{AdmissionError, CancelHandle, GenerationRequest, Generations, HiddenSink, LogitsSink};
 use crate::generation::{GREEDY_DEPTH, OPERATION_BOUND};
-use crate::handoff::Handoff;
 use crate::kernels::kernel_sources;
 use crate::model::{ArtifactProfile, ModelConfig, Speculation, Weights};
 use crate::pass_assembler::PassStatistics;
@@ -60,6 +56,7 @@ use crate::warmup::Warmed;
 use crate::workspace::Workspace;
 #[cfg(feature = "test-oracles")]
 use euhedral_gpu::GraphStats;
+use euhedral_inference_runtime::{Handoff, lattice_config};
 
 /// The markers a transfer lane's ring holds: a chain has two copies in flight, and the next waits for the completion of
 /// one of them, so the ring has room beyond them.

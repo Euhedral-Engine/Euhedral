@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use euhedral_graph::Lake;
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, IoBuf, IoDone, RawFile};
 
 use crate::durable::{self, SharedFile};

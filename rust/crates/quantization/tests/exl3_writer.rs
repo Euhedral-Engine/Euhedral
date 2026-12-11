@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 
 use checkpoint_support::{Spec, World, bf16, safetensors, write};
 use euhedral_core::generics::LatticeSource;
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_quantization::checkpoint::CheckpointError;
 use euhedral_inference_quantization::exl3::{Exl3Writer, Listing, MTP_FILE, closing_files, layer_file};
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::AsyncIo;
 use exl3_support::{
     ATTENTION, CONFIG, GDN, MTP, all_rates, layer_results, listing, miniature, miniature_with, mtp_results, names,

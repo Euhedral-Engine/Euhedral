@@ -52,7 +52,7 @@ use std::time::Duration;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
 
-use crate::handoff::Handoff;
+use euhedral_inference_runtime::Handoff;
 
 /// Turns one drive runs before it hands the rest to a worker. A turn admits quanta and concludes retired ones: host
 /// work of tens of microseconds. Four keep a burst of retirements on one worker without letting a producer that never
@@ -656,8 +656,8 @@ mod tests {
 
     use euhedral_data_structures::queues::MpscQueue;
 
-    use crate::handoff::Handoff;
     use crate::state::Flight;
+    use euhedral_inference_runtime::Handoff;
 
     use super::super::source::may_end;
 

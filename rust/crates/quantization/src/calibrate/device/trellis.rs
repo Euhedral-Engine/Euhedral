@@ -22,7 +22,7 @@ use euhedral_gpu::{Gpu, StreamOptions};
 use euhedral_graph::{Completions, Lake};
 use euhedral_inference_cuda::math::MathLibraries;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, LaneOps, PinnedPool};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::AsyncIo;
 
 use super::heads::{Context, DeviceHeads, free, lane, on_main, read_tensors, upload_part};

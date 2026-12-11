@@ -18,7 +18,7 @@ use euhedral_graph::{GateRef, Stage, StageCx, StageError, Submitted};
 use euhedral_inference_settings::{ModelSettings, Settings};
 
 use super::*;
-use crate::runtime::lattice_config;
+use euhedral_inference_runtime::lattice_config;
 
 const BLOCK: u64 = HOST_ALIGNMENT;
 const FILE_BYTES: usize = 64 * 1024;

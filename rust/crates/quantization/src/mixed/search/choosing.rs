@@ -12,7 +12,7 @@ use super::Search;
 use super::candidate::{Candidate, front_of};
 use super::proposing::Proposals;
 use super::seeding::below;
-use crate::java_random::Random;
+use euhedral_inference_runtime::java_random::Random;
 
 /// Neighbours tried by one move.
 const MOVES_TRIED: usize = 24;

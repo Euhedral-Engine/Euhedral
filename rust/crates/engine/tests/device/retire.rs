@@ -47,7 +47,6 @@ use euhedral_graph::{
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, KernelOps, LaneOps, PinnedPool, SubmitMode};
 use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
 use euhedral_inference_engine::kernels::kernel_sources;
-use euhedral_inference_engine::lattice_config;
 use euhedral_inference_engine::model::{LayerIndex, LayerKind, ModelConfig, Residence, Role, WeightRef, object_key};
 use euhedral_inference_engine::plan::{Formats, Plan, WeightLookup};
 use euhedral_inference_engine::quantum::Executor;
@@ -63,6 +62,7 @@ use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
 use euhedral_inference_engine::state::released::ReleasedBuffers;
 use euhedral_inference_engine::state::{SequenceDevice, SequenceState};
 use euhedral_inference_engine::workspace::{Workspace, WorkspaceRows};
+use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{KvFormat, ModelSettings, Settings, TrellisKernelSettings};
 
 /// How long a quantum may take to retire. The work is a few empty submissions; a quantum that has not retired by now

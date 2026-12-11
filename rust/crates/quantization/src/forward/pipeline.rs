@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use euhedral_core::frames::{Frame, FrameError, FrameHeader};
 use euhedral_graph::{Lake, UnitGuard};
 use euhedral_hashing::hasher_api;
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 
 use super::ForwardError;
 

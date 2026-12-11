@@ -43,7 +43,6 @@ use crate::error::{EngineError, PlanError};
 use crate::formats::nvfp4::check_single_term;
 use crate::frames::{Kind, step};
 use crate::generation::{Generation, Generations};
-use crate::handoff::Handoff;
 use crate::model::dflash2::{CONFIG_OBJECT, Dflash2Config};
 use crate::model::{
     ArtifactProfile, LayerIndex, MTP_ATTENTION_PACK, ModelConfig, Residence, Role, Speculation, TrellisParts,
@@ -57,12 +56,14 @@ use crate::residency::footprint;
 use crate::residency::loader::{self, LoadOutcome, Ring};
 use crate::residency::offload::{self, Offload, WindowGeometry};
 use crate::residency::planner::{LocationBytes, Placement, PlanInputs, ResidencyPlan, Tier, TierSummary, plan_with};
-use crate::runtime::{Core, EngineRuntime, ReadyHandoff, StartupReport, Units, free_arrival, raw_file};
+use crate::runtime::{Core, EngineRuntime, ReadyHandoff, StartupReport, Units, free_arrival};
 use crate::runtime::{resolve_sequences, resolved_settings, sized_settings};
 use crate::stages::transfer::DiskTier;
 use crate::state::SequenceState;
 use crate::warmup;
 use crate::workspace::{Workspace, input_records_for};
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::raw_file;
 
 /// The transfer lanes a startup makes: `host.task-parallelism`, the workers that take host work at once, at least 2
 /// and at most half of the lanes the library's limit (`max_lanes`) leaves after the `compute` stage-graph lanes and one

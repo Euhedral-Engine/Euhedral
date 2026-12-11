@@ -23,11 +23,11 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::DummyFrame;
 use euhedral_core::generics::LatticeSource;
 use euhedral_graph::Lake;
-use euhedral_inference_engine::{Handoff, lattice_config};
 use euhedral_inference_quantization::mixed::{
     Allocation, Measured, Progress, QuantOption, SearchError, SearchState, SearchThen,
 };
 use euhedral_inference_quantization::resume::{HEADER, Header, ResumeError, ResumeFile, Then as ResumeThen};
+use euhedral_inference_runtime::{Handoff, lattice_config};
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIo;
 

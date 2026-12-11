@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use euhedral_graph::Lake;
 use euhedral_inference_edrl::{ModelMetadata, TensorDataType, TensorEntry, WeightFormat, WeightLayout};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, OwnedFile};
 use thiserror::Error;
 

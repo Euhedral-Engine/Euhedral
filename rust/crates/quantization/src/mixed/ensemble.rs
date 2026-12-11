@@ -7,7 +7,7 @@ use super::error::MixedError;
 use super::fidelity::{DEFAULT_BANDS, FidelityModel};
 use super::priors::Priors;
 use super::search_state::Measured;
-use crate::java_random::Random;
+use euhedral_inference_runtime::java_random::Random;
 
 /// The prior perturbation of the members.
 pub const PERTURB: f64 = 0.3;
