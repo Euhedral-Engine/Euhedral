@@ -17,8 +17,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::thread::sleep;
-use std::time::{Duration, Instant};
 
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
 use euhedral_gpu::{Lane, LaneStream, SharedLanes, StreamOptions, open_shared_lanes};
@@ -45,7 +43,7 @@ fn rig() -> Option<Rig> {
     let math = MathLibraries::load(&PathBuf::from(directory)).expect("the math libraries load");
     let gpu = CudaGpu::open(0).expect("the device opens");
     let lanes = open_shared_lanes(&gpu, &[("math", StreamOptions::default())]).expect("a lane opens");
-    let lane = lanes.pool.lane(LaneId(0)).clone();
+    let lane = lanes.pool.lane(LaneId(0)).expect("the math lane").clone();
     Some(Rig {
         library,
         math,
@@ -56,13 +54,14 @@ fn rig() -> Option<Rig> {
 }
 
 impl Rig {
-    /// Waits until the queue has retired `marker`: the work before it is complete and its results are readable.
+    /// Returns once the device has finished the work before `marker`: the library's synchronize ends when every stream
+    /// is drained, and the lane's completion query, which reads its events, then reports the marker reached.
     fn retired(&self, marker: Marker) {
-        let start = Instant::now();
-        while !self.lanes.queues.reached(marker) {
-            assert!(start.elapsed() < Duration::from_secs(30), "the lane did not retire");
-            sleep(Duration::from_micros(100));
-        }
+        self.library.synchronize().expect("the device synchronizes");
+        assert!(
+            self.lanes.queues.reached(marker),
+            "the lane did not report {marker:?} reached after the device finished its work"
+        );
     }
 
     fn buffer(&self, bytes: usize) -> DeviceBuffer {
