@@ -94,6 +94,8 @@ rust_test(
         "//rust/crates/quantization:Cargo.toml",
         "//rust/crates/quantize:BUILD.bazel",
         "//rust/crates/quantize:Cargo.toml",
+        "//rust/crates/runtime:BUILD.bazel",
+        "//rust/crates/runtime:Cargo.toml",
         "//rust/crates/server:BUILD.bazel",
         "//rust/crates/server:Cargo.toml",
         "//rust/crates/settings:BUILD.bazel",

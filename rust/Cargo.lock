@@ -707,6 +707,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "euhedral-inference-runtime"
+version = "0.1.0"
+dependencies = [
+ "euhedral-core",
+ "euhedral-data-structures",
+ "euhedral-graph",
+ "euhedral-hardware-utils",
+ "euhedral-inference-settings",
+ "euhedral-io",
+ "tempfile",
+]
+
+[[package]]
 name = "euhedral-inference-server"
 version = "0.1.0"
 dependencies = [
