@@ -101,3 +101,19 @@ fn ordered_frames_carry_the_given_id_hash_and_unordered_frames_a_seeded_one() {
         "two seeds give two routing hashes"
     );
 }
+
+#[test]
+fn a_body_that_panics_ends_its_frame_without_a_second_call() {
+    let calls = Arc::new(Calls::default());
+    let work = calls.work();
+    let frame = OnceFrame::ordered(7, move |ran| {
+        work(ran);
+        panic!("the body failed");
+    });
+    DefaultExecutor::new().run(FrameBox::from(frame));
+    assert_eq!(
+        calls.seen(),
+        (1, 0, 1),
+        "(ran, did not run, body runs) of a body that panicked"
+    );
+}

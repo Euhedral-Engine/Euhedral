@@ -4,8 +4,9 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
 use euhedral_core::frames::TypedFrame;
@@ -15,6 +16,7 @@ use euhedral_inference_settings::{Auto, Settings};
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 
 use crate::config::lattice_config;
+use crate::handoff::Handoff;
 use crate::once::OnceFrame;
 
 /// Why [`HostRuntime::start`] refused or failed.
@@ -53,13 +55,14 @@ impl fmt::Display for StartError {
 
 impl Error for StartError {}
 
-/// What a [`HostRuntime`] had not finished when it was closed. The unfinished work was ended by force: a queued frame
-/// of the host pool was called with `false` and an I/O operation in flight was given up.
+/// What a [`HostRuntime`] did not finish when it closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShutdownError {
-    /// Frames of the host pool admitted and not yet started.
+    /// Frames of the host pool still queued when the bound passed: they were ended by force and their closures were
+    /// called with `false`. Frames that had already left the queue ran to the end and are not counted.
     pub host_frames: usize,
-    /// I/O operations in flight.
+    /// I/O operations still in flight when the lattice closed. They are not forced: forcing an operation drops its
+    /// continuation uncalled, so it is left to finish by itself (the I/O completes gracefully).
     pub io_operations: usize,
 }
 
@@ -67,7 +70,7 @@ impl fmt::Display for ShutdownError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "the host runtime closed with {} host frames and {} I/O operations unfinished",
+            "the host runtime closed with {} host frames forced and {} I/O operations still in flight",
             self.host_frames, self.io_operations
         )
     }
@@ -86,6 +89,16 @@ pub struct HostRuntime {
     lattice: Arc<ControlPlaneLattice>,
     /// The seed of the next unordered frame's routing hash.
     seeds: AtomicU64,
+    ledger: Arc<Ledger>,
+}
+
+/// What the frames of the host pool report to the thread that closes the runtime.
+struct Ledger {
+    /// Sent once, by the frame whose retirement completed the drained pool.
+    drained: Handoff<()>,
+    sent: AtomicBool,
+    /// Frames ended without running.
+    unrun: AtomicUsize,
 }
 
 impl fmt::Debug for HostRuntime {
@@ -138,6 +151,11 @@ impl HostRuntime {
             io,
             lattice,
             seeds: AtomicU64::new(0),
+            ledger: Arc::new(Ledger {
+                drained: Handoff::empty(),
+                sent: AtomicBool::new(false),
+                unrun: AtomicUsize::new(0),
+            }),
         })
     }
 
@@ -163,8 +181,9 @@ impl HostRuntime {
             return Err(OnceFrame::unordered(seed, work));
         }
         let pool = Arc::downgrade(&self.pool);
+        let ledger = Arc::clone(&self.ledger);
         self.pool.offer_by_hash(OnceFrame::unordered(seed, move |ran| {
-            retire(&pool);
+            report(&pool, &ledger, ran);
             work(ran);
         }))
     }
@@ -176,32 +195,58 @@ impl HostRuntime {
         self.io.complete_gracefully();
     }
 
-    /// Drains the host pool, then the I/O, then observes whether both finished, and closes the lattice.
+    /// Drains, waits up to `bound` for the host pool to finish what it admitted, forces what is left, and closes the
+    /// lattice.
     ///
-    /// Whatever has not finished at the observation is ended by force (the pool's queued frames are called with `false`,
-    /// the I/O gives up its operations) and reported in the error; the lattice closes either way. The caller ends its
-    /// own work before closing, as it holds the hand-offs it waits on. Handles of the I/O that the caller still holds
-    /// stay valid and refuse new operations. Does not wait for a worker; the lattice's own close does.
-    pub fn close(self) -> Result<(), ShutdownError> {
+    /// The wait is on the caller's thread and ends when the last admitted frame has started, so a frame queued behind
+    /// a busy worker runs if it gets its turn within `bound`. After the bound the pool's queued frames are ended by
+    /// force (called with `false`) and counted in the error. I/O is drained and never forced: operations in flight when
+    /// the lattice closes are counted in the error and finish by themselves, and their continuations run only if a
+    /// worker is left to run them, so the caller waits for its own I/O (its hand-offs) before closing. Handles of the
+    /// I/O that the caller still holds stay valid and refuse new operations. The lattice's own close waits for its
+    /// workers.
+    pub fn close(self, bound: Duration) -> Result<(), ShutdownError> {
+        self.shut(bound)
+    }
+
+    fn shut(&self, bound: Duration) -> Result<(), ShutdownError> {
         self.drain();
+        if !bound.is_zero() && !self.pool.is_complete() {
+            // A timeout is the answer "not drained within the bound"; what is left is forced below.
+            let _ = self.ledger.drained.wait(bound);
+        }
+        self.pool.complete();
+        self.lattice.close();
         let unfinished = ShutdownError {
-            host_frames: self.pool.live(),
+            host_frames: self.ledger.unrun.load(Ordering::Acquire),
             io_operations: self.io.pending(),
         };
-        let drained = unfinished.host_frames == 0 && unfinished.io_operations == 0;
-        if !drained {
-            self.pool.complete();
-            self.io.complete();
+        if unfinished.host_frames == 0 && unfinished.io_operations == 0 {
+            Ok(())
+        } else {
+            Err(unfinished)
         }
-        self.lattice.close();
-        if drained { Ok(()) } else { Err(unfinished) }
     }
 }
 
-/// Retires the admitted unit of the frame that starts, if its pool is still there.
-fn retire(pool: &Weak<TrackedWorkPool<(), OnceFrame>>) {
+impl Drop for HostRuntime {
+    /// A runtime dropped without `close` is closed with a zero bound: what the pool has not started is forced.
+    fn drop(&mut self) {
+        let _ = self.shut(Duration::ZERO);
+    }
+}
+
+/// Retires the admitted unit of the frame that starts or is ended, counts a frame that did not run, and sends the
+/// drained mark when that completed the pool.
+fn report(pool: &Weak<TrackedWorkPool<(), OnceFrame>>, ledger: &Ledger, ran: bool) {
+    if !ran {
+        ledger.unrun.fetch_add(1, Ordering::AcqRel);
+    }
     if let Some(pool) = pool.upgrade() {
         pool.retire();
+        if pool.is_complete() && !ledger.sent.swap(true, Ordering::AcqRel) {
+            ledger.drained.send(());
+        }
     }
 }
 
