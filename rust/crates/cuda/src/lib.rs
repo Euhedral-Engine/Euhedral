@@ -45,10 +45,10 @@ pub mod sys;
 
 pub use device::DeviceInfo;
 pub use error::CudaError;
-pub use types::{ChunkControl, ConvolutionRecord, RecurrenceRecord};
 pub use library::CudaLibrary;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub use memory::PinnedRange;
 pub use memory::{AllocationId, ArenaRange, DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
 pub use ops::{KernelOps, LaneOps, SubmitMode};
 pub use pool::{PinnedPool, PoolGauges, PooledPinned};
+pub use types::{ChunkControl, ConvolutionRecord, RecurrenceRecord};

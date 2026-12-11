@@ -21,8 +21,8 @@
 use std::collections::HashSet;
 
 use euhedral_inference_cuda::launch::nvfp4::{NATIVE_MIN_ROWS, SKINNY_MAX_ROWS, gate_up_swiglu_shape};
-use euhedral_inference_cuda::types::{Modes, skinny_target_ctas};
 pub use euhedral_inference_cuda::launch::nvfp4::{Nvfp4Route, nvfp4_native_scratch_bytes, route};
+use euhedral_inference_cuda::types::{Modes, skinny_target_ctas};
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, KernelOps};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 use euhedral_inference_settings::{ProjectionKind, SingleTermMask};

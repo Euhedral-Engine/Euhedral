@@ -17,8 +17,8 @@ use std::iter::successors;
 
 use euhedral_inference_cuda::launch::gdn::CHUNK_ROWS;
 use euhedral_inference_cuda::launch::nvfp4::{SKINNY_MAX_ROWS, nvfp4_native_scratch_bytes};
-use euhedral_inference_cuda::types::skinny_target_ctas;
 use euhedral_inference_cuda::launch::q3::linear_scratch_bytes_upto;
+use euhedral_inference_cuda::types::skinny_target_ctas;
 use euhedral_inference_edrl::{TensorDataType, TensorEntry, TensorTable, WeightFormat, WeightLayout};
 use euhedral_inference_settings::{Auto, BatchingSettings, GdnPromptRecurrence, KvFormat, Settings};
 

@@ -876,4 +876,5 @@ impl Nvfp4Route {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/launch/nvfp4.rs"]
 mod tests;

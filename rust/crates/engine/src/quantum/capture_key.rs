@@ -248,8 +248,8 @@ pub(crate) fn trimmed(replay: &[u32]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use euhedral_inference_cuda::DevicePtr;
-    use euhedral_inference_cuda::types::Modes;
     use euhedral_inference_cuda::launch::attention::{CausalShape, plan_causal};
+    use euhedral_inference_cuda::types::Modes;
     use euhedral_inference_cuda::types::{DEFAULT_FUSED_VERIFY_FROM, Partials};
 
     use super::*;

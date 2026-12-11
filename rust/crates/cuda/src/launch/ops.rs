@@ -19,7 +19,6 @@ use euhedral_gpu::{Args, GpuError, LaneEnqueue, LaneStream, Launch as GpuLaunch,
 use euhedral_graph::Marker;
 
 use crate::error::{CudaError, check};
-use crate::types::Dispatch;
 use crate::launch::attention::{
     AppendShape, CacheFormat, CausalShape, RopeShape, plan_causal_with, plan_kv_append, plan_qk_norm_rope,
 };
@@ -37,8 +36,8 @@ use crate::launch::elementwise::{
 };
 use crate::launch::embedding::{EmbedShape, plan_embed_bf16, plan_embed_q3, plan_embed_q3_p2e2};
 use crate::launch::gdn::{
-    ConvolutionShape, GatedRmsNormShape, ProjectControlShape,
-    RecurrenceShape, plan_convolution, plan_gated_rms_norm, plan_project_control, plan_recurrence,
+    ConvolutionShape, GatedRmsNormShape, ProjectControlShape, RecurrenceShape, plan_convolution, plan_gated_rms_norm,
+    plan_project_control, plan_recurrence,
 };
 use crate::launch::load::KernelTable;
 use crate::launch::nvfp4::{Nvfp4Operands, plan_linear, plan_native, plan_native_gate_up_swiglu};
@@ -48,7 +47,6 @@ use crate::launch::q3::{
 };
 use crate::launch::queue::{EnqueueError, enqueue_overlapping};
 use crate::launch::table::{Geometry, plan_linear_launch, plan_qwen4_launch};
-use crate::types::{ChunkControl, ConvolutionRecord, Modes, Partials, PlanError, RecurrenceRecord};
 use crate::library::CudaLibrary;
 use crate::memory::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
 use crate::ops::{KernelOps, LaneOps, range_start};
@@ -56,6 +54,8 @@ use crate::sys::{
     EUHEDRAL_CUDA_FORMAT_MISMATCH as FORMAT_MISMATCH, EUHEDRAL_CUDA_INVALID_ARGUMENT as INVALID_ARGUMENT,
     EUHEDRAL_CUDA_ROUTE_UNAVAILABLE as ROUTE_UNAVAILABLE, EUHEDRAL_CUDA_SIZE_OVERFLOW as SIZE_OVERFLOW,
 };
+use crate::types::Dispatch;
+use crate::types::{ChunkControl, ConvolutionRecord, Modes, Partials, PlanError, RecurrenceRecord};
 
 /// The error of a planner's refusal: the call it refused and the library's status for it.
 fn refused(call: &'static str, error: PlanError) -> CudaError {
@@ -1551,6 +1551,7 @@ where
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/launch/ops.rs"]
 mod tests;
 
 impl<Q> RusteeOps<'_, Q>

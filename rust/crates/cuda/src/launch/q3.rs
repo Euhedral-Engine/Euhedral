@@ -844,4 +844,5 @@ fn plan_mx_with(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/launch/q3.rs"]
 mod tests;
