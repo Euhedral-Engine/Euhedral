@@ -33,11 +33,9 @@ pub mod gdn;
 pub mod generate;
 pub mod head;
 pub mod hyper;
-pub mod kernels;
 pub mod linear;
 pub mod load;
 pub mod moe;
-pub mod ops;
 pub mod plan;
 pub mod ple;
 pub mod qsa;
@@ -49,20 +47,9 @@ pub mod startup;
 pub mod step;
 
 use euhedral_inference_cuda::DevicePtr;
-use thiserror::Error;
-
-/// A launch or a stage the Flash-Next kernels refuse, with the value that broke the rule.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum FlashError {
-    #[error("{op}: {what}")]
-    Refused { op: &'static str, what: String },
-}
-
-impl FlashError {
-    pub(crate) fn refused(op: &'static str, what: impl Into<String>) -> Self {
-        Self::Refused { op, what: what.into() }
-    }
-}
+pub use euhedral_inference_cuda::flash_error::FlashError;
+pub use euhedral_inference_cuda::launch::flash_kernels as kernels;
+pub use euhedral_inference_cuda::launch::flash_ops as ops;
 
 /// A weight tensor on the device: its address and its size in bytes (the NVFP4 linears take both).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

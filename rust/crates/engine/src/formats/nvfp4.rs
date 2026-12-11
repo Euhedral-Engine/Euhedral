@@ -27,9 +27,9 @@ use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, KernelOps};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 use euhedral_inference_settings::{ProjectionKind, SingleTermMask};
 
-use crate::formats::shapes::ShapeRecorder;
 use crate::formats::{LinearFormat, LinearMode, ScratchRegion};
 use crate::model::WeightRef;
+use euhedral_inference_cuda::shapes::ShapeRecorder;
 
 /// The library's status for a route that declines a launch (`EUHEDRAL_CUDA_ROUTE_UNAVAILABLE`).
 pub(crate) const ROUTE_UNAVAILABLE: i32 = -5;

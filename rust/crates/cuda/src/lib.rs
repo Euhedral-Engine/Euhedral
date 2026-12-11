@@ -21,6 +21,7 @@
 
 mod device;
 mod error;
+pub mod flash_error;
 pub mod launch;
 mod library;
 pub mod math;
@@ -28,6 +29,7 @@ mod memory;
 pub mod ops;
 mod pool;
 pub mod released;
+pub mod shapes;
 pub mod types;
 
 /// The generated declarations of the C ABI (`cargo xtask bindings` rewrites this file).

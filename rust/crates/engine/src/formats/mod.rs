@@ -11,7 +11,6 @@ mod embedding;
 pub(crate) mod nvfp4;
 mod q3;
 mod row_exact;
-pub mod shapes;
 mod trellis;
 
 use euhedral_inference_cuda::{CudaError, DevicePtr, KernelOps};
@@ -20,10 +19,10 @@ use crate::model::WeightRef;
 
 pub use bf16::Bf16Linear;
 pub use embedding::TokenEmbedding;
+pub use euhedral_inference_cuda::shapes::{KernelArguments, Launch, LinearKernel, ShapeRecorder, Table};
 pub use nvfp4::{Nvfp4Linear, Nvfp4Route, nvfp4_native_scratch_bytes};
 pub use q3::{GATE_UP_MIN_ROWS, Q3Linear};
 pub use row_exact::ROW_EXACT_KERNELS;
-pub use shapes::{KernelArguments, Launch, LinearKernel, ShapeRecorder, Table};
 pub use trellis::{TrellisLinear, TrellisOperands, TrellisShape};
 
 /// A region of the workspace's expansion scratch a linear takes for one launch.

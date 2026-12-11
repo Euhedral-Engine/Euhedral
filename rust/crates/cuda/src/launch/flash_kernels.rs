@@ -2,9 +2,8 @@
 //! sparse attention and the mixture of experts launch. The discriminant is the kernel's index in the table, which is its ABI; a test compares
 //! every name with the catalog's.
 
-use euhedral_inference_cuda::launch::catalog::qwen4_table;
-
-use crate::formats::shapes::{KernelArguments, Launch, Table};
+use crate::launch::catalog::qwen4_table;
+use crate::shapes::{KernelArguments, Launch, Table};
 
 /// A kernel of the Flash-Next table, by its table index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,14 +161,5 @@ impl Qwen4Kernel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_kernel_is_the_catalogs_entry_at_its_index() {
-        for kernel in Qwen4Kernel::ALL {
-            let entry = &qwen4_table()[kernel.index() as usize];
-            assert_eq!(entry.name, kernel.symbol(), "table index {}", kernel.index());
-        }
-    }
-}
+#[path = "../../tests/unit/launch/flash_kernels.rs"]
+mod tests;
