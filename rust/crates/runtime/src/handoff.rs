@@ -151,28 +151,40 @@ impl<T> Handoff<T> {
     /// Waits for the value for at most `deadline`, checking at growing pauses (50 microseconds up to 1 ms).
     ///
     /// For threads outside the lattice only: a debug build panics when a hot scope is open on the calling thread.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "outside the lattice: the caller's own thread waits, never a worker"
-    )]
     pub fn wait(&self, deadline: Duration) -> Result<T, TimedOut> {
-        assert!(
-            !HotScope::active(),
-            "Handoff::wait inside the lattice: only a thread outside it may wait"
-        );
-        let start = Instant::now();
-        let mut pause = SHORTEST_PAUSE;
-        loop {
-            if let Some(value) = self.take() {
-                return Ok(value);
-            }
-            let left = deadline.saturating_sub(start.elapsed());
-            if left.is_zero() {
-                return Err(TimedOut);
-            }
-            thread::sleep(pause.min(left));
-            pause = (pause * 2).min(LONGEST_PAUSE);
+        poll_paced(deadline, || self.take()).ok_or(TimedOut)
+    }
+}
+
+/// Waits for `ready` to hold for at most `deadline`, checking at the pauses of [`Handoff::wait`]; returns whether it
+/// held. `ready` is checked once even when `deadline` is zero.
+///
+/// For threads outside the lattice only: a debug build panics when a hot scope is open on the calling thread.
+pub(crate) fn wait_until(deadline: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    poll_paced(deadline, || ready().then_some(())).is_some()
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "outside the lattice: the caller's own thread waits, never a worker"
+)]
+fn poll_paced<R>(deadline: Duration, mut poll: impl FnMut() -> Option<R>) -> Option<R> {
+    assert!(
+        !HotScope::active(),
+        "a wait inside the lattice: only a thread outside it may wait"
+    );
+    let start = Instant::now();
+    let mut pause = SHORTEST_PAUSE;
+    loop {
+        if let Some(value) = poll() {
+            return Some(value);
         }
+        let left = deadline.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return None;
+        }
+        thread::sleep(pause.min(left));
+        pause = (pause * 2).min(LONGEST_PAUSE);
     }
 }
 
