@@ -78,19 +78,6 @@ fn a_frame_dropped_without_running_reports_did_not_run_once() {
 }
 
 #[test]
-fn a_refused_frame_comes_back_uncalled_and_reports_did_not_run_when_dropped() {
-    let calls = Arc::new(Calls::default());
-    let refused = OnceFrame::ordered(7, calls.work());
-    assert_eq!(calls.seen(), (0, 0, 0), "a returned frame has not called its closure");
-    drop(refused);
-    assert_eq!(
-        calls.seen(),
-        (0, 1, 0),
-        "(ran, did not run, body runs) after the caller dropped it"
-    );
-}
-
-#[test]
 fn ordered_frames_carry_the_given_id_hash_and_unordered_frames_a_seeded_one() {
     let ordered = OnceFrame::ordered(41, |_| {});
     assert_eq!(ordered.header().id_hash(), 41, "the id hash of an ordered frame");

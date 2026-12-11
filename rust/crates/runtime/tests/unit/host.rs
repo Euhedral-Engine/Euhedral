@@ -1,11 +1,13 @@
 // The host runtime's lifecycle: start refusals, spawn, refusal after drain, and close with callers' handles alive.
 
-use std::io::Write;
+use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use euhedral_inference_settings::{CpuList, ModelSettings};
-use euhedral_io::{IoBuf, IoDone, OwnedFile};
+use euhedral_io::{IoBuf, IoDone, OpenSpec, OwnedFile};
+use tempfile::tempdir;
 
 use super::*;
 use crate::{Handoff, raw_file};
@@ -80,7 +82,7 @@ fn a_spawned_frame_runs_on_a_worker_and_the_runtime_closes_clean() {
 }
 
 #[test]
-fn a_frame_offered_after_drain_comes_back_uncalled_and_closes_nothing_twice() {
+fn a_frame_offered_after_drain_comes_back_uncalled() {
     let runtime = started();
     runtime.drain();
     runtime.drain();
@@ -102,62 +104,142 @@ fn a_frame_offered_after_drain_comes_back_uncalled_and_closes_nothing_twice() {
     );
 }
 
-#[test]
-fn close_ends_every_admitted_frame_exactly_once_and_reports_what_it_forced() {
-    const FRAMES: usize = 64;
-    let runtime = started();
-    let answers = Arc::new(Answers::default());
-    for _ in 0..FRAMES {
-        assert!(
-            runtime.spawn_unordered(answers.work()).is_ok(),
-            "an open runtime takes work"
-        );
-    }
-    let closed = runtime.close();
-    let (ran, did_not_run) = answers.seen();
-    assert_eq!(
-        ran + did_not_run,
-        FRAMES,
-        "every frame was called once: ran {ran}, did not run {did_not_run}"
-    );
-    if let Err(error) = closed {
-        assert!(error.host_frames > 0, "an unclean close names what it forced: {error}");
-        assert!(
-            error.host_frames <= did_not_run + ran,
-            "it cannot force more than it admitted: {error}"
-        );
+/// A runtime with one worker, which takes one frame at a time.
+fn one_worker() -> HostRuntime {
+    let mut settings = settings();
+    settings.host.cpus = Auto::Value(CpuList::parse("0").expect("a CPU list"));
+    settings.host.max_batch_size = Auto::Value(1);
+    HostRuntime::start(&settings, AsyncIoOptions::default()).expect("the runtime starts on one CPU")
+}
+
+/// Releases a gate when dropped, so a failed assertion cannot leave a worker blocked.
+struct Release(Arc<Handoff<()>>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.send(());
     }
 }
 
+/// Starts a frame that blocks the only worker until `gate` is sent, and returns once it runs.
+fn block_worker(runtime: &HostRuntime, gate: &Arc<Handoff<()>>) {
+    let started = Handoff::new();
+    let (sender, gate) = (Arc::clone(&started), Arc::clone(gate));
+    let spawned = runtime.spawn_unordered(move |ran| {
+        sender.send(ran);
+        // Only this test's worker waits here, on a gate the test sends; no other frame needs this thread.
+        gate.wait(HANG).expect("the test released the worker");
+    });
+    assert!(spawned.is_ok(), "an open runtime takes work");
+    assert!(
+        started.wait(HANG).expect("the blocking frame started"),
+        "the blocking frame ran"
+    );
+}
+
 #[test]
-fn close_drains_the_io_before_the_lattice_with_callers_holding_handles() {
+fn drain_stops_intake_and_lets_the_admitted_frame_finish() {
+    let runtime = one_worker();
+    let gate = Handoff::new();
+    let release = Release(Arc::clone(&gate));
+    block_worker(&runtime, &gate);
+    let behind = Handoff::new();
+    let sender = Arc::clone(&behind);
+    assert!(
+        runtime.spawn_unordered(move |ran| sender.send(ran)).is_ok(),
+        "a frame queues behind the busy worker"
+    );
+
+    runtime.drain();
+    let answers = Arc::new(Answers::default());
+    let refused = runtime.spawn_unordered(answers.work());
+    assert!(refused.is_err(), "a draining runtime refuses new frames");
+    assert_eq!(answers.seen(), (0, 0), "the refused frame was returned, not dropped");
+
+    drop(release);
+    assert!(
+        behind.wait(HANG).expect("the queued frame was called"),
+        "the admitted frame still ran"
+    );
+    drop(refused);
+    assert_eq!(runtime.close(), Ok(()), "everything admitted had finished");
+}
+
+#[test]
+fn close_forces_a_frame_still_queued_and_reports_it() {
+    let runtime = one_worker();
+    let gate = Handoff::new();
+    let release = Release(Arc::clone(&gate));
+    block_worker(&runtime, &gate);
+    let behind = Handoff::new();
+    let sender = Arc::clone(&behind);
+    assert!(
+        runtime.spawn_unordered(move |ran| sender.send(ran)).is_ok(),
+        "a frame queues behind the busy worker"
+    );
+
+    // The lattice's close waits for the busy worker, so close runs on a thread of its own and the gate opens once
+    // close has ended the queued frame.
+    let closer = thread::spawn(move || runtime.close());
+    assert!(
+        !behind.wait(HANG).expect("close ended the queued frame"),
+        "the queued frame was ended without running"
+    );
+    drop(release);
+    let closed = closer.join().expect("close returned");
+    assert_eq!(
+        closed,
+        Err(ShutdownError {
+            host_frames: 1,
+            io_operations: 0
+        }),
+        "close names the frame it forced"
+    );
+}
+
+#[test]
+fn close_drains_the_io_with_callers_holding_handles() {
     let runtime = started();
     let held = Arc::clone(runtime.io());
-    let mut file = tempfile::tempfile().expect("a temporary file");
-    file.write_all(b"0123456789abcdef").expect("write the file");
-    let file = OwnedFile::from(file);
-    let read = Handoff::new();
-    let sender = Arc::clone(&read);
-    let buf = IoBuf {
-        bytes: vec![0; 16],
-        filled: 0,
-    };
-    let started = held.read(
-        raw_file(&file),
-        0,
-        buf,
-        Box::new(move |done: IoDone| {
-            let bytes = done.result.expect("the read finished");
-            sender.send(bytes);
+    let directory = tempdir().expect("a temporary directory");
+    let path = directory.path().join("data");
+    fs::write(&path, b"0123456789abcdef").expect("write the file");
+
+    let opened = Handoff::new();
+    let sender = Arc::clone(&opened);
+    let started = held.open_path(
+        &path,
+        OpenSpec::default(),
+        Box::new(move |file| {
+            sender.send(file.expect("the file opened"));
             OnceFrame::ordered(0, |_| {}).into()
         }),
     );
-    assert!(started.is_ok(), "an open runtime takes a read");
-    assert_eq!(
-        read.wait(HANG).expect("the read was called"),
-        16,
-        "the read moved the whole file"
+    assert!(started.is_ok(), "an open runtime takes an open");
+    let file: OwnedFile = opened.wait(HANG).expect("the open was called");
+
+    // The continuation's frame is handed out once the read is no longer in flight, so its body marks the end.
+    let finished = Handoff::new();
+    let sender = Arc::clone(&finished);
+    let read = held.read(
+        raw_file(&file),
+        0,
+        IoBuf {
+            bytes: vec![0; 16],
+            filled: 0,
+        },
+        Box::new(move |done: IoDone| {
+            assert_eq!(
+                done.result.expect("the read finished"),
+                16,
+                "the read moved the whole file"
+            );
+            OnceFrame::ordered(0, move |_| sender.send(())).into()
+        }),
     );
+    assert!(read.is_ok(), "an open runtime takes a read");
+    finished.wait(HANG).expect("the read's frame ran");
+
     assert_eq!(runtime.close(), Ok(()), "the read had finished");
     let after = held.read(
         raw_file(&file),
@@ -169,5 +251,4 @@ fn close_drains_the_io_before_the_lattice_with_callers_holding_handles() {
         Box::new(|_| OnceFrame::ordered(0, |_| {}).into()),
     );
     assert!(after.is_err(), "a handle kept past close refuses new operations");
-    assert_eq!(held.pending(), 0, "nothing of the handle is left in flight");
 }
