@@ -47,6 +47,12 @@ rust_library(
 # The library's unit tests (#[cfg(test)]).
 rust_test(
     name = "unit_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":euhedral_inference_server",
     crate_features = ["scripted"],
     deps = [
@@ -101,6 +107,12 @@ rust_binary(
 # The unit tests of the binary euhedral-health-probe.
 rust_test(
     name = "euhedral-health-probe_bin_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":euhedral-health-probe",
     crate_features = ["scripted"],
     deps = [
@@ -145,6 +157,12 @@ rust_binary(
 # The unit tests of the binary euhedral-server.
 rust_test(
     name = "euhedral-server_bin_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":euhedral-server",
     crate_features = ["scripted"],
     deps = [

@@ -119,6 +119,12 @@ fn glob(include: &[&str], exclude: &[&str], allow_empty: bool) -> Value {
     Value::Raw(out)
 }
 
+/// The unit test modules under `tests/unit/`, which the sources include with `#[path = "../tests/unit/..."]`: the unit
+/// test targets compile them, so they are part of the targets' `compile_data` (a sandbox holds only declared files).
+fn unit_test_files() -> Value {
+    glob(&["tests/unit/**/*.rs"], &[], true)
+}
+
 /// `value` with the labels appended (`glob(...) + [...]`).
 fn plus(value: Value, labels: &[String]) -> Value {
     if labels.is_empty() {
@@ -368,7 +374,8 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         claim("unit_test")?;
         let mut rule = Rule::new("rust_test", "unit_test");
         common(&mut rule);
-        rule.text("crate", &format!(":{}", package.lib_name()));
+        rule.text("crate", &format!(":{}", package.lib_name()))
+            .set("compile_data", unit_test_files());
         if let Some(found) = deps(None, &dev) {
             rule.set("deps", found);
         }
@@ -416,7 +423,7 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         claim(&test_name)?;
         let mut rule = Rule::new("rust_test", &test_name);
         common(&mut rule);
-        rule.text("crate", &format!(":{name}"));
+        rule.text("crate", &format!(":{name}")).set("compile_data", unit_test_files());
         if let Some(found) = deps(None, &dev) {
             rule.set("deps", found);
         }
@@ -533,3 +540,7 @@ fn test_sources(package: &Package, test: &Target) -> Value {
     }
     glob(&include, &[], true)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/render.rs"]
+mod tests;

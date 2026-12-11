@@ -22,8 +22,14 @@ rust_library(
     crate_name = "euhedral_inference_hub_deps",
     crate_root = "src/lib.rs",
     deps = [
+        "@euhedral_crates//:aws-lc-rs",
+        "@euhedral_crates//:bytes",
         "@euhedral_crates//:libc",
         "@euhedral_crates//:log",
+        "@euhedral_crates//:quinn-proto",
+        "@euhedral_crates//:rustls",
+        "@euhedral_crates//:rustls-pki-types",
+        "@euhedral_crates//:rustls-webpki",
     ] + select({
         "@platforms//os:windows": [],
         "//conditions:default": [
@@ -48,6 +54,12 @@ rust_library(
 # The library's unit tests (#[cfg(test)]).
 rust_test(
     name = "unit_test",
+    compile_data = glob(
+        [
+            "tests/unit/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     crate = ":euhedral_inference_hub_deps",
     edition = "2024",
     version = "0.1.0",

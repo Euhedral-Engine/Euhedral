@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use crate::scan::{includes, modules, normalize, rust_files};
 
-/// Where a dependency applies: everywhere, or only on one family of operating systems.
+/// Where a dependency applies: everywhere, or only on one family of operating systems. The Bazel build targets Linux and
+/// Windows only, so `Unix` also stands for the Linux and Android cfg that RustEE's I/O crate uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Applies {
     Always,
@@ -183,7 +184,7 @@ pub fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
             }
             let applies = match dep.get("target").and_then(Value::as_str) {
                 None => Applies::Always,
-                Some("cfg(unix)") => Applies::Unix,
+                Some("cfg(unix)" | "cfg(any(target_os = \"linux\", target_os = \"android\"))") => Applies::Unix,
                 Some("cfg(windows)") => Applies::Windows,
                 Some(other) => return Err(format!("{name}: the target `{other}` of {dep_name} is not modelled")),
             };
