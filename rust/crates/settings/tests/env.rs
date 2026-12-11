@@ -160,6 +160,14 @@ fn retired_env_is_error() {
 }
 
 #[test]
+fn the_idle_release_variable_is_retired_as_settled() {
+    assert_eq!(
+        problems(&[("EUHEDRAL_HOST_IDLE_RELEASE", "0")]),
+        ["EUHEDRAL_HOST_IDLE_RELEASE is retired: removed: the setting is fixed"]
+    );
+}
+
+#[test]
 fn model_tokenizer_variable_is_retired() {
     let vars = env(&[
         ("EUHEDRAL_MODEL_ARTIFACT", "/m/a.edrl"),

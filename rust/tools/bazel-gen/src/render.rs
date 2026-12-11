@@ -423,7 +423,8 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         claim(&test_name)?;
         let mut rule = Rule::new("rust_test", &test_name);
         common(&mut rule);
-        rule.text("crate", &format!(":{name}")).set("compile_data", unit_test_files());
+        rule.text("crate", &format!(":{name}"))
+            .set("compile_data", unit_test_files());
         if let Some(found) = deps(None, &dev) {
             rule.set("deps", found);
         }

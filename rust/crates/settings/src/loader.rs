@@ -20,8 +20,7 @@ use crate::model::{
 use crate::retired;
 use crate::single_term::SingleTermMask;
 use crate::sizes::{ByteSize, parse_duration};
-
-const PREFIX: &str = "EUHEDRAL_";
+use crate::variable::variable_name;
 
 /// The largest count a key accepts: the largest signed 32-bit value.
 const COUNT_MAX: i64 = i32::MAX as i64;
@@ -124,21 +123,6 @@ struct Leaf {
     key: &'static str,
     kind: Kind,
     apply: Apply,
-}
-
-/// The variable that overrides a key: `EUHEDRAL_` plus the key path upper-cased, with `.` and `-` written as `_`.
-pub fn variable_name(key: &str) -> String {
-    let path: String = key
-        .chars()
-        .map(|c| {
-            if c == '.' || c == '-' {
-                '_'
-            } else {
-                c.to_ascii_uppercase()
-            }
-        })
-        .collect();
-    format!("{PREFIX}{path}")
 }
 
 /// Every leaf key path, such as `memory.weight-streaming.copy-streams`, in the order of the example file.
@@ -617,9 +601,6 @@ fn leaves() -> Vec<Leaf> {
         optional("host.cpus", |s, t| assign!(s.host.cpus, auto_or(t, CpuList::parse))),
         fixed("host.task-parallelism", |s, t| {
             assign!(s.host.task_parallelism, int(t, 1, COUNT_MAX))
-        }),
-        fixed("host.idle-release", |s, t| {
-            assign!(s.host.idle_release, duration(t, false))
         }),
         optional("host.max-batch-size", |s, t| {
             assign!(s.host.max_batch_size, auto_or(t, |t| int(t, 1, COUNT_MAX)))
