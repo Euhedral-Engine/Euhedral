@@ -72,16 +72,28 @@ LAYERS = {
 # depends on them.
 TOOLS = {XTASK, BAZEL_GEN}
 
-# Edges that predate the layers and are allowed until the step that removes them: (crate, dependency) -> the kinds of
-# dependency it covers (None is a normal dependency). Each entry is deleted by its step.
+# Edges that predate the layers and are allowed until the change that removes them: (crate, dependency) -> the kinds
+# of dependency it covers (None is a normal dependency). Each entry is deleted when its condition holds.
 TEMPORARY = {
-    # The engine's tests use the bench crate: step T3.1 (the engine's device context and residency port) removes the
-    # dev-dependency.
+    # Deleted when the engine no longer dev-depends on the bench crate.
     (ENGINE, BENCH): {"dev"},
-    # The quantization crate uses the engine and the API protocol: step T4.1 (decoupling quantization from both)
-    # removes both edges.
-    (QUANTIZATION, ENGINE): {None, "build", "dev"},
-    (QUANTIZATION, API_PROTOCOL): {None, "build", "dev"},
+    # Deleted when quantization no longer depends on the engine.
+    (QUANTIZATION, ENGINE): {None},
+    # Deleted when quantization no longer depends on the API protocol.
+    (QUANTIZATION, API_PROTOCOL): {None},
+}
+# Crates whose normal and build dependencies on workspace crates are exactly a fixed set (below the layer rule): the
+# crates with none, and those whose full set is fixed. Their dev-dependencies may name only the crate itself and
+# test-support (which the layer rule refuses for a layer-0 crate).
+WORKSPACE_DEPS = {
+    HUB_DEPS: set(),
+    TEST_SUPPORT: set(),
+    SETTINGS: set(),
+    HOST_GEMV: set(),
+    EDRL: set(),
+    CUDA: set(),
+    TOKENIZER: {EDRL, RUNTIME},
+    SERVER: {SETTINGS, RUNTIME, API_SERVER},
 }
 # Crates that no crate may depend on except as a dev-dependency.
 DEV_ONLY = {TEST_SUPPORT}
@@ -119,6 +131,11 @@ DENIED = {
 }
 
 CANONICAL = "clippy-no-wait.toml"
+
+
+def errors_before(errors, name, dep):
+    """Whether the layer or dev-only rule already refused the edge from `name` to `dep`."""
+    return any(e.startswith(name) and f" on {dep}" in e for e in errors)
 
 
 def check(meta, clippy_texts):
@@ -161,6 +178,10 @@ def check(meta, clippy_texts):
                               f"that is {relation}, and a crate depends only on lower layers")
             if kind != "dev" and dep in DEV_ONLY:
                 errors.append(f"{name} depends on {dep}, which is a dev-dependency only")
+            permitted = WORKSPACE_DEPS.get(name, set()) | ({TEST_SUPPORT} if kind == "dev" else set())
+            if name in WORKSPACE_DEPS and dep not in permitted and not errors_before(errors, name, dep):
+                allowed = sorted(permitted) or "no workspace crate"
+                errors.append(f"{name} may not have {how} on {dep}: it depends on {allowed} only")
 
         if YAML in normal and name not in YAML_OWNERS:
             errors.append(f"{name} may not depend on {YAML}: configuration is parsed in {SETTINGS} only")
@@ -229,6 +250,22 @@ def self_test(meta, texts):
     plant("a dependency of a crate on itself", f"{EDRL} (layer 1) may not have a dependency on {EDRL}", edge=(EDRL, EDRL))
     plant("a build dependency of a crate on itself", f"{EDRL} (layer 1) may not have a build dependency on {EDRL}",
           edge=(EDRL, EDRL, "build"))
+    for crate, dependency in ((CUDA, SETTINGS), (CUDA, HUB_DEPS), (EDRL, SETTINGS), (EDRL, HUB_DEPS)):
+        for kind, how in ((None, "a dependency"), ("build", "a build dependency"), ("dev", "a dev-dependency")):
+            plant(f"{crate} with {how} on {dependency}", f"{crate} may not have {how} on {dependency}",
+                  edge=(crate, dependency, kind))
+    plant("tokenizer depending on settings", f"{TOKENIZER} may not have a dependency on {SETTINGS}",
+          edge=(TOKENIZER, SETTINGS))
+    plant("server depending on the engine", f"{SERVER} may not have a dependency on {ENGINE}", edge=(SERVER, ENGINE))
+    plant("server build-depending on the engine", f"{SERVER} may not have a build dependency on {ENGINE}",
+          edge=(SERVER, ENGINE, "build"))
+    plant("quantization build-depending on the engine (the exemption is a normal dependency)",
+          f"{QUANTIZATION} (layer 3) may not have a build dependency on {ENGINE}", edge=(QUANTIZATION, ENGINE, "build"))
+    plant("quantization dev-depending on the engine", f"{QUANTIZATION} (layer 3) may not have a dev-dependency on {ENGINE}",
+          edge=(QUANTIZATION, ENGINE, "dev"))
+    plant("quantization build-depending on the API protocol",
+          f"{QUANTIZATION} (layer 3) may not have a build dependency on {API_PROTOCOL}",
+          edge=(QUANTIZATION, API_PROTOCOL, "build"))
     plant("a dependency on a tool", f"{EDRL} may not depend on {XTASK}: it is a repository tool", edge=(EDRL, XTASK))
     plant("a tool depending on a workspace crate", f"{BAZEL_GEN} is a repository tool: it may not depend on {SETTINGS}",
           edge=(BAZEL_GEN, SETTINGS, "dev"))
@@ -281,10 +318,7 @@ def self_test(meta, texts):
         (SETTINGS, "serde_json", "dev", "a dev-dependency on an external crate"),
         (ENGINE, BENCH, "dev", "the engine's dev-dependency on bench"),
         (QUANTIZATION, ENGINE, None, "quantization's dependency on the engine"),
-        (QUANTIZATION, ENGINE, "build", "quantization's build dependency on the engine"),
-        (QUANTIZATION, ENGINE, "dev", "quantization's dev-dependency on the engine"),
         (QUANTIZATION, API_PROTOCOL, None, "quantization's dependency on the API protocol"),
-        (QUANTIZATION, API_PROTOCOL, "dev", "quantization's dev-dependency on the API protocol"),
     )
     for crate, dependency, kind, description in allowed:
         planted = copy.deepcopy(meta)

@@ -12,8 +12,8 @@ The rules are enforced by the compiler toolchain, not by review. Each is checked
   may block. `test-support` counts as a library: it keeps the same file and excepts itself in its source.
 - **lint**: `[workspace.lints]` in `Cargo.toml`, inherited by every crate through `[lints] workspace = true`.
 - **layer check**: `scripts/check-layers.sh` reads `cargo metadata` (no build). `--self-test` plants a violation of each
-  kind and fails unless the check catches it. Every layer rule counts normal, build and dev dependencies, in every
-  target section. The crate table at the top of the script is the single place the layers are written down; a crate
+  kind and fails unless the check catches it. The layer rules count normal, build and dev
+  dependencies; the denied-crate, YAML, signal and cuda external-crate rules count normal and build dependencies only. Every rule covers every target section. The crate table at the top of the script is the single place the layers are written down; a crate
   that is not in it fails the check until it is placed.
 
 | Rule | Enforced by |
@@ -29,9 +29,9 @@ The rules are enforced by the compiler toolchain, not by review. Each is checked
 | Libraries do not print | `print_stdout`, `print_stderr` lints |
 | No `dbg!`, `todo!`, `unwrap()` or `expect()` in library code (tests may unwrap and expect) | `dbg_macro`, `todo`, `unwrap_used`, `expect_used` lints; `allow-unwrap-in-tests`, `allow-expect-in-tests` |
 | Every `unsafe` block states why it is sound | `undocumented_unsafe_blocks` lint |
-| Dependencies point to lower layers only, in layers 0 to 5 (hub-deps, test-support, settings, host-gemv: 0; edrl, runtime, cuda: 1; tokenizer, model: 2; api-protocol, engine, quantization: 3; api-server, eval: 4; server, quantize, bench: 5): no peer, no dev-dependency on a higher layer, a dev-dependency on the crate itself allowed; `xtask` and `bazel-gen` depend on no workspace or RustEE crate, and nothing depends on them | layer check |
+| Dependencies point to lower layers only, in layers 0 to 5 (hub-deps, test-support, settings, host-gemv: 0; edrl, runtime, cuda: 1; tokenizer, model: 2; api-protocol, engine, quantization: 3; api-server, eval: 4; server, quantize, bench: 5): no peer, no dev-dependency on a higher layer, a dev-dependency on the crate itself allowed; `hub-deps`, `test-support`, `settings`, `host-gemv`, `edrl` and `cuda` depend on no workspace crate except `test-support` in dev (and `edrl` and `cuda` on themselves); `tokenizer` depends only on `edrl` and `runtime`, and `server` only on `settings`, `runtime` and `api-server`; `xtask` and `bazel-gen` depend on no workspace or RustEE crate, and nothing depends on them; two edges are allowed until they are removed: the engine's dev-dependency on `bench` and quantization's normal dependencies on the engine and the API protocol | layer check |
 | Configuration is parsed in one place: only the settings crate depends on `serde_yaml_ng` | layer check |
-| Only the runtime, cuda, model, engine, quantization, api-server, eval, server, quantize and bench crates depend on a RustEE crate; cuda depends on nothing of ours and externally only on `euhedral-data-structures`, `euhedral-gpu`, `euhedral-graph`, `euhedral-io`, `libloading` and `thiserror` | layer check |
+| Only the runtime, cuda, model, engine, quantization, api-server, eval, server, quantize and bench crates depend on a RustEE crate; cuda depends on no crate of ours and externally only on `euhedral-data-structures`, `euhedral-gpu`, `euhedral-graph`, `euhedral-io`, `libloading` and `thiserror` | layer check |
 | No crate depends on `level-zero*`, `opencl3`, `ocl` (hardware agnosticism) or `core_affinity` (worker CPUs are never pinned) | layer check |
 | `test-support` is a dev-dependency only | layer check |
 | Every library crate's `clippy.toml` equals `clippy-no-wait.toml` | layer check |
