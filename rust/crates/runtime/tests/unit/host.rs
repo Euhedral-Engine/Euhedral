@@ -235,7 +235,14 @@ fn blocked_with_queued_frame() -> (HostRuntime, Release, Arc<Handoff<bool>>) {
 fn close_waits_for_a_queued_frame_and_it_runs() {
     let (runtime, release, behind) = blocked_with_queued_frame();
     // The lattice's close waits for the busy worker, so close runs on a thread of its own.
-    let closer = thread::spawn(move || runtime.close(HANG));
+    // The gate opens only once the closing thread is inside `close`, which must then wait for the queued frame.
+    let entered = Handoff::new();
+    let enter = Arc::clone(&entered);
+    let closer = thread::spawn(move || {
+        enter.send(());
+        runtime.close(HANG)
+    });
+    entered.wait(HANG).expect("the closing thread started");
     drop(release);
     assert!(
         behind.wait(HANG).expect("the queued frame was called"),
