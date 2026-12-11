@@ -17,6 +17,7 @@
 //! Every check of the format is made on the bytes as they are. All integers are big-endian, except the payloads: the trellis `.segments`
 //! companion holds little-endian `int32` values (see [`TrellisCompanions`]).
 
+mod composite;
 mod error;
 mod family;
 mod flash;
@@ -33,6 +34,7 @@ pub mod tiny_flash;
 mod tokenizer_section;
 mod writer;
 
+pub use composite::{ComposedTable, TableReplacement, compose_tables};
 pub use error::{EdrlError, InventoryProblem};
 pub use family::{DETECT_BYTES, ModelFamily};
 pub use flash::artifact::FlashArtifact;
@@ -49,7 +51,7 @@ pub use flash::ngram::NgramLayout;
 pub use flash::tables::{
     ComponentGroup, ExpertBank, ExpertProjection, ExpertRecord, FlashTables, FlashTensor, encode_flash_tables,
 };
-pub use format::{TensorDataType, TrellisCompanions, WeightFormat, WeightLayout};
+pub use format::{TensorDataType, TrellisCompanions, WeightFormat, WeightLayout, companion_name, trellis_logical};
 pub use guard::{ArtifactGuard, GuardError, WriteClaim, admit_held};
 pub use header::{HEADER_BYTES, Header, PlannedRead, ReadPlan, Region};
 pub use metadata::{LayerType, MAX_DRAFT_DEPTH, Metadata, ModelMetadata};
