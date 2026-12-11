@@ -4,7 +4,7 @@ use std::io;
 use std::path::PathBuf;
 
 use euhedral_inference_edrl::EdrlError;
-use euhedral_inference_engine::GuardError;
+use euhedral_inference_edrl::GuardError;
 
 /// A failed `package-tokenizer`: which step, and why.
 #[derive(Debug, thiserror::Error)]

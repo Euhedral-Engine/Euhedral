@@ -28,14 +28,13 @@ use euhedral_core::frames::Frame;
 use euhedral_graph::Lake;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PooledPinned};
 use euhedral_inference_edrl::{
-    HEADER_BYTES, Header, Metadata, ReadPlan, Region, TensorTable, TokenizerFooter, TrellisCompanions, WeightFormat,
-    WeightLayout, content_end,
+    ArtifactGuard, GuardError, HEADER_BYTES, Header, Metadata, ReadPlan, Region, TensorTable, TokenizerFooter,
+    TrellisCompanions, WeightFormat, WeightLayout, admit_held, content_end,
 };
 use euhedral_inference_settings::Settings;
 use euhedral_io::{IoBuf, IoDone, OpenSpec, OwnedFile};
 use euhedral_memory::Claim;
 
-use crate::artifact_guard::{ArtifactGuard, GuardError, admit_held};
 use crate::composite::{
     Composed, Composite, compose, composed_depth, refuse_depth_for_dflash2, refuse_replaced_on_disk,
 };

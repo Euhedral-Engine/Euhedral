@@ -607,7 +607,9 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "euhedral-inference-edrl",
+ "same-file",
  "serde_json",
+ "tempfile",
  "test-support",
  "thiserror",
 ]
