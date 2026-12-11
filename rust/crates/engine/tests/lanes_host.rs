@@ -28,9 +28,9 @@ use euhedral_graph::{
     Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, LaneId, QuantumOutcome, Stage, StageCx,
     StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
+use euhedral_inference_cuda::lanes::open_lane_set;
 use euhedral_inference_engine::quantum::home::{home_of, lane_for};
 use euhedral_inference_engine::quantum::whole::{Launches, Site, run_cached, run_held};
-use euhedral_inference_engine::runtime::open_lane_set;
 use euhedral_inference_engine::stages::{Unmarked, submit_on};
 
 /// The longest any wait in this file takes.
@@ -553,12 +553,12 @@ fn abandonment_awaits_the_latest_failed_marker_of_every_other_lane() {
 fn the_owner_and_transfer_lanes_are_never_a_runs_home() {
     let gpu = FakeGpu::new();
     let (compute, transfers) = (3, 4);
-    let set = open_lane_set(&gpu, compute, 8, transfers).unwrap();
-    assert_eq!(set.typed.len(), compute + 1 + transfers);
+    let set = open_lane_set(&gpu, compute, 8, transfers, 4).unwrap();
+    assert_eq!(set.pool.len(), compute + 1 + transfers);
     assert_eq!(set.queues.len(), compute + 1 + transfers);
     let mut seen = [false; 3];
     for _ in 0..200 {
-        for home in [set.typed.next_home(), set.queues.next_home()] {
+        for home in [set.pool.next_home(), set.queues.next_home()] {
             assert!(usize::from(home.0) < compute, "lane {} is a home", home.0);
             seen[usize::from(home.0)] = true;
         }
@@ -651,8 +651,8 @@ fn a_chain_keeps_its_lane_branches_stay_distinct_and_reserved_lanes_are_never_ch
     }
     // RustEE's own rotation (it homes each run's retirement) is limited to the same lanes.
     let gpu = FakeGpu::new();
-    let set = open_lane_set(&gpu, compute, 8, transfers).unwrap();
-    assert_eq!(set.typed.len(), compute + 1 + transfers);
+    let set = open_lane_set(&gpu, compute, 8, transfers, 4).unwrap();
+    assert_eq!(set.pool.len(), compute + 1 + transfers);
 }
 
 /// A quantum's launches as a graph body: one kernel writing `words[2] = words[0] + 1`, then, when `refuse`, a refusal.

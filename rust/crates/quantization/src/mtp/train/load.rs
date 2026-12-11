@@ -15,9 +15,9 @@ use euhedral_core::generics::LatticeSource;
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{Gpu, StreamOptions};
 use euhedral_graph::{Completions, LanePool};
+use euhedral_inference_cuda::lanes::open_device;
 use euhedral_inference_cuda::math::MathLibraries;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, HostWeightsArena};
-use euhedral_inference_engine::runtime::open_device;
 use euhedral_io::OwnedFile;
 use sha2::{Digest as _, Sha256};
 

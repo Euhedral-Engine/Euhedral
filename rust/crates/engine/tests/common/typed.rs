@@ -12,10 +12,10 @@ use std::sync::Arc;
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
 use euhedral_gpu::{StreamOptions, open_shared_lanes};
 use euhedral_graph::{LaneId, LanePool};
+use euhedral_inference_cuda::lanes::{open_device, open_lane_set};
 use euhedral_inference_cuda::launch::load::load;
 use euhedral_inference_cuda::{CudaLibrary, DevicePtr, PinnedBuffer};
 use euhedral_inference_engine::kernels::kernel_sources;
-use euhedral_inference_engine::runtime::{open_device, open_lane_set};
 use euhedral_inference_engine::stages::LaneTable;
 use euhedral_inference_settings::{ModelSettings, Settings};
 
@@ -40,9 +40,9 @@ impl Typed {
         let gpu = open_device(library).expect("the device opens through RustEE");
         let sources = kernel_sources(library, settings).expect("kernel sources");
         let kernels = Arc::new(load(&gpu, &sources).expect("the kernels load"));
-        let set = open_lane_set(&gpu, compute, ring, 1).expect("the lanes open");
+        let set = open_lane_set(&gpu, compute, ring, 1, 4).expect("the lanes open");
         Typed {
-            table: LaneTable::new(set.typed, kernels, Arc::clone(library)),
+            table: LaneTable::new(set.pool, kernels, Arc::clone(library)).expect("the lanes are distinct queues"),
             queues: set.queues,
             gpu,
             library: Arc::clone(library),
@@ -63,7 +63,7 @@ impl Typed {
         let specs: Vec<(&str, StreamOptions)> = (0..total).map(|_| ("test", options)).collect();
         let shared = open_shared_lanes(&gpu, &specs).expect("the lanes open");
         Typed {
-            table: LaneTable::new(shared.pool, kernels, Arc::clone(library)),
+            table: LaneTable::new(shared.pool, kernels, Arc::clone(library)).expect("the lanes are distinct queues"),
             queues: shared.queues,
             gpu,
             library: Arc::clone(library),

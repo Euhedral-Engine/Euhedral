@@ -20,8 +20,8 @@ use euhedral_data_structures::sync::ClaimCell;
 use euhedral_gpu::cuda::CudaGpu;
 use euhedral_gpu::{Gpu, StreamOptions};
 use euhedral_graph::{Completions, LanePool};
+use euhedral_inference_cuda::lanes::open_device;
 use euhedral_inference_engine::EngineRuntime;
-use euhedral_inference_engine::runtime::open_device;
 
 use super::chunk::ChunkScore;
 use super::device::{Finished, Geometry, ScoreError, ScoreKernels, ScoreLane, ScoreRow};

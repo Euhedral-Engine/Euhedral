@@ -431,9 +431,12 @@ impl Stage<Quantum> for DiskTransfer {
     }
 
     fn abandoned(&self, quantum: &Quantum, home: &(dyn DeviceQueue + 'static)) {
-        quantum
+        for error in quantum
             .unmarked
-            .await_on(home, |lane| quantum.lanes.get(lane).map(|queue| queue.id()));
+            .await_on(home, |lane| quantum.lanes.get(lane).map(|queue| queue.id()))
+        {
+            log::error!("{error}");
+        }
         self.ended(quantum.disk.as_deref());
     }
 }

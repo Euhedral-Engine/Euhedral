@@ -22,6 +22,7 @@
 mod device;
 mod error;
 pub mod flash_error;
+pub mod lanes;
 pub mod launch;
 mod library;
 pub mod math;
