@@ -28,34 +28,37 @@ fn package(lib: bool, bins: &[&str]) -> Package {
 }
 
 /// The text of the rule named `name` in the generated file of `package`.
-fn rule(package: Package, name: &str) -> String {
+fn rule(package: Package, name: &str) -> Result<String, String> {
     let workspace = Workspace { packages: Vec::new() };
-    let file = package_file(&workspace, &package, &[]).expect("a package of one library and binaries renders");
+    let file = package_file(&workspace, &package, &[])?;
     let needle = format!("name = \"{name}\"");
     file.split("\n)\n")
         .find(|block| block.contains(&needle))
-        .unwrap_or_else(|| panic!("no rule named {name} in:\n{file}"))
-        .to_owned()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("no rule named {name} in:\n{file}"))
 }
 
 #[test]
-fn library_unit_test_compiles_the_unit_modules() {
-    let text = rule(package(true, &[]), "unit_test");
+fn library_unit_test_compiles_the_unit_modules() -> Result<(), String> {
+    let text = rule(package(true, &[]), "unit_test")?;
     assert!(text.contains("compile_data = glob("), "{text}");
     assert!(text.contains(UNIT_MODULES), "{text}");
     assert!(text.contains("allow_empty = True"), "{text}");
+    Ok(())
 }
 
 #[test]
-fn binary_unit_test_compiles_the_unit_modules() {
-    let text = rule(package(false, &["tool"]), "tool_bin_test");
+fn binary_unit_test_compiles_the_unit_modules() -> Result<(), String> {
+    let text = rule(package(false, &["tool"]), "tool_bin_test")?;
     assert!(text.contains("compile_data = glob("), "{text}");
     assert!(text.contains(UNIT_MODULES), "{text}");
     assert!(text.contains("allow_empty = True"), "{text}");
+    Ok(())
 }
 
 #[test]
-fn library_target_does_not_take_the_unit_modules_as_data() {
-    let text = rule(package(true, &[]), "sample");
+fn library_target_does_not_take_the_unit_modules_as_data() -> Result<(), String> {
+    let text = rule(package(true, &[]), "sample")?;
     assert!(!text.contains(UNIT_MODULES), "{text}");
+    Ok(())
 }
