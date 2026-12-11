@@ -337,10 +337,7 @@ pub const MTP_ATTENTION_PACK: &str = "mtp/layer/attention/query_key_gate_value";
 /// The roles of the two halves of [`MTP_ATTENTION_PACK`], in row order.
 pub const MTP_PACK_HALVES: [Role; 2] = [Role::QueryKey, Role::GateValue];
 
-/// The name a trellis object's companion has: `suffix` is `.suh`, `.svh` or `.segments`.
-pub fn companion_name(object: &str, suffix: &str) -> String {
-    format!("{object}{suffix}")
-}
+pub use euhedral_inference_edrl::companion_name;
 
 /// Whether `name` is a trellis companion by its suffix.
 pub fn is_companion(name: &str) -> bool {

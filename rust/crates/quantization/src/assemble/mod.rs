@@ -23,7 +23,7 @@ mod write;
 use std::sync::Arc;
 
 use euhedral_inference_edrl::EdrlError;
-use euhedral_inference_engine::GuardError;
+use euhedral_inference_edrl::GuardError;
 use thiserror::Error;
 
 use crate::checkpoint::CheckpointError;

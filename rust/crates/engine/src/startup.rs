@@ -28,17 +28,14 @@ use euhedral_core::frames::Frame;
 use euhedral_graph::Lake;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PooledPinned};
 use euhedral_inference_edrl::{
-    HEADER_BYTES, Header, Metadata, ReadPlan, Region, TensorTable, TokenizerFooter, TrellisCompanions, WeightFormat,
-    WeightLayout, content_end,
+    ArtifactGuard, ComposedTable, GuardError, HEADER_BYTES, Header, Metadata, ReadPlan, Region, TensorTable,
+    TokenizerFooter, TrellisCompanions, WeightFormat, WeightLayout, admit_held, content_end,
 };
 use euhedral_inference_settings::Settings;
 use euhedral_io::{IoBuf, IoDone, OpenSpec, OwnedFile};
 use euhedral_memory::Claim;
 
-use crate::artifact_guard::{ArtifactGuard, GuardError, admit_held};
-use crate::composite::{
-    Composed, Composite, compose, composed_depth, refuse_depth_for_dflash2, refuse_replaced_on_disk,
-};
+use crate::composite::{Composite, compose, composed_depth, refuse_depth_for_dflash2, refuse_replaced_on_disk};
 use crate::error::{EngineError, PlanError};
 use crate::formats::nvfp4::check_single_term;
 use crate::frames::{Kind, step};
@@ -564,7 +561,7 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
                         .map_err(|error| EngineError::artifact(&part.path, error))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Composed { table, source_of } = compose(&table, &startup.composite, &tables)?;
+            ComposedTable { table, source_of } = compose(&table, &startup.composite, &tables)?;
         }
         let mut config = ModelConfig::from(&metadata);
         config.draft_depth = composed_depth(config.draft_depth, &table, &startup.composite)?;

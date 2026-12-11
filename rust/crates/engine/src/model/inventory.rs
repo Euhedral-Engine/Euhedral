@@ -4,7 +4,9 @@
 
 use std::collections::HashSet;
 
-use euhedral_inference_edrl::{TensorDataType, TensorEntry, TensorTable, WeightFormat, WeightLayout};
+use euhedral_inference_edrl::{
+    TensorDataType, TensorEntry, TensorTable, TrellisCompanions, WeightFormat, WeightLayout,
+};
 
 use crate::error::PlanError;
 use crate::model::config::{LayerKind, ModelConfig};
@@ -12,7 +14,7 @@ use crate::model::dflash2::{CONFIG_OBJECT, Dflash2Config};
 use crate::model::weights::{MTP_ATTENTION_PACK, companion_name, is_companion};
 
 /// The suffixes of a trellis object's companions, in the order its format lists them.
-pub const TRELLIS_COMPANIONS: [&str; 3] = [".suh", ".svh", ".segments"];
+pub const TRELLIS_COMPANIONS: [&str; 3] = TrellisCompanions::SUFFIXES;
 
 /// What the table must hold for a tensor named so.
 enum Expected {
@@ -32,13 +34,7 @@ fn is_trellis(entry: &TensorEntry) -> bool {
     entry.format() == WeightFormat::Trellis && entry.layout() == WeightLayout::TrellisTile16V1
 }
 
-/// The logical `[n, k]` of a trellis payload `[k/16, n/16, w]`.
-pub fn trellis_logical(shape: &[u64]) -> Option<(u64, u64)> {
-    match shape {
-        [tiles_k, tiles_n, width] if *tiles_k > 0 && *tiles_n > 0 && *width > 0 => Some((tiles_n * 16, tiles_k * 16)),
-        _ => None,
-    }
-}
+pub use euhedral_inference_edrl::trellis_logical;
 
 /// The names of every object the model holds in an artifact of `config`.
 pub fn expected_names(config: &ModelConfig) -> Vec<String> {
