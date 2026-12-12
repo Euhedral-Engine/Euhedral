@@ -1,7 +1,10 @@
 // The close's own steps over fake layers: the graceful order and what each report unlocks, the forced close taking
 // over at each point of a graceful one, and each step run once. The layers' own report contracts are RustEE's
 // (`euhedral-graph/tests/work_pool.rs`, `euhedral-io` stages tests, `euhedral-core` queue ingest tests,
-// `CompletionHook`'s unit tests).
+// `CompletionHook`'s unit tests). That a graceful lattice close runs the frames queued in its caches before it closes,
+// and that a close during its wait ends it, is RustEE's (`euhedral-core` lattice tests
+// `close_gracefully_on_a_drained_lattice_finishes_without_waiting_out_its_bound`, `is_drained_waits_for_every_shard`
+// and `close_during_a_graceful_wait_ends_it_and_shares_the_shutdown`).
 
 #[allow(
     clippy::disallowed_types,
@@ -18,11 +21,12 @@ use super::*;
 enum Step {
     Graceful(Layer),
     Forced(Layer),
+    LatticeGraceful,
     LatticeClose,
 }
 
 use Layer::{DeadLetters, Io, Pool};
-use Step::{Forced, Graceful, LatticeClose};
+use Step::{Forced, Graceful, LatticeClose, LatticeGraceful};
 
 /// The steps of a forced close that comes alone: the lattice, then every layer top down.
 const FORCED_STEPS: [Step; 4] = [LatticeClose, Forced(Pool), Forced(Io), Forced(DeadLetters)];
@@ -76,6 +80,10 @@ impl Layers for Fake {
         self.hooks[layer as usize].register(callback)
     }
 
+    fn lattice_close_gracefully(&self) {
+        self.record(LatticeGraceful);
+    }
+
     fn lattice_close(&self) {
         self.record(LatticeClose);
     }
@@ -113,7 +121,7 @@ fn fired(fires: &AtomicU8) -> u8 {
 }
 
 #[test]
-fn a_graceful_close_ends_each_layer_top_down_on_the_report_above_then_closes_the_lattice() {
+fn a_graceful_close_ends_each_layer_top_down_on_the_report_above_then_closes_the_lattice_gracefully() {
     let (closing, fires) = closing();
     let layers = closing.layers();
 
@@ -137,8 +145,8 @@ fn a_graceful_close_ends_each_layer_top_down_on_the_report_above_then_closes_the
     layers.report(DeadLetters);
     assert_eq!(
         layers.steps(),
-        [Graceful(Pool), Graceful(Io), Graceful(DeadLetters), LatticeClose],
-        "the dead letters' report closes the lattice"
+        [Graceful(Pool), Graceful(Io), Graceful(DeadLetters), LatticeGraceful],
+        "the dead letters' report closes the lattice gracefully, never at once"
     );
     assert_eq!(
         fired(&fires),
@@ -167,7 +175,7 @@ fn reports_before_their_step_wait_for_the_layer_above_then_the_chain_runs_throug
     layers.report(Pool);
     assert_eq!(
         layers.steps(),
-        [Graceful(Pool), Graceful(Io), Graceful(DeadLetters), LatticeClose],
+        [Graceful(Pool), Graceful(Io), Graceful(DeadLetters), LatticeGraceful],
         "each step finds its layer ended and the lattice closes"
     );
     assert_eq!(fired(&fires), 1, "the completion fired once");
@@ -194,7 +202,7 @@ fn a_forced_close_alone_closes_the_lattice_first_then_ends_each_layer() {
 }
 
 #[test]
-fn a_forced_close_after_some_graceful_reports_takes_no_graceful_step_below_them() {
+fn a_forced_close_after_some_graceful_reports_closes_the_lattice_at_once_and_takes_no_graceful_step() {
     for reported in 0..=LAYERS.len() {
         let (closing, fires) = closing();
         let layers = closing.layers();
@@ -206,15 +214,12 @@ fn a_forced_close_after_some_graceful_reports_takes_no_graceful_step_below_them(
         closing.force();
 
         let mut expected = graceful.clone();
-        if reported < LAYERS.len() {
-            expected.extend(FORCED_STEPS);
-        } else {
-            expected.extend(&FORCED_STEPS[1..]);
-        }
+        expected.extend(FORCED_STEPS);
         assert_eq!(
             layers.steps(),
             expected,
-            "after {reported} reports: the forced reports ask no layer gracefully and the lattice closes once"
+            "after {reported} reports: the lattice closes at once, ending a graceful wait, and the forced reports ask \
+             no layer gracefully"
         );
         assert_eq!(fired(&fires), 1, "after {reported} reports the completion fired once");
     }
@@ -222,7 +227,7 @@ fn a_forced_close_after_some_graceful_reports_takes_no_graceful_step_below_them(
 
 #[test]
 fn a_forced_close_inside_each_graceful_step_takes_every_step_once_and_fires_once() {
-    for racer in [Graceful(Pool), Graceful(Io), Graceful(DeadLetters), LatticeClose] {
+    for racer in [Graceful(Pool), Graceful(Io), Graceful(DeadLetters), LatticeGraceful] {
         let (closing, fires) = racing_at(Some(racer));
         let layers = closing.layers();
         closing.close_gracefully();
@@ -238,11 +243,11 @@ fn a_forced_close_inside_each_graceful_step_takes_every_step_once_and_fires_once
                 "forced inside {racer:?}: {step:?} ran {count} times in {steps:?}"
             );
         }
-        for layer in LAYERS {
-            let count = steps.iter().filter(|taken| **taken == Graceful(layer)).count();
+        for step in [Graceful(Pool), Graceful(Io), Graceful(DeadLetters), LatticeGraceful] {
+            let count = steps.iter().filter(|taken| **taken == step).count();
             assert!(
                 count <= 1,
-                "forced inside {racer:?}: {layer:?} was asked {count} times in {steps:?}"
+                "forced inside {racer:?}: {step:?} ran {count} times in {steps:?}"
             );
         }
         assert_eq!(

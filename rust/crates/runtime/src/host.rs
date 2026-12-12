@@ -6,6 +6,7 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
 use euhedral_core::frames::FrameBox;
@@ -61,9 +62,11 @@ impl Error for StartError {}
 /// [`start`](Self::start).
 ///
 /// - [`close_gracefully`](Self::close_gracefully) closes from the top down: the pool, then the I/O, then the dead
-///   letters, then the lattice, each once the layer above it reported it is empty.
-/// - [`close`](Self::close) closes from the bottom up: the lattice, then the pool, the I/O and the dead letters at once.
-/// - [`on_complete`](Self::on_complete) hears that the lattice's close has started.
+///   letters, then the lattice, each once the layer above it reported it is empty. The lattice runs the frames queued
+///   in it before it closes.
+/// - [`close`](Self::close) closes from the bottom up: the lattice at once, then the pool, the I/O and the dead letters.
+/// - [`on_complete`](Self::on_complete) hears that the lattice's close has started; after a graceful start the
+///   lattice still runs its queued frames, unless [`close`](Self::close) cuts it short.
 /// - Dropped without a close, it closes as [`close`](Self::close) does.
 ///
 /// None of these waits: each returns at once, from any thread, a lattice worker's included. Thread safe.
@@ -109,6 +112,12 @@ impl Layers for Parts {
             Layer::Io => self.io.on_complete(callback),
             Layer::DeadLetters => self.dead_letters.delegate().on_complete(callback),
         }
+    }
+
+    /// Waits on the lattice's own shutdown thread with no bound of its own: the bound is the system owner's, who
+    /// forces.
+    fn lattice_close_gracefully(&self) {
+        self.lattice.close_gracefully(Duration::MAX);
     }
 
     fn lattice_close(&self) {
@@ -219,20 +228,22 @@ impl HostRuntime {
     }
 
     /// Starts the graceful close: the pool ends once it holds nothing, then the I/O once nothing is in flight, then
-    /// the dead letters once none is queued, then the lattice closes. A frame waiting on a gate that never opens keeps it at the pool: [`close`](Self::close)
-    /// forces. Returns at once; idempotent; a no-op after [`close`](Self::close). Thread safe.
+    /// the dead letters once none is queued, then the lattice closes once its workers have run every frame queued in
+    /// them. A frame waiting on a gate that never opens keeps it waiting: [`close`](Self::close) forces. Returns at
+    /// once; idempotent; a no-op after [`close`](Self::close). Thread safe.
     pub fn close_gracefully(&self) {
         self.closing.close_gracefully();
     }
 
-    /// Forces the close: closes the lattice, then ends the pool, the I/O and the dead letters, dropping what they hold
-    /// unrun. Takes
-    /// over a graceful close under way. Returns at once. Thread safe.
+    /// Forces the close: closes the lattice at once, freeing the frames queued in it unrun, then ends the pool, the
+    /// I/O and the dead letters, dropping what they hold. Takes over a graceful close under way, the lattice's wait
+    /// included. Returns at once. Thread safe.
     pub fn close(self) {
         self.closing.force();
     }
 
-    /// Runs `callback` once the lattice's close has started, by either close; at once, on the caller, if it has.
+    /// Runs `callback` once the lattice's close has started, by either close; at once, on the caller, if it has. After a
+    /// graceful start the lattice still runs the frames queued in it, unless [`close`](Self::close) cuts it short.
     /// Otherwise it runs on the thread that starts the lattice's close, which may be a worker, so it must not wait.
     /// Hands the callback back when one is registered already or another registration is in progress. Thread safe.
     pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {

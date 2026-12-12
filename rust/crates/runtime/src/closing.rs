@@ -28,13 +28,16 @@ pub(crate) trait Layers: Send + Sync + 'static {
     fn complete(&self, layer: Layer);
     /// Runs `callback` once `layer` has ended; hands it back when the layer's one slot is taken.
     fn on_complete(&self, layer: Layer, callback: Callback) -> Result<(), Callback>;
-    /// Starts the lattice's close and returns at once.
+    /// Starts the lattice's close once its workers have run every frame queued in them, and returns at once.
+    fn lattice_close_gracefully(&self);
+    /// Starts the lattice's close at once, freeing the frames queued in it unrun, and returns at once. It ends the wait
+    /// of a [`lattice_close_gracefully`](Self::lattice_close_gracefully) under way.
     fn lattice_close(&self);
 }
 
 /// A forced close was asked for.
 const FORCED: u16 = 1;
-/// The lattice's close was started.
+/// The lattice's close was started, by either path.
 const LATTICE: u16 = 1 << 1;
 
 /// The bit set once `layer` was asked to end gracefully; the pool's is the graceful close itself.
@@ -49,11 +52,13 @@ const fn ended(layer: Layer) -> u16 {
 
 /// The close of a [`Layers`]. Each step runs at most once, whichever path reaches it, and none waits:
 /// - [`close_gracefully`](Self::close_gracefully): the pool ends gracefully; on its report the I/O does; on the I/O's
-///   report the dead letters do; on theirs the lattice closes;
-/// - [`force`](Self::force): the lattice closes, then the pool, the I/O and the dead letters end at once. It takes
-///   over a graceful close under way: the graceful steps not yet started never start.
+///   report the dead letters do; on theirs the lattice closes once it has run the frames queued in it;
+/// - [`force`](Self::force): the lattice closes at once, then the pool, the I/O and the dead letters end at once. It
+///   takes over a graceful close under way: the graceful steps not yet started never start, and the lattice's
+///   graceful wait ends.
 ///
-/// [`on_complete`](Self::on_complete) fires once the lattice's close has started, by either path.
+/// [`on_complete`](Self::on_complete) fires once the lattice's close has started, by either path; after a graceful
+/// start the lattice still runs its queued frames, unless a force cuts it short.
 pub(crate) struct Closing<L: Layers> {
     layers: L,
     /// The bits above; each is set once.
@@ -96,15 +101,14 @@ impl<L: Layers> Closing<L> {
         self.advance();
     }
 
-    /// Starts the forced close. Returns at once; idempotent. Thread safe.
+    /// Starts the forced close: the lattice's close at once, also when a graceful one is under way, then each layer's.
+    /// Returns at once; idempotent. Thread safe.
     pub(crate) fn force(&self) {
         if !self.mark(FORCED) {
             return;
         }
         let closes = self.mark(LATTICE);
-        if closes {
-            self.layers.lattice_close();
-        }
+        self.layers.lattice_close();
         for layer in LAYERS {
             self.layers.complete(layer);
         }
@@ -150,7 +154,7 @@ impl<L: Layers> Closing<L> {
         let last = asked(Layer::DeadLetters) | ended(Layer::DeadLetters);
         let steps = self.steps.load(Ordering::Acquire);
         if steps & FORCED == 0 && steps & last == last && self.mark(LATTICE) {
-            self.layers.lattice_close();
+            self.layers.lattice_close_gracefully();
             self.completion.fire();
         }
     }
