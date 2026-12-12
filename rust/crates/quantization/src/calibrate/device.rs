@@ -221,6 +221,14 @@ pub struct Calibration {
     inner: Arc<Inner>,
 }
 
+impl Drop for Calibration {
+    /// A pass still running ends here, which drops the continuation it holds and so its reference to the run. The
+    /// host closes before the calibration is dropped: its lattice retires nothing.
+    fn drop(&mut self) {
+        self.inner.pipeline.strand();
+    }
+}
+
 impl Debug for Calibration {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter.debug_struct("Calibration").finish_non_exhaustive()

@@ -320,8 +320,19 @@ impl ForwardPipeline {
         Ok(ForwardPipeline { pipeline })
     }
 
+    /// The forced close while the host runs (see [`Pipeline::close`]).
+    pub fn close(&self) {
+        self.pipeline.close();
+    }
+
+    /// The forced close after the host's (see [`Pipeline::strand`]).
+    pub fn strand(&self) {
+        self.pipeline.strand();
+    }
+
     /// Starts one pass of `layer` (see [`Request`]). `done` is called once from a frame, after the device is through
-    /// with everything the pass queued (except on `Unfenced`: then the buffers must be leaked), with the pass's result.
+    /// with everything the pass queued and the pass's layer and observer are dropped (except on `Unfenced`: then the
+    /// buffers were leaked), with the pass's result.
     /// An `Err` here started nothing.
     pub fn run(&self, request: Request, done: Done) -> Result<(), ForwardError> {
         let Request {

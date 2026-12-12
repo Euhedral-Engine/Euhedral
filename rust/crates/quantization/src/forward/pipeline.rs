@@ -25,6 +25,7 @@ mod tests;
 
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::iter::once;
+use std::mem::forget;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -150,14 +151,16 @@ pub trait Calls: Send + Sync + 'static {
     fn retire(&self, slots: &mut [Self::Slot]);
 }
 
-/// What every batch of one pass shares.
+/// What the batches of one pass share, apart from what the stages read ([`Batch::job`]): that is let go of before the
+/// caller is told, this lives until the last batch is gone.
 struct Pass<C: Calls> {
-    shared: C::Pass,
+    state: Arc<Shared<C>>,
     failed: AtomicBool,
     failure: Handoff<ForwardError>,
     /// The batches that did not retire yet.
     remaining: AtomicU32,
-    done: Handoff<Done>,
+    /// The caller was told, or the pass never started: dropping the pass tells no one.
+    told: AtomicBool,
     /// Held until the pass is gone: a graceful close of the host waits for it.
     _admission: Admission,
 }
@@ -176,12 +179,11 @@ impl<C: Calls> Pass<C> {
 }
 
 impl<C: Calls> Drop for Pass<C> {
-    /// A pass whose batches were dropped before the last retired (a forced close) still tells its caller.
+    /// A pass whose batches were dropped before the last retired (a forced close that ran no retirement) still tells
+    /// its caller. The device was not fenced: what the lanes hold is leaked.
     fn drop(&mut self) {
-        if let Some(done) = self.done.take() {
-            done(Err(ForwardError::Unfenced(
-                "the pass ended before the device was known to be through with it".to_owned(),
-            )));
+        if !self.told.load(Ordering::Acquire) {
+            self.state.unfence();
         }
     }
 }
@@ -189,6 +191,8 @@ impl<C: Calls> Drop for Pass<C> {
 /// One batch of a pass: the quantum of the graph.
 pub struct Batch<C: Calls> {
     pass: Arc<Pass<C>>,
+    /// What the stages read: every batch holds it, and the last to retire lets go of it before the caller is told.
+    job: Arc<C::Pass>,
     first: u32,
     count: u32,
     unmarked: Unmarked,
@@ -212,6 +216,12 @@ struct Shared<C: Calls> {
     lanes: Arc<LanePool<C::Lane>>,
     /// Present while no pass runs.
     idle: Handoff<()>,
+    /// Whom the running pass tells: whoever takes it tells.
+    done: Handoff<Done>,
+    /// The pipeline was closed: the state is freed once the device is through with the pass that runs.
+    closing: AtomicBool,
+    /// The device was not fenced: the state is leaked, as the buffers may still be in use.
+    leaking: AtomicBool,
 }
 
 impl<C: Calls> Shared<C> {
@@ -222,9 +232,51 @@ impl<C: Calls> Shared<C> {
             Some(error) => Err(error),
             None => self.publish(),
         };
+        pass.told.store(true, Ordering::Release);
         self.idle.send(());
-        if let Some(done) = pass.done.take() {
+        if self.closing.load(Ordering::Acquire) {
+            self.discard();
+        }
+        if let Some(done) = self.done.take() {
             done(result);
+        }
+    }
+
+    /// The running pass ended before the device was known to be through with it: what the lanes hold is leaked, and
+    /// the caller is told so, once.
+    fn unfence(&self) {
+        let Some(done) = self.done.take() else {
+            return;
+        };
+        self.leak();
+        done(Err(ForwardError::Unfenced(
+            "the pass ended before the device was known to be through with it".to_owned(),
+        )));
+    }
+
+    /// Frees the state: only once the device is through with it.
+    fn discard(&self) {
+        drop(self.main.abandon());
+        for cell in &self.slots {
+            drop(cell.abandon());
+        }
+    }
+
+    /// The device cannot be fenced: the state stays allocated for good, and what a stage returns later with it.
+    fn leak(&self) {
+        self.leaking.store(true, Ordering::Release);
+        forget(self.main.abandon());
+        for cell in &self.slots {
+            forget(cell.abandon());
+        }
+    }
+
+    /// Gives `state` back to `cell`, or keeps it allocated for good once the device was not fenced.
+    fn rest<T>(&self, cell: &Handoff<T>, state: T) {
+        if self.leaking.load(Ordering::Acquire) {
+            forget(state);
+        } else {
+            cell.send(state);
         }
     }
 
@@ -253,7 +305,7 @@ impl<C: Calls> Shared<C> {
             )));
         };
         let made = call(&mut main);
-        self.main.send(main);
+        self.rest(&self.main, main);
         made
     }
 
@@ -273,7 +325,7 @@ impl<C: Calls> Shared<C> {
             ))));
         };
         let made = call(&mut slot);
-        cell.send(slot);
+        self.rest(cell, slot);
         made
     }
 }
@@ -313,7 +365,7 @@ impl<C: Calls> Stage<Batch<C>, C::Lane> for Step<C> {
             waits: cx.waits,
             unmarked: &batch.unmarked,
         };
-        let (shared, calls) = (&pass.shared, &self.shared.calls);
+        let (shared, calls) = (&*batch.job, &self.shared.calls);
         let made = match self.role {
             Role::Start => self
                 .shared
@@ -453,6 +505,9 @@ impl<C: Calls> Pipeline<C> {
                 .collect(),
             lanes: Arc::clone(&lanes),
             idle,
+            done: Handoff::empty(),
+            closing: AtomicBool::new(false),
+            leaking: AtomicBool::new(false),
         });
         let steps: Vec<Arc<dyn Stage<Batch<C>, C::Lane>>> = once(Role::Start)
             .chain((0..sequences.len()).filter_map(|index| u32::try_from(index).ok().map(Role::Sequence)))
@@ -477,13 +532,14 @@ impl<C: Calls> Pipeline<C> {
             host.lattice(),
             partitions,
             move |batch: Batch<C>, outcome| {
+                let Batch { pass, job, .. } = batch;
+                // Before the count: the batch that brings it to zero finds every job gone.
+                drop(job);
                 if !matches!(outcome, QuantumOutcome::Completed) {
-                    batch
-                        .pass
-                        .fail(ForwardError::Invalid(format!("a batch of the pass ended {outcome:?}")));
+                    pass.fail(ForwardError::Invalid(format!("a batch of the pass ended {outcome:?}")));
                 }
-                if batch.pass.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    retiring.finalize(&batch.pass);
+                if pass.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    retiring.finalize(&pass);
                 }
             },
         )
@@ -505,11 +561,12 @@ impl<C: Calls> Pipeline<C> {
         &self.shared.calls
     }
 
-    /// Starts a pass of `sequences` sequences, `batch` at a time, reading `pass`. `done` is called once, from a frame
-    /// of the lattice, when the pass has ended and the device is through with it (except `Unfenced`: then the buffers
-    /// must be leaked); `Err` here started nothing and `done` is dropped. One pass runs at a time. The host
-    /// runtime's graceful close waits for the pass.
-    pub fn run(&self, pass: C::Pass, sequences: u32, batch: u32, done: Done) -> Result<(), ForwardError> {
+    /// Starts a pass of `sequences` sequences, `batch` at a time, reading `job`. `done` is called once, from a frame
+    /// of the lattice, when the pass has ended, the device is through with it and `job` is dropped (or, when the host
+    /// closed before that, on the thread that calls [`strand`](Self::strand), with `Unfenced`: then the buffers and the job were leaked); `Err`
+    /// here started nothing and `done` is dropped. One pass runs at a time. The host runtime's graceful close waits for
+    /// the pass.
+    pub fn run(&self, job: C::Pass, sequences: u32, batch: u32, done: Done) -> Result<(), ForwardError> {
         if sequences == 0 || batch == 0 {
             return Err(ForwardError::Invalid("a pass of no sequences".to_owned()));
         }
@@ -525,21 +582,31 @@ impl<C: Calls> Pipeline<C> {
             return Err(ForwardError::Invalid("a pass is already running".to_owned()));
         }
         let batches = sequences.div_ceil(batch);
-        let hold = Handoff::empty();
-        hold.send(done);
+        self.shared.done.send(done);
         let pass = Arc::new(Pass::<C> {
-            shared: pass,
+            state: Arc::clone(&self.shared),
             failed: AtomicBool::new(false),
             failure: Handoff::empty(),
             remaining: AtomicU32::new(batches),
-            done: hold,
+            told: AtomicBool::new(false),
             _admission: admission,
         });
+        // Held here until the last batch takes it: no batch retires with a reference of this call's alive.
+        let mut job = Some(Arc::new(job));
         let mut previous = None;
         for index in 0..batches {
             let first = index * batch;
+            let held = if index + 1 == batches {
+                job.take()
+            } else {
+                job.as_ref().map(Arc::clone)
+            };
+            let Some(held) = held else {
+                return self.refused(pass, job, index, batches, "the pass's job is gone");
+            };
             let quantum = Batch {
                 pass: Arc::clone(&pass),
+                job: held,
                 first,
                 count: batch.min(sequences - first),
                 unmarked: Unmarked::new(self.shared.lanes.len()),
@@ -552,44 +619,66 @@ impl<C: Calls> Pipeline<C> {
             });
             match self.graph.start(quantum, behind, None) {
                 Ok(started) => previous = Some(started),
-                Err(StartError { error, .. }) => return self.refused(&pass, index, batches, error),
+                Err(StartError { quantum, error }) => {
+                    drop(quantum);
+                    return self.refused(pass, job, index, batches, error);
+                }
             }
         }
         Ok(())
     }
 
     /// Batch `index` of `batches` could not start. With none started the caller is told by the return; otherwise the
-    /// pass ends with the failure once the batches that did start retired.
-    fn refused(&self, pass: &Arc<Pass<C>>, index: u32, batches: u32, error: impl Debug) -> Result<(), ForwardError> {
+    /// pass ends with the failure once the batches that did start retired, as a frame of the lattice tells the caller
+    /// when none of them is left.
+    fn refused(
+        &self,
+        pass: Arc<Pass<C>>,
+        job: Option<Arc<C::Pass>>,
+        index: u32,
+        batches: u32,
+        error: impl Debug,
+    ) -> Result<(), ForwardError> {
+        drop(job);
         let refusal = ForwardError::Invalid(format!("the graph took no more batches of the pass: {error:?}"));
         if index == 0 {
-            drop(pass.done.take());
+            pass.told.store(true, Ordering::Release);
+            drop(self.shared.done.take());
             self.shared.idle.send(());
             return Err(refusal);
         }
         pass.fail(refusal);
         let unstarted = batches - index;
         if pass.remaining.fetch_sub(unstarted, Ordering::AcqRel) == unstarted {
-            self.shared.finalize(pass);
+            let shared = Arc::clone(&self.shared);
+            // A frame the host refuses is dropped with its closure called: the caller is told either way.
+            drop(self.host.spawn_unordered(move |_| shared.finalize(&pass)));
         }
         Ok(())
     }
 
-    /// Starts the graceful close of the graph: it takes no new batch and ends once the batches that run retired.
-    pub fn close_gracefully(&self) {
-        self.graph.complete_gracefully();
+    /// The forced close while the host's lattice runs: the batches that run end killed, retire through the lattice,
+    /// and the state is freed once the device is through with them, or at once when no pass runs. Idempotent.
+    pub fn close(&self) {
+        self.shared.closing.store(true, Ordering::Release);
+        self.graph.kill_all_and_complete();
+        if self.shared.idle.is_set() {
+            self.shared.discard();
+        }
+    }
+
+    /// The forced close for an owner that closed the host first: its lattice retires nothing, so the batches that
+    /// run are stranded and dropped. Their pass tells its caller `Unfenced` and leaks the state the device may still
+    /// use. With no pass running, as [`close`](Self::close). Idempotent.
+    pub fn strand(&self) {
+        self.close();
+        self.graph.complete();
+        self.shared.unfence();
     }
 }
 
 impl<C: Calls> Drop for Pipeline<C> {
-    /// The graph ends gracefully, and what still runs is killed: running batches end killed and retire, and the state
-    /// the pipeline holds is freed (the KV leases of the slots with it) whether or not a stage still has it in hand.
     fn drop(&mut self) {
-        self.close_gracefully();
-        self.graph.kill_all_and_complete();
-        drop(self.shared.main.abandon());
-        for cell in &self.shared.slots {
-            drop(cell.abandon());
-        }
+        self.close();
     }
 }

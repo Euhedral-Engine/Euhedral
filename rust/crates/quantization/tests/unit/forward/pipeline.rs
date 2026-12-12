@@ -144,6 +144,10 @@ struct Script {
     failing: Option<u32>,
     /// Told when the last batch's tail was queued.
     queued: Handoff<()>,
+    /// Told when the failing sequence failed.
+    raised: Handoff<()>,
+    /// How many holders of the script there were when the caller was told: the test's own is one.
+    holders_at_done: Arc<AtomicUsize>,
 }
 
 impl Script {
@@ -164,6 +168,8 @@ impl Script {
             busy: AtomicU32::new(0),
             failing,
             queued: Handoff::empty(),
+            raised: Handoff::empty(),
+            holders_at_done: Arc::new(AtomicUsize::new(usize::MAX)),
         })
     }
 
@@ -263,6 +269,7 @@ impl Calls for Fake {
         index: u32,
     ) -> Result<Marker, CallError> {
         if pass.failing == Some(index) {
+            pass.raised.send(());
             return Err(wrong("the sequence failed"));
         }
         let marker = self.queue(site)?;
@@ -385,7 +392,11 @@ impl Rig {
     fn start(&self, script: &Arc<Script>) -> Result<Arc<Handoff<Result<(), ForwardError>>>, ForwardError> {
         let ended = Handoff::new();
         let tell = Arc::clone(&ended);
-        let done: Done = Box::new(move |result| tell.send(result));
+        let (watched, holders) = (Arc::downgrade(script), Arc::clone(&script.holders_at_done));
+        let done: Done = Box::new(move |result| {
+            holders.store(watched.strong_count(), Ordering::SeqCst);
+            tell.send(result);
+        });
         self.pipeline.run(
             Arc::clone(script),
             script.inputs.len() as u32,
@@ -544,30 +555,79 @@ fn a_graceful_close_of_the_host_lets_a_pass_in_flight_finish_first() {
 }
 
 #[test]
-fn a_forced_close_frees_the_slots_and_the_pass_ends_with_an_error() {
+fn a_forced_close_frees_the_slots_only_once_the_device_is_through_with_the_pass() {
     let rig = rig(false);
     let script = Script::new(5, 3);
     let ended = rig.start(&script).expect("the pass starts");
     script.queued.wait(HANG).expect("the last tail was never queued");
-    let Rig {
-        gpu,
-        host,
-        pipeline,
-        drops,
-        retired,
-        ..
-    } = rig;
-    drop(pipeline);
+    rig.pipeline.close();
     assert_eq!(
-        drops.load(Ordering::SeqCst),
-        SLOTS,
-        "the slots' leases are released at the close"
+        rig.drops.load(Ordering::SeqCst),
+        0,
+        "the slots stay allocated while the device may still use them"
     );
-    gpu.run_until_idle();
+    assert!(!ended.is_set(), "the pass ended before the device ran what it queued");
+    rig.running.store(true, Ordering::SeqCst);
+    rig.gpu.run_until_idle();
+    ended
+        .wait(HANG)
+        .expect("the pass never ended")
+        .expect("everything was queued: the pass completes");
+    assert_eq!(
+        rig.drops.load(Ordering::SeqCst),
+        SLOTS,
+        "the slots are freed once the device is through with the pass"
+    );
+}
+
+#[test]
+fn closing_the_host_first_then_the_pipeline_tells_the_caller_unfenced_and_leaks_the_state() {
+    let rig = rig(false);
+    let script = Script::new(5, 3);
+    let ended = rig.start(&script).expect("the pass starts");
+    script.queued.wait(HANG).expect("the last tail was never queued");
+    rig.host.close();
+    rig.pipeline.strand();
+    rig.gpu.run_until_idle();
     let result = ended.wait(HANG).expect("the pass never ended");
-    assert!(result.is_err(), "a killed pass must not end as a success");
-    assert_eq!(retired.load(Ordering::SeqCst), 0, "a killed pass publishes nothing");
-    drop(host);
+    assert!(matches!(result, Err(ForwardError::Unfenced(_))), "{result:?}");
+    assert_eq!(
+        rig.drops.load(Ordering::SeqCst),
+        0,
+        "the state the device may still use is leaked"
+    );
+    assert_eq!(
+        rig.retired.load(Ordering::SeqCst),
+        0,
+        "a pass that was not fenced publishes nothing"
+    );
+}
+
+#[test]
+fn the_caller_is_told_after_the_job_of_the_pass_is_dropped() {
+    let rig = rig(true);
+    // Three batches: the job is shared by all of them, and the last to retire lets go of it first.
+    let script = Script::new(7, SLOTS);
+    assert!(rig.pass(&script).is_ok());
+    assert_eq!(
+        script.holders_at_done.load(Ordering::SeqCst),
+        1,
+        "the job is still held when the caller is told"
+    );
+}
+
+#[test]
+fn a_failed_pass_reports_its_error_only_after_the_device_is_through() {
+    let rig = rig(false);
+    let script = Script::with_failure(3, 3, Some(1));
+    let ended = rig.start(&script).expect("the pass starts");
+    script.raised.wait(HANG).expect("the sequence never failed");
+    assert!(!ended.is_set(), "the pass ended before the device ran what it queued");
+    rig.running.store(true, Ordering::SeqCst);
+    rig.gpu.run_until_idle();
+    let result = ended.wait(HANG).expect("the pass never ended");
+    assert!(matches!(&result, Err(ForwardError::Invalid(message)) if message == "the sequence failed"));
+    assert_eq!(script.holders_at_done.load(Ordering::SeqCst), 1);
 }
 
 #[test]
