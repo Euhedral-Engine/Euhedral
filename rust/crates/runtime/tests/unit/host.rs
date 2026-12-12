@@ -26,6 +26,9 @@ const HANG: Duration = Duration::from_secs(60);
 /// The frames a test offers at once so that their seeds spread them over every partition.
 const FOLLOW_UPS: usize = 16;
 
+/// The frames a test offers one at a time to a partition, each a chance for its worker to find it empty.
+const EMPTY_VISITS: usize = 16;
+
 fn settings() -> Settings {
     Settings::with_model(ModelSettings::default())
 }
@@ -620,23 +623,47 @@ fn a_graceful_close_on_two_workers_waits_for_a_running_frame_and_takes_its_follo
         probes.0.is_set() && probes.1.load(Ordering::Acquire) == FOLLOW_UPS && probes.2.is_set()
     });
 
-    runtime.close_gracefully();
-    // Frames offered during the close spread over both partitions; the first to run proves the other worker visited
-    // its partition while the first frame still runs.
-    let visited = Handoff::new();
-    let first_ran = Arc::new(AtomicBool::new(false));
-    for _ in 0..FOLLOW_UPS {
-        let (visited, first_ran) = (Arc::clone(&visited), Arc::clone(&first_ran));
-        let offered = runtime.spawn_unordered(move |called| {
-            if called && !first_ran.swap(true, Ordering::AcqRel) {
-                visited.send(());
-            }
-        });
-        assert!(offered.is_ok(), "the closing runtime takes work while a frame runs");
+    let frames = &runtime.closing.layers().pool.frames;
+    // A frame on each partition: the first to run names the partition the other worker visits while the first frame
+    // runs.
+    let free = Handoff::new();
+    let named = Arc::new(AtomicBool::new(false));
+    for partition in 0..frames.sources().len() {
+        let (free, named) = (Arc::clone(&free), Arc::clone(&named));
+        let offered = frames.offer(
+            partition,
+            OnceFrame::unordered(0, move |called| {
+                if called && !named.swap(true, Ordering::AcqRel) {
+                    free.send(partition);
+                }
+            }),
+        );
+        assert!(offered.is_ok(), "an open pool takes a frame on each partition");
     }
-    visited
+    let free = free
         .wait(HANG)
-        .expect("no frame offered during the close ran: the other worker never visited its partition");
+        .expect("no partition ran a frame while the first frame ran: the other worker never visited its partition");
+
+    runtime.close_gracefully();
+    // Frames offered to the free partition one at a time, each once the last ran, give its worker visits that find
+    // the partition empty during the close: a pool that ends its partition there refuses the next frame.
+    for _ in 0..EMPTY_VISITS {
+        let ran = Handoff::new();
+        let sender = Arc::clone(&ran);
+        let offered = frames.offer(
+            free,
+            OnceFrame::unordered(0, move |called| {
+                if called {
+                    sender.send(());
+                }
+            }),
+        );
+        if offered.is_err() {
+            break;
+        }
+        ran.wait(HANG)
+            .expect("a frame the closing pool took on the free partition never ran");
+    }
     drop(release);
     assert!(
         heard
