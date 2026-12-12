@@ -1,5 +1,7 @@
-// The host runtime's lifecycle: start refusals, spawn, and the shutdown's own steps (intake denied, the pool's queued
-// frames dropped unrun, a return at once inside a frame, and the drop of an open runtime starting the shutdown).
+// The host runtime's lifecycle on a real lattice: start refusals, spawn, a graceful close that waits for the pool's
+// frames and their follow-ups, a continuation the ended pool refuses reaching the dead letters, a forced close that
+// drops them, either close inside a frame, and the drop. The order
+// and once-only steps of the closes are proved over fake layers in `closing.rs`.
 
 use std::path::Path;
 #[allow(
@@ -7,6 +9,7 @@ use std::path::Path;
     reason = "the gate below blocks one worker on a lock the test opens"
 )]
 use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use euhedral_core::frames::FrameBox;
 use euhedral_hardware_utils::affinity;
@@ -24,20 +27,25 @@ fn settings() -> Settings {
     Settings::with_model(ModelSettings::default())
 }
 
-fn started() -> HostRuntime {
-    HostRuntime::start(&settings(), AsyncIoOptions::default()).expect("the runtime starts with default settings")
+/// A dead-letter handler that drops the frame, which tells its closure it never ran.
+fn drop_letter(frame: FrameBox, _reason: DeadLetterReason) {
+    drop(frame);
 }
 
-/// A runtime with one worker, which takes one frame at a time. Its shutdown timeout is far beyond [`HANG`], so a
-/// close that waited for the lattice inside a frame would hang the test into its hang guard.
+fn started() -> HostRuntime {
+    HostRuntime::start(&settings(), AsyncIoOptions::default(), drop_letter)
+        .expect("the runtime starts with default settings")
+}
+
+/// A runtime with one worker, which takes one frame at a time. Only workers visit the pool, so while that worker is
+/// inside a frame the pool's partitions are not visited and a graceful close stays at the pool.
 fn one_worker() -> HostRuntime {
     let mut settings = settings();
     // A CPU this process may run on: the one the test thread is on now.
     let cpu = affinity::current_cpu().unwrap_or(0);
     settings.host.cpus = Auto::Value(CpuList::parse(&cpu.to_string()).expect("a CPU list"));
     settings.host.max_batch_size = Auto::Value(1);
-    settings.server.shutdown_timeout = HANG * 60;
-    HostRuntime::start(&settings, AsyncIoOptions::default()).expect("the runtime starts on one CPU")
+    HostRuntime::start(&settings, AsyncIoOptions::default(), drop_letter).expect("the runtime starts on one CPU")
 }
 
 /// Whether `io` refuses a new operation.
@@ -61,7 +69,8 @@ fn lattice_closing(lattice: &ControlPlaneLattice) -> bool {
 fn start_refuses_zero_task_parallelism_naming_the_value() {
     let mut settings = settings();
     settings.host.task_parallelism = 0;
-    let error = HostRuntime::start(&settings, AsyncIoOptions::default()).expect_err("zero partitions are refused");
+    let error =
+        HostRuntime::start(&settings, AsyncIoOptions::default(), drop_letter).expect_err("zero partitions are refused");
     assert!(matches!(error, StartError::TaskParallelism(0)), "refused as {error:?}");
     assert!(
         error.to_string().contains("got 0"),
@@ -73,7 +82,7 @@ fn start_refuses_zero_task_parallelism_naming_the_value() {
 fn start_refuses_cpus_that_leave_no_worker_naming_the_value() {
     let mut settings = settings();
     settings.host.cpus = Auto::Value(CpuList::parse("100000").expect("a CPU list"));
-    let error = HostRuntime::start(&settings, AsyncIoOptions::default()).expect_err("no worker can run");
+    let error = HostRuntime::start(&settings, AsyncIoOptions::default(), drop_letter).expect_err("no worker can run");
     assert!(matches!(error, StartError::NoWorkers { .. }), "refused as {error:?}");
     assert!(
         error.to_string().contains("100000"),
@@ -148,54 +157,167 @@ fn block_worker(runtime: &HostRuntime, gate: &Arc<Gate>) {
     );
 }
 
-#[test]
-fn a_spawned_frame_runs_on_a_worker() {
-    let runtime = started();
-    let done = Handoff::new();
-    let sender = Arc::clone(&done);
+/// Registers the runtime's completion; it sends what `probe` says at the moment it runs.
+fn completion_probe(runtime: &HostRuntime, probe: impl FnOnce() -> bool + Send + 'static) -> Arc<Handoff<bool>> {
+    let heard = Handoff::new();
+    let sender = Arc::clone(&heard);
+    assert!(
+        runtime.on_complete(Box::new(move || sender.send(probe()))).is_ok(),
+        "the first registration is taken"
+    );
+    heard
+}
+
+/// Spawns a frame that reports whether it ran, and returns its report.
+fn spawn_reporting(runtime: &HostRuntime) -> Arc<Handoff<bool>> {
+    let report = Handoff::new();
+    let sender = Arc::clone(&report);
     assert!(
         runtime.spawn_unordered(move |ran| sender.send(ran)).is_ok(),
         "an open runtime takes work"
     );
-    assert!(done.wait(HANG).expect("the frame was called"), "the frame ran");
-    runtime.close().wait();
+    report
 }
 
 #[test]
-fn close_denies_new_io_and_begins_the_lattice_shutdown() {
+fn a_spawned_frame_runs_on_a_worker() {
+    let runtime = started();
+    let lattice = Arc::clone(runtime.lattice());
+    let done = spawn_reporting(&runtime);
+    assert!(done.wait(HANG).expect("the frame was called"), "the frame ran");
+    runtime.close();
+    lattice.close().wait();
+}
+
+#[test]
+fn a_graceful_close_of_an_idle_runtime_reaches_the_lattice() {
+    let runtime = started();
+    let lattice = Arc::clone(runtime.lattice());
+    let heard = completion_probe(&runtime, || true);
+    runtime.close_gracefully();
+    assert!(
+        heard
+            .wait(HANG)
+            .expect("the graceful close of an idle runtime never reached the lattice"),
+        "the completion ran"
+    );
+    assert!(lattice_closing(&lattice), "the lattice's close began");
+    drop(runtime);
+    lattice.close().wait();
+}
+
+#[test]
+fn a_graceful_close_runs_the_frame_queued_in_the_pool_before_it_ends_the_io() {
+    let runtime = one_worker();
+    let (io, lattice) = (Arc::clone(runtime.io()), Arc::clone(runtime.lattice()));
+    let gate = Gate::new();
+    let release = Release(Arc::clone(&gate));
+    block_worker(&runtime, &gate);
+    // The only worker is inside the blocking frame, so this frame stays queued in the pool.
+    let behind = spawn_reporting(&runtime);
+    let probe = Arc::clone(&behind);
+    let heard = completion_probe(&runtime, move || probe.is_set());
+
+    runtime.close_gracefully();
+    assert!(
+        !io_refuses(&io),
+        "the I/O is not asked to end while the pool holds a frame"
+    );
+    assert!(!heard.is_set(), "nothing completes while the pool holds a frame");
+
+    drop(release);
+    assert!(
+        heard
+            .wait(HANG)
+            .expect("the graceful close never finished after the gate opened"),
+        "the queued frame had run when the lattice's close started"
+    );
+    assert_eq!(behind.take(), Some(true), "the queued frame ran");
+    assert!(io_refuses(&io), "the I/O ended before the lattice's close");
+    drop(runtime);
+    lattice.close().wait();
+}
+
+#[test]
+fn a_frame_running_during_a_graceful_close_spawns_a_follow_up_that_runs_before_the_close_moves_on() {
+    let runtime = Arc::new(one_worker());
+    let lattice = Arc::clone(runtime.lattice());
+    let gate = Gate::new();
+    let release = Release(Arc::clone(&gate));
+    let started = Handoff::new();
+    let accepted = Handoff::new();
+    let follow_up = Handoff::new();
+    let (inside, runner, entered, told, ran) = (
+        Arc::clone(&gate),
+        Arc::clone(&runtime),
+        Arc::clone(&started),
+        Arc::clone(&accepted),
+        Arc::clone(&follow_up),
+    );
+    let spawned = runtime.spawn_unordered(move |_| {
+        entered.send(());
+        assert!(
+            inside.wait(),
+            "the gate never opened: the test did not release the worker"
+        );
+        told.send(runner.spawn_unordered(move |done| ran.send(done)).is_ok());
+    });
+    assert!(spawned.is_ok(), "an open runtime takes work");
+    started.wait(HANG).expect("the first frame never started");
+    let probe = Arc::clone(&follow_up);
+    let heard = completion_probe(&runtime, move || probe.is_set());
+
+    runtime.close_gracefully();
+    drop(release);
+    assert!(
+        heard
+            .wait(HANG)
+            .expect("the graceful close never finished after the gate opened"),
+        "the follow-up had run when the lattice's close started"
+    );
+    assert_eq!(
+        accepted.take(),
+        Some(true),
+        "the follow-up was accepted during the graceful close"
+    );
+    assert_eq!(follow_up.take(), Some(true), "the follow-up ran");
+    drop(runtime);
+    lattice.close().wait();
+}
+
+#[test]
+fn close_ends_the_io_starts_the_lattice_close_and_completes_before_it_returns() {
     let runtime = started();
     let (io, lattice) = (Arc::clone(runtime.io()), Arc::clone(runtime.lattice()));
+    let heard = completion_probe(&runtime, || true);
     assert!(!io_refuses(&io), "an open runtime's I/O takes operations");
     assert!(!lattice_closing(&lattice), "an open runtime's lattice is running");
 
-    let closing = runtime.close();
+    runtime.close();
+    assert_eq!(heard.take(), Some(true), "the completion ran before close returned");
     assert!(io_refuses(&io), "the I/O refuses new operations once close returned");
-    assert!(lattice_closing(&lattice), "the lattice's shutdown began");
-    closing.wait();
+    assert!(lattice_closing(&lattice), "the lattice's close began");
+    lattice.close().wait();
 }
 
 #[test]
 fn a_frame_queued_in_the_pool_at_close_never_runs_and_hears_false() {
     let runtime = one_worker();
+    let lattice = Arc::clone(runtime.lattice());
     let gate = Gate::new();
     let release = Release(Arc::clone(&gate));
     block_worker(&runtime, &gate);
     // The only worker is inside the blocking frame, so this frame stays queued in the pool.
-    let behind = Handoff::new();
-    let sender = Arc::clone(&behind);
-    assert!(
-        runtime.spawn_unordered(move |ran| sender.send(ran)).is_ok(),
-        "a frame queues behind the busy worker"
-    );
+    let behind = spawn_reporting(&runtime);
 
-    let closing = runtime.close();
+    runtime.close();
     assert_eq!(
         behind.take(),
         Some(false),
         "close dropped the queued frame unrun before it returned"
     );
     drop(release);
-    closing.wait();
+    lattice.close().wait();
     assert!(!behind.is_set(), "the dropped frame was called once");
 }
 
@@ -230,37 +352,180 @@ fn end_inside_a_frame(runtime: HostRuntime, end: impl FnOnce(HostRuntime) + Send
 fn close_inside_a_frame_returns_and_the_frame_finishes() {
     let runtime = one_worker();
     let (io, lattice) = (Arc::clone(runtime.io()), Arc::clone(runtime.lattice()));
-    let handle = Arc::new(Handoff::new());
-    let sender = Arc::clone(&handle);
-    end_inside_a_frame(runtime, move |runtime| sender.send(runtime.close()));
-    assert!(io_refuses(&io), "the close inside the frame stopped the I/O's intake");
+    end_inside_a_frame(runtime, HostRuntime::close);
+    assert!(io_refuses(&io), "the close inside the frame ended the I/O");
     assert!(
         lattice_closing(&lattice),
-        "the close inside the frame began the lattice's shutdown"
+        "the close inside the frame began the lattice's close"
     );
-    assert!(handle.take().is_some(), "close returned its handle inside the frame");
     lattice.close().wait();
 }
 
 #[test]
-fn dropping_an_open_runtime_starts_the_shutdown() {
+fn close_gracefully_inside_a_frame_returns_and_the_close_finishes_after_the_frame() {
+    let runtime = one_worker();
+    let lattice = Arc::clone(runtime.lattice());
+    let heard = completion_probe(&runtime, || true);
+    end_inside_a_frame(runtime, |runtime| runtime.close_gracefully());
+    assert!(
+        heard
+            .wait(HANG)
+            .expect("the graceful close begun inside a frame never reached the lattice"),
+        "the completion ran"
+    );
+    lattice.close().wait();
+}
+
+#[test]
+fn dropping_an_open_runtime_starts_the_forced_close() {
     let runtime = started();
     let (io, lattice) = (Arc::clone(runtime.io()), Arc::clone(runtime.lattice()));
     drop(runtime);
-    assert!(io_refuses(&io), "the drop stopped the I/O's intake");
-    assert!(lattice_closing(&lattice), "the drop began the lattice's shutdown");
+    assert!(io_refuses(&io), "the drop ended the I/O");
+    assert!(lattice_closing(&lattice), "the drop began the lattice's close");
     lattice.close().wait();
 }
 
 #[test]
-fn dropping_an_open_runtime_inside_a_frame_returns_and_starts_the_shutdown() {
+fn dropping_an_open_runtime_inside_a_frame_returns_and_starts_the_forced_close() {
     let runtime = one_worker();
     let (io, lattice) = (Arc::clone(runtime.io()), Arc::clone(runtime.lattice()));
     end_inside_a_frame(runtime, drop);
-    assert!(io_refuses(&io), "the drop inside the frame stopped the I/O's intake");
+    assert!(io_refuses(&io), "the drop inside the frame ended the I/O");
     assert!(
         lattice_closing(&lattice),
-        "the drop inside the frame began the lattice's shutdown"
+        "the drop inside the frame began the lattice's close"
     );
+    lattice.close().wait();
+}
+
+#[test]
+fn dropping_a_runtime_closing_gracefully_leaves_the_graceful_close_to_finish() {
+    let runtime = one_worker();
+    let (io, lattice) = (Arc::clone(runtime.io()), Arc::clone(runtime.lattice()));
+    let gate = Gate::new();
+    let release = Release(Arc::clone(&gate));
+    block_worker(&runtime, &gate);
+    let behind = spawn_reporting(&runtime);
+    let probe = Arc::clone(&behind);
+    let heard = completion_probe(&runtime, move || probe.is_set());
+    runtime.close_gracefully();
+
+    drop(runtime);
+    assert!(!behind.is_set(), "the drop did not drop the queued frame");
+    assert!(!io_refuses(&io), "the drop did not end the I/O");
+
+    drop(release);
+    assert!(
+        heard
+            .wait(HANG)
+            .expect("the graceful close never finished after the drop and the gate opening"),
+        "the queued frame had run when the lattice's close started"
+    );
+    assert_eq!(behind.take(), Some(true), "the queued frame ran");
+    lattice.close().wait();
+}
+
+#[test]
+fn a_spawn_after_the_graceful_close_finished_comes_back_to_the_caller() {
+    let runtime = started();
+    let lattice = Arc::clone(runtime.lattice());
+    let heard = completion_probe(&runtime, || true);
+    runtime.close_gracefully();
+    heard
+        .wait(HANG)
+        .expect("the graceful close of an idle runtime never reached the lattice");
+
+    let report = Handoff::new();
+    let sender = Arc::clone(&report);
+    let refused = runtime.spawn_unordered(move |ran| sender.send(ran));
+    assert!(refused.is_err(), "the ended pool and dead letters hand the frame back");
+    assert!(!report.is_set(), "the frame handed back is not called");
+    drop(refused);
+    assert_eq!(
+        report.take(),
+        Some(false),
+        "dropping the frame handed back tells it it never ran"
+    );
+    drop(runtime);
+    lattice.close().wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_continuation_an_io_completion_spawns_after_the_pool_ended_reaches_the_dead_letters() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    use euhedral_io::IoBuf;
+
+    let lettered = Handoff::new();
+    let letter = Arc::clone(&lettered);
+    let mut settings = settings();
+    // One partition, so its source ending is the pool ending.
+    settings.host.task_parallelism = 1;
+    let runtime = Arc::new(
+        HostRuntime::start(&settings, AsyncIoOptions::default(), move |frame, reason| {
+            drop(frame);
+            letter.send(reason);
+        })
+        .expect("the runtime starts with one partition"),
+    );
+    let lattice = Arc::clone(runtime.lattice());
+    let pool_ended = Handoff::new();
+    let ended = Arc::clone(&pool_ended);
+    assert!(
+        runtime.closing.layers().pool.sources()[0]
+            .on_complete(Box::new(move || ended.send(())))
+            .is_ok(),
+        "the pool's source has a free registration"
+    );
+    let heard = completion_probe(&runtime, || true);
+
+    // A receive the I/O holds until the test writes: the graceful close stops at the I/O step.
+    let (ours, mut theirs) = UnixStream::pair().expect("a socket pair");
+    let (accepted, continuation) = (Handoff::new(), Handoff::new());
+    let (spawner, told, called) = (Arc::clone(&runtime), Arc::clone(&accepted), Arc::clone(&continuation));
+    let submitted = runtime.io().recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 1],
+            filled: 0,
+        },
+        Box::new(move |_done| {
+            told.send(spawner.spawn_unordered(move |ran| called.send(ran)).is_ok());
+            OnceFrame::ordered(0, |_| {}).into()
+        }),
+    );
+    assert!(submitted.is_ok(), "an open I/O takes a receive");
+
+    runtime.close_gracefully();
+    pool_ended.wait(HANG).expect("the idle pool never ended");
+    theirs.write_all(b"x").expect("the write that completes the receive");
+
+    assert!(
+        accepted
+            .wait(HANG)
+            .expect("the I/O completion never ran its continuation"),
+        "the dead letters took the continuation the ended pool refused"
+    );
+    assert_eq!(
+        lettered.wait(HANG).expect("the dead-letter handler never ran"),
+        DeadLetterReason::SourceCompleted,
+        "the handler got the continuation as refused by a completed source"
+    );
+    assert_eq!(
+        continuation.take(),
+        Some(false),
+        "the continuation was not run by the pool, and heard it never ran when the handler dropped it"
+    );
+    assert!(
+        heard
+            .wait(HANG)
+            .expect("the graceful close never finished after the dead letters"),
+        "the completion ran"
+    );
+    drop(runtime);
     lattice.close().wait();
 }

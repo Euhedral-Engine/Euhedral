@@ -6,15 +6,18 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
-use euhedral_core::control_plane::{CloseHandle, ControlPlaneLattice, LatticeError};
-use euhedral_core::frames::TypedFrame;
+use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
+use euhedral_core::frames::FrameBox;
+use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::FrameFactory;
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
+use euhedral_data_structures::sync::Callback;
 use euhedral_graph::{Clock, WorkPool, WorkPoolError, WorkPoolSpec};
 use euhedral_inference_settings::{Auto, Settings};
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 
+use crate::closing::{Closing, Layer, Layers};
 use crate::config::lattice_config;
 use crate::once::OnceFrame;
 
@@ -54,139 +57,207 @@ impl fmt::Display for StartError {
 
 impl Error for StartError {}
 
-/// A lattice, its asynchronous I/O and a pool of closure frames.
+/// A lattice, its asynchronous I/O, a pool of closure frames and the dead letters of that pool, open from
+/// [`start`](Self::start).
 ///
-/// Open from [`start`](Self::start) until [`close`](Self::close), or until the drop of a runtime that was not closed,
-/// which starts the same shutdown. The shutdown is the last step: a caller with work to finish finishes it first. It
-/// returns at once, from any thread, a lattice worker's included, and:
-/// - denies everything that has not entered the lattice: [`spawn_unordered`](Self::spawn_unordered) and the I/O refuse
-///   new work, the frames still queued in the host pool are dropped unrun (each closure is called with `false`, once,
-///   on the thread that drops its frame), and I/O operations not yet handed to the lattice are dropped with the I/O;
-/// - gives the frames already inside the lattice up to `server.shutdown_timeout`, then the lattice drops what is
-///   left, best effort.
+/// - [`close_gracefully`](Self::close_gracefully) closes from the top down: the pool, then the I/O, then the dead
+///   letters, then the lattice, each once the layer above it reported it is empty.
+/// - [`close`](Self::close) closes from the bottom up: the lattice, then the pool, the I/O and the dead letters at once.
+/// - [`on_complete`](Self::on_complete) hears that the lattice's close has started.
+/// - Dropped without a close, it closes as [`close`](Self::close) does.
+///
+/// None of these waits: each returns at once, from any thread, a lattice worker's included. Thread safe.
 pub struct HostRuntime {
-    pool: WorkPool<(), OnceFrame>,
-    io: Arc<AsyncIo>,
-    lattice: Arc<ControlPlaneLattice>,
-    /// How long the frames inside the lattice may run once the shutdown began: `server.shutdown_timeout`.
-    shutdown_timeout: Duration,
+    closing: Arc<Closing<Parts>>,
+    /// Sends a frame the pool refused to the dead letters.
+    dead_letters: DeadLetterHandle,
     /// The seed of the next unordered frame's routing hash.
     seeds: AtomicU64,
-    /// Set once the shutdown began.
-    closed: bool,
+}
+
+/// The layers a [`HostRuntime`] closes.
+struct Parts {
+    pool: WorkPool<(), OnceFrame>,
+    io: Arc<AsyncIo>,
+    dead_letters: Arc<QueueIngestSink>,
+    lattice: Arc<ControlPlaneLattice>,
+}
+
+impl Layers for Parts {
+    fn complete_gracefully(&self, layer: Layer) {
+        match layer {
+            Layer::Pool => self.pool.complete_gracefully(),
+            Layer::Io => self.io.complete_gracefully(),
+            Layer::DeadLetters => self.dead_letters.complete_gracefully(),
+        }
+    }
+
+    fn complete(&self, layer: Layer) {
+        match layer {
+            Layer::Pool => self.pool.complete(),
+            Layer::Io => self.io.complete(),
+            Layer::DeadLetters => {
+                self.dead_letters.complete();
+                self.dead_letters.clear();
+            }
+        }
+    }
+
+    fn on_complete(&self, layer: Layer, callback: Callback) -> Result<(), Callback> {
+        match layer {
+            Layer::Pool => self.pool.on_complete(callback),
+            Layer::Io => self.io.on_complete(callback),
+            Layer::DeadLetters => self.dead_letters.delegate().on_complete(callback),
+        }
+    }
+
+    fn lattice_close(&self) {
+        self.lattice.close();
+    }
 }
 
 impl fmt::Debug for HostRuntime {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("HostRuntime")
-            .field("io_operations", &self.io.pending())
-            .field("shutdown_timeout", &self.shutdown_timeout)
-            .field("closed", &self.closed)
+            .field("io_operations", &self.closing.layers().io.pending())
+            .field("closing", &self.closing.started())
             .finish()
     }
 }
 
 impl HostRuntime {
-    /// Starts a lattice as [`lattice_config`] describes it, attaches `AsyncIo` built from `io_options` and a host pool
-    /// with `host.task-parallelism` partitions. The shutdown gives the lattice's frames `server.shutdown_timeout`.
+    /// Starts a lattice as [`lattice_config`] describes it, attaches the dead letters, `AsyncIo` built from
+    /// `io_options` and a host pool with `host.task-parallelism` partitions. `dead_letter` runs on a worker with each
+    /// frame the pool refused after it ended or let go of unrun; dropping the frame tells its closure it never ran.
     ///
     /// Refuses `host.task-parallelism` of 0 and a `host.cpus` that gives the lattice no worker, naming the value; a
     /// lattice, I/O or pool that fails to build is returned as its error, and what was already started is closed.
-    pub fn start(settings: &Settings, io_options: AsyncIoOptions) -> Result<HostRuntime, StartError> {
+    pub fn start(
+        settings: &Settings,
+        io_options: AsyncIoOptions,
+        dead_letter: impl Fn(FrameBox, DeadLetterReason) + Send + Sync + 'static,
+    ) -> Result<HostRuntime, StartError> {
         let partitions = settings.host.task_parallelism;
         if partitions == 0 {
             return Err(StartError::TaskParallelism(partitions));
         }
         let lattice = ControlPlaneLattice::new(lattice_config(settings)).map_err(StartError::Lattice)?;
+        let sink = Arc::new(QueueIngestSink::new());
+        if let Err(error) = lattice.add_upstream(sink.delegate()) {
+            lattice.close();
+            return Err(StartError::Lattice(error));
+        }
+        let dead_letters = DeadLetterHandle::new(Arc::clone(&sink), dead_letter);
         let io = match AsyncIo::attached(&lattice, io_options) {
             Ok(io) => io,
             Err(error) => {
                 lattice.close();
+                sink.complete();
                 return Err(StartError::Io(error));
             }
         };
-        let pool = match WorkPool::attached(&lattice, pool_spec(partitions as usize)) {
+        let pool = match WorkPool::attached(&lattice, pool_spec(partitions as usize, dead_letters.clone())) {
             Ok(pool) => pool,
             Err(error) => {
-                io.complete();
                 lattice.close();
+                io.complete();
+                sink.complete();
                 return Err(StartError::Pool(error));
             }
         };
         if lattice.active_workers() == 0 {
-            io.complete();
-            pool.complete();
             lattice.close();
+            pool.complete();
+            io.complete();
+            sink.complete();
             return Err(StartError::NoWorkers {
                 cpus: cpus_named(settings),
             });
         }
         Ok(HostRuntime {
-            pool,
-            io,
-            lattice,
-            shutdown_timeout: settings.server.shutdown_timeout,
+            closing: Closing::attach(Parts {
+                pool,
+                io,
+                dead_letters: sink,
+                lattice,
+            }),
+            dead_letters,
             seeds: AtomicU64::new(0),
-            closed: false,
         })
     }
 
     /// The lattice, to attach more sources to.
     pub fn lattice(&self) -> &Arc<ControlPlaneLattice> {
-        &self.lattice
+        &self.closing.layers().lattice
     }
 
-    /// The asynchronous I/O attached to the lattice. A handle kept past the shutdown refuses new operations.
+    /// The asynchronous I/O attached to the lattice. Its `on_complete` is the runtime's.
     pub fn io(&self) -> &Arc<AsyncIo> {
-        &self.io
+        &self.closing.layers().io
     }
 
     /// Offers `work` to the host pool as an unordered frame: a worker calls it with `true`, or it is called with `false`
-    /// when the frame is ended without running (see [`OnceFrame`]). It is called exactly once either way, and a frame
-    /// that started has no later call.
+    /// when the frame is ended without running (see [`OnceFrame`]). It is called exactly once either way.
     ///
-    /// Refused once the shutdown began: the frame comes back untouched and uncalled, and its closure is called with
-    /// `false` only when the caller drops it. Thread safe.
-    pub fn spawn_unordered(&self, work: impl FnOnce(bool) + Send + 'static) -> Result<(), TypedFrame<OnceFrame>> {
+    /// The pool accepts the frame until it has ended, also during a graceful close. A frame it refuses goes to the dead
+    /// letters with [`DeadLetterReason::SourceCompleted`], uncalled, until they have ended; after that it comes back
+    /// to the caller. Thread safe.
+    pub fn spawn_unordered(&self, work: impl FnOnce(bool) + Send + 'static) -> Result<(), FrameBox> {
         let seed = self.seeds.fetch_add(1, Ordering::Relaxed);
-        self.pool.offer_by_hash(OnceFrame::unordered(seed, work))
+        match self
+            .closing
+            .layers()
+            .pool
+            .offer_by_hash(OnceFrame::unordered(seed, work))
+        {
+            Ok(()) => Ok(()),
+            Err(refused) => self
+                .dead_letters
+                .try_send(refused.into_box(), DeadLetterReason::SourceCompleted),
+        }
     }
 
-    /// Shuts the runtime down, as the type describes: denies and drops everything not yet inside the lattice, and
-    /// gives the lattice's frames up to `server.shutdown_timeout`. Returns at once, from any thread, with the handle
-    /// on the lattice's shutdown ([`CloseHandle::wait`] blocks until it has finished).
-    pub fn close(mut self) -> CloseHandle {
-        self.closed = true;
-        self.shut_down()
+    /// Starts the graceful close: the pool ends once it holds nothing, then the I/O once nothing is in flight, then
+    /// the dead letters once none is queued, then the lattice closes. A frame waiting on a gate that never opens keeps it at the pool: [`close`](Self::close)
+    /// forces. Returns at once; idempotent; a no-op after [`close`](Self::close). Thread safe.
+    pub fn close_gracefully(&self) {
+        self.closing.close_gracefully();
     }
 
-    /// Stops the pool's and the I/O's intake, dropping what they hold, then closes the lattice gracefully.
-    fn shut_down(&self) -> CloseHandle {
-        self.pool.complete();
-        self.io.complete();
-        self.lattice.close_gracefully(self.shutdown_timeout)
+    /// Forces the close: closes the lattice, then ends the pool, the I/O and the dead letters, dropping what they hold
+    /// unrun. Takes
+    /// over a graceful close under way. Returns at once. Thread safe.
+    pub fn close(self) {
+        self.closing.force();
+    }
+
+    /// Runs `callback` once the lattice's close has started, by either close; at once, on the caller, if it has.
+    /// Otherwise it runs on the thread that starts the lattice's close, which may be a worker, so it must not wait.
+    /// Hands the callback back when one is registered already or another registration is in progress. Thread safe.
+    pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.closing.on_complete(callback)
     }
 }
 
 impl Drop for HostRuntime {
-    /// A runtime dropped without `close` starts the same shutdown and does not wait for it; after `close` it does
-    /// nothing.
+    /// Without a close, starts [`close`](Self::close) and returns at once; after either close, does nothing.
     fn drop(&mut self) {
-        if self.closed {
+        if self.closing.started() {
             return;
         }
-        self.closed = true;
-        self.shut_down();
+        self.closing.force();
     }
 }
 
-/// The pool of closure frames: `partitions` partitions, no waits and no reuse of frames (they are built by the callers).
-fn pool_spec(partitions: usize) -> WorkPoolSpec<(), OnceFrame> {
+/// The pool of closure frames: `partitions` partitions, no waits, no reuse of frames (they are built by the callers),
+/// and frames still held when it completes sent to `dead_letters`.
+fn pool_spec(partitions: usize, dead_letters: DeadLetterHandle) -> WorkPoolSpec<(), OnceFrame> {
     WorkPoolSpec::new(partitions, 0, Clock::wall(), |_recycler| {
         FrameFactory::new(|id, ()| OnceFrame::ordered(id, |_| {}), |(), _frame| {})
     })
     .with_frame_capacity(0)
+    .with_dead_letters(dead_letters)
 }
 
 /// The CPUs `host.cpus` names, as the error reports them.

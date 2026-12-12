@@ -7,6 +7,7 @@
 //! - frames: [`OnceFrame`], a closure that is called exactly once whether or not it runs;
 //! - top: [`HostRuntime`], a lattice with its asynchronous I/O and a pool of [`OnceFrame`]s, started and closed together.
 
+mod closing;
 mod config;
 mod file;
 mod handoff;
