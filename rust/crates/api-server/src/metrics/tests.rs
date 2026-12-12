@@ -1,6 +1,6 @@
 use super::render::push_double;
 use super::*;
-use crate::backend::{EngineReport, PrefixCacheReport};
+use crate::report::{EngineReport, PrefixCacheReport};
 
 /// The series the dashboards scrape, with the type each is declared as: the 46 names a scrape lists, and no others.
 const SERIES: [(&str, &str); 46] = [

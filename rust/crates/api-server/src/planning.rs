@@ -39,6 +39,7 @@ use euhedral_inference_api_protocol::template::render;
 use euhedral_inference_api_protocol::{ApiError, map_chat, map_count_tokens, map_messages, map_responses};
 
 use crate::backend::{Backend, BackendError, EncodedPrompt, GenerationConfig, OutputSpec};
+use crate::endpoint::Endpoint;
 use crate::frames::once_or_refused;
 
 /// What a request that states nothing takes, and the server's budget for the completion: settings of the server.
@@ -116,14 +117,6 @@ impl Publisher for QueueIngestSink {
     fn publish(&self, frame: Box<dyn Frame>) {
         drop(self.offer(frame));
     }
-}
-
-/// The generating endpoint a request addressed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Endpoint {
-    ChatCompletions,
-    Messages,
-    Responses,
 }
 
 /// What only one surface asks of its reply.

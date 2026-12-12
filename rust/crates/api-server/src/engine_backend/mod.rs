@@ -25,10 +25,10 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_engine::sampling::SamplingConfig;
 
 use crate::backend::{
-    Backend, BackendError, EncodedPrompt, EngineReport, Generation, GenerationConfig, Next, OutputSpec, TextListener,
+    Backend, BackendError, EncodedPrompt, Generation, GenerationConfig, Next, OutputSpec, TextListener,
 };
 use crate::frames::once_or_refused;
-use crate::planning::Endpoint;
+use crate::endpoint::Endpoint;
 use crate::refusals::sampling_problem;
 use grammar::Grammars;
 use relay::{Hand, Relay, Shape};

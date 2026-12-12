@@ -25,7 +25,7 @@ use euhedral_inference_settings::{Settings, variable_name};
 use euhedral_inference_tokenizer::{TokenStream, Tokenizer, TokenizerSection, chat_template, read_artifact_section};
 
 use super::{Codec, Engine, EngineBackend, TextStream};
-use crate::backend::{EngineReport, PrefixCacheReport};
+use crate::report::{EngineReport, PrefixCacheReport};
 
 /// The settings key that names the artifact.
 const ARTIFACT_KEY: &str = "model.artifact";

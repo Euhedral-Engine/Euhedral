@@ -18,10 +18,11 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 
 use crate::backend::{
-    Backend, BackendError, EncodedPrompt, EngineReport, Generation, GenerationConfig, GenerationResult, Next,
+    Backend, BackendError, EncodedPrompt, Generation, GenerationConfig, GenerationResult, Next,
     OutputSpec, TextListener,
 };
 use crate::frames::once_or_refused;
+use crate::report::EngineReport;
 
 /// The model id a scripted backend reports.
 pub const MODEL_ID: &str = "euhedral-test-model";

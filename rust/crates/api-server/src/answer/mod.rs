@@ -50,7 +50,8 @@ use crate::backend::{Backend, BackendError, Generation, GenerationResult, TextLi
 use crate::frames::{once, once_or_refused};
 use crate::limits::Limits;
 use crate::metrics::{Api, ConstraintFailure, FinishReason, Generation as Finished, Metrics, Outcome, RequestTimer};
-use crate::planning::{Endpoint, Planned};
+use crate::endpoint::Endpoint;
+use crate::planning::Planned;
 use crate::router::{error_response, json};
 
 /// Turns one drive runs before it hands the rest to a new frame.

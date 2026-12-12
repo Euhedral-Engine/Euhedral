@@ -18,7 +18,8 @@ use crate::health;
 use crate::limits::Limits;
 use crate::metrics::{CONTENT_TYPE as METRICS_TYPE, Metrics, RequestTimer, Uri};
 use crate::models::Served;
-use crate::planning::{Endpoint, Planner};
+use crate::endpoint::Endpoint;
+use crate::planning::Planner;
 
 const JSON: &str = "application/json";
 
