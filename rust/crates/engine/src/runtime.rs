@@ -747,8 +747,8 @@ fn stop_within<T>(
     free(keep)
 }
 
-/// Frees a runtime that arrived after its start was abandoned: the arrival carries the release. It runs in the frame
-/// from the completions source that delivers the runtime, not in the pool, and the free waits for the device
+/// Frees a runtime that arrived after its start was abandoned: the arrival carries the release. It runs in the task
+/// that delivers the runtime, not in the pool, and the free waits for the device
 /// there. No hop to the pool is possible: the abandoning side's owner has closed it. The lattice is
 /// closed by that owner too, so this only frees the device memory.
 pub(crate) fn free_arrival(arrival: Result<Arc<EngineRuntime>, EngineError>) {
@@ -1692,7 +1692,7 @@ mod tests {
         let late = Handoff::<bool>::new();
         let work = Arc::clone(&late);
         assert!(
-            tasks.offer(settled_step(Kind::Startup, 2, move |ran| work.send(ran))),
+            tasks.offer(settled_step(Kind::Startup, 0, move |ran| work.send(ran))),
             "the pool refused a task before it ended"
         );
         assert_eq!(

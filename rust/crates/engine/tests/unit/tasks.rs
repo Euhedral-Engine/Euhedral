@@ -224,7 +224,7 @@ fn telling(told: &Arc<Handoff<bool>>) -> Task {
 }
 
 #[test]
-fn a_task_a_closing_pool_refuses_goes_to_the_dead_letters_unrun() {
+fn a_task_an_ended_pool_refuses_goes_to_the_dead_letters_unrun() {
     let live = Live::new();
     let ended = Handoff::<()>::new();
     let signal = Arc::clone(&ended);
