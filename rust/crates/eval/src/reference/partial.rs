@@ -11,14 +11,13 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use euhedral_graph::Lake;
 use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, OpenSpec};
 
 use super::{MIN_CONTEXT, ReferenceError};
+use crate::frames::{Kind, frame};
 use euhedral_inference_quantization::kld::{Reference, encode_head};
 use euhedral_inference_quantization::resume::{ResumeError, ResumeFile, Then};
-use euhedral_inference_quantization::step::{Kind, step};
 
 /// What a call's continuation is told.
 pub type Done<T> = Box<dyn FnOnce(Result<T, ReferenceError>) + Send>;
@@ -33,7 +32,7 @@ fn on_file<T: Send + 'static>(then: Done<T>, call: impl FnOnce(Then<T>) -> Resul
     cell.send(then);
     let waiting = Arc::clone(&cell);
     let started = call(Box::new(move |result| {
-        step(Kind::Resolve, move || {
+        frame(Kind::Resolve, 0, move || {
             if let Some(then) = waiting.take() {
                 then(result.map_err(ReferenceError::from));
             }
@@ -83,7 +82,6 @@ pub struct Mark {
 /// What opening keeps while it goes through its steps.
 struct Opening {
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
     out: PathBuf,
     layout: Arc<Reference>,
     head: Vec<u8>,
@@ -111,7 +109,7 @@ impl Partial {
     /// Opens the partial file of `out` for `tokens` (a chunk each, `context` tokens long, over `vocabulary`), starting
     /// it, or taking up the one a stopped run left. It is an error if `out` exists, and if the partial file was
     /// started for other tokens, another context or another vocabulary.
-    pub fn open(io: &Arc<AsyncIo>, host: &Arc<Lake>, out: &Path, reference: Reference, then: Done<Partial>) {
+    pub fn open(io: &Arc<AsyncIo>, out: &Path, reference: Reference, then: Done<Partial>) {
         let Reference {
             context,
             vocabulary,
@@ -126,7 +124,6 @@ impl Partial {
         cell.send(then);
         let opening = Arc::new(Opening {
             io: Arc::clone(io),
-            host: Arc::clone(host),
             out: out.to_owned(),
             layout: Arc::new(Reference {
                 context,
@@ -167,7 +164,7 @@ impl Partial {
             &opening.out,
             OpenSpec::default(),
             Box::new(move |found| {
-                step(Kind::Resolve, move || match found {
+                frame(Kind::Resolve, 0, move || match found {
                     Ok(_) => next.end(Err(ReferenceError::Refused(format!(
                         "{} exists; remove it to write it again",
                         next.out.display()
@@ -177,21 +174,21 @@ impl Partial {
                 })
             }),
         );
-        if let Err(error) = probed {
-            opening.end(Err(ReferenceError::io("cannot look for the output", &error)));
+        if let Err(refused) = probed {
+            opening.end(Err(ReferenceError::io("cannot look for the output", refused.error())));
         }
     }
 
     fn open_partial(opening: &Arc<Opening>) {
         let next = Arc::clone(opening);
         let path = partial_path(&opening.out);
-        let (io, host) = (Arc::clone(&opening.io), Arc::clone(&opening.host));
+        let io = Arc::clone(&opening.io);
         on_file(
             Box::new(move |opened| match opened {
                 Ok(file) => Self::sized(&next, file),
                 Err(error) => next.end(Err(error)),
             }),
-            move |then| ResumeFile::open(&io, &host, &path, then),
+            move |then| ResumeFile::open(&io, &path, then),
         );
     }
 

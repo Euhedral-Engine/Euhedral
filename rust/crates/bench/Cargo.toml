@@ -11,14 +11,12 @@ name = "euhedral-bench"
 path = "src/main.rs"
 
 [dependencies]
-euhedral-core.workspace = true
-euhedral-graph.workspace = true
 euhedral-hardware-utils.workspace = true
-euhedral-hashing.workspace = true
 euhedral-io.workspace = true
 euhedral-inference-cuda = { path = "../cuda", features = ["test-oracles"] }
-euhedral-inference-edrl = { path = "../edrl" }
 euhedral-inference-engine = { path = "../engine" }
+euhedral-inference-eval = { path = "../eval" }
+euhedral-inference-model = { path = "../model" }
 euhedral-inference-quantization = { path = "../quantization" }
 euhedral-inference-runtime = { path = "../runtime" }
 euhedral-inference-settings = { path = "../settings" }
@@ -30,7 +28,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-test-support = { path = "../test-support" }
 
 [lints]
 workspace = true

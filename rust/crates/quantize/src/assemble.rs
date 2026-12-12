@@ -2,12 +2,12 @@
 //! runtime. A successful run prints nothing.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
 use euhedral_inference_quantization::assemble::{Assembled, Request, run as assemble};
 use euhedral_inference_settings::{Settings, load_for_tool, process_env};
 
+use crate::flags_common::split_config;
 use crate::rig::Rig;
 use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
@@ -16,21 +16,6 @@ fn usage_error(message: &str) -> Outcome {
         code: EXIT_USAGE,
         message: format!("{message}\n"),
     }
-}
-
-/// Splits `--config FILE` (the settings') from the flags the library parses.
-pub(crate) fn split_config(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
-    let (mut config, mut rest) = (None, Vec::new());
-    let mut words = args.iter();
-    while let Some(word) = words.next() {
-        if word == "--config" {
-            let value = words.next().ok_or("--config needs a value")?;
-            config = Some(PathBuf::from(value));
-        } else {
-            rest.push(word.clone());
-        }
-    }
-    Ok((config, rest))
 }
 
 /// Runs the command on `args`, the words after its name.
@@ -68,8 +53,8 @@ fn assemble_on_rig(settings: &Settings, request: Request) -> Result<Assembled, S
     let chunk_bytes = usize::try_from(settings.host.copy_chunk_bytes.bytes()).unwrap_or(usize::MAX);
     let (sender, receiver) = mpsc::channel();
     let started = assemble(
-        &rig.io,
-        &rig.host,
+        rig.io(),
+        rig.host(),
         request,
         chunk_bytes,
         Arc::new(move |result| {

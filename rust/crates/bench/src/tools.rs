@@ -1,21 +1,18 @@
 //! What the quality commands share: the engine settings of a tool run, and the few blocking file calls of the
 //! binary's main thread.
 
-use std::fmt::Display;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
+use euhedral_inference_eval::owned::OwnedHost;
 use euhedral_inference_quantization::kld::{KldError, Reference, open_records};
-use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{ByteSize, ModelSettings, Settings, load_file, process_env};
 use euhedral_io::{AsyncIo, OwnedFile};
 
 use crate::await_value;
-use crate::config::ConfigError;
+use crate::error::ConfigError;
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ConfigError> {
     Err(ConfigError::Invalid(message.into()))
@@ -58,22 +55,20 @@ pub fn append_text(path: &Path, text: &str) -> Result<(), ConfigError> {
         .or_else(|error| invalid(format!("{}: {error}", path.display())))
 }
 
-/// Reads the references at `paths` (the headers and tokens, not the records) through `AsyncIo`, on a lattice of its
-/// own that lives only for the reads: a run's context, which its engine's settings need, is known only once the
-/// headers are read. Waits for the reads: called by the binary's main thread only.
-pub fn read_references(paths: &[PathBuf]) -> Result<Vec<Reference>, KldError> {
-    let io_error = |what: &str, error: &dyn Display| KldError::Io(format!("{what}: {error}"));
-    let lattice = ControlPlaneLattice::new(lattice_config(&Settings::with_model(ModelSettings::default())))
-        .map_err(|error| io_error("the lattice for the reference files would not start", &error))?;
-    let io = AsyncIo::open().map_err(|error| io_error("the asynchronous file I/O would not open", &error))?;
-    lattice
-        .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-        .map_err(|error| io_error("the lattice would not take the asynchronous file I/O", &error))?;
-    let pending: Vec<_> = paths.iter().map(|path| Reference::read(&io, path)).collect();
-    let read = pending.iter().map(|handoff| await_value(handoff)).collect();
-    io.complete();
-    lattice.close();
-    read
+/// The host runtime that reads a score run's references, started on the settings the run's `--config` names: its
+/// cpus, task parallelism and shutdown timeout govern the reads. The run's context is known only once the references
+/// are read, so it starts before the engine's settings are made; close it before the engine starts, whose host runtime
+/// does the rest of the run's work.
+pub fn reading_host(artifact: &Path, config: Option<&Path>) -> Result<OwnedHost, ConfigError> {
+    Ok(OwnedHost::start(&tool_settings(artifact, config, 0)?)?)
+}
+
+/// Reads the references at `paths` (the headers and tokens, not the records) through `io`: a run's context, which its
+/// engine's settings need, is known only once the headers are read. Waits for the reads: called by the binary's main
+/// thread only.
+pub fn read_references(io: &Arc<AsyncIo>, paths: &[PathBuf]) -> Result<Vec<Reference>, KldError> {
+    let pending: Vec<_> = paths.iter().map(|path| Reference::read(io, path)).collect();
+    pending.iter().map(|handoff| await_value(handoff)).collect()
 }
 
 /// Opens the record files at `paths` through `io`, the `AsyncIo` that will read them (a file belongs to the one that

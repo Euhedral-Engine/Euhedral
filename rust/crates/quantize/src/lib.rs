@@ -9,6 +9,7 @@ mod assemble;
 mod calibrate;
 mod cost;
 mod export_drafter;
+mod flags_common;
 mod generate;
 mod package;
 mod reference;

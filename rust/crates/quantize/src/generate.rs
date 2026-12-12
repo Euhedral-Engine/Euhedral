@@ -2,19 +2,20 @@
 //! corpus: tokens, the base model's greedy choice at each position, and the hidden of every row the model ran.
 
 use std::collections::HashSet;
-use std::env::consts;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use euhedral_inference_engine::EngineRuntime;
+use euhedral_inference_eval::generate::run::{Answerer, Options, start};
+use euhedral_inference_eval::generate::{PROMPT_TOKENS, Prompt, Summary, prompt};
+use euhedral_inference_eval::reference::read_tokenizer;
 use euhedral_inference_quantization::corpus::{self, Writer};
-use euhedral_inference_quantization::generate::run::{Answerer, Options, start};
-use euhedral_inference_quantization::generate::{PROMPT_TOKENS, Prompt, prompt};
-use euhedral_inference_quantization::reference::read_tokenizer;
 use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings, load_file, process_env};
 
+use crate::flags_common::LONGEST_RUN;
+use crate::flags_common::default_library;
+use crate::rig::Rig;
 use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
 /// The tokens of an answer when `--max-tokens` is not given.
@@ -25,8 +26,6 @@ const DEFAULT_BATCH: usize = 12;
 const MOST_BATCH: usize = 32;
 /// The share of prompts answered greedily when `--greedy-fraction` is not given.
 const DEFAULT_GREEDY_FRACTION: f64 = 0.25;
-/// The longest a run takes: a bound on the wait, not a rate.
-const LONGEST_RUN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// What the command line accepts, for the message that refuses another option.
 const OPTIONS: &str = "--artifact, --tokenizer (a checkpoint directory or an artifact), --out, --prompts (repeatable), \
 --max-tokens, --batch, --greedy-fraction, --limit, --host-mib, --workers, --config, --library (or --cuda-library)";
@@ -117,12 +116,6 @@ fn flags(args: &[String]) -> Result<Flags, String> {
     })
 }
 
-/// The library the build puts the CUDA layer in, where this platform has one; other platforms name it.
-fn default_library() -> Option<PathBuf> {
-    (consts::OS == "linux" && consts::ARCH == "x86_64")
-        .then(|| PathBuf::from("build/native/linux-x64/lib/libeuhedral_cuda.so"))
-}
-
 /// The engine's settings for a run: the file `config` names, or the defaults, with the artifact, a context that holds
 /// the longest prompt and answer, a sequence for each prompt in flight and no prefix cache, which prompts that start
 /// fresh do not use.
@@ -190,6 +183,40 @@ fn failed(message: String) -> Outcome {
     }
 }
 
+/// Answers `prompts` on `runtime` into the corpus the flags name, on `rig`'s host.
+fn answered(
+    rig: &Rig,
+    runtime: &Arc<EngineRuntime>,
+    flags: &Flags,
+    settings: &Settings,
+    prompts: Vec<Prompt>,
+    stops: Vec<u32>,
+) -> Result<Summary, String> {
+    let max_tokens = u32::try_from(flags.max_tokens).map_err(|_| "--max-tokens does not fit".to_owned())?;
+    let (hidden, vocabulary) = (runtime.config().hidden_size, runtime.config().vocab_size);
+    let writer = Writer::open(&flags.out, hidden, Arc::clone(rig.io()))
+        .map_err(|error| format!("{}: {error}", flags.out.display()))?;
+    let answers: Arc<dyn Answerer> = Arc::clone(runtime) as Arc<dyn Answerer>;
+    let ended = start(
+        rig.host(),
+        answers,
+        writer,
+        prompts,
+        Options {
+            max_tokens,
+            greedy_fraction: flags.greedy_fraction,
+            batch: flags.batch,
+            sampling: settings.sampling,
+            stops,
+            vocabulary,
+        },
+    );
+    ended
+        .wait(LONGEST_RUN)
+        .map_err(|_| "the run did not finish in time".to_owned())
+        .and_then(|ended| ended.map_err(|error| error.to_string()))
+}
+
 /// Runs `generate` with the flags in `args`.
 #[allow(
     clippy::disallowed_methods,
@@ -248,36 +275,9 @@ pub fn run(args: &[String]) -> Outcome {
         Ok(Err(error)) => return failed(format!("the engine did not load: {error}")),
         Err(_) => return failed("the engine did not finish loading".to_owned()),
     };
-    let (hidden, vocabulary) = (runtime.config().hidden_size, runtime.config().vocab_size);
-    let result = match u32::try_from(flags.max_tokens) {
-        Ok(max_tokens) => {
-            match Writer::open(&flags.out, hidden, Arc::clone(runtime.io()), Arc::clone(runtime.host())) {
-                Ok(writer) => {
-                    let answers: Arc<dyn Answerer> = Arc::clone(&runtime) as Arc<dyn Answerer>;
-                    let ended = start(
-                        runtime.host(),
-                        answers,
-                        writer,
-                        prompts,
-                        Options {
-                            max_tokens,
-                            greedy_fraction: flags.greedy_fraction,
-                            batch: flags.batch,
-                            sampling: settings.sampling,
-                            stops,
-                            vocabulary,
-                        },
-                    );
-                    ended
-                        .wait(LONGEST_RUN)
-                        .map_err(|_| "the run did not finish in time".to_owned())
-                        .and_then(|ended| ended.map_err(|error| error.to_string()))
-                }
-                Err(error) => Err(format!("{}: {error}", flags.out.display())),
-            }
-        }
-        Err(_) => Err("--max-tokens does not fit".to_owned()),
-    };
+    let rig = Rig::over(runtime.host());
+    let result = answered(&rig, &runtime, &flags, &settings, prompts, stops);
+    rig.stop();
     let shutdown = owner
         .shutdown(runtime)
         .err()

@@ -17,12 +17,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_inference_engine::EngineRuntime;
+use euhedral_inference_eval::reference::{Forcer, Options, Written, partial::partial_path, tokenize, write};
 use euhedral_inference_quantization::kld::Reference;
-use euhedral_inference_quantization::reference::{Forcer, Options, Written, partial::partial_path, tokenize, write};
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
+use euhedral_io::AsyncIoOptions;
 
 const WAIT: Duration = Duration::from_secs(20 * 60);
 const CONTEXT: usize = 32;
@@ -36,14 +38,26 @@ fn property(key: &str) -> String {
     test_support::test_setting(key).unwrap_or_else(|| panic!("set the property {key}: a device test needs it"))
 }
 
-fn run(runtime: &Arc<EngineRuntime>, out: &Path, tokens: &[Vec<u32>], options: Options) -> Written {
+/// The host runtime of the run's own work: the engine keeps its own.
+fn host() -> Arc<HostRuntime> {
+    let settings = Settings::with_model(ModelSettings::default());
+    Arc::new(HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts"))
+}
+
+fn run(
+    runtime: &Arc<EngineRuntime>,
+    host: &Arc<HostRuntime>,
+    out: &Path,
+    tokens: &[Vec<u32>],
+    options: Options,
+) -> Written {
     let forcer: Arc<dyn Forcer> = Arc::clone(runtime) as Arc<dyn Forcer>;
     let reference = Reference {
         context: CONTEXT,
         vocabulary: runtime.config().vocab_size,
         tokens: tokens.to_vec(),
     };
-    write(runtime.io(), runtime.host(), forcer, out, reference, options)
+    write(host, forcer, out, reference, options)
         .wait(WAIT)
         .expect("the run ended")
         .expect("the run succeeded")
@@ -68,6 +82,7 @@ fn two_chunks_are_written_and_a_stopped_run_resumes_to_the_same_bytes() {
     settings.prefix_cache.size = ByteSize::mib(0);
     settings.batching.forced_rows = 8;
     settings.batching.max_sequences = 4;
+    let host = host();
     let (owner, ready) = EngineRuntime::start(&settings, &library);
     let runtime = ready
         .wait(WAIT)
@@ -77,9 +92,10 @@ fn two_chunks_are_written_and_a_stopped_run_resumes_to_the_same_bytes() {
     let directory = tempfile::tempdir().unwrap();
     let whole = directory.path().join("whole.kld");
     let stopped = directory.path().join("stopped.kld");
-    assert!(run(&runtime, &whole, &tokens, Options::default()).finished);
+    assert!(run(&runtime, &host, &whole, &tokens, Options::default()).finished);
     let first = run(
         &runtime,
+        &host,
         &stopped,
         &tokens,
         Options {
@@ -89,7 +105,7 @@ fn two_chunks_are_written_and_a_stopped_run_resumes_to_the_same_bytes() {
     );
     assert_eq!((first.completed, first.finished), (1, false));
     assert!(partial_path(&stopped).exists());
-    assert!(run(&runtime, &stopped, &tokens, Options::default()).finished);
+    assert!(run(&runtime, &host, &stopped, &tokens, Options::default()).finished);
 
     let (whole_bytes, stopped_bytes) = (fs::read(&whole).unwrap(), fs::read(&stopped).unwrap());
     assert_eq!(
@@ -114,5 +130,6 @@ fn two_chunks_are_written_and_a_stopped_run_resumes_to_the_same_bytes() {
             assert!(scale > 0.0, "record {step} of chunk {chunk} has no spread");
         }
     }
+    host.close_gracefully(Instant::now() + WAIT);
     owner.shutdown(runtime).expect("the engine shuts down");
 }
