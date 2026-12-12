@@ -1,5 +1,5 @@
 {
-  "checksum": "345dff1ac6882c8be089bbde368ce99b47fe7f03bee20a2cc6ac84f460017f68",
+  "checksum": "19b7fadecc36c316ccaab271db4012b28ae7945041aa3b46f2120e7828e2c80b",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -2264,7 +2264,7 @@
             ],
             "cfg(windows)": [
               {
-                "id": "windows-sys 0.61.2",
+                "id": "windows-sys 0.52.0",
                 "target": "windows_sys"
               }
             ]
@@ -2366,7 +2366,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "bfe720061d3ba3d5fbf2635db06dde0756bc7131"
+            "Rev": "6c12240efc728b329c94fb2daf2e97f52234c02c"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-core"
@@ -2411,7 +2411,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "bfe720061d3ba3d5fbf2635db06dde0756bc7131"
+            "Rev": "6c12240efc728b329c94fb2daf2e97f52234c02c"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-data-structures"
@@ -2480,7 +2480,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "bfe720061d3ba3d5fbf2635db06dde0756bc7131"
+            "Rev": "6c12240efc728b329c94fb2daf2e97f52234c02c"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-gpu"
@@ -2540,7 +2540,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "bfe720061d3ba3d5fbf2635db06dde0756bc7131"
+            "Rev": "6c12240efc728b329c94fb2daf2e97f52234c02c"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-graph"
@@ -2595,7 +2595,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "bfe720061d3ba3d5fbf2635db06dde0756bc7131"
+            "Rev": "6c12240efc728b329c94fb2daf2e97f52234c02c"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-hardware-utils"
@@ -2624,7 +2624,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "bfe720061d3ba3d5fbf2635db06dde0756bc7131"
+            "Rev": "6c12240efc728b329c94fb2daf2e97f52234c02c"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-hashing"
@@ -2873,6 +2873,10 @@
             "target": "crc32fast"
           },
           {
+            "id": "same-file 1.0.6",
+            "target": "same_file"
+          },
+          {
             "id": "thiserror 2.0.21",
             "target": "thiserror"
           }
@@ -2881,6 +2885,10 @@
           {
             "id": "serde_json 1.0.154",
             "target": "serde_json"
+          },
+          {
+            "id": "tempfile 3.27.0",
+            "target": "tempfile"
           }
         ],
         "edition": "2024"
@@ -2939,10 +2947,6 @@
           {
             "id": "log 0.4.34",
             "target": "log"
-          },
-          {
-            "id": "same-file 1.0.6",
-            "target": "same_file"
           },
           {
             "id": "smallvec 1.16.4",
@@ -3421,7 +3425,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "bfe720061d3ba3d5fbf2635db06dde0756bc7131"
+            "Rev": "6c12240efc728b329c94fb2daf2e97f52234c02c"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-io"
@@ -3487,7 +3491,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "bfe720061d3ba3d5fbf2635db06dde0756bc7131"
+            "Rev": "6c12240efc728b329c94fb2daf2e97f52234c02c"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-memory"
@@ -3545,7 +3549,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "bfe720061d3ba3d5fbf2635db06dde0756bc7131"
+            "Rev": "6c12240efc728b329c94fb2daf2e97f52234c02c"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-net"
@@ -7128,7 +7132,7 @@
                 "target": "errno"
               },
               {
-                "id": "windows-sys 0.61.2",
+                "id": "windows-sys 0.52.0",
                 "target": "windows_sys"
               }
             ]
@@ -8569,7 +8573,7 @@
               "target": "fastrand"
             },
             {
-              "id": "getrandom 0.4.3",
+              "id": "getrandom 0.3.4",
               "target": "getrandom"
             },
             {
@@ -8586,7 +8590,7 @@
             ],
             "cfg(windows)": [
               {
-                "id": "windows-sys 0.61.2",
+                "id": "windows-sys 0.52.0",
                 "target": "windows_sys"
               }
             ]
@@ -9746,7 +9750,7 @@
           "selects": {
             "cfg(windows)": [
               {
-                "id": "windows-sys 0.61.2",
+                "id": "windows-sys 0.52.0",
                 "target": "windows_sys"
               }
             ]
@@ -10038,6 +10042,16 @@
     },
     "windows-sys 0.52.0": {
       "common_attrs": {
+        "crate_features": [
+          "Win32",
+          "Win32_Foundation",
+          "Win32_Storage",
+          "Win32_Storage_FileSystem",
+          "Win32_System",
+          "Win32_System_Console",
+          "Win32_System_SystemInformation",
+          "default"
+        ],
         "deps": [
           {
             "id": "windows-targets 0.52.6",
@@ -10085,7 +10099,6 @@
           "Win32_Storage",
           "Win32_Storage_FileSystem",
           "Win32_System",
-          "Win32_System_Console",
           "Win32_System_IO",
           "Win32_System_JobObjects",
           "Win32_System_Kernel",
