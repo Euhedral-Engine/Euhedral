@@ -3,23 +3,23 @@
 //! The batch's rows travel as follows: the hidden states of every sequence rest in pinned host memory, a batch is
 //! copied to a device buffer on the main lane, run, and copied back when the pass writes. A slot's lane waits, on the
 //! device, for the main lane's marker after the head; the main lane waits for every slot lane's marker before the
-//! tail. Nothing waits on the host: the pass ends in a frame the lanes' completions emit behind the last marker.
+//! tail. Nothing waits on the host: the pass ends in a job that runs behind the last marker.
 
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Arc;
 
-use euhedral_core::frames::Frame;
 use euhedral_gpu::cuda::CudaQueue;
 use euhedral_gpu::{GpuError, Lane, LaneEnqueue};
-use euhedral_graph::{Completions, ControlError, DeviceQueue, Lake, LaneControl, Marker};
+use euhedral_graph::{ControlError, LaneControl, Marker, Timeline};
 use euhedral_inference_cuda::launch::load::KernelTable;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::LaneHandles;
 use euhedral_inference_cuda::types::Modes;
 use euhedral_inference_cuda::{CudaLibrary, DevicePtr};
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 
-use super::{Attempt, Done, LaneRef, Scheduler, Stages};
+use super::{Attempt, Done, LaneRef, Scheduler, Stages, Work};
+use crate::AfterMarker;
 use crate::forward::{ForwardError, ForwardKernels, LaneContext, LayerForward, LayerWeights, Observation, Slot};
 
 const BF16_BYTES: u64 = 2;
@@ -103,7 +103,7 @@ pub struct DeviceStages {
     kernels: Arc<ForwardKernels>,
     main: Arc<CudaQueue>,
     slots: Vec<Arc<CudaQueue>>,
-    completions: Arc<Completions>,
+    after: Arc<AfterMarker>,
 }
 
 impl Debug for Request {
@@ -149,7 +149,7 @@ fn settle(made: Result<(Result<(), ForwardError>, Marker), GpuError>) -> Result<
 
 impl DeviceStages {
     fn home(lane: &Arc<CudaQueue>) -> Marker {
-        Marker::new(DeviceQueue::id(&**lane), Lane::lane(&**lane), 0)
+        Marker::new(Timeline::id(&**lane), Lane::lane(&**lane), 0)
     }
 
     fn sequence_bytes(&self, length: u32) -> u64 {
@@ -324,7 +324,7 @@ impl Stages for DeviceStages {
         }
     }
 
-    fn retry(&self, lane: LaneRef, then: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn retry(&self, lane: LaneRef, then: Work) -> Result<(), Work> {
         let queue = match lane {
             LaneRef::Main => &self.main,
             LaneRef::Slot(index) => match self.slots.get(index as usize) {
@@ -332,20 +332,22 @@ impl Stages for DeviceStages {
                 None => return Err(then),
             },
         };
-        let oldest = DeviceQueue::completed(&**queue) + 1;
-        if oldest > DeviceQueue::issued(&**queue) {
+        let oldest = Timeline::completed(&**queue) + 1;
+        if oldest > Timeline::issued(&**queue) {
             return Err(then);
         }
-        self.completions.after_marker(
-            Marker::new(DeviceQueue::id(&**queue), Lane::lane(&**queue), oldest),
-            then,
-        );
+        let marker = Marker::new(Timeline::id(&**queue), Lane::lane(&**queue), oldest);
+        self.after.after(marker, then);
         Ok(())
     }
 
-    fn after(&self, mark: Marker, then: Box<dyn Frame>) -> Result<(), ForwardError> {
-        self.completions.after_marker(mark, then);
-        Ok(())
+    fn after(&self, mark: Marker, then: Work) -> Result<(), ForwardError> {
+        if self.after.after(mark, then) {
+            return Ok(());
+        }
+        Err(ForwardError::Invalid(
+            "the host runtime is closed: the pass's end was refused".to_owned(),
+        ))
     }
 
     fn retire(&self, slots: &mut [Slot]) {
@@ -369,17 +371,17 @@ pub struct Parts {
     /// One lane per sequence of a batch.
     pub slots: Vec<Arc<CudaQueue>>,
     /// The completions that poll those lanes.
-    pub completions: Arc<Completions>,
+    pub after: Arc<AfterMarker>,
     /// Where the pass's frames run.
-    pub lake: Arc<Lake>,
+    pub host: Arc<HostRuntime>,
 }
 
 /// The pipelined layer forward: layers in order, up to a batch of sequences in flight, no host wait.
 ///
-/// A pass of a layer over every sequence is a chain of frames on the lake: a start that
+/// A pass of a layer over every sequence is a chain of frames on the host runtime: a start that
 /// copies a batch in and runs the head on the main lane, one frame per sequence on its own lane behind the head, a
 /// finish that runs the tail behind every sequence and copies the batch back, the next batch's start, and the end
-/// that the lanes' completions emit once the last marker is reached.
+/// that runs once the last marker is reached.
 #[derive(Debug)]
 pub struct ForwardPipeline {
     scheduler: Scheduler<DeviceStages>,
@@ -398,8 +400,8 @@ impl ForwardPipeline {
             handles,
             main,
             slots,
-            completions,
-            lake,
+            after,
+            host,
         } = parts;
         if slots.is_empty() {
             return Err(ForwardError::Invalid("a pipeline of no slots".to_owned()));
@@ -423,10 +425,10 @@ impl ForwardPipeline {
             kernels,
             main: Arc::clone(&main),
             slots,
-            completions,
+            after,
         };
         Ok(ForwardPipeline {
-            scheduler: Scheduler::new(stages, lake, MainLane { handles, awaited: 0 }, states),
+            scheduler: Scheduler::new(stages, host, MainLane { handles, awaited: 0 }, states),
             main,
         })
     }

@@ -10,7 +10,9 @@ use std::sync::{Arc, OnceLock};
 use euhedral_io::{AsyncIo, IoDoneOwned, IoMemory, OwnedFile};
 use serde_json::Value;
 
-use super::io::{self, Closing, Done, Next, file_length, open_read, raw_file, read_exact, read_file};
+use euhedral_inference_runtime::raw_file;
+
+use super::io::{self, Closing, Done, Next, file_length, open_read, read_exact, read_file};
 use super::writer::Source;
 use super::{CheckpointError, report};
 use crate::step::{Kind, idle, step};
@@ -333,14 +335,17 @@ impl Safetensors {
             );
             match submitted {
                 Ok(()) => {}
-                Err(error) if index == 0 => {
-                    // Nothing started: the refusal is the caller's, and the continuation is not called.
+                Err(refused) if index == 0 => {
+                    // Nothing started: the refusal is the caller's, and the continuation is not called. The refusal
+                    // holds the read's reference to the gather until it is turned into its error.
+                    let error = refused.into_error();
                     if let Some(gather) = Arc::into_inner(gather) {
                         drop(gather.then.release());
                     }
                     return Err(io::submit_error(&range.tensor, error));
                 }
-                Err(error) => {
+                Err(refused) => {
+                    let error = refused.into_error();
                     // The reads already submitted still end. The ones that were not are failed here, and the last
                     // reference to the gather delivers.
                     for rest in index..count {

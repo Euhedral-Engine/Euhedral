@@ -5,7 +5,7 @@
 //!   its offset there); [`WeightCache::acquire`] gives every engine that asks for it the same [`Lease`], loading it once
 //!   in a frame of its own. A lease is a reference: the engine that drops the last one frees the object, so the
 //!   cache never decides when an object ends. What an object is (host bytes, a pinned arena) is the [`Backend`]'s.
-//! - [`Frames`] and [`HostFrames`]: where loads run: the `host` lake in production, whatever the test supplies.
+//! - [`Frames`] and [`HostFrames`]: where loads run: the host runtime in production, whatever the test supplies.
 //! - [`Admission`] and [`Need`]: whether the next engine starts beside those running: the bytes it would add, with
 //!   the objects already in the cache not counted, against the memory that is free; a refusal says by how much.
 //! - [`Residency`]: what an engine needs beyond its objects, from the engine's residency planner.

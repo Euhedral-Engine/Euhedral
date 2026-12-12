@@ -1,5 +1,5 @@
 //! `package-tokenizer` on a real lattice, without a card: the files of a small byte-level tokenizer are read with
-//! `AsyncIo`, checked in a host-lake frame, and written after the content of a tiny artifact.
+//! `AsyncIo`, checked in a host-runtime frame, and written after the content of a tiny artifact.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,7 +16,6 @@
 )]
 
 use std::fs;
-use std::num::NonZeroUsize;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -24,9 +23,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
+use euhedral_core::generics::{AbstractExecutor, LatticeSource};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_inference_edrl::tiny::TinyArtifact;
 use euhedral_inference_edrl::{ArtifactGuard, GuardError};
 use euhedral_inference_edrl::{FOOTER_BYTES, TokenizerFooter, TokenizerSection};
@@ -34,10 +32,9 @@ use euhedral_inference_quantization::package_error::PackageError;
 use euhedral_inference_quantization::package_tokenizer::{PackageRequest, Packaged, package_tokenizer};
 use euhedral_inference_quantization::tokenizer_files::TokenizerFiles;
 use euhedral_inference_quantization::tokenizer_files::read_checkpoint_tokenizer;
-use euhedral_inference_runtime::lattice_config;
-use euhedral_inference_runtime::lattice_config;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::{ModelSettings, Settings};
-use euhedral_io::AsyncIo;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -120,32 +117,30 @@ impl Checkpoint {
 }
 
 struct Run {
-    lattice: Arc<ControlPlaneLattice>,
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
 }
 
 impl Run {
     fn start() -> Run {
-        let run = Run::driven();
-        run.lattice
-            .add_upstream(Arc::clone(&run.io) as Arc<dyn LatticeSource>)
-            .expect("the lattice takes the I/O");
-        run
+        let host = Run::host();
+        Run {
+            io: Arc::clone(host.io()),
+            host,
+        }
     }
 
     /// A run whose `AsyncIo` no lattice drives: it goes no further than the steps `drive` runs, so a test holds it in
     /// flight and looks at what it holds.
     fn driven() -> Run {
-        let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
         let io = AsyncIo::open().expect("the asynchronous I/O opens");
-        let host = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        Run { lattice, io, host }
+        Run { io, host: Run::host() }
+    }
+
+    fn host() -> Arc<HostRuntime> {
+        let settings = Settings::with_model(ModelSettings::default());
+        let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame));
+        Arc::new(host.expect("the host runtime starts"))
     }
 
     fn begin(&self, request: PackageRequest) -> Result<Receiver<Result<Packaged, PackageError>>, PackageError> {
@@ -181,9 +176,8 @@ impl Run {
             if frames.is_empty() {
                 continue;
             }
-            for mut frame in frames {
-                let _ = frame.execute();
-                frame.do_finally();
+            for frame in frames {
+                DefaultExecutor::new().run(frame);
             }
             return;
         }
@@ -200,9 +194,8 @@ impl Run {
             self.io.reap();
             let mut frames = Vec::new();
             self.io.pull(&mut |frame| frames.push(frame), &mut |_| false, u64::MAX);
-            for mut frame in frames {
-                let _ = frame.execute();
-                frame.do_finally();
+            for frame in frames {
+                DefaultExecutor::new().run(frame);
             }
         }
     }
@@ -210,9 +203,8 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        self.host.complete_gracefully();
+        self.host.close_gracefully();
         self.io.complete();
-        self.lattice.close();
     }
 }
 

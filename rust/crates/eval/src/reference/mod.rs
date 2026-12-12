@@ -1,4 +1,4 @@
-//! The reference writer: the logits of a model over a text, written as a `.kld` file ([`crate::kld`]) that the scorer
+//! The reference writer: the logits of a model over a text, written as a `.kld` file ([`euhedral_inference_quantization::kld`]) that the scorer
 //! and the allocation search read.
 //!
 //! The text is tokenized without a start token and cut into consecutive chunks of `context` tokens. Each chunk is
@@ -8,7 +8,7 @@
 //! The file is written in place as `OUT.partial`, of its final size, with an 8-byte count of the chunks that are
 //! complete after the last record ([`partial`]). A run that stops carries on after the last complete chunk when it
 //! starts again on the same tokens; finishing cuts the count off and renames the file to `OUT`. [`run`] drives the
-//! chunks on a [`Forcer`] (the engine) and writes the rows from frames of the `host` lake.
+//! chunks on a [`Forcer`] (the engine) and writes the rows from frames of the `host` runtime.
 
 pub mod partial;
 pub mod run;
@@ -22,9 +22,9 @@ use thiserror::Error;
 pub use partial::{Mark, Partial, RowFile};
 pub use run::{DEFAULT_BATCH, DEFAULT_ROWS, Forcer, Options, Written, write};
 
-use crate::kld::FLOOR;
-use crate::resume::ResumeError;
-use crate::tokenizer_files::read_checkpoint_tokenizer;
+use euhedral_inference_quantization::kld::FLOOR;
+use euhedral_inference_quantization::resume::ResumeError;
+use euhedral_inference_quantization::tokenizer_files::read_checkpoint_tokenizer;
 
 /// The smallest context a reference can have: a prefix, and at least one forced token.
 pub const MIN_CONTEXT: usize = 4;
@@ -182,7 +182,7 @@ pub fn chunk_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kld::Row;
+    use euhedral_inference_quantization::kld::Row;
 
     fn bf16(values: &[f32]) -> Vec<u8> {
         values

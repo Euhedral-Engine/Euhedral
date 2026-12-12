@@ -596,7 +596,7 @@ fn a_completion_frame_dropped_unrun_ends_the_call_once_with_the_writer() {
     frames.truncate(1);
     drop(frames);
     let (writer, result) = ended.take().expect("the call did not end when its frame was dropped");
-    assert_eq!(result.unwrap_err(), CheckpointError::LakeClosed.to_string());
+    assert_eq!(result.unwrap_err(), CheckpointError::Closed.to_string());
     assert!(names(&f.out).iter().all(|file| file != "lm_head.safetensors"));
     drop(writer);
     f.world.finish();

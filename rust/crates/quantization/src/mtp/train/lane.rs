@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use euhedral_gpu::cuda::{CudaModule, CudaStream};
 use euhedral_gpu::{LaneEnqueue, Stream};
-use euhedral_graph::Completions;
 use euhedral_inference_cuda::math::LaneHandles;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, HostWeightsArena, PinnedBuffer};
 
@@ -22,7 +21,7 @@ use super::load::Keep;
 use super::progress::Update;
 use super::settings::Window;
 use super::window::{Addresses, Mode, plan};
-use crate::chain::{self, Next, Parts, Scratch, Unsettled};
+use crate::chain::{self, ChainPool, Next, Parts, Scratch, Unsettled};
 use crate::mtp::{Drafter, DrafterKernels, Work, plan_nvfp4_decode_bf16};
 
 /// The bytes of device memory a read of the lane moves at a time.
@@ -55,7 +54,8 @@ pub struct Resources {
     pub buffers: Vec<DeviceBuffer>,
     /// The embedding table the addresses name.
     pub table: HostWeightsArena,
-    pub completions: Arc<Completions>,
+    /// The pool that delivers the lane's retirements.
+    pub pool: Arc<ChainPool>,
     /// What the device needs to stay open until the lane is closed.
     pub keep: Keep,
     /// Fills the lane's pinned memory with this byte before use (see `Options::poison`).
@@ -88,15 +88,15 @@ struct LaneParts {
     _buffers: Vec<DeviceBuffer>,
     _table: HostWeightsArena,
     staging: Staging,
-    completions: Arc<Completions>,
+    pool: Arc<ChainPool>,
     unsettled: Unsettled,
     /// Dropped after everything else, by [`close`](Lane::close): the device outlives everything the lane holds.
     keep: Keep,
 }
 
 impl Parts for LaneParts {
-    fn completions(&self) -> &Arc<Completions> {
-        &self.completions
+    fn pool(&self) -> &Arc<ChainPool> {
+        &self.pool
     }
 
     fn unsettled(&mut self) -> &mut Unsettled {
@@ -222,7 +222,7 @@ impl TrainLane {
             arena,
             buffers,
             table,
-            completions,
+            pool,
             keep,
             poison,
         } = resources;
@@ -244,7 +244,7 @@ impl TrainLane {
                 _buffers: buffers,
                 _table: table,
                 staging,
-                completions,
+                pool,
                 unsettled: Unsettled::default(),
                 keep,
             },
@@ -416,7 +416,7 @@ impl Lane for TrainLane {
             _buffers,
             _table,
             staging,
-            completions,
+            pool,
             unsettled,
             keep,
         } = parts;
@@ -424,16 +424,7 @@ impl Lane for TrainLane {
         // outlives everything the lane holds, so `keep` goes last.
         let closed = handles.close().map_err(RunError::from);
         drop((
-            kernels,
-            drafter,
-            addresses,
-            rows,
-            arena,
-            _buffers,
-            _table,
-            staging,
-            completions,
-            unsettled,
+            kernels, drafter, addresses, rows, arena, _buffers, _table, staging, pool, unsettled,
         ));
         drop(stream);
         drop(keep);

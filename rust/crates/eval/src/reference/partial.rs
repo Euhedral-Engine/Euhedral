@@ -16,9 +16,9 @@ use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, OpenSpec};
 
 use super::{MIN_CONTEXT, ReferenceError};
-use crate::kld::{Reference, encode_head};
-use crate::resume::{ResumeError, ResumeFile, Then};
-use crate::step::{Kind, step};
+use euhedral_inference_quantization::kld::{Reference, encode_head};
+use euhedral_inference_quantization::resume::{ResumeError, ResumeFile, Then};
+use euhedral_inference_quantization::step::{Kind, step};
 
 /// What a call's continuation is told.
 pub type Done<T> = Box<dyn FnOnce(Result<T, ReferenceError>) + Send>;

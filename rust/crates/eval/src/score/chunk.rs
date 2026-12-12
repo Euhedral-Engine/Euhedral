@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome};
 
-use super::summary::FIELDS;
+use euhedral_inference_quantization::score::summary::FIELDS;
 
 /// What a chunk reports when it ends: its values, `steps * FIELDS` of them, or why not. It runs in whichever frame
 /// let go last.

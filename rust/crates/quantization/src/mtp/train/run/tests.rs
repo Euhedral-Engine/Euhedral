@@ -10,18 +10,14 @@
 
 use std::fs;
 use std::mem::discriminant;
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
-use euhedral_inference_runtime::lattice_config;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::{ModelSettings, Settings as Product};
-use euhedral_io::{AsyncIo, OwnedFile};
+use euhedral_io::{AsyncIo, AsyncIoOptions, OwnedFile};
 
 use super::*;
 use crate::chain::{self, Scratch};
@@ -146,28 +142,23 @@ impl Lane for Fake {
 }
 
 struct World {
-    lattice: Arc<ControlPlaneLattice>,
     io: Arc<AsyncIo>,
-    lake: Arc<Lake>,
+    host: Arc<HostRuntime>,
 }
 
 impl World {
     fn start() -> World {
-        let lattice = ControlPlaneLattice::new(lattice_config(&Product::with_model(ModelSettings::default()))).unwrap();
-        let io = AsyncIo::open().unwrap();
-        lattice.add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>).unwrap();
-        let lake = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        World { lattice, io, lake }
+        let settings = Product::with_model(ModelSettings::default());
+        let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).unwrap();
+        let host = Arc::new(host);
+        World {
+            io: Arc::clone(host.io()),
+            host,
+        }
     }
 
     fn stop(self) {
-        self.lake.complete_gracefully();
-        self.io.complete();
-        self.lattice.close();
+        self.host.close_gracefully();
     }
 
     fn hidden(&self, path: &Path, rows: u64) -> Arc<OwnedFile> {
@@ -273,12 +264,7 @@ fn options(out: &Path, stop_after_saves: u32, fail_in_save: u32) -> Options {
 
 /// Runs the run to its end and gives what the thread that started it gets back.
 fn run(world: &World, ready: Ready<Fake>, options: &Options) -> Ended<Fake> {
-    let attach = |_: Arc<dyn LatticeSource>| Ok(());
-    let host = Host {
-        io: &world.io,
-        lake: &world.lake,
-        attach: &attach,
-    };
+    let host = Host { runtime: &world.host };
     let (wait, reply) = pair();
     start(ready, options, &host, Arc::new(|_| {}), reply);
     wait.follow(HANG).expect("the run never ended")
@@ -516,8 +502,7 @@ fn work(calls: &[Call]) -> Vec<Call> {
 
 /// What a run saved at its first save: its `resume.bin`, read as the next start reads it.
 fn resumed(world: &World, out: &Path, ready: &Ready<Fake>) -> Progress {
-    let file = call(|reply| ResumeFile::open_read_only(&world.io, &world.lake, &out.join("resume.bin"), then(&reply)))
-        .unwrap();
+    let file = call(|reply| ResumeFile::open_read_only(&world.io, &out.join("resume.bin"), then(&reply))).unwrap();
     let header = call(|reply| file.header(then(&reply))).unwrap();
     let settings = settings();
     let resume = Progress::resume(
@@ -583,7 +568,7 @@ fn a_run_stopped_at_a_save_and_resumed_from_its_state_does_the_uninterrupted_run
 
 /// Rewrites the header of the file `name` in `out`: `change` is given what it holds.
 fn rewrite_header(world: &World, out: &Path, name: &str, change: impl FnOnce(&mut Header)) {
-    let file = call(|reply| ResumeFile::open(&world.io, &world.lake, &out.join(name), then(&reply))).unwrap();
+    let file = call(|reply| ResumeFile::open(&world.io, &out.join(name), then(&reply))).unwrap();
     let mut header = call(|reply| file.header(then(&reply))).unwrap();
     change(&mut header);
     call(|reply| file.set_header(&header, then(&reply))).unwrap();
@@ -592,7 +577,7 @@ fn rewrite_header(world: &World, out: &Path, name: &str, change: impl FnOnce(&mu
 /// The header of the file `name` in `out`. The handle is closed before this returns: Windows refuses to replace a
 /// file that another handle has open, and the run replaces these.
 fn header_of(world: &World, out: &Path, name: &str) -> Header {
-    let file = call(|reply| ResumeFile::open_read_only(&world.io, &world.lake, &out.join(name), then(&reply))).unwrap();
+    let file = call(|reply| ResumeFile::open_read_only(&world.io, &out.join(name), then(&reply))).unwrap();
     call(|reply| file.header(then(&reply))).unwrap()
 }
 

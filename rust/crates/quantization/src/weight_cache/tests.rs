@@ -149,7 +149,7 @@ impl Deferred {
     }
 }
 
-/// Frames of a lake that finished: the task is dropped unrun.
+/// Frames of a host runtime that finished: the task is dropped unrun.
 struct Refusing;
 
 impl Frames for Refusing {

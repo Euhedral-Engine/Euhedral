@@ -69,7 +69,7 @@ pub fn open_over(
     let objects = world.call(|done| Qwen38Objects::open(store, source, done)).unwrap();
     let mut settings = Exl3Settings::new(bits, rows, columns);
     settings.buffer_bytes = 4096;
-    Exl3Writer::new(io, Arc::clone(&world.host), objects, source, out, settings)
+    Exl3Writer::new(io, objects, source, out, settings)
 }
 
 const LAYER: &str = "model.language_model.layers.0.";

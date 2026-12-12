@@ -1,5 +1,5 @@
 //! Driving the chunks of a reference: up to `batch` chunks are forced through the model at once, `rows` forced tokens
-//! to a pass; each chunk's rows are encoded and written from frames of the host lake as they arrive. The records sit
+//! to a pass; each chunk's rows are encoded and written from frames of the host runtime as they arrive. The records sit
 //! at fixed offsets, so chunks may end in any order, but they are concluded in chunk order (a [`Sequencer`]): the
 //! count of complete chunks in the file advances only over the contiguous prefix of whole chunks, once their rows are
 //! durable, so a resume after a crash never skips a chunk. Concluding a chunk starts the next one, so nothing waits.
@@ -18,8 +18,8 @@ use euhedral_io::AsyncIo;
 
 use super::partial::{Mark, Partial, RowFile};
 use super::{ReferenceError, encode_record};
-use crate::kld::Reference;
 use crate::rows::{Kind, frame};
+use euhedral_inference_quantization::kld::Reference;
 
 /// What starts the teacher-forced run of a chunk: the engine, or a stand-in in a test.
 pub trait Forcer: Send + Sync + 'static {
@@ -261,7 +261,7 @@ impl Run {
                 return slot.complete((
                     chunk,
                     Err(ReferenceError::Engine(format!(
-                        "the host lake would not take work: {error}"
+                        "the host runtime would not take work: {error}"
                     ))),
                 ));
             }
@@ -511,7 +511,7 @@ struct ChunkRun {
     slot: Option<Slot<Ended>>,
     /// Keeps the run alive while a chunk is in flight.
     _run: Arc<Run>,
-    /// Held until the chunk ends: the host lake takes frames only while a unit is admitted.
+    /// Held until the chunk ends: the host runtime takes frames only while a unit is admitted.
     _unit: UnitGuard,
 }
 
@@ -556,7 +556,7 @@ impl Drop for ChunkRun {
     }
 }
 
-/// The engine's side of a chunk: each row it hands over is encoded and written from a frame of the host lake.
+/// The engine's side of a chunk: each row it hands over is encoded and written from a frame of the host runtime.
 struct ReferenceSink {
     run: Arc<ChunkRun>,
     row_bytes: usize,
@@ -599,7 +599,7 @@ impl LogitsSink for ReferenceSink {
             );
         });
         if run.host.offer(work).is_err() {
-            run.fail(format!("the host lake refused the encoding of row {step}"));
+            run.fail(format!("the host runtime refused the encoding of row {step}"));
         }
     }
 

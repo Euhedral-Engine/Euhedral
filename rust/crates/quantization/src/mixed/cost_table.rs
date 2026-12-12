@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use euhedral_inference_edrl::{TensorEntry, WeightFormat};
-use euhedral_inference_engine::model::trellis_logical;
+use euhedral_inference_model::weights::trellis_logical;
 use serde_json::Value;
 
 use super::allocation::{Allocation, parse_json};

@@ -24,7 +24,6 @@ use euhedral_inference_quantization::assemble::{
 };
 use euhedral_inference_quantization::mixed::{Allocation, QuantOption, Sources};
 use euhedral_inference_runtime::Handoff;
-use euhedral_inference_runtime::Handoff;
 use tempfile::TempDir;
 
 const BASE: QuantOption = QuantOption::Trellis3_0;

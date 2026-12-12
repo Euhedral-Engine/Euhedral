@@ -165,7 +165,7 @@ impl<B: Backend> Drop for Free<B> {
     }
 }
 
-/// The load of one slot, run as a frame. A loader dropped without running (a lake that refused the frame) fails the
+/// The load of one slot, run as a frame. A loader dropped without running (a host runtime that refused the frame) fails the
 /// slot, so no engine waits for a load that will not happen.
 struct Loader<B: Backend> {
     slot: Option<Arc<Slot<B>>>,

@@ -1,10 +1,10 @@
 //! The run that writes the drafter's training corpus: the artifact answers chat prompts, and each answer is appended
-//! to a [`corpus`](crate::corpus) with the post-final-norm hidden of every row the model ran and the base model's
+//! to a [`corpus`](euhedral_inference_quantization::corpus) with the post-final-norm hidden of every row the model ran and the base model's
 //! greedy choice at each position.
 //!
 //! - [`prompt`]: a prompts file's lines rendered with the chat template and tokenized.
 //! - [`run`]: the run: up to `batch` prompts answered at once through the engine's hidden requests; a finished answer
-//!   is appended from a host lake frame and starts the next prompt, so nothing waits.
+//!   is appended from a host runtime frame and starts the next prompt, so nothing waits.
 //!
 //! A prompt is answered greedily or sampled by a hash of its id, so a prompt gets the same kind of answer in every
 //! run and the corpus keeps a fixed share of each: a greedy answer's labels are its tokens (what the drafter must
