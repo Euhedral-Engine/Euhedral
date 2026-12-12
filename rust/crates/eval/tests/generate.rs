@@ -17,7 +17,6 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,19 +24,16 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
 use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationOutcome, GenerationRequest, HiddenSink, Speculation,
 };
+use euhedral_inference_eval::generate::run::{Answerer, Options, start};
+use euhedral_inference_eval::generate::{GenerateError, Prompt, Summary, answers_greedily, seed};
 use euhedral_inference_quantization::corpus::{self, Entry, Sequence, Writer};
-use euhedral_inference_quantization::generate::run::{Answerer, Options, start};
-use euhedral_inference_quantization::generate::{GenerateError, Prompt, Summary, answers_greedily, seed};
 use euhedral_inference_runtime::Handoff;
-use euhedral_inference_runtime::lattice_config;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::{ModelSettings, SamplingSettings, Settings};
-use euhedral_io::AsyncIo;
+use euhedral_io::AsyncIoOptions;
 
 const WIDTH: usize = 2;
 
@@ -95,7 +91,7 @@ fn append(rig: &Rig, writer: Writer, sequence: &Sequence) -> (Writer, io::Result
 }
 
 fn write_all(rig: &Rig, directory: &Path, sequences: &[Sequence]) {
-    let mut writer = Writer::open(directory, WIDTH, Arc::clone(&rig.io), Arc::clone(&rig.host)).unwrap();
+    let mut writer = Writer::open(directory, WIDTH, Arc::clone(rig.host.io())).unwrap();
     for sequence in sequences {
         let (back, result) = append(rig, writer, sequence);
         result.unwrap();
@@ -104,7 +100,7 @@ fn write_all(rig: &Rig, directory: &Path, sequences: &[Sequence]) {
 }
 
 fn open(rig: &Rig, directory: &Path, width: usize) -> Writer {
-    Writer::open(directory, width, Arc::clone(&rig.io), Arc::clone(&rig.host)).unwrap()
+    Writer::open(directory, width, Arc::clone(rig.host.io())).unwrap()
 }
 
 fn files(directory: &Path) -> Vec<Vec<u8>> {
@@ -330,32 +326,20 @@ impl Fake {
 }
 
 struct Rig {
-    lattice: Arc<ControlPlaneLattice>,
-    host: Arc<Lake>,
-    io: Arc<AsyncIo>,
+    host: Arc<HostRuntime>,
 }
 
 impl Rig {
     fn shut(self) {
-        self.host.complete_gracefully();
-        self.io.complete();
-        self.lattice.close();
+        self.host.close_gracefully(Instant::now() + Duration::from_secs(60));
     }
 }
 
 fn rig() -> Rig {
     let settings = Settings::with_model(ModelSettings::default());
-    let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-    let io = AsyncIo::open().expect("the asynchronous I/O opens");
-    lattice
-        .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-        .expect("the lattice takes the I/O");
-    let host = Lake::new(
-        Arc::clone(&lattice),
-        NonZeroUsize::new(2).unwrap(),
-        Duration::from_secs(1),
-    );
-    Rig { lattice, host, io }
+    let host =
+        HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts");
+    Rig { host: Arc::new(host) }
 }
 
 fn options(batch: usize) -> Options {
@@ -630,7 +614,7 @@ fn a_run_with_no_prompts_ends_at_once_having_written_nothing() {
 /// keys and a description that is not text, printed as Python's `json.dumps` prints them.
 #[test]
 fn a_tool_is_printed_into_the_prompt_as_written() {
-    use euhedral_inference_quantization::generate::prompt::parse;
+    use euhedral_inference_eval::generate::prompt::parse;
     use euhedral_inference_tokenizer::template::{TemplateOptions, render_tool_objects};
 
     let line = r#"{"id":"t","messages":[{"role":"user","content":"hi"}],"tools":[{"parameters":{"b":1,"a":[1,2]},"name":"f","description":7,"extra":null},{"type":"function","function":{"name":"g"}}]}"#;
@@ -683,7 +667,7 @@ fn a_bad_line_before_the_last_is_a_corrupt_index_and_is_refused() {
     let text = fs::read_to_string(&path).unwrap();
     fs::write(&path, format!("not a record\n{text}")).unwrap();
     assert!(corpus::entries(directory.path()).is_err());
-    assert!(Writer::open(directory.path(), WIDTH, Arc::clone(&rig.io), Arc::clone(&rig.host)).is_err());
+    assert!(Writer::open(directory.path(), WIDTH, Arc::clone(rig.host.io())).is_err());
     rig.shut();
 }
 
@@ -737,4 +721,74 @@ fn answers_that_finished_before_a_failure_are_still_written() {
     written.sort();
     assert_eq!(written, finished);
     rig.shut();
+}
+
+/// A graceful close of the host waits for a run in flight: the answers still end, reach the corpus whole and end the
+/// run, and only then does the host report its close.
+#[test]
+fn a_graceful_close_lets_a_run_in_flight_end_and_then_completes() {
+    let directory = tempfile::tempdir().unwrap();
+    let rig = rig();
+    let prompts = vec![prompt("p0", 0)];
+    let fake = Arc::new(Fake::default());
+    let writer = open(&rig, directory.path(), WIDTH);
+    let done = start(
+        &rig.host,
+        Arc::clone(&fake) as Arc<dyn Answerer>,
+        writer,
+        prompts.clone(),
+        options(1),
+    );
+    let started = fake.await_next("the only prompt");
+    let closed = Handoff::new();
+    let sender = Arc::clone(&closed);
+    assert!(rig.host.on_complete(Box::new(move || sender.send(()))).is_ok());
+    rig.host.close_gracefully(Instant::now() + Duration::from_secs(60));
+    assert!(!closed.is_set(), "the host closed while a run was in flight");
+
+    play(started, None);
+    assert_eq!(wait(&done).unwrap().answered, 1);
+    wait(&closed);
+    assert_eq!(corpus::entries(directory.path()).unwrap().len(), 1);
+}
+
+/// A forced close of the host cuts a run off: when the engine lets go of the answer it was asked for, the run ends
+/// with an error instead of leaving its caller waiting, and the corpus holds nothing of the cut answer.
+#[test]
+fn a_forced_close_ends_a_run_in_flight_with_an_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let rig = rig();
+    let fake = Arc::new(Fake::default());
+    let writer = open(&rig, directory.path(), WIDTH);
+    let done = start(
+        &rig.host,
+        Arc::clone(&fake) as Arc<dyn Answerer>,
+        writer,
+        vec![prompt("p0", 0)],
+        options(1),
+    );
+    let started = fake.await_next("the only prompt");
+    rig.host.close();
+    drop(started);
+    assert!(wait(&done).is_err());
+    assert!(corpus::entries(directory.path()).unwrap().is_empty());
+}
+
+/// A host that takes no more work refuses the run, and the caller is told.
+#[test]
+fn a_run_on_a_closed_host_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let rig = rig();
+    let writer = open(&rig, directory.path(), WIDTH);
+    rig.host.close();
+    let fake = Arc::new(Fake::default());
+    let done = start(
+        &rig.host,
+        Arc::clone(&fake) as Arc<dyn Answerer>,
+        writer,
+        vec![prompt("p0", 0)],
+        options(1),
+    );
+    assert!(matches!(wait(&done), Err(GenerateError::Corpus(_))));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
 }

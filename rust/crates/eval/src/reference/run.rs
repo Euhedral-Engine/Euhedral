@@ -10,15 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use euhedral_data_structures::sync::ClaimCell;
-use euhedral_graph::{Lake, Sequencer, Slot, Ticket, UnitGuard};
+use euhedral_graph::{Sequencer, Slot, Ticket};
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, LogitsSink};
-use euhedral_inference_runtime::Handoff;
-use euhedral_io::AsyncIo;
+use euhedral_inference_runtime::{Admission, Handoff, HostRuntime};
 
 use super::partial::{Mark, Partial, RowFile};
 use super::{ReferenceError, encode_record};
-use crate::rows::{Kind, frame};
 use euhedral_inference_quantization::kld::Reference;
 
 /// What starts the teacher-forced run of a chunk: the engine, or a stand-in in a test.
@@ -77,19 +75,25 @@ type Outcome = Result<Written, ReferenceError>;
 /// Returns at once; the hand-off is set when the run ends, with how far it got or why it stopped. The caller waits for
 /// it, on a thread outside the lattice.
 pub fn write(
-    io: &Arc<AsyncIo>,
-    host: &Arc<Lake>,
+    host: &Arc<HostRuntime>,
     forcer: Arc<dyn Forcer>,
     out: &Path,
     reference: Reference,
     options: Options,
 ) -> Arc<Handoff<Outcome>> {
     let done = Handoff::new();
+    let Some(admission) = host.admit() else {
+        done.send(Err(ReferenceError::Engine(
+            "the host runtime takes no more work".to_owned(),
+        )));
+        return done;
+    };
     let (rows, batch, stop_after) = (options.rows.max(1), options.batch.max(1), options.stop_after);
     let run = Arc::new_cyclic(|this: &Weak<Run>| {
         let concluding = Weak::clone(this);
         Run {
             host: Arc::clone(host),
+            _admission: admission,
             rows,
             batch,
             stop_after,
@@ -116,8 +120,7 @@ pub fn write(
         }
     });
     Partial::open(
-        io,
-        host,
+        host.io(),
         out,
         reference,
         Box::new(move |opened| match opened {
@@ -146,7 +149,9 @@ struct More {
 /// owns `mark`. The run ends once, on whichever thread finds everything settled, and that thread owns `partial` and
 /// `failure`.
 struct Run {
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
+    /// Held until the run ends, its tail after the last chunk included: a graceful close of the host waits for it.
+    _admission: Admission,
     rows: usize,
     batch: usize,
     stop_after: Option<usize>,
@@ -255,16 +260,11 @@ impl Run {
         rows: RowFile,
         forcer: Arc<dyn Forcer>,
     ) {
-        let unit = match self.host.admit() {
-            Ok(unit) => unit,
-            Err(error) => {
-                return slot.complete((
-                    chunk,
-                    Err(ReferenceError::Engine(format!(
-                        "the host runtime would not take work: {error}"
-                    ))),
-                ));
-            }
+        let Some(admission) = self.host.admit() else {
+            return slot.complete((
+                chunk,
+                Err(ReferenceError::Engine("the host runtime takes no more work".to_owned())),
+            ));
         };
         let (prefix, forced) = (layout.prefix(chunk).to_vec(), layout.forced(chunk).to_vec());
         let run = Arc::new(ChunkRun {
@@ -277,7 +277,7 @@ impl Run {
             outcome: OnceLock::new(),
             slot: Some(slot),
             _run: Arc::clone(self),
-            _unit: unit,
+            _admission: admission,
         });
         let sink = ReferenceSink {
             run: Arc::clone(&run),
@@ -500,7 +500,7 @@ fn settled(reading: &impl Reading) -> Settled {
 /// The shared state of one chunk's run. The chunk ends when the last holder lets go: the sink, and every frame that
 /// encodes a row or waits for its write.
 struct ChunkRun {
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
     /// Let go of first when the chunk ends, so the file has no other handle than the run's own.
     rows: Option<RowFile>,
     chunk: usize,
@@ -511,8 +511,8 @@ struct ChunkRun {
     slot: Option<Slot<Ended>>,
     /// Keeps the run alive while a chunk is in flight.
     _run: Arc<Run>,
-    /// Held until the chunk ends: the host runtime takes frames only while a unit is admitted.
-    _unit: UnitGuard,
+    /// Held until the chunk ends: a graceful close of the host waits for the chunk.
+    _admission: Admission,
 }
 
 impl ChunkRun {
@@ -582,7 +582,10 @@ impl LogitsSink for ReferenceSink {
         }
         let logits = logits.to_vec();
         let held = Arc::clone(run);
-        let work = frame(Kind::Computed, step, move || {
+        let refused = run.host.spawn_unordered(move |ran| {
+            if !ran {
+                return;
+            }
             let record = encode_record(&logits);
             let Some(rows) = held.rows.as_ref() else {
                 return;
@@ -598,7 +601,7 @@ impl LogitsSink for ReferenceSink {
                 }),
             );
         });
-        if run.host.offer(work).is_err() {
+        if refused.is_err() {
             run.fail(format!("the host runtime refused the encoding of row {step}"));
         }
     }
@@ -609,126 +612,5 @@ impl LogitsSink for ReferenceSink {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-
-    use super::{Counters, Reading, Settled, settled};
-
-    /// A reading that records which stage was read, in order.
-    struct Fake {
-        counters: Counters,
-        marking: bool,
-        failed: bool,
-        limit: usize,
-        calls: RefCell<Vec<&'static str>>,
-    }
-
-    impl Reading for Fake {
-        fn counters(&self) -> Counters {
-            self.calls.borrow_mut().push("counters");
-            self.counters
-        }
-
-        fn marking(&self) -> bool {
-            self.calls.borrow_mut().push("marking");
-            self.marking
-        }
-
-        fn late(&self) -> (bool, usize) {
-            self.calls.borrow_mut().push("late");
-            (self.failed, self.limit)
-        }
-    }
-
-    /// Three chunks all started and concluded, the count recorded over the prefix of `prefix` chunks.
-    fn quiet(prefix: usize) -> Counters {
-        Counters {
-            next: 3,
-            concluded: 3,
-            recorded: prefix,
-            prefix,
-            broken: false,
-        }
-    }
-
-    fn decide(counters: Counters, marking: bool, failed: bool, limit: usize) -> (Settled, Vec<&'static str>) {
-        let fake = Fake {
-            counters,
-            marking,
-            failed,
-            limit,
-            calls: RefCell::new(Vec::new()),
-        };
-        let outcome = settled(&fake);
-        (outcome, fake.calls.into_inner())
-    }
-
-    #[test]
-    fn a_run_that_is_not_quiet_is_pending_and_reads_nothing_late() {
-        let open = Counters {
-            concluded: 2,
-            ..quiet(1)
-        };
-        let lagging = Counters {
-            recorded: 0,
-            ..quiet(1)
-        };
-        for counters in [open, lagging] {
-            assert_eq!(decide(counters, false, true, 3), (Settled::Pending, vec!["counters"]));
-        }
-        assert_eq!(
-            decide(quiet(1), true, true, 3),
-            (Settled::Pending, vec!["counters", "marking"])
-        );
-    }
-
-    #[test]
-    fn the_stages_are_read_counters_then_marking_then_late() {
-        let (_, calls) = decide(quiet(3), false, false, 3);
-        assert_eq!(calls, vec!["counters", "marking", "late"]);
-    }
-
-    #[test]
-    fn a_failure_read_late_ends_the_run_with_the_error() {
-        assert_eq!(decide(quiet(1), false, true, 3).0, Settled::Failed);
-        assert_eq!(decide(quiet(0), false, true, 3).0, Settled::Failed);
-    }
-
-    #[test]
-    fn a_run_without_failure_is_done_with_the_recorded_count() {
-        assert_eq!(decide(quiet(3), false, false, 3).0, Settled::Done { completed: 3 });
-        let capped = Counters {
-            next: 2,
-            concluded: 2,
-            ..quiet(2)
-        };
-        assert_eq!(decide(capped, false, false, 2).0, Settled::Done { completed: 2 });
-    }
-
-    #[test]
-    fn a_resume_past_the_limit_is_done() {
-        // `stop_after` below the completed count: the first chunk to start is already past the limit.
-        let resumed = Counters {
-            next: 5,
-            concluded: 5,
-            ..quiet(5)
-        };
-        assert_eq!(decide(resumed, false, false, 2).0, Settled::Done { completed: 5 });
-    }
-
-    #[test]
-    fn a_failed_count_write_ends_the_run_with_its_error_though_the_count_lags() {
-        let broken = Counters {
-            broken: true,
-            recorded: 1,
-            prefix: 2,
-            ..quiet(2)
-        };
-        assert_eq!(decide(broken, false, true, 3).0, Settled::Failed);
-    }
-
-    #[test]
-    fn a_run_without_failure_is_pending_while_more_chunks_are_to_start() {
-        assert_eq!(decide(quiet(3), false, false, 4).0, Settled::Pending);
-    }
-}
+#[path = "../../tests/unit/reference/run.rs"]
+mod tests;

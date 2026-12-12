@@ -1,5 +1,5 @@
 {
-  "checksum": "eb2961e8a299634df293216960976317c40665862cbc06a47c009fff336fba00",
+  "checksum": "2303a5b28a2ffb7bf867cc0eb4c08ae7d7704549b11f6b52f6e09ecabed1c5da",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -2980,6 +2980,59 @@
         {
           "Library": {
             "crate_name": "euhedral_inference_engine",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "euhedral-inference-eval 0.1.0": {
+      "common_attrs": {
+        "deps": [
+          {
+            "id": "euhedral-core 0.1.0",
+            "target": "euhedral_core"
+          },
+          {
+            "id": "euhedral-data-structures 0.1.0",
+            "target": "euhedral_data_structures"
+          },
+          {
+            "id": "euhedral-gpu 0.1.0",
+            "target": "euhedral_gpu"
+          },
+          {
+            "id": "euhedral-graph 0.1.0",
+            "target": "euhedral_graph"
+          },
+          {
+            "id": "euhedral-hashing 0.1.0",
+            "target": "euhedral_hashing"
+          },
+          {
+            "id": "euhedral-io 0.1.0",
+            "target": "euhedral_io"
+          },
+          {
+            "id": "thiserror 2.0.21",
+            "target": "thiserror"
+          }
+        ],
+        "deps_dev": [
+          {
+            "id": "tempfile 3.27.0",
+            "target": "tempfile"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "euhedral_inference_eval",
+      "name": "euhedral-inference-eval",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "euhedral_inference_eval",
             "crate_root": "src/lib.rs"
           }
         }
@@ -11026,6 +11079,7 @@
     "euhedral-inference-cuda 0.1.0": "rust/crates/cuda",
     "euhedral-inference-edrl 0.1.0": "rust/crates/edrl",
     "euhedral-inference-engine 0.1.0": "rust/crates/engine",
+    "euhedral-inference-eval 0.1.0": "rust/crates/eval",
     "euhedral-inference-host-gemv 0.1.0": "rust/crates/host-gemv",
     "euhedral-inference-hub-deps 0.1.0": "rust/crates/hub-deps",
     "euhedral-inference-model 0.1.0": "rust/crates/model",

@@ -14,6 +14,7 @@ euhedral-graph.workspace = true
 euhedral-hashing.workspace = true
 euhedral-inference-cuda = { path = "../cuda" }
 euhedral-inference-engine = { path = "../engine" }
+euhedral-inference-model = { path = "../model" }
 euhedral-inference-quantization = { path = "../quantization" }
 euhedral-inference-runtime = { path = "../runtime" }
 euhedral-inference-settings = { path = "../settings" }

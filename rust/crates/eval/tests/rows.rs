@@ -12,20 +12,15 @@
 )]
 
 use std::fs;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, LogitsSink};
+use euhedral_inference_eval::rows::{ReferenceRows, RowInput, RowSink, RowTask};
 use euhedral_inference_quantization::kld::{self, Reference};
-use euhedral_inference_quantization::rows::{ReferenceRows, RowInput, RowSink, RowTask};
-use euhedral_inference_runtime::Handoff;
-use euhedral_inference_runtime::lattice_config;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ModelSettings, Settings};
-use euhedral_io::AsyncIo;
+use euhedral_io::AsyncIoOptions;
 
 const FIELDS: usize = 2;
 const CONTEXT: usize = 40;
@@ -55,6 +50,11 @@ fn expected_fields(logits: &[u8], row: &kld::Row<'_>, forced: usize) -> [f64; FI
             u32::from(u16::from_le_bytes([logits[0], logits[1]])) << 16,
         )),
     ]
+}
+
+fn host() -> Arc<HostRuntime> {
+    let settings = Settings::with_model(ModelSettings::default());
+    Arc::new(HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts"))
 }
 
 fn await_value<T>(handoff: &Handoff<T>) -> T {
@@ -96,20 +96,10 @@ fn every_step_is_read_and_scored_in_frames_and_the_values_come_back_in_step_orde
     });
     fs::write(&path, &bytes).unwrap();
 
-    let settings = Settings::with_model(ModelSettings::default());
-    let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-    let io = AsyncIo::open().expect("the asynchronous I/O opens");
-    lattice
-        .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-        .expect("the lattice takes the I/O");
-    let host = Lake::new(
-        Arc::clone(&lattice),
-        NonZeroUsize::new(2).unwrap(),
-        Duration::from_secs(1),
-    );
+    let host = host();
 
-    let reference = await_value(&Reference::read(&io, &path)).unwrap();
-    let file = Arc::new(await_value(&kld::open_records(&io, &path)).unwrap());
+    let reference = await_value(&Reference::read(host.io(), &path)).unwrap();
+    let file = Arc::new(await_value(&kld::open_records(host.io(), &path)).unwrap());
     let steps = reference.records();
     assert_eq!(steps, 19);
 
@@ -121,7 +111,7 @@ fn every_step_is_read_and_scored_in_frames_and_the_values_come_back_in_step_orde
             row_bytes: reference.row_bytes(),
         },
     });
-    let (mut sink, engine, values) = RowSink::new(Arc::clone(&io), Arc::clone(&host), task, steps).unwrap();
+    let (mut sink, engine, values) = RowSink::new(Arc::clone(&host), task, steps).unwrap();
     for step in 0..steps {
         sink.row(step, reference.forced(1)[step], &logits(step));
     }
@@ -144,9 +134,7 @@ fn every_step_is_read_and_scored_in_frames_and_the_values_come_back_in_step_orde
         assert_eq!(&scored[step * FIELDS..(step + 1) * FIELDS], &expected, "step {step}");
     }
 
-    host.complete_gracefully();
-    io.complete();
-    lattice.close();
+    host.close_gracefully(Instant::now() + Duration::from_secs(60));
 }
 
 #[test]
@@ -154,19 +142,9 @@ fn a_row_past_the_run_or_a_short_reference_record_fails_the_run_with_the_reason(
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("short.bin");
     fs::write(&path, vec![0u8; 100]).unwrap();
-    let settings = Settings::with_model(ModelSettings::default());
-    let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-    let io = AsyncIo::open().expect("the asynchronous I/O opens");
-    lattice
-        .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-        .expect("the lattice takes the I/O");
-    let host = Lake::new(
-        Arc::clone(&lattice),
-        NonZeroUsize::new(2).unwrap(),
-        Duration::from_secs(1),
-    );
+    let host = host();
 
-    let file = Arc::new(await_value(&kld::open_records(&io, &path)).unwrap());
+    let file = Arc::new(await_value(&kld::open_records(host.io(), &path)).unwrap());
     let task = Arc::new(Scoring {
         rows: ReferenceRows {
             file,
@@ -174,7 +152,7 @@ fn a_row_past_the_run_or_a_short_reference_record_fails_the_run_with_the_reason(
             row_bytes: 160,
         },
     });
-    let (mut sink, _engine, values) = RowSink::new(Arc::clone(&io), Arc::clone(&host), task, 2).unwrap();
+    let (mut sink, _engine, values) = RowSink::new(Arc::clone(&host), task, 2).unwrap();
     sink.row(0, 1, &logits(0));
     sink.row(5, 1, &logits(1));
     drop(sink);
@@ -184,9 +162,7 @@ fn a_row_past_the_run_or_a_short_reference_record_fails_the_run_with_the_reason(
         "{why}"
     );
 
-    host.complete_gracefully();
-    io.complete();
-    lattice.close();
+    host.close_gracefully(Instant::now() + Duration::from_secs(60));
 }
 
 /// A task whose computation panics at one step.
@@ -205,20 +181,9 @@ impl RowTask for PanicsAt {
 
 #[test]
 fn a_panic_while_scoring_a_row_fails_the_run_naming_the_step_and_never_records_zeros() {
-    let settings = Settings::with_model(ModelSettings::default());
-    let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-    let io = AsyncIo::open().expect("the asynchronous I/O opens");
-    lattice
-        .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-        .expect("the lattice takes the I/O");
-    let host = Lake::new(
-        Arc::clone(&lattice),
-        NonZeroUsize::new(2).unwrap(),
-        Duration::from_secs(1),
-    );
+    let host = host();
 
-    let (mut sink, _engine, values) =
-        RowSink::new(Arc::clone(&io), Arc::clone(&host), Arc::new(PanicsAt(3)), 6).unwrap();
+    let (mut sink, _engine, values) = RowSink::new(Arc::clone(&host), Arc::new(PanicsAt(3)), 6).unwrap();
     for step in 0..6 {
         sink.row(step, 1, &logits(step));
     }
@@ -226,7 +191,72 @@ fn a_panic_while_scoring_a_row_fails_the_run_naming_the_step_and_never_records_z
     let why = await_value(&values).expect_err("the run fails instead of reporting a zero for step 3");
     assert!(why.contains("step 3 has no values"), "{why}");
 
-    host.complete_gracefully();
-    io.complete();
-    lattice.close();
+    host.close_gracefully(Instant::now() + Duration::from_secs(60));
+}
+
+/// A task with no reference records: each step's value is its forced token.
+struct Forced;
+
+impl RowTask for Forced {
+    fn fields(&self) -> usize {
+        1
+    }
+
+    fn compute(&self, input: &RowInput, out: &mut [f64]) {
+        out[0] = f64::from(input.forced);
+    }
+}
+
+fn outcome(steps: usize) -> GenerationOutcome {
+    GenerationOutcome {
+        reason: FinishReason::Length,
+        prompt_tokens: 0,
+        generated: steps,
+        elapsed: Duration::ZERO,
+        cached_prompt_tokens: 0,
+    }
+}
+
+/// A graceful close of the host waits for a run in flight: the rows that arrive while it is under way are still
+/// computed, the run hands over its values, and only then does the host report its close.
+#[test]
+fn a_graceful_close_lets_a_run_in_flight_compute_its_rows_and_then_completes() {
+    let host = host();
+    let (mut sink, engine, values) = RowSink::new(Arc::clone(&host), Arc::new(Forced), 3).unwrap();
+    let closed = Handoff::new();
+    let sender = Arc::clone(&closed);
+    assert!(host.on_complete(Box::new(move || sender.send(()))).is_ok());
+    host.close_gracefully(Instant::now() + Duration::from_secs(60));
+    assert!(!closed.is_set(), "the host closed while a run was in flight");
+
+    for step in 0..3 {
+        sink.row(step, 10 + step as u32, &logits(step));
+    }
+    sink.finished(outcome(3));
+    drop(sink);
+    assert_eq!(await_value(&engine).generated, 3);
+    assert_eq!(await_value(&values).unwrap(), vec![10.0, 11.0, 12.0]);
+    await_value(&closed);
+}
+
+/// A forced close of the host cuts a run off: the sink the engine lets go of reports the run failed, the values come
+/// back as the failure, and nothing waits.
+#[test]
+fn a_forced_close_fails_a_run_in_flight_when_the_engine_lets_go_of_its_sink() {
+    let host = host();
+    let (mut sink, engine, values) = RowSink::new(Arc::clone(&host), Arc::new(Forced), 3).unwrap();
+    sink.row(0, 10, &logits(0));
+    host.close();
+    drop(sink);
+    assert!(matches!(await_value(&engine).reason, FinishReason::Failed(_)));
+    await_value(&values).expect_err("the run did not compute every step");
+}
+
+/// A host that no longer takes work refuses the run before any row is taken.
+#[test]
+fn a_run_on_a_closed_host_is_refused() {
+    let host = host();
+    host.close();
+    let refused = RowSink::new(Arc::clone(&host), Arc::new(Forced), 3).err();
+    assert!(refused.is_some(), "a closed host took a run");
 }

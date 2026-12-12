@@ -15,26 +15,24 @@
     reason = "a test file: it waits on the hand-offs of the runs it starts and stops on a failed unwrap"
 )]
 
-mod checkpoint_support;
-
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use checkpoint_support::World;
 use euhedral_inference_engine::{Composite, EngineRuntime, Replacement};
+use euhedral_inference_eval::reference::Forcer;
+use euhedral_inference_eval::score::{Scorer, Source, score};
 use euhedral_inference_quantization::assemble::{AssembleError, Done, SourceSet, view, write};
 use euhedral_inference_quantization::kld::{self, Reference};
 use euhedral_inference_quantization::mixed::{Allocation, QuantOption};
-use euhedral_inference_quantization::reference::Forcer;
 use euhedral_inference_quantization::score::device::Geometry;
 use euhedral_inference_quantization::score::summary::FIELDS;
-use euhedral_inference_quantization::score::{Scorer, Source, score};
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ByteSize, ModelSettings, Settings, SpeculationMode};
+use euhedral_io::AsyncIoOptions;
 
 const WAIT: Duration = Duration::from_secs(20 * 60);
 const ROWS: usize = 4;
@@ -51,7 +49,13 @@ fn property(key: &str) -> String {
 }
 
 /// The values of every chunk, one run of the engine over `artifact` and `composite`.
-fn scored(artifact: &Path, composite: Composite, library: &Path, reference: &Path) -> Vec<Vec<f64>> {
+fn scored(
+    host: &Arc<HostRuntime>,
+    artifact: &Path,
+    composite: Composite,
+    library: &Path,
+    reference: &Path,
+) -> Vec<Vec<f64>> {
     let mut header = [0u8; HEADER_BYTES];
     File::open(reference).unwrap().read_exact(&mut header).unwrap();
     let (context, _, _) = Reference::parse_header(&header).unwrap();
@@ -83,7 +87,7 @@ fn scored(artifact: &Path, composite: Composite, library: &Path, reference: &Pat
         record_bytes: header.row_bytes(),
         group: BATCH * ROWS,
     };
-    let scorer = Scorer::open(&runtime, geometry).expect("the scorer opens");
+    let scorer = Scorer::open(&runtime, host, geometry).expect("the scorer opens");
     let forcer: Arc<dyn Forcer> = Arc::clone(&runtime) as Arc<dyn Forcer>;
     let source = Source {
         forcer,
@@ -140,14 +144,21 @@ fn a_view_of_one_source_scores_as_it_and_a_composite_scores_as_the_file_written_
     let other_path = PathBuf::from(property("euhedral.qwen.nvfp4-artifact"));
     let reference = PathBuf::from(property("euhedral.quantization.score-reference"));
 
-    let world = World::start();
+    let host = Arc::new(
+        HostRuntime::start(
+            &Settings::with_model(ModelSettings::default()),
+            AsyncIoOptions::default(),
+            |frame, _| drop(frame),
+        )
+        .expect("the host starts"),
+    );
     let artifacts = BTreeMap::from([(BASE, base_path.clone()), (OTHER, other_path.clone())]);
-    let sources = call(|done| SourceSet::open(&world.io, &artifacts, BASE, 8 << 20, done)).unwrap();
+    let sources = call(|done| SourceSet::open(host.io(), &artifacts, BASE, 8 << 20, done)).unwrap();
     let every = || sources.projections().iter().cloned();
     let down: Vec<String> = every().filter(|name| name.ends_with("/mlp/down")).collect();
     assert!(!down.is_empty(), "the sources hold no mlp/down projection");
 
-    let source = scored(&base_path, Composite::default(), &library, &reference);
+    let source = scored(&host, &base_path, Composite::default(), &library, &reference);
     let pure = Composite {
         replacements: vec![Replacement {
             source: base_path.clone(),
@@ -155,7 +166,7 @@ fn a_view_of_one_source_scores_as_it_and_a_composite_scores_as_the_file_written_
         }],
         draft_depth: None,
     };
-    let identity = scored(&base_path, pure, &library, &reference);
+    let identity = scored(&host, &base_path, pure, &library, &reference);
     assert_same(
         &source,
         &identity,
@@ -170,17 +181,17 @@ fn a_view_of_one_source_scores_as_it_and_a_composite_scores_as_the_file_written_
         }],
         draft_depth: Some(DRAFT_DEPTH),
     };
-    let composite = scored(&base_path, mixed, &library, &reference);
+    let composite = scored(&host, &base_path, mixed, &library, &reference);
 
     // The directory and the file it holds go when the guard drops, on a failed assertion too.
     let directory = tempfile::Builder::new().prefix("assembled-").tempdir().unwrap();
     let out = directory.path().join("mixed.edrl");
     let allocation = Allocation::new(down.into_iter().map(|name| (name, OTHER)).collect());
     let assembled = view(&sources, &allocation, Some(DRAFT_DEPTH)).unwrap();
-    call(|done| write(&world.io, &world.host, &assembled, &out, 8 << 20, done)).unwrap();
-    let written = scored(&out, Composite::default(), &library, &reference);
+    call(|done| write(host.io(), &host, &assembled, &out, 8 << 20, done)).unwrap();
+    let written = scored(&host, &out, Composite::default(), &library, &reference);
     assert_same(&composite, &written, "the composite against the file written for it");
     assert_eq!(chunk_kl(&composite), chunk_kl(&written));
     drop(directory);
-    world.finish();
+    host.close_gracefully(Instant::now() + WAIT);
 }
