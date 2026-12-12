@@ -63,7 +63,6 @@ rust_test(
     crate = ":euhedral_inference_engine",
     crate_features = ["test-oracles"],
     deps = [
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/test-support:test_support",
@@ -83,7 +82,6 @@ rust_doc_test(
     name = "doc_test",
     crate = ":euhedral_inference_engine",
     deps = [
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/test-support:test_support",
@@ -123,7 +121,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -188,7 +185,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -253,7 +249,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -319,7 +314,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -384,7 +378,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -449,7 +442,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -514,7 +506,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -579,7 +570,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -644,7 +634,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -709,7 +698,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -774,7 +762,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -839,7 +826,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -904,7 +890,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -969,7 +954,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -1034,7 +1018,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -1099,7 +1082,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
@@ -1164,7 +1146,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_engine",
-        "//rust/crates/bench:euhedral_inference_bench",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",

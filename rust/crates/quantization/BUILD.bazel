@@ -20,8 +20,8 @@ rust_library(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -34,7 +34,6 @@ rust_library(
     crate_name = "euhedral_inference_quantization",
     crate_root = "src/lib.rs",
     deps = [
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -111,8 +110,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -136,7 +135,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -187,8 +185,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -212,7 +210,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -263,8 +260,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -288,7 +285,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -339,8 +335,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -364,7 +360,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -415,8 +410,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -440,7 +435,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -491,8 +485,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -516,7 +510,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -567,8 +560,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -592,7 +585,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -643,8 +635,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -668,7 +660,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -719,8 +710,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -744,7 +735,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -795,8 +785,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -820,7 +810,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -871,8 +860,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -896,7 +885,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -947,8 +935,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -972,7 +960,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1023,8 +1010,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1048,7 +1035,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1099,8 +1085,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1124,7 +1110,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1175,8 +1160,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1200,7 +1185,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1251,8 +1235,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1276,7 +1260,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1327,8 +1310,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1352,7 +1335,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1403,8 +1385,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1428,7 +1410,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1479,8 +1460,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1504,7 +1485,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1555,8 +1535,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1580,7 +1560,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1631,8 +1610,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1656,7 +1635,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1707,8 +1685,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1732,7 +1710,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1783,8 +1760,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1808,7 +1785,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1859,8 +1835,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1884,7 +1860,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -1935,8 +1910,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1960,7 +1935,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2011,8 +1985,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2036,7 +2010,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2087,8 +2060,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2114,7 +2087,6 @@ rust_test(
     ],
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2165,8 +2137,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2190,7 +2162,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2241,8 +2212,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2266,7 +2237,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2317,8 +2287,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2342,7 +2312,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2393,8 +2362,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2418,7 +2387,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2469,8 +2437,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2494,7 +2462,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2545,8 +2512,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2570,7 +2537,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2621,8 +2587,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2646,7 +2612,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2697,8 +2662,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2722,7 +2687,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2773,8 +2737,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2798,7 +2762,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2849,8 +2812,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2874,7 +2837,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -2925,8 +2887,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2950,7 +2912,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -3001,8 +2962,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -3026,7 +2987,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -3077,8 +3037,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -3102,7 +3062,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -3153,8 +3112,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -3178,7 +3137,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -3229,8 +3187,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -3254,7 +3212,6 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_quantization",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",

@@ -116,3 +116,8 @@ impl Reader {
         self.members
     }
 }
+
+/// A JSON null is the same as an absent field.
+pub(crate) fn present(value: Option<&JsonValue>) -> Option<&JsonValue> {
+    value.filter(|value| **value != JsonValue::Null)
+}

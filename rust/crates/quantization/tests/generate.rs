@@ -630,8 +630,8 @@ fn a_run_with_no_prompts_ends_at_once_having_written_nothing() {
 /// keys and a description that is not text, printed as Python's `json.dumps` prints them.
 #[test]
 fn a_tool_is_printed_into_the_prompt_as_written() {
-    use euhedral_inference_api_protocol::template::{TemplateOptions, render_tool_objects};
     use euhedral_inference_quantization::generate::prompt::parse;
+    use euhedral_inference_tokenizer::template::{TemplateOptions, render_tool_objects};
 
     let line = r#"{"id":"t","messages":[{"role":"user","content":"hi"}],"tools":[{"parameters":{"b":1,"a":[1,2]},"name":"f","description":7,"extra":null},{"type":"function","function":{"name":"g"}}]}"#;
     let (id, messages, tools) = parse(line).unwrap();

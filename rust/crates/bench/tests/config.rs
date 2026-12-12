@@ -17,9 +17,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use euhedral_inference_bench::config::{ConfigError, Options, Scenario, ScenarioKind};
 use euhedral_inference_bench::cpus::CpuSelection;
-use euhedral_inference_bench::prompt::PromptCorpus;
 use euhedral_inference_bench::run::generation;
 use euhedral_inference_engine::sampling::SamplingConfig;
+use euhedral_inference_tokenizer::prompt::PromptCorpus;
 
 fn configs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/bench/configs")

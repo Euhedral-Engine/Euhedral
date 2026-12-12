@@ -1,7 +1,7 @@
 use toktrie::TokenId;
 
 use super::*;
-use crate::tool_definition::ToolDefinition;
+use crate::ToolDefinition;
 
 const WEATHER: &str = r#"{"type":"object","properties":{"city":{"type":"string"},"units":{"enum":["metric","imperial"]}},
  "required":["city"],"additionalProperties":false}"#;

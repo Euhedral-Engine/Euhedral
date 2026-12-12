@@ -6,7 +6,9 @@
 
 use std::collections::HashSet;
 
+use crate::ToolDefinition;
 use crate::error::ApiError;
+use crate::fields::{check_keys, is_function_name};
 use crate::generation::{Defaults, GenerationRequest, GenerationSettings, Sampling};
 use crate::json::JsonValue;
 use crate::pipeline::ToolChoice;
@@ -15,9 +17,9 @@ use crate::response_format::ResponseFormat;
 use crate::responses::ResponsesRequest;
 use crate::served_model::require_served_model;
 use crate::template::{AssistantMessage, ContentPart, Effort, Message, TemplateOptions, ToolCall};
-use crate::tool_calling::{FunctionTool, ToolCalling, check_keys, is_function_name, is_parameter_name, parameters};
-use crate::tool_definition::ToolDefinition;
+use crate::tool_calling::{FunctionTool, ToolCalling, is_parameter_name, parameters};
 use crate::tool_results::ToolResults;
+use crate::wire::present;
 
 /// The prefix of the opaque reasoning token: its UTF-8 text in URL-safe base64, not encrypted.
 pub const ENCRYPTED_PREFIX: &str = "euhedral:";
@@ -155,11 +157,6 @@ fn echo(request: &ResponsesRequest, tools: &ToolCalling, thinking: &TemplateOpti
         ("store".to_owned(), JsonValue::Bool(false)),
         ("metadata".to_owned(), metadata),
     ])
-}
-
-/// A JSON null is the same as an absent field.
-pub(crate) fn present(value: Option<&JsonValue>) -> Option<&JsonValue> {
-    value.filter(|value| **value != JsonValue::Null)
 }
 
 fn check_other_fields(fields: &[(String, JsonValue)]) -> Result<(), ApiError> {
@@ -867,4 +864,5 @@ fn sampling(request: &ResponsesRequest, defaults: &Defaults) -> Result<Sampling,
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/responses_mapper.rs"]
 mod tests;

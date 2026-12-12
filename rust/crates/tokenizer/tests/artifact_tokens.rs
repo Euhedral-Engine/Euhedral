@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use euhedral_inference_api_protocol::template::{
+use euhedral_inference_tokenizer::template::{
     AssistantMessage, CONTROL_TOKENS, ContentPart, JsonValue, Message, TemplateInput, TemplateOptions, ToolCall,
     ToolDefinition, render,
 };

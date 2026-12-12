@@ -689,7 +689,7 @@ mod tests {
         assert_eq!(fields, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     }
 
-    const CHECKPOINT_TEMPLATE: &str = include_str!("../../../api-protocol/tests/data/qwen-chat-template.jinja");
+    const CHECKPOINT_TEMPLATE: &str = include_str!("../../../tokenizer/tests/data/qwen-chat-template.jinja");
 
     /// A byte-level tokenizer with the given added tokens (ids from 256 up), the first being the EOS.
     fn tokenizer_json(added: &[&str]) -> Value {

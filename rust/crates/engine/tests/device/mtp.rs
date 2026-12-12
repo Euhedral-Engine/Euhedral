@@ -30,9 +30,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::common;
-use euhedral_inference_bench::prompt::PromptCorpus;
-use euhedral_inference_bench::prompt::words::DEFAULT_SEED;
 use euhedral_inference_edrl::{ReadPlan, Region, TokenizerFooter, TokenizerSection};
+use euhedral_inference_tokenizer::prompt::PromptCorpus;
+use euhedral_inference_tokenizer::prompt::words::DEFAULT_SEED;
 
 use common::Card;
 use euhedral_inference_engine::EngineRuntime;

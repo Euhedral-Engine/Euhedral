@@ -75,12 +75,8 @@ TOOLS = {XTASK, BAZEL_GEN}
 # Edges that predate the layers and are allowed until the change that removes them: (crate, dependency) -> the kinds
 # of dependency it covers (None is a normal dependency). Each entry is deleted when its condition holds.
 TEMPORARY = {
-    # Deleted when the engine no longer dev-depends on the bench crate.
-    (ENGINE, BENCH): {"dev"},
     # Deleted when quantization no longer depends on the engine.
     (QUANTIZATION, ENGINE): {None},
-    # Deleted when quantization no longer depends on the API protocol.
-    (QUANTIZATION, API_PROTOCOL): {None},
 }
 # Crates whose normal and build dependencies on workspace crates are exactly a fixed set (below the layer rule): the
 # crates with none, and those whose full set is fixed. Their dev-dependencies may name only the crate itself and
@@ -264,9 +260,8 @@ def self_test(meta, texts):
           f"{QUANTIZATION} (layer 3) may not have a build dependency on {ENGINE}", edge=(QUANTIZATION, ENGINE, "build"))
     plant("quantization dev-depending on the engine", f"{QUANTIZATION} (layer 3) may not have a dev-dependency on {ENGINE}",
           edge=(QUANTIZATION, ENGINE, "dev"))
-    plant("quantization build-depending on the API protocol",
-          f"{QUANTIZATION} (layer 3) may not have a build dependency on {API_PROTOCOL}",
-          edge=(QUANTIZATION, API_PROTOCOL, "build"))
+    plant("quantization depending on the API protocol (the same layer)",
+          f"{QUANTIZATION} (layer 3) may not have a dependency on {API_PROTOCOL}", edge=(QUANTIZATION, API_PROTOCOL))
     plant("a dependency on a tool", f"{EDRL} may not depend on {XTASK}: it is a repository tool", edge=(EDRL, XTASK))
     plant("a tool depending on a workspace crate", f"{BAZEL_GEN} is a repository tool: it may not depend on {SETTINGS}",
           edge=(BAZEL_GEN, SETTINGS, "dev"))
@@ -274,15 +269,17 @@ def self_test(meta, texts):
           edge=(XTASK, "euhedral-hashing"))
     plant("a denied crate (level-zero)", "may not depend on level-zero-sys", edge=(EDRL, "level-zero-sys"))
     plant("a denied crate (core_affinity)", "may not depend on core_affinity", edge=(SETTINGS, "core_affinity"))
-    plant("an engine normal dependency on bench (the exemption is for a dev-dependency)",
+    plant("an engine normal dependency on bench",
           f"{ENGINE} (layer 3) may not have a dependency on {BENCH}", edge=(ENGINE, BENCH))
+    plant("an engine dev-dependency on bench (the same layer)",
+          f"{ENGINE} (layer 3) may not have a dev-dependency on {BENCH}", edge=(ENGINE, BENCH, "dev"))
     plant("an engine build dependency on bench", f"{ENGINE} (layer 3) may not have a build dependency on {BENCH}",
           edge=(ENGINE, BENCH, "build"))
-    plant("an engine dev-dependency on quantize (the exemption names bench)",
+    plant("an engine dev-dependency on quantize",
           f"{ENGINE} (layer 3) may not have a dev-dependency on {QUANTIZE}", edge=(ENGINE, QUANTIZE, "dev"))
     plant("an engine dev-dependency on quantization (the same layer)",
           f"{ENGINE} (layer 3) may not have a dev-dependency on {QUANTIZATION}", edge=(ENGINE, QUANTIZATION, "dev"))
-    plant("a quantization dependency on the API server (the exemption names engine and the API protocol)",
+    plant("a quantization dependency on the API server (the exemption names the engine)",
           f"{QUANTIZATION} (layer 3) may not have a dependency on {API_SERVER}", edge=(QUANTIZATION, API_SERVER))
     plant("a quantization dependency on bench", f"{QUANTIZATION} (layer 3) may not have a dependency on {BENCH}",
           edge=(QUANTIZATION, BENCH))
@@ -317,9 +314,7 @@ def self_test(meta, texts):
         (EDRL, TEST_SUPPORT, "dev", "a dev-dependency on a lower layer"),
         (EDRL, EDRL, "dev", "a dev-dependency on the crate itself"),
         (SETTINGS, "serde_json", "dev", "a dev-dependency on an external crate"),
-        (ENGINE, BENCH, "dev", "the engine's dev-dependency on bench"),
         (QUANTIZATION, ENGINE, None, "quantization's dependency on the engine"),
-        (QUANTIZATION, API_PROTOCOL, None, "quantization's dependency on the API protocol"),
     )
     for crate, dependency, kind, description in allowed:
         planted = copy.deepcopy(meta)
