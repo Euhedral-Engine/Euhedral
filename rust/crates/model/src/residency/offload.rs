@@ -429,7 +429,7 @@ fn window_slot_bytes(largest: u64) -> u64 {
 /// window. The embedding and the output head stay in host memory (read in place); then each object goes to host memory
 /// while the arena and the window that the remaining objects would need fit the host budget, and from the first that
 /// does not, every object goes to the file.
-pub fn tiers(objects: &[WeightObject<'_>], selection: &[usize], inputs: &OffloadInputs, device_fits: bool) -> Reach {
+fn tiers(objects: &[WeightObject<'_>], selection: &[usize], inputs: &OffloadInputs, device_fits: bool) -> Reach {
     let slots = inputs.staging_slots;
     let window_slots = inputs.window_slots;
     let budget = inputs.host_budget;

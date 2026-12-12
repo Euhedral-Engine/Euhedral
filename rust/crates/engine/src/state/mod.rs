@@ -21,7 +21,7 @@ use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_model::state::attention::{AttentionScratch, DrafterBuffers};
 use euhedral_inference_model::state::gdn::GdnStates;
 use euhedral_inference_model::state::kv::KvCache;
-pub use euhedral_inference_model::state::kv::KvView;
+use euhedral_inference_model::state::kv::KvView;
 use euhedral_inference_model::state::{SequenceDevice, SequenceId};
 
 /// A quantum's cache was not reserved exactly once since the quantum before it.

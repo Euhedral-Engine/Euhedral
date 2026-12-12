@@ -33,8 +33,10 @@ pub enum AccountError {
         setting_to_raise(*consumer)
     )]
     Exceeds { consumer: Consumer, bytes: u64, left: u64 },
+    /// The bytes of the expert slots asked for do not fit 64 bits.
     #[error("{count} expert slots of {slot_bytes} bytes overflow 64 bits")]
     ExpertSlotsOverflow { count: u32, slot_bytes: u64 },
+    /// The memory planner has no device budget for the expert pool, whatever the plan admitted.
     #[error("the planner has no budget for {count} expert slots of {slot_bytes} bytes on the device")]
     NoExpertBudget { count: u32, slot_bytes: u64 },
 }
