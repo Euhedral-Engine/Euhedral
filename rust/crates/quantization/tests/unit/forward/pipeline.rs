@@ -10,7 +10,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use euhedral_gpu::fake::{FakeEnqueue, FakeGpu, FakeLaneEnqueue, FakeQueue};
@@ -21,7 +21,7 @@ use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
-use super::{CallError, Calls, Done, ForwardError, Pipeline, Site};
+use super::{CallError, Calls, Done, ForwardError, Pass, Pipeline, Shared, Site};
 
 const HANG: Duration = Duration::from_secs(60);
 const SLOTS: usize = 3;
@@ -196,10 +196,18 @@ impl Script {
 /// A slot that counts when it is dropped, which is when its KV lease is released.
 struct Probe {
     drops: Arc<AtomicUsize>,
+    /// The pipeline's shared state, once the pipeline is built, and whether the caller was still owed its answer when
+    /// a slot was freed.
+    shared: Arc<OnceLock<Weak<Shared<Fake>>>>,
+    owed: Arc<AtomicBool>,
 }
 
 impl Drop for Probe {
     fn drop(&mut self) {
+        let shared = self.shared.get().and_then(Weak::upgrade);
+        if shared.is_some_and(|shared| shared.done.is_set()) {
+            self.owed.store(true, Ordering::SeqCst);
+        }
         self.drops.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -323,6 +331,8 @@ struct Rig {
     running: Arc<AtomicBool>,
     retired: Arc<AtomicUsize>,
     drops: Arc<AtomicUsize>,
+    /// A slot was freed while the caller was still owed its answer.
+    owed: Arc<AtomicBool>,
 }
 
 fn rig(running: bool) -> Rig {
@@ -362,9 +372,12 @@ fn rig(running: bool) -> Rig {
         running: Arc::clone(&running),
         retired: Arc::clone(&retired),
     };
+    let (shared, owed) = (Arc::new(OnceLock::new()), Arc::new(AtomicBool::new(false)));
     let slots = (0..SLOTS)
         .map(|_| Probe {
             drops: Arc::clone(&drops),
+            shared: Arc::clone(&shared),
+            owed: Arc::clone(&owed),
         })
         .collect();
     let pipeline = Pipeline::new(
@@ -377,6 +390,7 @@ fn rig(running: bool) -> Rig {
         Arc::clone(&host),
     )
     .expect("the pipeline is built");
+    assert!(shared.set(Arc::downgrade(&pipeline.shared)).is_ok());
     Rig {
         gpu,
         host,
@@ -384,6 +398,7 @@ fn rig(running: bool) -> Rig {
         running,
         retired,
         drops,
+        owed,
     }
 }
 
@@ -578,6 +593,10 @@ fn a_forced_close_frees_the_slots_only_once_the_device_is_through_with_the_pass(
         SLOTS,
         "the slots are freed once the device is through with the pass"
     );
+    assert!(
+        !rig.owed.load(Ordering::SeqCst),
+        "a slot was freed before the caller's answer was taken from the pipeline"
+    );
 }
 
 #[test]
@@ -653,4 +672,89 @@ fn a_failed_launch_keeps_its_marker_for_the_retirement() {
         Some(1),
         "the marker of the failed submission is kept"
     );
+}
+
+#[test]
+fn a_forced_close_of_an_idle_pipeline_frees_its_state_at_once_and_tells_no_one() {
+    for strand in [false, true] {
+        let rig = rig(true);
+        let script = Script::new(4, 2);
+        assert!(rig.pass(&script).is_ok());
+        assert_eq!(rig.drops.load(Ordering::SeqCst), 0, "the slots rest between passes");
+        if strand {
+            rig.host.close();
+            rig.pipeline.strand();
+        } else {
+            rig.pipeline.close();
+        }
+        assert_eq!(rig.drops.load(Ordering::SeqCst), SLOTS, "strand: {strand}");
+    }
+}
+
+#[test]
+fn closing_the_host_and_stranding_lets_go_of_the_owner_the_caller_held_and_tells_it_unfenced() {
+    let owner = Arc::new(rig(false));
+    let script = Script::new(5, 3);
+    let (ended, watched) = (Handoff::new(), Arc::downgrade(&owner));
+    let (tell, held) = (Arc::clone(&ended), Arc::clone(&owner));
+    // The caller's continuation holds the owner of the pipeline, as a run does.
+    let done: Done = Box::new(move |result| {
+        let _ = &held;
+        tell.send(result);
+    });
+    owner
+        .pipeline
+        .run(Arc::clone(&script), 5, 3, done)
+        .expect("the pass starts");
+    script.queued.wait(HANG).expect("the last tail was never queued");
+    owner.host.close();
+    owner.pipeline.strand();
+    let result = ended.wait(HANG).expect("the caller was never told");
+    assert!(matches!(result, Err(ForwardError::Unfenced(_))), "{result:?}");
+    drop(owner);
+    assert!(
+        watched.upgrade().is_none(),
+        "the owner is still held after the pass was ended"
+    );
+}
+
+/// A pass whose batch `index` was refused after an earlier one retired: the caller hears the refusal.
+fn refused_after_a_batch_retired(close_the_host_first: bool) {
+    let rig = rig(true);
+    let ended = Handoff::new();
+    let tell = Arc::clone(&ended);
+    rig.pipeline.shared.done.send(Box::new(move |result| tell.send(result)));
+    assert!(rig.pipeline.shared.idle.take().is_some());
+    let pass = Arc::new(Pass::<Fake> {
+        state: Arc::clone(&rig.pipeline.shared),
+        failed: AtomicBool::new(false),
+        failure: Handoff::empty(),
+        // Three batches, the first started and retired: the two that were refused are all that is left.
+        remaining: AtomicU32::new(2),
+        told: AtomicBool::new(false),
+        _admission: rig.host.admit().expect("the host admits"),
+    });
+    if close_the_host_first {
+        rig.host.close();
+    }
+    assert!(rig.pipeline.refused(&pass, 1, 3, "the graph is closed").is_ok());
+    let result = ended.wait(HANG).expect("the caller was never told");
+    assert!(
+        matches!(&result, Err(ForwardError::Invalid(message)) if message.contains("took no more batches")),
+        "{result:?}"
+    );
+    assert!(
+        rig.pipeline.shared.idle.is_set(),
+        "the pipeline is free for the next pass"
+    );
+}
+
+#[test]
+fn a_refusal_after_the_first_batch_ends_the_pass_with_it_from_a_frame() {
+    refused_after_a_batch_retired(false);
+}
+
+#[test]
+fn a_refusal_after_the_first_batch_still_tells_the_caller_when_the_host_has_closed() {
+    refused_after_a_batch_retired(true);
 }

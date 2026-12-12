@@ -221,11 +221,19 @@ pub struct Calibration {
     inner: Arc<Inner>,
 }
 
-impl Drop for Calibration {
-    /// A pass still running ends here, which drops the continuation it holds and so its reference to the run. The
-    /// host closes before the calibration is dropped: its lattice retires nothing.
-    fn drop(&mut self) {
+impl Calibration {
+    /// The forced close for the owner that closed the host first: the pass that still runs is stranded and its
+    /// caller told `Unfenced`, which lets go of the run that holds this calibration. Call it after the host's close.
+    pub fn strand(&self) {
         self.inner.pipeline.strand();
+    }
+}
+
+impl Drop for Calibration {
+    /// With no pass running, frees the pipeline's state. A pass that runs keeps the calibration alive through its
+    /// continuation: [`strand`](Calibration::strand) ends it.
+    fn drop(&mut self) {
+        self.inner.pipeline.close();
     }
 }
 

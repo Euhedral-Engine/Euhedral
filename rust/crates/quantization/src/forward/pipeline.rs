@@ -208,6 +208,16 @@ impl<C: Calls> Debug for Batch<C> {
     }
 }
 
+impl<C: Calls> Batch<C> {
+    /// The batch is done: lets go of its job, and only then hands over the pass to count it, so the batch that brings
+    /// the count to zero finds every job gone.
+    fn retire(self) -> Arc<Pass<C>> {
+        let Batch { pass, job, .. } = self;
+        drop(job);
+        pass
+    }
+}
+
 /// What the stages and the retirement share across passes: the calls and the state that rests between them.
 struct Shared<C: Calls> {
     calls: C,
@@ -220,8 +230,6 @@ struct Shared<C: Calls> {
     done: Handoff<Done>,
     /// The pipeline was closed: the state is freed once the device is through with the pass that runs.
     closing: AtomicBool,
-    /// The device was not fenced: the state is leaked, as the buffers may still be in use.
-    leaking: AtomicBool,
 }
 
 impl<C: Calls> Shared<C> {
@@ -233,11 +241,13 @@ impl<C: Calls> Shared<C> {
             None => self.publish(),
         };
         pass.told.store(true, Ordering::Release);
+        // Before `idle`: the next pass puts its own there as soon as the pipeline is idle.
+        let done = self.done.take();
         self.idle.send(());
         if self.closing.load(Ordering::Acquire) {
             self.discard();
         }
-        if let Some(done) = self.done.take() {
+        if let Some(done) = done {
             done(result);
         }
     }
@@ -264,20 +274,16 @@ impl<C: Calls> Shared<C> {
 
     /// The device cannot be fenced: the state stays allocated for good, and what a stage returns later with it.
     fn leak(&self) {
-        self.leaking.store(true, Ordering::Release);
         forget(self.main.abandon());
         for cell in &self.slots {
             forget(cell.abandon());
         }
     }
 
-    /// Gives `state` back to `cell`, or keeps it allocated for good once the device was not fenced.
-    fn rest<T>(&self, cell: &Handoff<T>, state: T) {
-        if self.leaking.load(Ordering::Acquire) {
-            forget(state);
-        } else {
-            cell.send(state);
-        }
+    /// Gives `state` back to `cell`, or keeps it allocated for good when the cell was given up meanwhile: the device
+    /// was not fenced.
+    fn rest<T>(cell: &Handoff<T>, state: T) {
+        cell.deliver(state, forget);
     }
 
     fn publish(&self) -> Result<(), ForwardError> {
@@ -285,7 +291,7 @@ impl<C: Calls> Shared<C> {
         if taken.iter().any(Option::is_none) {
             for (cell, slot) in self.slots.iter().zip(taken) {
                 if let Some(slot) = slot {
-                    cell.send(slot);
+                    Self::rest(cell, slot);
                 }
             }
             return Err(ForwardError::Invalid("the pass lost a slot".to_owned()));
@@ -293,7 +299,7 @@ impl<C: Calls> Shared<C> {
         let mut slots: Vec<C::Slot> = taken.into_iter().flatten().collect();
         self.calls.retire(&mut slots);
         for (cell, slot) in self.slots.iter().zip(slots) {
-            cell.send(slot);
+            Self::rest(cell, slot);
         }
         Ok(())
     }
@@ -305,7 +311,7 @@ impl<C: Calls> Shared<C> {
             )));
         };
         let made = call(&mut main);
-        self.rest(&self.main, main);
+        Self::rest(&self.main, main);
         made
     }
 
@@ -325,7 +331,7 @@ impl<C: Calls> Shared<C> {
             ))));
         };
         let made = call(&mut slot);
-        self.rest(cell, slot);
+        Self::rest(cell, slot);
         made
     }
 }
@@ -507,7 +513,6 @@ impl<C: Calls> Pipeline<C> {
             idle,
             done: Handoff::empty(),
             closing: AtomicBool::new(false),
-            leaking: AtomicBool::new(false),
         });
         let steps: Vec<Arc<dyn Stage<Batch<C>, C::Lane>>> = once(Role::Start)
             .chain((0..sequences.len()).filter_map(|index| u32::try_from(index).ok().map(Role::Sequence)))
@@ -532,9 +537,7 @@ impl<C: Calls> Pipeline<C> {
             host.lattice(),
             partitions,
             move |batch: Batch<C>, outcome| {
-                let Batch { pass, job, .. } = batch;
-                // Before the count: the batch that brings it to zero finds every job gone.
-                drop(job);
+                let pass = batch.retire();
                 if !matches!(outcome, QuantumOutcome::Completed) {
                     pass.fail(ForwardError::Invalid(format!("a batch of the pass ended {outcome:?}")));
                 }
@@ -563,8 +566,8 @@ impl<C: Calls> Pipeline<C> {
 
     /// Starts a pass of `sequences` sequences, `batch` at a time, reading `job`. `done` is called once, from a frame
     /// of the lattice, when the pass has ended, the device is through with it and `job` is dropped (or, when the host
-    /// closed before that, on the thread that calls [`strand`](Self::strand), with `Unfenced`: then the buffers and the job were leaked); `Err`
-    /// here started nothing and `done` is dropped. One pass runs at a time. The host runtime's graceful close waits for
+    /// closed before that, on the thread that calls [`strand`](Self::strand), with `Unfenced`: then the buffers and
+    /// the job were leaked); `Err` here started nothing and `done` is dropped. One pass runs at a time. The host runtime's graceful close waits for
     /// the pass.
     pub fn run(&self, job: C::Pass, sequences: u32, batch: u32, done: Done) -> Result<(), ForwardError> {
         if sequences == 0 || batch == 0 {
@@ -591,19 +594,10 @@ impl<C: Calls> Pipeline<C> {
             told: AtomicBool::new(false),
             _admission: admission,
         });
-        // Held here until the last batch takes it: no batch retires with a reference of this call's alive.
-        let mut job = Some(Arc::new(job));
+        let job = Arc::new(job);
         let mut previous = None;
-        for index in 0..batches {
+        let mut launch = |index: u32, held: Arc<C::Pass>| {
             let first = index * batch;
-            let held = if index + 1 == batches {
-                job.take()
-            } else {
-                job.as_ref().map(Arc::clone)
-            };
-            let Some(held) = held else {
-                return self.refused(pass, job, index, batches, "the pass's job is gone");
-            };
             let quantum = Batch {
                 pass: Arc::clone(&pass),
                 job: held,
@@ -618,12 +612,25 @@ impl<C: Calls> Pipeline<C> {
                 kind: EdgeKind::Submission,
             });
             match self.graph.start(quantum, behind, None) {
-                Ok(started) => previous = Some(started),
+                Ok(started) => {
+                    previous = Some(started);
+                    Ok(())
+                }
                 Err(StartError { quantum, error }) => {
                     drop(quantum);
-                    return self.refused(pass, job, index, batches, error);
+                    Err(error)
                 }
             }
+        };
+        for index in 0..batches - 1 {
+            if let Err(error) = launch(index, Arc::clone(&job)) {
+                drop(job);
+                return self.refused(&pass, index, batches, error);
+            }
+        }
+        // The last batch takes the job itself: none retires while this call holds a reference.
+        if let Err(error) = launch(batches - 1, job) {
+            return self.refused(&pass, batches - 1, batches, error);
         }
         Ok(())
     }
@@ -631,15 +638,7 @@ impl<C: Calls> Pipeline<C> {
     /// Batch `index` of `batches` could not start. With none started the caller is told by the return; otherwise the
     /// pass ends with the failure once the batches that did start retired, as a frame of the lattice tells the caller
     /// when none of them is left.
-    fn refused(
-        &self,
-        pass: Arc<Pass<C>>,
-        job: Option<Arc<C::Pass>>,
-        index: u32,
-        batches: u32,
-        error: impl Debug,
-    ) -> Result<(), ForwardError> {
-        drop(job);
+    fn refused(&self, pass: &Arc<Pass<C>>, index: u32, batches: u32, error: impl Debug) -> Result<(), ForwardError> {
         let refusal = ForwardError::Invalid(format!("the graph took no more batches of the pass: {error:?}"));
         if index == 0 {
             pass.told.store(true, Ordering::Release);
@@ -650,7 +649,7 @@ impl<C: Calls> Pipeline<C> {
         pass.fail(refusal);
         let unstarted = batches - index;
         if pass.remaining.fetch_sub(unstarted, Ordering::AcqRel) == unstarted {
-            let shared = Arc::clone(&self.shared);
+            let (shared, pass) = (Arc::clone(&self.shared), Arc::clone(pass));
             // A frame the host refuses is dropped with its closure called: the caller is told either way.
             drop(self.host.spawn_unordered(move |_| shared.finalize(&pass)));
         }
