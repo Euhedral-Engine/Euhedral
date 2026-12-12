@@ -12,39 +12,31 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
-use euhedral_inference_runtime::lattice_config;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::{ModelSettings, Settings};
-use euhedral_io::AsyncIo;
+use euhedral_io::AsyncIoOptions;
 
 use euhedral_inference_quantization::kld::{self, KldError, Reference, Row};
 
 struct Lattice {
-    lattice: Arc<ControlPlaneLattice>,
-    io: Arc<AsyncIo>,
+    host: HostRuntime,
 }
 
 fn shut(lattice: Lattice) {
-    lattice.io.complete();
-    lattice.lattice.close();
+    lattice.host.close();
 }
 
 fn lattice() -> Lattice {
     let settings = Settings::with_model(ModelSettings::default());
-    let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-    let io = AsyncIo::open().expect("the asynchronous I/O opens");
-    lattice
-        .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-        .expect("the lattice takes the I/O");
-    Lattice { lattice, io }
+    let host =
+        HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts");
+    Lattice { host }
 }
 
 fn open(lattice: &Lattice, path: &Path) -> Result<Reference, KldError> {
-    Reference::read(&lattice.io, path)
+    Reference::read(lattice.host.io(), path)
         .wait(Duration::from_secs(60))
         .expect("the open finished")
 }
@@ -175,13 +167,13 @@ fn a_read_that_cannot_start_reports_its_own_cause() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("reference.kld");
     fs::write(&path, file()).unwrap();
-    lattice.io.complete();
+    lattice.host.io().complete();
     let error = open(&lattice, &path).unwrap_err();
     assert!(
         matches!(&error, KldError::Io(message) if message.contains("cannot start opening")),
         "{error}"
     );
-    lattice.lattice.close();
+    shut(lattice);
 }
 
 #[test]
@@ -190,11 +182,11 @@ fn the_record_file_opens_through_the_io_that_reads_it() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("reference.kld");
     fs::write(&path, file()).unwrap();
-    let opened = kld::open_records(&lattice.io, &path)
+    let opened = kld::open_records(lattice.host.io(), &path)
         .wait(Duration::from_secs(60))
         .unwrap();
     assert!(opened.is_ok());
-    let absent = kld::open_records(&lattice.io, &directory.path().join("absent"))
+    let absent = kld::open_records(lattice.host.io(), &directory.path().join("absent"))
         .wait(Duration::from_secs(60))
         .unwrap();
     assert!(matches!(absent, Err(KldError::Io(_))));

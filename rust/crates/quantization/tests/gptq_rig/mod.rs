@@ -10,9 +10,8 @@
 #![allow(dead_code, reason = "each test file uses part of the rig")]
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{Gpu, Stream, StreamOptions};
@@ -27,7 +26,7 @@ use euhedral_inference_quantization::gptq::{RoundRequest, state::QuantState};
 use euhedral_inference_quantization::kernels::{ModuleOptions, Modules};
 use euhedral_inference_quantization::memory::{Claims, LaneMemory, StepBytes};
 use euhedral_inference_quantization::{ChainPool, chain_pool};
-use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 use euhedral_memory::{LocationId, LocationKind, LocationSpec, OwnerId, OwnerSpec, Planner, Priority, Scope};
@@ -116,21 +115,19 @@ pub fn rig(settings: GptqSettings) -> Rig {
     }
 }
 
-type Slot<T> = Arc<Mutex<Option<Finished<T>>>>;
-
 impl Rig {
-    /// Starts a chain with `start` and pumps the lane's completions until it finishes (a minute at most).
+    /// Starts a chain with `start` and waits for it to finish (a minute at most).
     pub fn run<T: Send + 'static>(
         &mut self,
         start: impl FnOnce(GptqLane, Box<dyn FnOnce(Finished<T>) + Send>) -> Result<(), Box<Refused>>,
     ) -> Result<T, GptqError> {
-        let slot: Slot<T> = Arc::new(Mutex::new(None));
+        let slot = Handoff::<Finished<T>>::new();
         let sink = Arc::clone(&slot);
         let lane = self.lane.take().expect("the lane is idle");
         let begun = start(
             lane,
             Box::new(move |finished| {
-                *sink.lock().unwrap() = Some(finished);
+                sink.send(finished);
             }),
         );
         if let Err(refused) = begun {
@@ -138,14 +135,9 @@ impl Rig {
             self.lane = Some(lane);
             return Err(error);
         }
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let finished = loop {
-            thread::yield_now();
-            if let Some(finished) = slot.lock().unwrap().take() {
-                break finished;
-            }
-            assert!(Instant::now() < deadline, "the chain did not finish in a minute");
-        };
+        let finished = slot
+            .wait(Duration::from_secs(60))
+            .expect("the chain did not finish in a minute");
         let Finished {
             mut lane,
             scratch,
@@ -166,15 +158,6 @@ impl Rig {
     pub fn restore_lane(&mut self, mut lane: GptqLane) {
         lane.reclaim().expect("the buffers are freed in stream order");
         self.lane = Some(lane);
-    }
-
-    /// Delivers the lane's retirements until `done` holds (a minute at most).
-    pub fn pump_until(&self, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !done() {
-            thread::yield_now();
-            assert!(Instant::now() < deadline, "the rounding did not end in a minute");
-        }
     }
 
     /// The rig's planner and its owner, for a call that makes its own claims.

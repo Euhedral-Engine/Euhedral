@@ -35,7 +35,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use checkpoint_support::drive;
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::generics::{AbstractExecutor, LatticeSource};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_inference_cuda::{KernelOps, PinnedPool};
 use euhedral_inference_edrl::{TensorTable, TrellisCompanions};
 use euhedral_inference_quantization::assemble::ArtifactFile;
@@ -173,9 +174,8 @@ fn open_artifact(io: &Arc<AsyncIo>, path: &Path) -> ArtifactFile {
         io.reap();
         let mut frames = Vec::new();
         io.pull(&mut |frame| frames.push(frame), &mut |_| false, u64::MAX);
-        for mut frame in frames {
-            let _ = frame.execute();
-            frame.do_finally();
+        for frame in frames {
+            DefaultExecutor::new().run(frame);
         }
     }
 }
