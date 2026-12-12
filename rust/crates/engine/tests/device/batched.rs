@@ -8,7 +8,6 @@
 //! the owner of every sequence: it reserves the cache rows, uploads the input record, starts a quantum, waits for its
 //! retirement, reads the results and commits.
 
-#![allow(dead_code, reason = "the rig of the capture tests, of which these tests use a part")]
 #![allow(clippy::print_stderr, reason = "a test reports what it skipped")]
 #![allow(
     clippy::unwrap_used,
@@ -49,8 +48,8 @@ use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::SelectionPool;
 use euhedral_inference_engine::stages::sampling::token_of;
 use euhedral_inference_engine::stages::{
-    DenseQuantum, DraftSeed, DraftTokenWrite, InputRecordRef, LaneTable, Outcome as Conclusion, Part, PlaceProbe,
-    QuantumError, QuantumKind, SequenceRefs,
+    DenseQuantum, InputRecordRef, LaneTable, Outcome as Conclusion, Part, PlaceProbe, QuantumError, QuantumKind,
+    SequenceRefs,
 };
 use euhedral_inference_engine::state::SequenceState;
 use euhedral_inference_model::config::{LayerKind, ModelConfig};
@@ -415,7 +414,6 @@ enum Step {
         rows: usize,
         commit: usize,
     },
-    Draft,
     /// A verification of `rows` rows (the drafts are the tokens after the first) that commits the rows greedy
     /// acceptance resolves.
     Greedy(usize),
@@ -430,7 +428,6 @@ struct Built {
     quantum: DenseQuantum,
     step: Step,
     start: u64,
-    drafting: bool,
     logits_rows: usize,
     retained: KvRetained,
     tokens: Vec<u32>,
@@ -443,12 +440,10 @@ struct Run {
     steps: Arc<Steps>,
     started: usize,
     base_next: u64,
-    mtp_next: u64,
     /// Rows each GDN layer replays first, from a partial acceptance.
     replay: Vec<u32>,
-    ids: DeviceBuffer,
-    /// Quanta that ran as one launch of a recorded graph: decode, verification, draft.
-    replayed: [usize; 3],
+    /// Quanta that ran as one launch of a recorded graph: decode, verification.
+    replayed: [usize; 2],
     /// Quanta that recorded a graph as they ran.
     recorded: usize,
     /// Quanta that had a capture key.
@@ -478,43 +473,20 @@ impl Run {
             },
         )
         .unwrap();
-        let ids_bytes: Vec<u8> = (0..131_072u32).flat_map(|row| (row * 2).to_ne_bytes()).collect();
-        let ids = {
-            let buffer = DeviceBuffer::alloc(&world.library, ids_bytes.len()).unwrap();
-            world.on_owner_host(|| buffer.copy_from_host(0, &ids_bytes)).unwrap();
-            buffer
-        };
         Run {
             sequence: world.sequence(),
             executor,
             steps,
             started: 0,
             base_next: 0,
-            mtp_next: 0,
             replay: Vec::new(),
-            ids,
-            replayed: [0; 3],
+            replayed: [0; 2],
             recorded: 0,
             keyed: 0,
             pdl: false,
             tokens: None,
             high: 0,
         }
-    }
-
-    /// Moves the base cache to `position` without computing anything: the rows are reserved and committed, their
-    /// contents are whatever the device memory held.
-    fn skip_to(&mut self, world: &World, position: u64) {
-        let mut retained = KvRetained::default();
-        let cache = &mut self.sequence.kv;
-        let start = cache.submitted();
-        world.on_owner(|lane| cache.reserve(lane, &world.pinned, start, position - start, &mut retained));
-        cache.appended(position - start).unwrap();
-        cache.commit(position - start).unwrap();
-        // The reservation was this cache's call for the next quantum's references: claim it.
-        drop(self.sequence.refs(KvSource::Base).unwrap());
-        self.base_next = position;
-        drop(retained);
     }
 
     /// Prefills the base cache up to `position` in quanta of at most 256 rows.
@@ -532,18 +504,12 @@ impl Run {
             Step::Prefill(rows) => (QuantumKind::Prefill, rows),
             Step::Decode => (QuantumKind::Decode, 1),
             Step::Verify { rows, .. } | Step::Greedy(rows) => (QuantumKind::Verify, rows),
-            Step::Draft => (QuantumKind::Draft, 1),
         };
-        let drafting = kind == QuantumKind::Draft;
-        let start = if drafting { self.mtp_next } else { self.base_next };
+        let start = self.base_next;
         // The owner reserves the rows the quantum appends, and records the marker of that work.
         let mut retained = KvRetained::default();
         let marker = {
-            let cache = if drafting {
-                self.sequence.mtp_kv.as_mut().unwrap()
-            } else {
-                &mut self.sequence.kv
-            };
+            let cache = &mut self.sequence.kv;
             let ((), marker) =
                 world.submit_owner(|lane| cache.reserve(lane, &world.pinned, start, rows as u64, &mut retained));
             cache.appended(rows as u64).unwrap();
@@ -554,10 +520,9 @@ impl Run {
         } else {
             Vec::new()
         };
-        let source = if drafting { KvSource::Mtp } else { KvSource::Base };
         let refs: SequenceRefs = self
             .sequence
-            .refs(source)
+            .refs(KvSource::Base)
             .unwrap()
             .ordered_after(marker, &world.pool)
             .with_replay_rows(replay);
@@ -593,20 +558,8 @@ impl Run {
         if logits_rows > 0 {
             quantum = quantum.with_selection_lease(self.sequence.selections.acquire().unwrap());
         }
-        let draft = self.sequence.device.scratch.draft().unwrap();
         if kind == QuantumKind::Prefill {
             quantum = quantum.seeding_draft().unwrap();
-        }
-        if drafting {
-            // A recursive draft seeds from the same rows every time, so its key repeats.
-            quantum = quantum
-                .with_draft_seed(DraftSeed::Address(draft.seed_rows.ptr()))
-                .unwrap()
-                .with_draft_token_write(DraftTokenWrite {
-                    slot: 1,
-                    ids: self.ids.ptr(),
-                })
-                .unwrap();
         }
         // The input record's upload, ahead of the quantum's first stage.
         let ((), prepared) = world.submit_owner(|lane| quantum.prepare(&world.pinned, lane));
@@ -615,7 +568,6 @@ impl Run {
             quantum,
             step,
             start,
-            drafting,
             logits_rows,
             retained,
             tokens,
@@ -633,7 +585,6 @@ impl Run {
             quantum,
             step,
             start,
-            drafting,
             logits_rows,
             retained,
             tokens,
@@ -653,7 +604,6 @@ impl Run {
         let kind_index = match step {
             Step::Decode => Some(0),
             Step::Verify { .. } | Step::Greedy(_) => Some(1),
-            Step::Draft => Some(2),
             Step::Prefill(_) => None,
         };
         let ran = quantum.graph_run();
@@ -665,7 +615,7 @@ impl Run {
         let keys: Vec<u64> = (0..logits_rows)
             .map(|row| quantum.selection().unwrap().key(row).unwrap())
             .collect();
-        let width = if drafting { 131_072 } else { config.vocab_size };
+        let width = config.vocab_size;
         let logits = if logits_rows == 0 {
             Vec::new()
         } else {
@@ -696,11 +646,6 @@ impl Run {
                 let commit = greedy(&tokens, &keys).count;
                 self.committed_verify(config, rows, commit);
                 commit
-            }
-            Step::Draft => {
-                self.sequence.mtp_kv.as_mut().unwrap().commit(1).unwrap();
-                self.mtp_next += 1;
-                1
             }
         };
         drop(quantum);
