@@ -57,7 +57,7 @@ use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::SelectionPool;
 use euhedral_inference_engine::stages::sampling::token_of;
 use euhedral_inference_engine::stages::{
-    DraftSeed, DraftTokenWrite, InputRecordRef, LaneTable, Outcome as Conclusion, Part, PlaceProbe, Quantum,
+    DenseQuantum, DraftSeed, DraftTokenWrite, InputRecordRef, LaneTable, Outcome as Conclusion, Part, PlaceProbe,
     QuantumError, QuantumKind, SequenceRefs,
 };
 use euhedral_inference_engine::state::attention::AttentionScratch;
@@ -393,7 +393,7 @@ impl World {
 }
 
 /// A retired quantum and how it ended.
-type Retired = (Quantum, QuantumOutcome);
+type Retired = (DenseQuantum, QuantumOutcome);
 
 /// The longest a device test waits for one retirement; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
@@ -451,7 +451,7 @@ fn token(position: u64) -> u32 {
 
 /// A quantum built for a step, with what the owner keeps until it retires.
 struct Built {
-    quantum: Quantum,
+    quantum: DenseQuantum,
     step: Step,
     start: u64,
     drafting: bool,
@@ -595,7 +595,7 @@ impl Run {
             .take()
             .unwrap_or_else(|| (0..rows as u64).map(|row| token(start + row)).collect());
         self.high = self.high.max(start + rows as u64);
-        let mut quantum = Quantum::new(
+        let mut quantum = DenseQuantum::new(
             kind,
             rows,
             InputRecordRef::new(start),
@@ -800,7 +800,7 @@ impl Runner {
     }
 
     /// Runs `quantum` to its retirement.
-    fn run(&mut self, quantum: Quantum) -> Retired {
+    fn run(&mut self, quantum: DenseQuantum) -> Retired {
         let waiting = self.steps.arm(self.started);
         self.started += 1;
         let started = self
@@ -892,7 +892,12 @@ impl Run {
 
 /// Runs one batched verification of `members` (one per run, in order) and commits what each completed member's owner
 /// would. Returns the batch's quantum, kept to read its conclusions, and each segment's outcome.
-fn batch(world: &World, runner: &mut Runner, runs: &mut [Run], members: &[Member]) -> (Quantum, Vec<SegmentOutcome>) {
+fn batch(
+    world: &World,
+    runner: &mut Runner,
+    runs: &mut [Run],
+    members: &[Member],
+) -> (DenseQuantum, Vec<SegmentOutcome>) {
     assert_eq!(runs.len(), members.len());
     let mut parts = Vec::new();
     let mut retained = Vec::new();
@@ -908,7 +913,7 @@ fn batch(world: &World, runner: &mut Runner, runs: &mut [Run], members: &[Member
         row_exact: true,
         prompt: false,
     };
-    let mut quantum = Quantum::batch(
+    let mut quantum = DenseQuantum::batch(
         parts,
         Arc::clone(&world.workspace),
         mode,
@@ -1291,7 +1296,7 @@ fn a_batch_refuses_what_is_for_one_sequence_and_one_sequence_under_two_ids() {
         prompt: false,
     };
     let make = |parts: Vec<Part>| {
-        Quantum::batch(
+        DenseQuantum::batch(
             parts,
             Arc::clone(&world.workspace),
             mode,
@@ -1356,7 +1361,7 @@ fn each_member_of_a_batch_holds_its_own_count_in_flight() {
     let mut second = prefilled(&world, 411);
     let (a, keep_a, _) = first.part(&world, 0, &Member::all(2));
     let (b, keep_b, _) = second.part(&world, 1, &Member::all(2));
-    let mut quantum = Quantum::batch(
+    let mut quantum = DenseQuantum::batch(
         vec![a, b],
         Arc::clone(&world.workspace),
         mode,
@@ -1408,7 +1413,7 @@ fn each_part_of_a_batch_keeps_its_own_sequences_place() {
         .with_probe_place(&orders_b)
         .into_part(SequenceId(1), cancel())
         .unwrap();
-    let mut quantum = Quantum::batch(
+    let mut quantum = DenseQuantum::batch(
         vec![a, b],
         Arc::clone(&world.workspace),
         mode,

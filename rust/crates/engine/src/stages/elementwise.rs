@@ -4,7 +4,7 @@
 use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::KernelOps;
 
-use super::{Launch, Quantum, eager, fatal, launch_u32};
+use super::{DenseQuantum, Launch, eager, fatal, launch_u32};
 use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// `output = residual + delta`, rounded to BF16, for the quantum's rows.
@@ -26,7 +26,7 @@ impl ResidualAdd {
 }
 
 impl Launch for ResidualAdd {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         kernels
             .residual_add_bf16(
                 quantum.slot(self.residual),
@@ -53,7 +53,7 @@ impl Swiglu {
 }
 
 impl Launch for Swiglu {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         kernels
             .swiglu_bf16(
                 quantum.slot(self.gate_up),

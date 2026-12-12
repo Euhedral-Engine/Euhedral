@@ -728,12 +728,19 @@ impl Generations {
             Ok(caps) => caps,
             Err(why) => return Err(Box::new((EngineError::Runtime(why), sequences))),
         };
-        let order = Arc::new(Order::new(
+        // The engine has one workspace, so every sequence uses slot 0.
+        let slots = vec![0; replies.len()];
+        let order = match Order::new(
             replies,
+            slots,
+            1,
             input_records(residency.draft_depth) as usize,
             caps,
             Generation::spawner(core),
-        ));
+        ) {
+            Ok(order) => Arc::new(order),
+            Err(why) => return Err(Box::new((EngineError::Runtime(why), sequences))),
+        };
         let count = sequences.len();
         let mtp_drafts = mtp_requests_draft(residency.drafts_with(), draft_ids.is_some());
         let prefix = open_cache(core, config, residency, mtp_drafts, prefix_claim);

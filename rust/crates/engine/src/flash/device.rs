@@ -7,9 +7,9 @@
 //! of a request's first chunk, uploads the input record and frees what the caches let go of, all in one marked
 //! submission whose marker orders the graph behind it. The graph's retirement is posted to the owner.
 //!
-//! The quantum is the dense [`Quantum`] over a degenerate [`ModelConfig`] (no layers: only its vocabulary is read),
-//! because the Flash stages take everything else from the carrier they are given: the workspace's input record, the
-//! chunk placement, the n-gram rows and the MoE block.
+//! The quantum is a [`FlashQuantum`]: the workspace's input record, the chunk placement, the n-gram rows and the MoE
+//! block are all the Flash stages take from it. The workspace is sized over a [`ModelConfig`] with no layers, of which
+//! only the vocabulary matters.
 //!
 //! The sequence's state is allocated once and zeroed per request (the stages bake its addresses), and the cache's pages stay allocated between requests and are truncated
 //! at the next request's first chunk. The device allocations are plain allocations, not claims on the memory account.
@@ -29,19 +29,17 @@ use super::moe::block::{MoeBlock, MoeStaging};
 use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
 use super::ple::PleRows;
+use super::quantum::{FlashQuantum, Scoring};
 use super::startup::FlashModel;
 use super::step::{Buckets, FlashStep};
 use crate::generation::Address;
 use crate::runtime::Core;
 use crate::stages::sampling::{RowReadback, Selection};
-use crate::stages::{InputRecordRef, Outcome, Quantum, SequenceRefs, conclude};
+use crate::stages::{Outcome, conclude};
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::flash::buffers::FlashRegions;
 use euhedral_inference_model::flash::seq_state::{SequenceLayout, SequenceState};
 use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
-use euhedral_inference_model::state::SequenceDevice;
-use euhedral_inference_model::state::attention::AttentionScratch;
-use euhedral_inference_model::state::gdn::GdnStates;
 use euhedral_inference_model::state::kv::{KvCache, KvRetained};
 use euhedral_inference_model::workspace::Workspace;
 use euhedral_inference_model::workspace_layout::WorkspaceRows;
@@ -55,7 +53,7 @@ fn refuse<E: Display>(what: &'static str) -> impl FnOnce(E) -> FlashError {
     move |error| FlashError::refused(OP, format!("{what}: {error}"))
 }
 
-/// The configuration the dense carrier is built over: the vocabulary is the model's, every other size is the smallest
+/// The configuration the workspace is sized over: the vocabulary is the model's, every other size is the smallest
 /// positive one, and there are no layers (the Flash stages run on their own regions).
 fn carrier_config(vocabulary: usize) -> ModelConfig {
     ModelConfig {
@@ -98,7 +96,6 @@ pub struct DeviceStepper {
     state: SequenceState,
     workspace: Arc<Workspace>,
     config: Arc<ModelConfig>,
-    device: Arc<SequenceDevice>,
     selection: Arc<Selection>,
     readback: Arc<RowReadback>,
     buckets: Buckets,
@@ -192,7 +189,6 @@ impl DeviceStepper {
             )
             .map_err(refuse("the workspace"))?,
         );
-        let device = Arc::new(sequence_device(&core, &carrier)?);
         let selection = Arc::new(Selection::new(library, 1).map_err(refuse("the selection"))?);
         let readback = Arc::new(RowReadback::new(library, 1, vocabulary).map_err(refuse("the row readback"))?);
 
@@ -214,7 +210,6 @@ impl DeviceStepper {
             state,
             workspace,
             config: carrier,
-            device,
             selection,
             readback,
             buckets,
@@ -250,7 +245,7 @@ impl DeviceStepper {
         let mut retained = KvRetained::default();
         let core = &self.core;
         let (state, fresh_context) = (&mut self.state, &self.fresh_context);
-        let (workspace, config, device) = (&self.workspace, &self.config, &self.device);
+        let (workspace, config) = (&self.workspace, &self.config);
         let (selection, readback) = (&self.selection, &self.readback);
         let (quantum, marker) = core
             .lane_table()
@@ -267,27 +262,23 @@ impl DeviceStepper {
                     row_exact: false,
                     prompt: false,
                 };
-                let mut quantum = Quantum::new(
-                    step.kind,
-                    rows as usize,
-                    InputRecordRef::new(u64::from(placement.start())),
+                let scoring = match step.score {
+                    Score::None => Scoring::None,
+                    Score::Device => Scoring::Device(Arc::clone(selection)),
+                    Score::Host => Scoring::Host(Arc::clone(readback)),
+                };
+                let mut quantum = FlashQuantum::new(
+                    step.tokens.clone(),
+                    scoring,
+                    Arc::new(placement),
+                    ple,
+                    block,
                     Arc::clone(workspace),
-                    SequenceRefs::new(Arc::clone(device)),
                     mode,
-                    Arc::clone(config),
+                    config,
                     core.lane_table().clone(),
                 )
-                .map_err(|error| error.to_string())?
-                .with_tokens(step.tokens.clone())
-                .map_err(|error| error.to_string())?
-                .with_ple_rows(ple)
-                .with_moe_block(block)
-                .with_chunk_placement(Arc::new(placement));
-                quantum = match step.score {
-                    Score::None => quantum.with_logits_rows(0).map_err(|error| error.to_string())?,
-                    Score::Device => quantum.with_selection(Arc::clone(selection)),
-                    Score::Host => quantum.with_row_readback(Arc::clone(readback)),
-                };
+                .map_err(|error| error.to_string())?;
                 quantum.prepare(&core.pool, lane).map_err(|error| error.to_string())?;
                 let mut freed = Ok(());
                 core.released.drain(|buffer| {
@@ -307,25 +298,12 @@ impl DeviceStepper {
     }
 }
 
-/// The GDN and attention state the carrier names: none (the config has no layers), made on the owner lane.
-fn sequence_device(core: &Core, config: &ModelConfig) -> Result<SequenceDevice, FlashError> {
-    let (gdn, _) = core
-        .lane_table()
-        .submit_ops(core.owner_lane(), false, |kernels| {
-            GdnStates::allocate(&core.library, config, 0, kernels)
-        })
-        .map_err(refuse("the carrier's GDN state"))?;
-    let scratch =
-        AttentionScratch::allocate(&core.library, config, 1, false, 0).map_err(refuse("the carrier's scratch"))?;
-    Ok(SequenceDevice { gdn, scratch })
-}
-
 /// What a quantum's retirement tells the owner: the context after its rows, or why it did not complete.
-fn retired(quantum: &Quantum, outcome: &QuantumOutcome) -> Retired {
+fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Retired {
     let result = match conclude(outcome, false) {
         Outcome::Completed => quantum
             .ple_rows()
-            .and_then(|rows| rows.next_context())
+            .next_context()
             .map(Box::from)
             .ok_or_else(|| "the quantum retired without the context after its rows".to_owned()),
         Outcome::Cancelled => Err("the quantum was cancelled".to_owned()),

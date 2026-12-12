@@ -23,7 +23,7 @@ use euhedral_inference_cuda::{CudaLibrary, SubmitMode};
 use euhedral_inference_engine::model::{LayerKind, ModelConfig};
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::SelectionPool;
-use euhedral_inference_engine::stages::{InputRecordRef, Quantum, QuantumKind};
+use euhedral_inference_engine::stages::{DenseQuantum, InputRecordRef, QuantumKind};
 use euhedral_inference_engine::state::attention::AttentionScratch;
 use euhedral_inference_engine::state::gdn::GdnStates;
 use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
@@ -86,7 +86,7 @@ fn a_quantum_is_never_captured_under_exact_numerics() {
         sequence.kv.appended(1).unwrap();
         typed.sync();
         sequence.kv.commit(1).unwrap();
-        Quantum::new(
+        DenseQuantum::new(
             QuantumKind::Decode,
             1,
             InputRecordRef::new(start),

@@ -54,7 +54,7 @@ use euhedral_inference_engine::residency::planner::plan as residency_plan;
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::SelectionPool;
 use euhedral_inference_engine::stages::{
-    InputRecordRef, LaneTable, Placed, Quantum, QuantumKind, StageLaunch, submit_on,
+    DenseQuantum, InputRecordRef, LaneTable, Placed, QuantumKind, StageLaunch, submit_on,
 };
 use euhedral_inference_engine::state::attention::AttentionScratch;
 use euhedral_inference_engine::state::gdn::GdnStates;
@@ -101,7 +101,7 @@ impl Retirements {
         Arc::new(Self((0..64).map(|_| AtomicU8::new(PENDING)).collect()))
     }
 
-    fn retire(&self, quantum: &Quantum, outcome: &QuantumOutcome) {
+    fn retire(&self, quantum: &DenseQuantum, outcome: &QuantumOutcome) {
         let code = match outcome {
             QuantumOutcome::Completed => COMPLETED,
             QuantumOutcome::Failed { .. } | QuantumOutcome::DeviceFailed { .. } => FAILED,
@@ -251,11 +251,11 @@ impl World {
     }
 
     /// The decode quantum at `start`, after the one reservation of its cache row.
-    fn quantum(&self, sequence: &mut SequenceState, start: u64) -> Quantum {
+    fn quantum(&self, sequence: &mut SequenceState, start: u64) -> DenseQuantum {
         let mut retained = KvRetained::default();
         self.on_owner(|lane| sequence.kv.reserve(lane, &self.pinned, start, 1, &mut retained));
         sequence.kv.appended(1).unwrap();
-        let quantum = Quantum::new(
+        let quantum = DenseQuantum::new(
             QuantumKind::Decode,
             1,
             InputRecordRef::new(start),
@@ -292,15 +292,15 @@ struct Probe {
 }
 
 impl StageLaunch for Probe {
-    fn idle(&self, _quantum: &Quantum) -> bool {
+    fn idle(&self, _quantum: &DenseQuantum) -> bool {
         false
     }
 
-    fn waits(&self, _quantum: &Quantum) -> Vec<Marker> {
+    fn waits(&self, _quantum: &DenseQuantum) -> Vec<Marker> {
         Vec::new()
     }
 
-    fn launch(&self, _quantum: &Quantum, _kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, _quantum: &DenseQuantum, _kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         self.ran[self.index].fetch_add(1, Ordering::AcqRel);
         match &self.act {
             Act::Nothing => Ok(()),
@@ -329,10 +329,10 @@ fn chain(
     world: &World,
     links: Vec<Link>,
     retirements: &Arc<Retirements>,
-) -> (Arc<StageGraph<Quantum>>, Arc<Vec<AtomicUsize>>) {
+) -> (Arc<StageGraph<DenseQuantum>>, Arc<Vec<AtomicUsize>>) {
     let ran: Arc<Vec<AtomicUsize>> = Arc::new((0..links.len()).map(|_| AtomicUsize::new(0)).collect());
     let mut spec = StageGraphSpec::new();
-    let mut stages: Vec<Arc<dyn Stage<Quantum>>> = Vec::new();
+    let mut stages: Vec<Arc<dyn Stage<DenseQuantum>>> = Vec::new();
     let mut previous: Option<StageId> = None;
     for (index, link) in links.iter().enumerate() {
         let stage = spec.stage(StageSpec {
@@ -632,8 +632,8 @@ fn refused(why: impl Display) -> StageError {
     StageError::Fatal(why.to_string())
 }
 
-impl Stage<Quantum> for SpinThenFail {
-    fn run(&self, quantum: &Quantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+impl Stage<DenseQuantum> for SpinThenFail {
+    fn run(&self, quantum: &DenseQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         let id = cx.lane.ok_or_else(|| refused("no lane"))?;
         let lane = self.lanes.get(id).ok_or_else(|| refused("no such lane"))?;
         let marker = submit_on(&**lane, cx.waits.iter().copied(), quantum.unmarked(), |queue| {
@@ -644,7 +644,7 @@ impl Stage<Quantum> for SpinThenFail {
         Ok(Submitted::marker(marker))
     }
 
-    fn abandoned(&self, quantum: &Quantum, home: &(dyn DeviceQueue + 'static)) {
+    fn abandoned(&self, quantum: &DenseQuantum, home: &(dyn DeviceQueue + 'static)) {
         self.placed.abandoned(quantum, home);
     }
 }
@@ -657,12 +657,12 @@ struct Watch {
     kept: Arc<AtomicU64>,
 }
 
-impl Stage<Quantum> for Watch {
-    fn run(&self, quantum: &Quantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+impl Stage<DenseQuantum> for Watch {
+    fn run(&self, quantum: &DenseQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         self.placed.run(quantum, cx)
     }
 
-    fn abandoned(&self, quantum: &Quantum, home: &(dyn DeviceQueue + 'static)) {
+    fn abandoned(&self, quantum: &DenseQuantum, home: &(dyn DeviceQueue + 'static)) {
         self.kept
             .store(quantum.unmarked().latest(self.lane).unwrap_or(0), Ordering::Release);
         self.placed.abandoned(quantum, home);
@@ -690,13 +690,13 @@ fn a_stage_that_fails_through_its_own_submission_keeps_its_marker_for_the_abando
         lanes: vec![LaneId(1)],
     });
     spec.edge(first, second, EdgeKind::Submission);
-    let home: Arc<dyn Stage<Quantum>> = Arc::new(Placed::new(Arc::new(Probe {
+    let home: Arc<dyn Stage<DenseQuantum>> = Arc::new(Placed::new(Arc::new(Probe {
         act: Act::Nothing,
         ran: Arc::clone(&ran),
         index: 0,
     })));
     let kept = Arc::new(AtomicU64::new(0));
-    let fails: Arc<dyn Stage<Quantum>> = Arc::new(Watch {
+    let fails: Arc<dyn Stage<DenseQuantum>> = Arc::new(Watch {
         placed: Placed::new(Arc::new(Probe {
             act: Act::Fail,
             ran: Arc::clone(&ran),
@@ -757,12 +757,12 @@ fn a_failed_submission_on_another_lane_retires_only_after_its_kernel_ended() {
         lanes: vec![LaneId(1)],
     });
     spec.edge(first, second, EdgeKind::Submission);
-    let home: Arc<dyn Stage<Quantum>> = Arc::new(Placed::new(Arc::new(Probe {
+    let home: Arc<dyn Stage<DenseQuantum>> = Arc::new(Placed::new(Arc::new(Probe {
         act: Act::Nothing,
         ran: Arc::clone(&ran),
         index: 0,
     })));
-    let spin: Arc<dyn Stage<Quantum>> = Arc::new(SpinThenFail {
+    let spin: Arc<dyn Stage<DenseQuantum>> = Arc::new(SpinThenFail {
         kernel,
         lanes: world.table.clone(),
         placed: Placed::new(Arc::new(Probe {
@@ -852,7 +852,7 @@ struct Captured {
     executor: Executor,
     sequence: SequenceState,
     retirements: Arc<Retirements>,
-    quantum: Option<Quantum>,
+    quantum: Option<DenseQuantum>,
 }
 
 fn captured() -> Option<Captured> {

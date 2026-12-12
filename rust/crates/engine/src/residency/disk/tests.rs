@@ -613,7 +613,7 @@ fn a_claim_after_the_abandoned_read_arrived_leaves_the_next_quantums_bytes() {
     rig.port.finish(0);
     rig.reader.abandon(1);
     rig.port.finish(0);
-    // Quantum 2's bytes are in; the late claim of quantum 1 must not drop them.
+    // DenseQuantum 2's bytes are in; the late claim of quantum 1 must not drop them.
     assert!(!rig.claim(0, 1));
     assert!(rig.claim(0, 2));
     assert_eq!(rig.payload(0, 0, 100), contents()[BLOCK as usize..][..100]);
@@ -628,7 +628,7 @@ fn a_stale_free_does_not_clear_another_quantums_filled_slot() {
     rig.reader.abandon(1);
     rig.port.finish(0);
     rig.port.finish(0);
-    // Quantum 2's read is in and unclaimed; a free naming quantum 1 changes nothing.
+    // DenseQuantum 2's read is in and unclaimed; a free naming quantum 1 changes nothing.
     rig.reader.slot_freed(0, 1);
     assert!(rig.claim(0, 2), "the stale free dropped the bytes");
     assert_eq!(rig.payload(0, 0, 100), contents()[BLOCK as usize..][..100]);

@@ -11,6 +11,7 @@ use std::fmt;
 use std::iter;
 use std::mem::{self, ManuallyDrop};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -20,7 +21,9 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_data_structures::queues::{self, MpmcQueue, Multi};
 use euhedral_data_structures::sync::Callback;
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
-use euhedral_graph::{Clock, DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, LanePool, RetryCounts, StageGraph};
+use euhedral_graph::{
+    Clock, DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, LanePool, RetryCounts, StageGraph, StageGraphSpec,
+};
 use euhedral_inference_cuda::launch::load::{KernelTable, load};
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
 use euhedral_inference_edrl::ModelFamily;
@@ -270,6 +273,28 @@ pub struct GraphSeat {
     pub(crate) lattice: Arc<ControlPlaneLattice>,
     /// The partitions of the graph's work pool.
     pub(crate) partitions: NonZeroUsize,
+    /// Whether the device poisoned its lanes: what a graph's health check tests.
+    pub(crate) poisoned: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl GraphSeat {
+    /// Fits `spec` to the seat: the lanes outside `compute` are reserved for the engine's other work, so that the
+    /// hash a graph is started with picks the home among `compute` alone, and a poisoned device declares the lanes dead,
+    /// which ends the quanta that wait on them.
+    pub(crate) fn fit(&self, spec: &mut StageGraphSpec, compute: Range<usize>) {
+        let reserved: Vec<LaneId> = (0..self.runtime.lanes.len())
+            .filter(|lane| !compute.contains(lane))
+            .map(|lane| LaneId(lane as u16))
+            .collect();
+        spec.set_reserved_lanes(&reserved);
+        let lanes = Arc::clone(&self.runtime.lanes);
+        let poisoned = Arc::clone(&self.poisoned);
+        spec.set_health_check(move |_partition| {
+            if poisoned() {
+                lanes.declare_dead();
+            }
+        });
+    }
 }
 
 impl fmt::Debug for GraphSeat {
@@ -319,6 +344,10 @@ impl Core {
             },
             lattice: Arc::clone(&self.lattice),
             partitions: NonZeroUsize::new(self.settings.host.task_parallelism as usize).unwrap_or(NonZeroUsize::MIN),
+            poisoned: {
+                let gpu = Arc::clone(&self.gpu);
+                Arc::new(move || gpu.poisoned().is_some())
+            },
         }
     }
 
@@ -1428,6 +1457,10 @@ fn build_composite(
         guards,
     }))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/runtime/seat.rs"]
+mod seat_tests;
 
 #[cfg(test)]
 #[allow(

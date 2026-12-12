@@ -4,7 +4,7 @@
 use euhedral_graph::{Marker, Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
-use super::{Launch, Quantum, Segment, eager, fatal};
+use super::{DenseQuantum, Launch, Segment, eager, fatal};
 use euhedral_inference_model::formats::TokenEmbedding;
 use euhedral_inference_model::residency::layout::DRAFT_TOKEN_SLOTS;
 use euhedral_inference_model::weights::WeightRef;
@@ -13,8 +13,8 @@ use euhedral_inference_model::workspace_layout::BufferSlot;
 /// Looks up the quantum's token ids in the Q3 or NVFP4 embedding table into `output`.
 ///
 /// Rows that take their tokens from the step's tokens on the device (the quantum's
-/// [`Quantum::reading_draft_tokens`]) copy them into the input record first, where the lookup reads its ids; a
-/// quantum that [`Quantum::writing_current_token`] then copies its last token to slot 0 of the step's tokens, as the
+/// [`DenseQuantum::reading_draft_tokens`]) copy them into the input record first, where the lookup reads its ids; a
+/// quantum that [`DenseQuantum::writing_current_token`] then copies its last token to slot 0 of the step's tokens, as the
 /// step's current token.
 #[derive(Clone, Debug)]
 pub struct Embed {
@@ -30,17 +30,17 @@ impl Embed {
 }
 
 impl Launch for Embed {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.rows == 0
     }
 
-    /// The upload of the quantum's input record ([`Quantum::prepare`]): every stage that follows reads the ids or the
+    /// The upload of the quantum's input record ([`DenseQuantum::prepare`]): every stage that follows reads the ids or the
     /// positions of it, through this stage's marker.
-    fn waits(&self, quantum: &Quantum) -> Vec<Marker> {
+    fn waits(&self, quantum: &DenseQuantum) -> Vec<Marker> {
         quantum.prepared.into_iter().collect()
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         if self.idle(quantum) {
             return Ok(());
         }

@@ -20,7 +20,7 @@ use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
 
 use super::linear::{mode_of, scratch_of, scratch_region_of};
 use super::sampling::KEY_BYTES;
-use super::{Launch, Quantum, eager, fatal, launch_u32};
+use super::{DenseQuantum, Launch, eager, fatal, launch_u32};
 use crate::plan::PlanBuildError;
 use euhedral_inference_model::dflash2::{Dflash2Config, SELECTOR_TOP_K};
 use euhedral_inference_model::formats::{LinearFormat, LinearMode, ScratchRegion};
@@ -293,7 +293,7 @@ struct Carve {
 }
 
 impl Carve {
-    fn of(quantum: &Quantum, slot: BufferSlot) -> Self {
+    fn of(quantum: &DenseQuantum, slot: BufferSlot) -> Self {
         Self {
             slot,
             base: quantum.slot(slot),
@@ -323,7 +323,7 @@ fn rows_bytes(rows: usize, width: usize) -> u64 {
 }
 
 /// The drafter's configuration, as the quantum's model carries it.
-fn drafter_of(quantum: &Quantum) -> Result<&Dflash2Config, StageError> {
+fn drafter_of(quantum: &DenseQuantum) -> Result<&Dflash2Config, StageError> {
     quantum
         .config
         .dflash2
@@ -332,7 +332,7 @@ fn drafter_of(quantum: &Quantum) -> Result<&Dflash2Config, StageError> {
 }
 
 /// The sequence's drafter buffers.
-fn buffers_of(quantum: &Quantum) -> Result<&DrafterBuffers, StageError> {
+fn buffers_of(quantum: &DenseQuantum) -> Result<&DrafterBuffers, StageError> {
     quantum
         .segment()
         .refs
@@ -358,7 +358,7 @@ impl DrafterTap {
 }
 
 impl Launch for DrafterTap {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let drafter = drafter_of(quantum)?;
         if self.tap >= drafter.taps.len() {
             return Err(fatal(format!(
@@ -440,11 +440,11 @@ impl DrafterContext {
 
 impl Launch for DrafterContext {
     /// The upload of the quantum's input record, which holds the position the ring slots follow from.
-    fn waits(&self, quantum: &Quantum) -> Vec<Marker> {
+    fn waits(&self, quantum: &DenseQuantum) -> Vec<Marker> {
         quantum.prepared.into_iter().collect()
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let config = drafter_of(quantum)?;
         if *config != self.weights.config {
             return Err(fatal(
@@ -536,7 +536,7 @@ impl DrafterBody {
 }
 
 impl Launch for DrafterBody {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let config = drafter_of(quantum)?;
         if *config != self.weights.config {
             return Err(fatal(
@@ -743,7 +743,7 @@ impl DrafterSelect {
 }
 
 impl Launch for DrafterSelect {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let config = drafter_of(quantum)?;
         if *config != self.weights.config {
             return Err(fatal(

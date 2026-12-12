@@ -26,7 +26,7 @@ use thiserror::Error;
 use crate::quantum::home::lane_for;
 use crate::residency::disk::DiskUse;
 use crate::stages::transfer::DiskTier;
-use crate::stages::{Chain, Placed, Quantum};
+use crate::stages::{Chain, DenseQuantum, Placed};
 use buffers::Access;
 pub use builder::{Entry, Formats, StageKind, WeightLookup};
 use builder::{Make, Node, base_nodes, block_nodes, context_nodes, mtp_nodes};
@@ -99,7 +99,7 @@ struct VariantPlan {
     /// The edges between the units: for each, the units before it.
     unit_edges: Vec<Vec<usize>>,
     /// What a graph runs for each unit.
-    unit_stages: Vec<Arc<dyn Stage<Quantum>>>,
+    unit_stages: Vec<Arc<dyn Stage<DenseQuantum>>>,
     width: usize,
     /// The lane offset of each stage from its quantum's home lane (0 for a transfer, which has a lane of its own).
     offsets: Vec<u16>,
@@ -446,7 +446,7 @@ impl Plan {
 
     /// What a graph runs for `view`: its stages with each run of single links on one lane fused into one stage, in
     /// the order of the graph [`Plan::spec_homed`] gives.
-    pub fn unit_stages(&self, view: View) -> Option<&[Arc<dyn Stage<Quantum>>]> {
+    pub fn unit_stages(&self, view: View) -> Option<&[Arc<dyn Stage<DenseQuantum>>]> {
         self.variant(view.variant()).map(|plan| plan.unit_stages.as_slice())
     }
 
@@ -729,7 +729,7 @@ impl VariantPlan {
                         .iter()
                         .map(|&node| Arc::clone(&self.entries[node].launch))
                         .collect();
-                    Arc::new(Placed::new(Arc::new(Chain::new(launches)))) as Arc<dyn Stage<Quantum>>
+                    Arc::new(Placed::new(Arc::new(Chain::new(launches)))) as Arc<dyn Stage<DenseQuantum>>
                 }
             })
             .collect();

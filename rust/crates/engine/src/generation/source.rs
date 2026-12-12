@@ -16,7 +16,7 @@
 //!
 //! **The chain.** A greedy request keeps two quanta in flight. The one admitted behind another runs behind it on the
 //! device (the graph's external edge waits for its sink), and takes its token id from the selection the earlier one
-//! wrote ([`Quantum::token_from`]), so the host need not have read it: there is no gap between the end of one step and
+//! wrote ([`DenseQuantum::token_from`]), so the host need not have read it: there is no gap between the end of one step and
 //! the start of the next. The cost is one quantum that may run for nothing, the one that follows a stop token or a
 //! failure. When the request stops, the quanta in flight run to their end (their kill flags are set, which cancels
 //! only reads of the disk window that have not begun): a quantum retires behind the work it queued, and its rows never
@@ -76,7 +76,7 @@ use crate::runtime::Core;
 use crate::stages::attention::KvSource;
 use crate::stages::sampling::{RowReadbackLease, Selection};
 use crate::stages::{
-    InputRecordRef, Kept, Quantum, QuantumError, QuantumKind, Retired, Retirement, SequenceRefs, SubmitError,
+    DenseQuantum, InputRecordRef, Kept, QuantumError, QuantumKind, Retired, Retirement, SequenceRefs, SubmitError,
 };
 use crate::state::{Flight, SequenceState};
 use euhedral_inference_model::config::ModelConfig;
@@ -2237,7 +2237,7 @@ impl Owner {
     pub(super) fn admit_quantum(
         &mut self,
         admission: Admission,
-        shape: impl FnOnce(Quantum) -> Result<Quantum, QuantumError>,
+        shape: impl FnOnce(DenseQuantum) -> Result<DenseQuantum, QuantumError>,
     ) -> Result<(), String> {
         self.admit_quantum_taking(admission, shape, false).map(drop)
     }
@@ -2247,7 +2247,7 @@ impl Owner {
     pub(super) fn admit_quantum_taking(
         &mut self,
         admission: Admission,
-        shape: impl FnOnce(Quantum) -> Result<Quantum, QuantumError>,
+        shape: impl FnOnce(DenseQuantum) -> Result<DenseQuantum, QuantumError>,
         take: bool,
     ) -> Result<Option<SequenceRefs>, String> {
         let shared = Arc::clone(&self.shared);
@@ -2322,7 +2322,7 @@ impl Owner {
             Mode::Speculative { .. } => run.cursor,
             _ => (run.admitted % ALTERNATING_RECORDS) as usize,
         };
-        let mut quantum = Quantum::new(
+        let mut quantum = DenseQuantum::new(
             kind,
             rows,
             InputRecordRef::new(start),

@@ -57,7 +57,7 @@ use euhedral_inference_engine::residency::planner::{ResidencyPlan, nvfp4, plan a
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::{RowReadback, SelectedRows, SelectionPool};
 use euhedral_inference_engine::stages::{
-    DraftSeed, DraftTokenWrite, InputRecordRef, LaneTable, Quantum, QuantumKind, SequenceRefs,
+    DenseQuantum, DraftSeed, DraftTokenWrite, InputRecordRef, LaneTable, QuantumKind, SequenceRefs,
 };
 use euhedral_inference_engine::state::attention::{AttentionScratch, DrafterBuffers};
 use euhedral_inference_engine::state::gdn::GdnStates;
@@ -390,7 +390,7 @@ impl World {
 }
 
 /// A retired quantum and how it ended.
-type Retired = (Quantum, QuantumOutcome);
+type Retired = (DenseQuantum, QuantumOutcome);
 
 /// The longest a device test waits for one retirement; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
@@ -443,7 +443,7 @@ fn token(position: u64) -> u32 {
 
 /// A quantum built for a step, with what the owner keeps until it retires.
 struct Built {
-    quantum: Quantum,
+    quantum: DenseQuantum,
     step: Step,
     start: u64,
     drafting: bool,
@@ -576,7 +576,7 @@ impl Run {
             prompt: kind == QuantumKind::Prefill,
         };
         let tokens: Vec<u32> = (0..rows as u64).map(|row| token(start + row)).collect();
-        let mut quantum = Quantum::new(
+        let mut quantum = DenseQuantum::new(
             kind,
             rows,
             InputRecordRef::new(start),
@@ -1122,7 +1122,7 @@ impl Light {
         rows: usize,
         start: u64,
         row_exact_mode: bool,
-    ) -> Quantum {
+    ) -> DenseQuantum {
         let quantum = self.bare_quantum(sequence, KvSource::Base, kind, rows, start, row_exact_mode);
         quantum.with_selection_lease(sequence.selections.acquire().unwrap())
     }
@@ -1151,7 +1151,7 @@ impl Light {
         rows: usize,
         start: u64,
         row_exact_mode: bool,
-    ) -> Quantum {
+    ) -> DenseQuantum {
         self.bare_quantum_in(&self.workspace, sequence, source, kind, rows, start, row_exact_mode)
     }
 
@@ -1166,7 +1166,7 @@ impl Light {
         rows: usize,
         start: u64,
         row_exact_mode: bool,
-    ) -> Quantum {
+    ) -> DenseQuantum {
         let mut retained = KvRetained::default();
         let cache = match source {
             KvSource::Base => &mut sequence.kv,
@@ -1174,7 +1174,7 @@ impl Light {
         };
         self.on_lane(|lane| cache.reserve(lane, &self.pinned, start, rows as u64, &mut retained));
         cache.appended(rows as u64).unwrap();
-        Quantum::new(
+        DenseQuantum::new(
             kind,
             rows,
             InputRecordRef::new(start),

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::KernelOps;
 
-use super::{Launch, Quantum, eager, fatal, launch_u32};
+use super::{DenseQuantum, Launch, eager, fatal, launch_u32};
 use euhedral_inference_model::formats::{LinearFormat, LinearMode, ScratchRegion};
 use euhedral_inference_model::weights::WeightRef;
 use euhedral_inference_model::workspace_layout::BufferSlot;
@@ -80,7 +80,7 @@ impl fmt::Debug for Linear {
 
 impl Linear {
     /// The rows this linear covers in `quantum`.
-    fn covered(&self, quantum: &Quantum) -> usize {
+    fn covered(&self, quantum: &DenseQuantum) -> usize {
         match self.rows {
             LinearRows::All => quantum.rows,
             LinearRows::Logits => quantum.logits_rows,
@@ -89,11 +89,11 @@ impl Linear {
 }
 
 impl Launch for Linear {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         self.covered(quantum) == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         if self.idle(quantum) {
             return Ok(());
         }
@@ -149,7 +149,7 @@ impl Launch for Linear {
 
 /// The mode a format runs a linear of `quantum` in: row-exact for a verification, prefill for a quantum over a prompt's
 /// rows (`SubmitMode::prompt`).
-pub(super) fn mode_of(quantum: &Quantum) -> LinearMode {
+pub(super) fn mode_of(quantum: &DenseQuantum) -> LinearMode {
     LinearMode {
         row_exact: quantum.mode.row_exact,
         prefill: quantum.mode.prompt,
@@ -157,7 +157,7 @@ pub(super) fn mode_of(quantum: &Quantum) -> LinearMode {
 }
 
 /// The workspace region `region` of `quantum` as a [`ScratchRegion`], or `None` when there is no such region.
-pub(super) fn scratch_region_of(quantum: &Quantum, region: Option<usize>) -> Option<ScratchRegion> {
+pub(super) fn scratch_region_of(quantum: &DenseQuantum, region: Option<usize>) -> Option<ScratchRegion> {
     region
         .and_then(|region| quantum.workspace.scratch(region))
         .map(|buffer| ScratchRegion {
