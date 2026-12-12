@@ -19,8 +19,8 @@ use euhedral_graph::{Lake, UnitGuard};
 use euhedral_hashing::hasher_api;
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, LogitsSink};
-use euhedral_inference_runtime::Handoff;
-use euhedral_io::{AsyncIo, IoDoneOwned, OwnedFile, RawFile};
+use euhedral_inference_runtime::{Handoff, raw_file};
+use euhedral_io::{AsyncIo, IoDoneOwned, OwnedFile};
 use thiserror::Error;
 
 /// Why a run could not start.
@@ -163,20 +163,6 @@ impl fmt::Debug for Work {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Work").finish_non_exhaustive()
     }
-}
-
-#[cfg(unix)]
-pub(crate) fn raw_file(file: &OwnedFile) -> RawFile {
-    use std::os::fd::AsRawFd;
-
-    file.as_raw_fd()
-}
-
-#[cfg(windows)]
-pub(crate) fn raw_file(file: &OwnedFile) -> RawFile {
-    use std::os::windows::io::AsRawHandle;
-
-    file.as_raw_handle()
 }
 
 /// Computes one step and stores its values.

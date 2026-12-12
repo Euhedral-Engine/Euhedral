@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
 
-use euhedral_core::frames::Frame;
-use euhedral_graph::Lake;
+use euhedral_core::frames::FrameBox;
 use euhedral_inference_runtime::Handoff;
 use euhedral_io::AsyncIo;
 
@@ -49,10 +48,10 @@ impl Region {
     }
 }
 
-/// What a save tells its caller; the frame it returns is what the file's call hands the lake.
-pub type Saved = Box<dyn FnOnce(Result<(), CalibrateError>) -> Box<dyn Frame> + Send>;
+/// What a save tells its caller; the frame it returns is what the file's call hands the I/O engine.
+pub type Saved = Box<dyn FnOnce(Result<(), CalibrateError>) -> FrameBox + Send>;
 
-fn finished(finish: &Handoff<Saved>, result: Result<(), CalibrateError>) -> Box<dyn Frame> {
+fn finished(finish: &Handoff<Saved>, result: Result<(), CalibrateError>) -> FrameBox {
     match finish.take() {
         Some(finish) => finish(result),
         None => idle(),
@@ -61,7 +60,7 @@ fn finished(finish: &Handoff<Saved>, result: Result<(), CalibrateError>) -> Box<
 
 /// Writes `bytes` whole to `path`: to a temporary file next to it, made durable and renamed over `path`, so a stop
 /// leaves the file of a finished save or none, and a temporary file left by a stop is never read as the file.
-pub fn save(io: &Arc<AsyncIo>, host: &Arc<Lake>, path: PathBuf, bytes: Vec<u8>, then: Saved) {
+pub fn save(io: &Arc<AsyncIo>, path: PathBuf, bytes: Vec<u8>, then: Saved) {
     let finish = Arc::new(Handoff::<Saved>::empty());
     finish.send(then);
     let mut temporary = path.clone().into_os_string();
@@ -70,7 +69,6 @@ pub fn save(io: &Arc<AsyncIo>, host: &Arc<Lake>, path: PathBuf, bytes: Vec<u8>, 
     let open_finish = Arc::clone(&finish);
     let opened = ResumeFile::open(
         io,
-        host,
         &PathBuf::from(temporary),
         Box::new(move |opened| {
             let file = match opened {

@@ -11,10 +11,9 @@ use std::mem::take;
 use std::path::Path;
 use std::sync::Arc;
 
-use euhedral_core::generics::LatticeSource;
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{Gpu, StreamOptions};
-use euhedral_graph::{Completions, LanePool};
+use euhedral_graph::LanePool;
 use euhedral_inference_cuda::lanes::open_device;
 use euhedral_inference_cuda::math::MathLibraries;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, HostWeightsArena};
@@ -32,6 +31,7 @@ use super::state::{File, place};
 use super::wait::{call, done, then};
 use super::window::Addresses;
 use crate::assemble::ArtifactFile;
+use crate::chain_pool;
 use crate::checkpoint::io::{Next, open_read, read_exact, read_file};
 use crate::checkpoint::objects::{Config as ModelConfig, Qwen38Objects};
 use crate::checkpoint::safetensors::Safetensors;
@@ -444,7 +444,7 @@ fn config_of(settings: &Settings, objects: &ModelConfig) -> Result<Config, RunEr
 
 /// Opens the saved state to read it; none when there is no file.
 fn open_state(host: &Host<'_>, path: &Path) -> Result<Option<ResumeFile>, RunError> {
-    match call(|reply| ResumeFile::open_read_only(host.io, host.lake, path, then(&reply))) {
+    match call(|reply| ResumeFile::open_read_only(host.io, path, then(&reply))) {
         Ok(file) => Ok(Some(file)),
         Err(RunError::Resume(ResumeError::Io(error))) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -579,8 +579,7 @@ pub fn load(options: &Options, host: &Host<'_>, log: &Log) -> Result<Ready<Train
     let stream = streams
         .pop()
         .ok_or_else(|| RunError::Broken("the device opened no lane".to_owned()))?;
-    let completions = Completions::new(&pool);
-    (host.attach)(Arc::clone(&completions) as Arc<dyn LatticeSource>).map_err(RunError::Input)?;
+    let chains = chain_pool(host.lattice, &gpu, &pool, 1).map_err(|error| RunError::Input(error.to_string()))?;
     let handles = math.lane_handles().map_err(|failed| {
         if let Some(leftover) = failed.leftover {
             let _ = leftover.close();
@@ -643,7 +642,7 @@ pub fn load(options: &Options, host: &Host<'_>, log: &Log) -> Result<Ready<Train
         arena,
         buffers: buffers.owned,
         table: artifact.table,
-        completions,
+        pool: chains,
         keep: Keep::new(gpu, pool, math, Arc::clone(&library)),
         poison: options.poison,
     };

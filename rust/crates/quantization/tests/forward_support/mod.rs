@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule, CudaQueue};
 use euhedral_gpu::{GpuError, Lane, SharedLanes, StreamOptions, open_shared_lanes};
-use euhedral_graph::{DeviceQueue, LaneId, Marker};
+use euhedral_graph::{LaneId, Marker, Timeline};
 use euhedral_inference_cuda::launch::load::{KernelSources, KernelTable, load};
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::{LaneHandles, MathLibraries};
@@ -58,7 +58,7 @@ pub fn rig() -> Rig {
     let rows = modules.load(Module::Rows).unwrap_or_else(|error| panic!("{error}"));
     let kernels = ForwardKernels::new(&gptq, &rows).expect("the forward kernels resolve");
     let lanes = open_shared_lanes(&gpu, &[("forward", StreamOptions::default())]).expect("a lane opens");
-    let lane = Arc::clone(lanes.pool.lane(LaneId(0)));
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));
     let handles = math.lane_handles().expect("the lane's handles");
     Rig {
         pool: PinnedPool::new(&library, 1 << 30),
@@ -89,7 +89,7 @@ impl Rig {
         work: impl for<'q, 'c> FnOnce(&mut LaneContext<'c, <CudaQueue as Lane>::Enqueue<'q>>) -> Result<R, ForwardError>,
     ) -> R {
         let lane = Arc::clone(&self.lane);
-        let home = Marker::new(DeviceQueue::id(&*lane), Lane::lane(&*lane), 0);
+        let home = Marker::new(Timeline::id(&*lane), Lane::lane(&*lane), 0);
         let (table, kernels, library) = (&self.table, &self.kernels, &self.library);
         let handles = self.handles.as_mut().expect("handles");
         let (result, marker) = lane

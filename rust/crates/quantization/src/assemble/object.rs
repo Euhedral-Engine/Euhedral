@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use euhedral_inference_edrl::{TensorEntry, TrellisCompanions, WeightFormat};
-use euhedral_inference_engine::model::trellis_logical;
+use euhedral_inference_model::weights::trellis_logical;
 use euhedral_io::{AsyncIo, OwnedFile};
 
 use super::chunks::read_chunk;

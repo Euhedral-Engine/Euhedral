@@ -385,7 +385,6 @@ fn a_chain_that_cannot_arm_keeps_its_staging_until_a_retirement_is_confirmed() {
         0,
         "the staging went back to the pool while its work was still queued"
     );
-    rig.unblock_arming();
     rig.quantize(&asked).unwrap();
     assert_eq!(rig.unsettled(), 0);
     assert!(rig.pinned.held_bytes() > 0, "the staging came back to the pool");

@@ -18,8 +18,8 @@ use euhedral_io::AsyncIo;
 
 use super::partial::{Mark, Partial, RowFile};
 use super::{ReferenceError, encode_record};
-use crate::kld::Reference;
 use crate::rows::{Kind, frame};
+use euhedral_inference_quantization::kld::Reference;
 
 /// What starts the teacher-forced run of a chunk: the engine, or a stand-in in a test.
 pub trait Forcer: Send + Sync + 'static {

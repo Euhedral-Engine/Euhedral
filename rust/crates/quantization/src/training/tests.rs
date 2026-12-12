@@ -667,7 +667,7 @@ fn run(rig: &Rig, steps: &[Step]) -> Result<(), TrainError> {
     let compiled = compile::<FakeModule>(&rig.gpu, &options, Module::Train).unwrap();
     let kernels = TrainKernels::new(&compiled);
     let lanes = open_shared_lanes(&rig.gpu, &[("test", StreamOptions::default())]).unwrap();
-    let lane = Arc::clone(lanes.pool.lane(LaneId(0)));
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));
     let mut refused = None;
     lane.submit(|queue| {
         // SAFETY: the fake kernels read no memory.

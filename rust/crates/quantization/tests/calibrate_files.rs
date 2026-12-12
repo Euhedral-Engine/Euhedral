@@ -13,26 +13,22 @@
 )]
 
 use std::fs;
-use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::DummyFrame;
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
 use euhedral_inference_quantization::calibrate::CalibrateError;
 use euhedral_inference_quantization::calibrate::files::{
     Region, StatesFile, read_states, resume, save, write_checkpoint,
 };
 use euhedral_inference_quantization::calibrate::manifest::{Ledger, Manifest, inspect};
 use euhedral_inference_quantization::resume::{HEADER, Header, ResumeError, Then};
-use euhedral_inference_runtime::lattice_config;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::{ModelSettings, Settings};
-use euhedral_io::AsyncIo;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 
 const HANG: Duration = Duration::from_secs(10);
 
@@ -302,46 +298,37 @@ fn states_the_file_holds_too_few_bytes_of_fail_the_read() {
 // ---- save, on a real lattice ----
 
 struct World {
-    lattice: Arc<ControlPlaneLattice>,
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
 }
 
 impl World {
     fn start() -> World {
         let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-        let io = AsyncIo::open().expect("the asynchronous I/O opens");
-        lattice
-            .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-            .expect("the lattice takes the I/O");
-        let host = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        World { lattice, io, host }
+        let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame));
+        let host = Arc::new(host.expect("the host runtime starts"));
+        World {
+            io: Arc::clone(host.io()),
+            host,
+        }
     }
 
     fn save(&self, path: &Path, bytes: Vec<u8>) -> Result<(), CalibrateError> {
         let (sender, receiver) = channel();
         save(
             &self.io,
-            &self.host,
             path.to_path_buf(),
             bytes,
             Box::new(move |result| {
                 sender.send(result).unwrap();
-                Box::new(DummyFrame::INSTANCE)
+                DummyFrame::boxed()
             }),
         );
         receiver.recv_timeout(HANG).expect("the save never ended")
     }
 
     fn finish(self) {
-        self.host.complete_gracefully();
-        self.io.complete();
-        self.lattice.close();
+        self.host.close_gracefully();
     }
 }
 

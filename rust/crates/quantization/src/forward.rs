@@ -22,7 +22,7 @@ mod weights;
 
 use euhedral_gpu::GpuError;
 use euhedral_inference_cuda::CudaError;
-use euhedral_inference_engine::state::kv::KvError;
+use euhedral_inference_model::state::kv::KvError;
 use thiserror::Error;
 
 use crate::checkpoint::CheckpointError;

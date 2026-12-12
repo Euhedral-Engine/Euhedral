@@ -25,13 +25,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule, CudaQueue, CudaStream};
 use euhedral_gpu::{Gpu, GpuError, Lane, Stream, StreamOptions, open_shared_lanes};
-use euhedral_graph::{Completions, DeviceQueue, Lake, LaneId, Marker};
+use euhedral_graph::{LaneId, Marker, Timeline};
 use euhedral_inference_cuda::launch::load::{KernelSources, KernelTable, load};
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::{LaneHandles, MathLibraries};
 use euhedral_inference_cuda::types::Modes;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, KernelOps, LaneOps, PinnedBuffer, PinnedPool, PooledPinned};
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_io::AsyncIo;
 use euhedral_memory::{LocationId, LocationKind, LocationSpec, OwnerSpec, Planner, Priority, Scope};
 
@@ -57,7 +57,8 @@ use crate::kernels::{Module, ModuleOptions, Modules};
 use crate::memory::LaneMemory;
 use crate::recipe::Recipe;
 use crate::resume::ResumeFile;
-use crate::step::{Kind, idle, step};
+use crate::step::idle;
+use crate::{AfterMarker, chain_pool};
 
 mod heads;
 mod staging;
@@ -191,7 +192,7 @@ struct Inner {
     kernels: Arc<ForwardKernels>,
     main: Arc<CudaQueue>,
     home: Marker,
-    completions: Arc<Completions>,
+    after: Arc<AfterMarker>,
     pipeline: ForwardPipeline,
     staging: Arc<PinnedPool>,
     /// The buffer the embedding read, the MTP block and the heads read their tensors into.
@@ -332,17 +333,16 @@ fn lane_pinned_budget(set: Option<u64>, needed: u64, trellis: bool) -> Result<u6
 }
 
 impl Calibration {
-    /// Opens the device and everything a run uses on it. `objects` is the checkpoint, already opened. The returned
-    /// completions are the sources of the frames that continue the chains: the caller adds them to its lattice
-    /// before it drives the run.
+    /// Opens the device and everything a run uses on it. `objects` is the checkpoint, already opened. The pools that
+    /// continue the chains are added to `host`'s lattice.
     pub fn open(
         settings: Settings,
         objects: Arc<Qwen38Objects>,
         library: &Path,
         math_directory: &Path,
         io: Arc<AsyncIo>,
-        host: Arc<Lake>,
-    ) -> Result<(Calibration, Vec<Arc<Completions>>), CalibrateError> {
+        host: Arc<HostRuntime>,
+    ) -> Result<Calibration, CalibrateError> {
         let head_rows = objects
             .object(OUTPUT_HEAD)
             .map_err(|error| CalibrateError::failed(OUTPUT_HEAD, error))?
@@ -402,13 +402,21 @@ impl Calibration {
             .collect();
         let shared =
             open_shared_lanes(&gpu, &named).map_err(|error| CalibrateError::failed("the pipeline lanes", error))?;
-        let main = Arc::clone(shared.pool.lane(LaneId(0)));
-        let slots: Vec<Arc<CudaQueue>> = (1..=batch)
-            .map(|slot| Arc::clone(shared.pool.lane(LaneId(slot as u16))))
-            .collect();
-        let completions = Completions::new(&shared.queues);
+        let lane = |index: usize| -> Result<Arc<CudaQueue>, CalibrateError> {
+            let id = u16::try_from(index)
+                .map_err(|_| CalibrateError::Invalid(format!("{index} pipeline lanes are too many")))?;
+            shared
+                .pool
+                .lane(LaneId(id))
+                .map(Arc::clone)
+                .map_err(|error| CalibrateError::failed("a pipeline lane", error))
+        };
+        let main = lane(0)?;
+        let slots = (1..=batch).map(lane).collect::<Result<Vec<_>, _>>()?;
+        let after = AfterMarker::new(host.lattice(), &gpu, &shared.queues, batch + 1)
+            .map_err(|error| CalibrateError::failed("the pipeline retirements", error))?;
         let staging = PinnedPool::new(&library, settings.staging_bytes);
-        let home = Marker::new(DeviceQueue::id(&*main), Lane::lane(&*main), 0);
+        let home = Marker::new(Timeline::id(&*main), Lane::lane(&*main), 0);
 
         let made = main.submit_marked(|queue| {
             let mut ops = RusteeOps::new(queue, &table, Modes::default()).on_lane(&library, home);
@@ -427,8 +435,8 @@ impl Calibration {
             handles: pipeline_handles,
             main: Arc::clone(&main),
             slots,
-            completions: Arc::clone(&completions),
-            lake: Arc::clone(&host),
+            after: Arc::clone(&after),
+            host: Arc::clone(&host),
         })
         .map_err(|error| CalibrateError::failed("the pipeline", error))?;
 
@@ -454,7 +462,8 @@ impl Calibration {
         let (pool, streams) = gpu
             .open_lanes(&lane_refs, StreamOptions::default())
             .map_err(|error| CalibrateError::failed("the GPTQ lanes", error))?;
-        let gptq_completions = Completions::new(&pool);
+        let chains = chain_pool(host.lattice(), &gpu, &pool, gptq_lanes)
+            .map_err(|error| CalibrateError::failed("the GPTQ retirements", error))?;
         let lane_pinned = PinnedPool::new(&library, lane_pinned_bytes);
         let gptq_settings = GptqSettings {
             search: settings.search,
@@ -469,7 +478,7 @@ impl Calibration {
                 handles,
                 Arc::clone(&gptq_kernels),
                 memory,
-                Arc::clone(&gptq_completions),
+                Arc::clone(&chains),
                 gptq_settings,
             )
             .map_err(|error| CalibrateError::failed("a GPTQ lane", error))?;
@@ -543,10 +552,6 @@ impl Calibration {
         prewarm(&services, &lanes, &warm)?;
         // The device and its lane pools stay open for the lanes' life: the queues hold them weakly.
         forget((gpu, shared, pool));
-        let (trellis, trellis_completions) = match trellis {
-            Some((trellis, completions)) => (Some(trellis), Some(completions)),
-            None => (None, None),
-        };
         let inner = Arc::new(Inner {
             settings,
             objects,
@@ -555,7 +560,7 @@ impl Calibration {
             kernels,
             main,
             home,
-            completions: Arc::clone(&completions),
+            after,
             pipeline,
             staging,
             head_staging,
@@ -574,9 +579,7 @@ impl Calibration {
         inner.heads.send(HeadState::default());
         inner.handles.send(symmetric);
         inner.lanes.send(lanes);
-        let mut sources = vec![completions, gptq_completions];
-        sources.extend(trellis_completions);
-        Ok((Calibration { inner }, sources))
+        Ok(Calibration { inner })
     }
 }
 
@@ -745,12 +748,11 @@ fn describe(target: Target) -> String {
 
 fn begin(inner: Arc<Inner>, layers: usize, then: Once<usize>) {
     let path = inner.settings.out.join(RESUME_FILE);
-    let (io, host) = (Arc::clone(&inner.services.io), Arc::clone(&inner.services.host));
+    let io = Arc::clone(&inner.services.io);
     let failed = Arc::clone(&then);
     let opening = Arc::clone(&inner);
     let opened = ResumeFile::open(
         &io,
-        &host,
         &path,
         Box::new(move |opened| {
             match opened {
@@ -844,12 +846,11 @@ fn checkpoint(inner: &Arc<Inner>, done: usize, then: Then<()>) {
 
 /// The save of the manifest's bytes over its file, for the ledger.
 fn save_manifest(inner: &Arc<Inner>) -> impl FnOnce(Vec<u8>, Then<()>) + use<> {
-    let (io, host) = (Arc::clone(&inner.services.io), Arc::clone(&inner.services.host));
+    let io = Arc::clone(&inner.services.io);
     let path = inner.settings.out.join(MANIFEST_FILE);
     move |bytes, saved| {
         save(
             &io,
-            &host,
             path,
             bytes,
             Box::new(move |result| {
@@ -862,9 +863,14 @@ fn save_manifest(inner: &Arc<Inner>) -> impl FnOnce(Vec<u8>, Then<()>) + use<> {
 
 // ---- a layer ----
 
-/// Registers `work` to run in the frame that follows `marker` on the pipeline's lanes.
+/// Registers `work` to run on a lattice worker once `marker` is reached on the pipeline's lanes. Work the host
+/// runtime refuses is dropped.
 fn after(inner: &Arc<Inner>, marker: Marker, work: impl FnOnce() + Send + 'static) {
-    inner.completions.after_marker(marker, step(Kind::Resolve, work));
+    inner.after.after(marker, move |ran| {
+        if ran {
+            work();
+        }
+    });
 }
 
 /// The chain of one layer's calls for `target`, from its read to the end of its write pass; `then` gets its end. The

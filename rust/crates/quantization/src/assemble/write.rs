@@ -6,26 +6,26 @@
 //! read into a buffer, written, and the buffer is read into again.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{Error as IoError, ErrorKind};
 use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use euhedral_graph::{Lake, UnitGuard};
 use euhedral_inference_edrl::WriteClaim;
 use euhedral_inference_edrl::{
     ArtifactPlan, EdrlError, ObjectSpec, PAYLOAD_ALIGNMENT, TOKENIZER_ENTRIES, TokenizerTexts, encode_metadata,
     encode_tokenizer_section,
 };
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, HostRuntime, raw_file};
 use euhedral_io::{AsyncIo, Create, IoBuf, IoDone, OpenSpec, OwnedFile};
+use same_file::Handle;
 
 use super::chunks::read_chunk;
 use super::view::View;
 use super::{AssembleError, Done};
 use crate::checkpoint::CheckpointError;
-use crate::checkpoint::io::{raw_file, submit_error};
-use crate::durable::{self, Clash};
+use crate::checkpoint::io::submit_error;
 use crate::step::{Kind, idle, step};
 
 /// One payload to copy.
@@ -39,12 +39,13 @@ struct Job {
 
 /// Writes `view` as an artifact file at `out`, copying payloads in chunks of at most `copy_buffer_bytes`. `done` gets
 /// the result once the file is complete under its final name, or has failed and left no `.part` file. The durability
-/// and removal calls run as frames of `host`, which is held admitted until the end. If `host` closes before the data
-/// is made durable, or before a failed file can be removed, the error says that the `.part` file was left. A source
-/// that is the `.part` file itself (under any name) is refused and left as it is. `Err` started nothing.
+/// and removal calls go through `io`; the comparison of the `.part` file with the sources runs as a frame of `host`.
+/// If either closes before the data is made durable, or before a failed file can be removed, the error says that the
+/// `.part` file was left. A source that is the `.part` file itself (under any name) is refused and left as it is.
+/// `Err` started nothing.
 pub fn write(
     io: &Arc<AsyncIo>,
-    host: &Arc<Lake>,
+    host: &Arc<HostRuntime>,
     view: &View,
     out: &Path,
     copy_buffer_bytes: usize,
@@ -109,9 +110,8 @@ pub fn write(
         .collect();
     let largest = jobs.iter().map(|job| job.bytes).max().unwrap_or(0);
     let buffer = usize::try_from(largest).map_or(copy_buffer_bytes, |largest| largest.min(copy_buffer_bytes));
-    // Before the lake is admitted or a file is made: a running engine that holds the output refuses the run.
+    // Before a file is made: a running engine that holds the output refuses the run.
     let claim = WriteClaim::take(out)?;
-    let unit = host.admit().map_err(|_| CheckpointError::LakeClosed)?;
     let mut part: OsString = out.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
@@ -126,7 +126,6 @@ pub fn write(
     let writing = Writing {
         io: Arc::clone(io),
         host: Arc::clone(host),
-        unit,
         claim,
         part: part.clone(),
         target: out.to_path_buf(),
@@ -153,15 +152,13 @@ pub fn write(
             })
         }),
     )
-    .map_err(|error| submit_error(&out.display().to_string(), error).into())
+    .map_err(|refused| submit_error(&out.display().to_string(), refused.into_error()).into())
 }
 
 /// The chain that writes the head, then each payload's chunks, then the tokenizer.
 struct Writing {
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
-    /// Keeps the host lake admitted until the chain has ended.
-    unit: UnitGuard,
+    host: Arc<HostRuntime>,
     /// The exclusive lock on the output, until the chain has ended.
     claim: WriteClaim,
     part: PathBuf,
@@ -181,10 +178,11 @@ struct Writing {
 }
 
 impl Writing {
-    /// The `.part` file is open: the host lake compares it, and the output name if a file has it, with every source.
-    /// The file is refused if either is a source, which is left as it is; else it is cut to empty and filled.
+    /// The `.part` file is open: a frame of the host runtime compares it, and the output name if a file has it, with
+    /// every source. The file is refused if either is a source, which is left as it is; else it is cut to empty and
+    /// filled.
     fn start(mut self, file: OwnedFile, head: Vec<u8>) {
-        let Ok(copy) = file.try_clone().map(durable::share) else {
+        let Ok(copy) = file.try_clone().map(File::from) else {
             let error = IoError::other("the handle cannot be duplicated");
             let context = format!(
                 "cannot compare {} with the sources: the file was left",
@@ -195,31 +193,24 @@ impl Writing {
         self.file = Some(file);
         let sources = take(&mut self.sources);
         let target = self.target.clone();
-        let cell = Handoff::new();
         let host = Arc::clone(&self.host);
+        let cell = Handoff::new();
         cell.send(self);
         let waiting = Arc::clone(&cell);
-        let started = durable::clash(
-            &host,
-            copy,
-            &target,
-            sources,
-            Box::new(move |found| {
-                if let Some(writing) = waiting.take() {
-                    writing.checked(found, head);
-                }
-                idle()
-            }),
-        );
-        if started.is_err()
-            && let Some(writing) = cell.take()
-        {
-            let context = format!(
-                "cannot compare {} with the sources: the host lake is closed, the file was left",
-                writing.part.display()
-            );
-            writing.end(Err(CheckpointError::io(context, IoError::from(ErrorKind::Other)).into()));
-        }
+        // A frame that is refused or discarded unrun is told so: the file is left, as when the I/O engine closes.
+        let started = host.spawn_unordered(move |ran| {
+            let Some(writing) = waiting.take() else { return };
+            if !ran {
+                let context = format!(
+                    "cannot compare {} with the sources: the host runtime is closed, the file was left",
+                    writing.part.display()
+                );
+                return writing.end(Err(CheckpointError::io(context, IoError::from(ErrorKind::Other)).into()));
+            }
+            writing.checked(clash(&copy, &target, &sources), head);
+        });
+        // A refused frame is dropped here, and its closure is told: it ends the call.
+        drop(started);
     }
 
     /// The sources are compared: refuse, or go on to empty the `.part` file.
@@ -251,47 +242,36 @@ impl Writing {
         let Some(file) = self.file.take() else {
             return self.end(Err(AssembleError::invalid("the .part file is not open")));
         };
-        let Ok(cut) = file.try_clone().map(durable::share) else {
-            let error = IoError::other("the handle cannot be duplicated");
-            return self.fail_with(file, CheckpointError::io("cannot empty the .part file", error).into());
-        };
+        let raw = raw_file(&file);
         self.file = Some(file);
+        let io = Arc::clone(&self.io);
         let cell = Handoff::new();
-        let host = Arc::clone(&self.host);
         cell.send(self);
         let waiting = Arc::clone(&cell);
-        let started = durable::truncate_and_close(
-            &host,
-            cut,
+        // The file stays in the chain, open, until the continuation has run.
+        let started = io.truncate(
+            raw,
             0,
             Box::new(move |emptied| {
-                if let Some(writing) = waiting.take() {
-                    match emptied {
-                        Ok(()) => writing.begin(head),
-                        Err(error) => {
-                            let context = format!("cannot empty {}", writing.part.display());
-                            writing.fail(CheckpointError::io(context, error).into());
+                step(Kind::Resolve, move || {
+                    if let Some(writing) = waiting.take() {
+                        match emptied {
+                            Ok(()) => writing.begin(head),
+                            Err(error) => {
+                                let context = format!("cannot empty {}", writing.part.display());
+                                writing.fail(CheckpointError::io(context, error).into());
+                            }
                         }
                     }
-                }
-                idle()
+                })
             }),
         );
-        if started.is_err()
+        if let Err(refused) = started
             && let Some(writing) = cell.take()
         {
-            let context = format!(
-                "cannot empty {}: the host lake is closed, the file was left",
-                writing.part.display()
-            );
-            writing.end(Err(CheckpointError::io(context, IoError::from(ErrorKind::Other)).into()));
+            let context = format!("cannot empty {}: the file was left", writing.part.display());
+            writing.end(Err(CheckpointError::io(context, refused.into_error()).into()));
         }
-    }
-
-    /// Ends the chain with `error` for a file that is not stored yet.
-    fn fail_with(mut self, file: OwnedFile, error: AssembleError) {
-        self.file = Some(file);
-        self.fail(error);
     }
 
     /// Writes the head, then the data.
@@ -300,43 +280,37 @@ impl Writing {
         self.put(head, filled, 0, false);
     }
 
-    /// Hands the result over and lets the lake go.
+    /// Hands the result over.
     fn end(self, result: Result<(), AssembleError>) {
-        let Writing { done, unit, claim, .. } = self;
+        let Writing { done, claim, .. } = self;
         // Released before the result is handed over: the caller may write the same output again at once.
         drop(claim);
         done(result);
-        drop(unit);
     }
 
-    /// Ends the chain with `error`, once the `.part` file is removed (or cannot be: the lake is closed).
+    /// Ends the chain with `error`, once the `.part` file is removed (or cannot be: the I/O engine is closed).
     fn fail(mut self, error: AssembleError) {
         drop(self.file.take());
         let Writing {
-            host,
-            unit,
-            part,
-            done,
-            claim,
-            ..
+            io, part, done, claim, ..
         } = self;
         drop(claim);
         let pending = Handoff::new();
         pending.send(error);
         let (reported, held) = (Arc::clone(&pending), Arc::clone(&done));
-        let removed = durable::remove(
-            &host,
+        let removed = io.unlink(
             &part,
             Box::new(move |removal| {
                 if let Some(error) = reported.take() {
                     held(Err(match removal {
                         Ok(()) => error,
+                        Err(source) if source.kind() == ErrorKind::NotFound => error,
                         Err(source) => {
                             CheckpointError::io(format!("{error}; the .part file was not removed"), source).into()
                         }
                     }));
                 }
-                step(Kind::Release, move || drop(unit))
+                idle()
             }),
         );
         if removed.is_err()
@@ -344,7 +318,7 @@ impl Writing {
         {
             done(Err(CheckpointError::io(
                 format!("{error}; the .part file was not removed"),
-                IoError::other("the host lake is closed"),
+                IoError::other("the I/O engine is closed"),
             )
             .into()));
         }
@@ -380,10 +354,10 @@ impl Writing {
                 })
             }),
         );
-        if let Err(error) = submitted
+        if let Err(refused) = submitted
             && let Some(writing) = started.take()
         {
-            writing.fail(submit_error("the artifact file", error).into());
+            writing.fail(submit_error("the artifact file", refused.into_error()).into());
         }
     }
 
@@ -442,42 +416,37 @@ impl Writing {
         let Some(file) = self.file.take() else {
             return self.fail(AssembleError::invalid("the file is not open"));
         };
-        let shared = durable::share(file);
-        let host = Arc::clone(&self.host);
+        let (io, raw) = (Arc::clone(&self.io), raw_file(&file));
         let cell = Handoff::new();
         cell.send(self);
         let waiting = Arc::clone(&cell);
-        // The call gives up its reference before the completion runs, so the file is closed before it is renamed (a
-        // file that is open cannot be renamed on Windows).
-        let started = durable::sync_and_close(
-            &host,
-            shared,
+        let started = io.sync_data(
+            raw,
             Box::new(move |synced| {
-                let Some(writing) = waiting.take() else {
-                    return idle();
-                };
-                match synced {
-                    Ok(()) => writing.rename(),
-                    Err(error) => {
-                        let context = format!("cannot sync {}", writing.part.display());
-                        writing.fail(CheckpointError::io(context, error).into());
+                step(Kind::Resolve, move || {
+                    // The file is closed before it is renamed (a file that is open cannot be renamed on Windows).
+                    drop(file);
+                    let Some(writing) = waiting.take() else {
+                        return;
+                    };
+                    match synced {
+                        Ok(()) => writing.rename(),
+                        Err(error) => {
+                            let context = format!("cannot sync {}", writing.part.display());
+                            writing.fail(CheckpointError::io(context, error).into());
+                        }
                     }
-                }
-                idle()
+                })
             }),
         );
-        if started.is_err()
+        if let Err(refused) = started
             && let Some(writing) = cell.take()
         {
             let context = format!(
                 "cannot sync {}: the .part file is complete and was left",
                 writing.part.display()
             );
-            writing.end(Err(CheckpointError::io(
-                context,
-                IoError::other("the host lake is closed"),
-            )
-            .into()));
+            writing.end(Err(CheckpointError::io(context, refused.into_error()).into()));
         }
     }
 
@@ -488,7 +457,7 @@ impl Writing {
         let cell = Handoff::new();
         cell.send(self);
         let waiting = Arc::clone(&cell);
-        let renamed = io.rename(
+        let renamed = io.rename_durable(
             &part,
             &target,
             Box::new(move |result| {
@@ -506,10 +475,38 @@ impl Writing {
                 })
             }),
         );
-        if let Err(error) = renamed
+        if let Err(refused) = renamed
             && let Some(writing) = cell.take()
         {
-            writing.fail(submit_error("the artifact file", error).into());
+            writing.fail(submit_error("the artifact file", refused.into_error()).into());
         }
+    }
+}
+
+/// Which of two names a file is another name of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clash {
+    /// The file that was open.
+    Open,
+    /// The path.
+    Path,
+}
+
+/// Finds whether `open`, or the file at `path` (if there is one), is the same file as any of `sources`, by identity
+/// (device and index, volume and index), not by name. `open` is checked first: if it clashes, the answer is
+/// [`Clash::Open`]. It makes dup, fstat and open calls: run it on a host frame.
+fn clash(open: &File, path: &Path, sources: &[Arc<OwnedFile>]) -> Result<Option<Clash>, IoError> {
+    let mut known = Vec::with_capacity(sources.len());
+    for source in sources {
+        known.push(Handle::from_file(File::from(source.try_clone()?))?);
+    }
+    if known.contains(&Handle::from_file(open.try_clone()?)?) {
+        return Ok(Some(Clash::Open));
+    }
+    match Handle::from_path(path) {
+        Ok(named) => Ok(known.contains(&named).then_some(Clash::Path)),
+        // A name that does not exist, or that cannot be read, is never a source: every source was opened for reading.
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => Ok(None),
+        Err(error) => Err(error),
     }
 }

@@ -12,12 +12,12 @@
 use std::f64::consts::TAU;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use euhedral_core::generics::LatticeSource;
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{Gpu, Stream, StreamOptions};
-use euhedral_graph::{Completions, LanePool};
+use euhedral_graph::LanePool;
 use euhedral_inference_cuda::math::MathLibraries;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, PinnedPool};
 use euhedral_inference_quantization::kernels::{ModuleOptions, Modules};
@@ -25,11 +25,17 @@ use euhedral_inference_quantization::memory::{Claims, Device, DeviceRange, LaneM
 use euhedral_inference_quantization::trellis::{
     Finished, QuantizeError, Quantized, Refused, Request, TrellisLane, TrellisSettings,
 };
+use euhedral_inference_quantization::{ChainPool, chain_pool};
+use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_io::AsyncIoOptions;
 use euhedral_memory::{LocationId, LocationKind, LocationSpec, OwnerId, OwnerSpec, Planner, Priority, Scope};
 
 pub struct Rig {
     pub library: Arc<CudaLibrary>,
-    pub completions: Arc<Completions>,
+    pub chains: Arc<ChainPool>,
+    /// The host runtime whose workers deliver the lane's retirements.
+    _host: HostRuntime,
     /// The pool the lane's pinned staging comes from.
     pub pinned: Arc<PinnedPool>,
     lane: Option<TrellisLane>,
@@ -63,7 +69,13 @@ pub fn rig(settings: TrellisSettings) -> Rig {
         .open_lanes(&["trellis"], StreamOptions::default())
         .expect("a lane opens");
     let mut stream = streams.remove(0);
-    let completions = Completions::new(&pool);
+    let host = HostRuntime::start(
+        &Settings::with_model(ModelSettings::default()),
+        AsyncIoOptions::default(),
+        |frame, _| drop(frame),
+    )
+    .expect("the host runtime starts");
+    let chains = chain_pool(host.lattice(), &gpu, &pool, 1).expect("the chain pool attaches");
     let mut handles = None;
     Stream::submit(&mut stream, |_| {
         handles = Some(math.lane_handles());
@@ -73,8 +85,7 @@ pub fn rig(settings: TrellisSettings) -> Rig {
     let handles = handles.unwrap().expect("the math handles");
     let pinned = PinnedPool::new(&library, 256 << 20);
     let memory = LaneMemory::new(Arc::clone(&library), Arc::clone(&pinned));
-    let lane =
-        TrellisLane::new(stream, handles, kernels, memory, Arc::clone(&completions), settings).expect("the lane");
+    let lane = TrellisLane::new(stream, handles, kernels, memory, Arc::clone(&chains), settings).expect("the lane");
     let planner = Planner::new([
         LocationSpec {
             kind: LocationKind::Device { ordinal: 0 },
@@ -90,7 +101,8 @@ pub fn rig(settings: TrellisSettings) -> Rig {
     let owner = planner.open_owner(OwnerSpec::new("trellis-test", Priority(0), Scope::Process));
     Rig {
         library,
-        completions,
+        chains,
+        _host: host,
         pinned,
         lane: Some(lane),
         planner,
@@ -132,15 +144,7 @@ impl Rig {
         }
         let deadline = Instant::now() + Duration::from_secs(120);
         let finished = loop {
-            self.completions.reap();
-            self.completions.pull(
-                &mut |mut frame| {
-                    frame.execute().unwrap();
-                    frame.do_finally();
-                },
-                &mut |_| false,
-                u64::MAX,
-            );
+            thread::yield_now();
             if let Some(finished) = slot.lock().unwrap().take() {
                 break finished;
             }
@@ -189,17 +193,9 @@ impl Rig {
         self.lane_mut().quantize_bytes(n, k, bits, calibrated).expect("bytes")
     }
 
-    /// Arms a retirement on the lane's stream that nobody collects, so the next chain cannot arm its own and fails.
+    /// Makes the next chain's retirement refused, so that chain fails to arm.
     pub fn block_arming(&mut self) {
-        self.lane_mut().block_arming().expect("a retirement arms");
-    }
-
-    /// Collects the retirement [`block_arming`](Self::block_arming) armed, when the stream has run up to it.
-    pub fn unblock_arming(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !self.lane_mut().unblock_arming() {
-            assert!(Instant::now() < deadline, "the retirement did not arrive in a minute");
-        }
+        self.lane_mut().block_arming();
     }
 
     /// Takes the lane apart as a shutdown does, calling `probe` just before it waits for the stream.

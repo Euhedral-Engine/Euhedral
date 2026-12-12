@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use euhedral_gpu::cuda::{CudaModule, CudaStream};
 use euhedral_gpu::{GpuError, LaneStream, Stream};
-use euhedral_graph::Completions;
 use euhedral_inference_cuda::math::{Fill, LaneHandles, MathMode, Matrix, Operation, Product};
 use euhedral_inference_cuda::{CudaError, DevicePtr};
 use thiserror::Error;
@@ -39,7 +38,7 @@ use super::{
     plan_from_tiles, plan_hadamard_columns, plan_hadamard_rows, plan_pack, plan_reconstruct, plan_sum_products,
     plan_tile_mean_square, plan_viterbi,
 };
-use crate::chain::{self, ChainError, Finished, Next, Parts, Stage, Unsettled, start};
+use crate::chain::{self, ChainError, ChainPool, Finished, Next, Parts, Stage, Unsettled, start};
 use crate::kernels::{Module, ModuleError, Modules};
 use crate::memory::{
     Claims, Device, DeviceRange, LaneMemory, Memory, MemoryError, Staged, StepBytes, pinned_bytes, reclaim,
@@ -160,7 +159,7 @@ pub struct LaneParts {
     handles: LaneHandles,
     kernels: Arc<TrellisKernels<CudaModule>>,
     memory: LaneMemory,
-    completions: Arc<Completions>,
+    pool: Arc<ChainPool>,
     settings: TrellisSettings,
     /// The state of chains whose retirement could not be armed, with work possibly still queued on the stream: kept
     /// until a later retirement is confirmed.
@@ -176,8 +175,8 @@ impl Debug for LaneParts {
 }
 
 impl Parts for LaneParts {
-    fn completions(&self) -> &Arc<Completions> {
-        &self.completions
+    fn pool(&self) -> &Arc<ChainPool> {
+        &self.pool
     }
 
     fn unsettled(&mut self) -> &mut Unsettled {
@@ -212,13 +211,13 @@ impl TrellisLane {
     }
 
     /// A lane from its stream, its handles (cuBLAS products run in full FP32), the memory it works with and the
-    /// completions that deliver its retirements.
+    /// pool that delivers its retirements.
     pub fn new(
         stream: CudaStream,
         mut handles: LaneHandles,
         kernels: Arc<TrellisKernels<CudaModule>>,
         memory: LaneMemory,
-        completions: Arc<Completions>,
+        pool: Arc<ChainPool>,
         settings: TrellisSettings,
     ) -> Result<TrellisLane, QuantizeError> {
         handles.set_math_mode(MathMode::Default)?;
@@ -228,7 +227,7 @@ impl TrellisLane {
                 handles,
                 kernels,
                 memory,
-                completions,
+                pool,
                 settings,
                 unsettled: Unsettled::default(),
                 #[cfg(feature = "test-hooks")]
@@ -257,18 +256,10 @@ impl TrellisLane {
         (self.stream, self.parts.handles, reclaimed)
     }
 
-    /// Arms a retirement on the stream that nobody collects, so the next chain's own cannot be armed and fails after it
-    /// enqueued its work. For tests of that path.
+    /// Makes the next chain fail to arm its retirement after it enqueued its work. For tests of that path.
     #[cfg(feature = "test-hooks")]
-    pub fn block_arming(&mut self) -> Result<(), GpuError> {
-        chain::block_arming(&mut self.stream)
-    }
-
-    /// Collects the retirement [`block_arming`](Self::block_arming) armed, once the stream has run up to it. Returns
-    /// false when it has not arrived yet.
-    #[cfg(feature = "test-hooks")]
-    pub fn unblock_arming(&mut self) -> bool {
-        chain::unblock_arming(&mut self.stream)
+    pub fn block_arming(&mut self) {
+        self.parts.unsettled.refuse_next_arming();
     }
 
     /// Sets a call made by [`into_parts`](Self::into_parts) just before it waits for the stream, when a failed chain's

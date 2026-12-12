@@ -15,7 +15,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use checkpoint_support::{Spec, World, drive, safetensors, write};
-use euhedral_core::generics::LatticeSource;
 use euhedral_inference_quantization::checkpoint::safetensors::{ReadRange, Safetensors};
 use euhedral_inference_quantization::checkpoint::writer::{SafetensorsWriter, bytes_source, write_file};
 use euhedral_inference_quantization::checkpoint::{CheckpointError, Done, overlay};
@@ -48,17 +47,9 @@ fn a_writer_that_the_engine_refuses_returns_err_and_never_calls_its_continuation
     let (calls, then) = counting();
     let mut writer = SafetensorsWriter::new(&directory.path().join("model.safetensors"));
     writer.add("a", "U8", &[1], vec![1]).unwrap();
-    assert!(writer.finish(&io, &world.host, then).is_err());
+    assert!(writer.finish(&io, then).is_err());
     let (calls_file, then) = counting();
-    let refused = write_file(
-        &directory.path().join("file"),
-        1,
-        bytes_source(vec![1]),
-        8,
-        &io,
-        &world.host,
-        then,
-    );
+    let refused = write_file(&directory.path().join("file"), 1, bytes_source(vec![1]), 8, &io, then);
     assert!(refused.is_err());
     assert_eq!(
         (calls.load(Ordering::SeqCst), calls_file.load(Ordering::SeqCst)),

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use euhedral_graph::Lake;
 use euhedral_inference_edrl::MAX_DRAFT_DEPTH;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_io::AsyncIo;
 
 use super::sources::SourceSet;
@@ -118,7 +118,7 @@ struct Sizes {
 /// `--copy-buffer-mib`, of the copy buffer. `Err` started nothing.
 pub fn run(
     io: &Arc<AsyncIo>,
-    host: &Arc<Lake>,
+    host: &Arc<HostRuntime>,
     request: Request,
     chunk_bytes: usize,
     done: Done<Assembled>,
@@ -170,7 +170,7 @@ pub fn run(
 
 fn open_sources(
     io: &Arc<AsyncIo>,
-    host: &Arc<Lake>,
+    host: &Arc<HostRuntime>,
     request: &Arc<Request>,
     allocation: Allocation,
     sizes: Sizes,

@@ -6,15 +6,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use euhedral_inference_engine::generation::{GenerationOutcome, LogitsSink};
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, raw_file};
 use euhedral_io::{AsyncIo, IoDoneOwned, OwnedFile};
 
 use super::chunk::ChunkScore;
-use super::device::ScoreRow;
 use super::scorer::{Job, Scorer};
-use crate::kld::Reference;
 use crate::reference::Forcer;
-use crate::rows::{Kind, frame, raw_file};
+use crate::rows::{Kind, frame};
+use euhedral_inference_quantization::kld::Reference;
+use euhedral_inference_quantization::score::device::ScoreRow;
 
 /// What a run hands over: the values of every chunk, in chunk order, or why it stopped.
 pub type Scored = Result<Vec<Vec<f64>>, String>;

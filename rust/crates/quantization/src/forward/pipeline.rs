@@ -4,10 +4,9 @@
 //! - `Sequence` runs one sequence on its slot's own lane, behind the head: the recurrences or attention of different
 //!   sequences overlap on the device; the last to arrive publishes `Finish`;
 //! - `Finish` runs the batch's tail on the main lane, behind every slot, and publishes the next batch's `Start`, or
-//!   hands the end of the pass to the lanes' completions behind the pass's last marker.
+//!   hands the end of the pass to the lanes behind the pass's last marker.
 //!
-//! No frame waits: a frame only submits device work, ordered across lanes by markers, and the completion source emits
-//! the last frame when the device is through. What a frame owns travels with it: the main lane's state is taken from
+//! No frame waits: a frame only submits device work, ordered across lanes by markers, and the last frame is emitted when the device is through. What a frame owns travels with it: the main lane's state is taken from
 //! its cell by `Start` and `Finish` (never both at once), a slot by the one `Sequence` that runs on it. Nothing is
 //! locked.
 //!
@@ -23,12 +22,9 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::mem::forget;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
-use euhedral_graph::{Lake, UnitGuard};
-use euhedral_hashing::hasher_api;
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 
 use super::ForwardError;
 
@@ -46,6 +42,10 @@ pub enum LaneRef {
     Main,
     Slot(u32),
 }
+
+/// A piece of work for a lattice worker, called once: with `true` when it runs, with `false` when it was dropped
+/// unrun.
+pub type Work = Box<dyn FnOnce(bool) + Send>;
 
 /// What a pass ends with, called once from a frame of the lattice; it must not wait. `Unfenced` means the device
 /// may still use the pass's memory: it must be leaked.
@@ -106,10 +106,10 @@ pub trait Stages: Send + Sync + 'static {
     /// Runs `then` once `lane` has completed its oldest marker still in flight, which frees a place of its ring: the
     /// retry of a call that answered Busy. With no marker in flight there is nothing to wait for and `then` comes
     /// back, to be offered at once.
-    fn retry(&self, lane: LaneRef, then: Box<dyn Frame>) -> Result<(), Box<dyn Frame>>;
+    fn retry(&self, lane: LaneRef, then: Work) -> Result<(), Work>;
 
-    /// Emits `then` once the lanes have reached `mark`.
-    fn after(&self, mark: Self::Mark, then: Box<dyn Frame>) -> Result<(), ForwardError>;
+    /// Runs `then` once the lanes have reached `mark`; `Err` when it could not be held (it is then dropped unrun).
+    fn after(&self, mark: Self::Mark, then: Work) -> Result<(), ForwardError>;
 
     /// The device is through with the pass: publish what it appended.
     fn retire(&self, slots: &mut [Self::Slot]);
@@ -123,9 +123,8 @@ type Resident<S> = (<S as Stages>::Main, Vec<<S as Stages>::Slot>);
 /// Runs passes over a [`Stages`]: the lanes' state rests in the scheduler between passes.
 pub struct Scheduler<S: Stages> {
     stages: Arc<S>,
-    lake: Arc<Lake>,
+    host: Arc<HostRuntime>,
     home: Arc<Handoff<Resident<S>>>,
-    seeds: Arc<AtomicU64>,
 }
 
 impl<S: Stages> Debug for Scheduler<S> {
@@ -135,16 +134,15 @@ impl<S: Stages> Debug for Scheduler<S> {
 }
 
 impl<S: Stages> Scheduler<S> {
-    /// A scheduler of `stages` whose frames go to `lake`, with the main lane's state and one slot per sequence of a
+    /// A scheduler of `stages` whose frames go to `host`, with the main lane's state and one slot per sequence of a
     /// batch.
-    pub fn new(stages: S, lake: Arc<Lake>, main: S::Main, slots: Vec<S::Slot>) -> Self {
+    pub fn new(stages: S, host: Arc<HostRuntime>, main: S::Main, slots: Vec<S::Slot>) -> Self {
         let home = Handoff::new();
         home.send((main, slots));
         Scheduler {
             stages: Arc::new(stages),
-            lake,
+            host,
             home,
-            seeds: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -162,16 +160,14 @@ impl<S: Stages> Scheduler<S> {
                 Some((main, slots)) => Ok((stages, main, slots)),
                 None => Err(Scheduler {
                     stages: Arc::new(stages),
-                    lake: self.lake,
+                    host: self.host,
                     home: self.home,
-                    seeds: self.seeds,
                 }),
             },
             Err(stages) => Err(Scheduler {
                 stages,
-                lake: self.lake,
+                host: self.host,
                 home: self.home,
-                seeds: self.seeds,
             }),
         }
     }
@@ -191,20 +187,10 @@ impl<S: Stages> Scheduler<S> {
             self.home.send((main, slots));
             return Err(ForwardError::Invalid("more sequences per batch than slots".to_owned()));
         }
-        let unit = match self.lake.admit() {
-            Ok(unit) => unit,
-            Err(error) => {
-                self.home.send((main, slots));
-                return Err(ForwardError::Invalid(format!(
-                    "the lake would not take the pass: {error}"
-                )));
-            }
-        };
         let pass = Arc::new(Pass {
             stages: Arc::clone(&self.stages),
-            lake: Arc::clone(&self.lake),
+            host: Arc::clone(&self.host),
             home: Arc::clone(&self.home),
-            seeds: Arc::clone(&self.seeds),
             shared,
             sequences,
             batch,
@@ -219,23 +205,20 @@ impl<S: Stages> Scheduler<S> {
                 .collect(),
             failed: AtomicBool::new(false),
             failure: Handoff::empty(),
-            unit: Handoff::empty(),
             ending: Ending {
                 result: Handoff::empty(),
                 done: Handoff::empty(),
             },
         });
         pass.main.send(main);
-        pass.unit.send(unit);
         pass.ending.done.send(done);
         let first = Pass::start(&pass, 0);
-        if let Err(frame) = pass.lake.offer(first) {
-            drop(frame);
+        if !pass.offer(first) {
             // Nothing ran: the caller is told by the return, not by `done`.
             drop(pass.ending.done.take());
             pass.give_back();
             return Err(ForwardError::Invalid(
-                "the lake is closed: the pass was not started".to_owned(),
+                "the host runtime is closed: the pass was not started".to_owned(),
             ));
         }
         Ok(())
@@ -253,9 +236,8 @@ struct Join<S: Stages> {
 
 struct Pass<S: Stages> {
     stages: Arc<S>,
-    lake: Arc<Lake>,
+    host: Arc<HostRuntime>,
     home: Arc<Handoff<Resident<S>>>,
-    seeds: Arc<AtomicU64>,
     shared: S::Pass,
     sequences: u32,
     batch: u32,
@@ -263,13 +245,12 @@ struct Pass<S: Stages> {
     slots: Vec<Handoff<S::Slot>>,
     failed: AtomicBool,
     failure: Handoff<ForwardError>,
-    unit: Handoff<UnitGuard>,
-    /// Last: it tells the caller when the pass's last frame is gone, after the stages and the lake were let go.
+    /// Last: it tells the caller when the pass's last frame is gone, after the stages and the host runtime were let go.
     ending: Ending,
 }
 
 /// Tells the caller how the pass ended, when nothing of the pass is left. A pass whose frames were dropped before it
-/// ended (the lake shut down) still tells its caller.
+/// ended (the host runtime shut down) still tells its caller.
 struct Ending {
     result: Handoff<Result<(), ForwardError>>,
     done: Handoff<Done>,
@@ -280,7 +261,7 @@ impl Drop for Ending {
         if let Some(done) = self.done.take() {
             let result = self.result.take().unwrap_or_else(|| {
                 Err(ForwardError::Unfenced(
-                    "the lake closed before the pass finished".to_owned(),
+                    "the host runtime closed before the pass finished".to_owned(),
                 ))
             });
             done(result);
@@ -288,53 +269,21 @@ impl Drop for Ending {
     }
 }
 
-/// A frame of a pass: `work` runs in `execute` and returns what the finalization does.
-struct Step {
-    header: FrameHeader,
-    work: Option<Box<dyn FnOnce() -> Then + Send>>,
-    then: Option<Then>,
-}
-
 type Then = Box<dyn FnOnce() + Send>;
 
-impl Debug for Step {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        formatter.debug_struct("Step").finish_non_exhaustive()
-    }
-}
-
-impl Frame for Step {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
-        if let Some(work) = self.work.take() {
-            self.then = Some(work());
+/// A step of a pass: `work` runs, then what it returns.
+fn step(work: impl FnOnce() -> Then + Send + 'static) -> Work {
+    Box::new(move |ran| {
+        if ran {
+            work()();
         }
-        Ok(())
-    }
-
-    fn do_finally(mut self: Box<Self>) {
-        if let Some(then) = self.then.take() {
-            then();
-        }
-    }
+    })
 }
 
 impl<S: Stages> Pass<S> {
-    fn frame(&self, work: impl FnOnce() -> Then + Send + 'static) -> Box<dyn Frame> {
-        let mut header = FrameHeader::new(hasher_api::mix(0x0f0a_5e11 | 1 << 63));
-        header.randomize_hash(self.seeds.fetch_add(1, Ordering::Relaxed));
-        Box::new(Step {
-            header,
-            work: Some(Box::new(work)),
-            then: None,
-        })
+    /// Offers `work` to the host runtime; false when the runtime refused it (it is dropped unrun).
+    fn offer(&self, work: Work) -> bool {
+        self.host.spawn_unordered(work).is_ok()
     }
 
     fn count(&self, first: u32) -> u32 {
@@ -352,19 +301,19 @@ impl<S: Stages> Pass<S> {
         self.failed.load(Ordering::Acquire)
     }
 
-    /// Offers `frame`; a refusal (the lake closed) ends the pass with `refused`.
-    fn publish(pass: &Arc<Self>, frame: Box<dyn Frame>, refused: impl FnOnce(&Arc<Self>)) {
-        if pass.lake.offer(frame).is_err() {
+    /// Offers `frame`; a refusal (the host runtime closed) ends the pass with `refused`.
+    fn publish(pass: &Arc<Self>, frame: Work, refused: impl FnOnce(&Arc<Self>)) {
+        if !pass.offer(frame) {
             pass.fail(ForwardError::Invalid(
-                "the lake is closed: a frame of the pass was refused".to_owned(),
+                "the host runtime is closed: a frame of the pass was refused".to_owned(),
             ));
             refused(pass);
         }
     }
 
-    fn start(pass: &Arc<Self>, first: u32) -> Box<dyn Frame> {
+    fn start(pass: &Arc<Self>, first: u32) -> Work {
         let held = Arc::clone(pass);
-        pass.frame(move || {
+        step(move || {
             let pass = held;
             let Some(mut main) = pass.main.take() else {
                 return Box::new(|| {});
@@ -406,19 +355,18 @@ impl<S: Stages> Pass<S> {
         });
         for index in 0..count {
             let frame = Self::sequence(pass, &join, index);
-            if pass.lake.offer(frame).is_err() {
+            if !pass.offer(frame) {
                 pass.fail(ForwardError::Invalid(
-                    "the lake is closed: a frame of the pass was refused".to_owned(),
+                    "the host runtime is closed: a frame of the pass was refused".to_owned(),
                 ));
                 Self::arrive(pass, &join);
             }
         }
     }
 
-    fn sequence(pass: &Arc<Self>, join: &Arc<Join<S>>, index: u32) -> Box<dyn Frame> {
+    fn sequence(pass: &Arc<Self>, join: &Arc<Join<S>>, index: u32) -> Work {
         let (pass, join) = (Arc::clone(pass), Arc::clone(join));
-        let held = Arc::clone(&pass);
-        held.frame(move || {
+        step(move || {
             if pass.has_failed() {
                 return Box::new(move || Self::arrive(&pass, &join));
             }
@@ -460,10 +408,9 @@ impl<S: Stages> Pass<S> {
         Self::publish(pass, frame, Self::end_failed_fresh);
     }
 
-    fn finish(pass: &Arc<Self>, join: &Arc<Join<S>>) -> Box<dyn Frame> {
+    fn finish(pass: &Arc<Self>, join: &Arc<Join<S>>) -> Work {
         let (pass, join) = (Arc::clone(pass), Arc::clone(join));
-        let held = Arc::clone(&pass);
-        held.frame(move || {
+        step(move || {
             let Some(mut main) = pass.main.take() else {
                 return Box::new(|| {});
             };
@@ -509,7 +456,7 @@ impl<S: Stages> Pass<S> {
         })
     }
 
-    /// The pass queued everything: its end is the frame the lanes' completions emit behind `mark`.
+    /// The pass queued everything: its end is the frame the lanes emit behind `mark`.
     fn end_ok(pass: &Arc<Self>, mark: S::Mark) {
         let frame = Self::last(pass);
         if let Err(error) = pass.stages.after(mark, frame) {
@@ -541,11 +488,11 @@ impl<S: Stages> Pass<S> {
             }
             Ok(Err(lane)) => {
                 let held = Arc::clone(pass);
-                let frame = pass.frame(move || Box::new(move || Self::end_failed(&held, marks)));
+                let frame = step(move || Box::new(move || Self::end_failed(&held, marks)));
                 match pass.stages.retry(lane, frame) {
                     Ok(()) => {}
                     Err(frame) => {
-                        if pass.lake.offer(frame).is_err() {
+                        if !pass.offer(frame) {
                             Self::finalize(pass, false);
                         }
                     }
@@ -556,20 +503,20 @@ impl<S: Stages> Pass<S> {
     }
 
     /// Calls again what answered Busy on `lane`, behind the lane's oldest marker in flight: nothing is offered, and
-    /// no worker spins, until the lane has made room. A refusal by the lake ends the pass through `refused`.
-    fn again(pass: &Arc<Self>, lane: LaneRef, frame: Box<dyn Frame>, refused: impl FnOnce(&Arc<Self>)) {
+    /// no worker spins, until the lane has made room. A refusal by the host runtime ends the pass through `refused`.
+    fn again(pass: &Arc<Self>, lane: LaneRef, frame: Work, refused: impl FnOnce(&Arc<Self>)) {
         if let Err(frame) = pass.stages.retry(lane, frame) {
             Self::publish(pass, frame, refused);
         }
     }
 
     /// The frame that ends the pass, emitted when the device is through.
-    fn last(pass: &Arc<Self>) -> Box<dyn Frame> {
+    fn last(pass: &Arc<Self>) -> Work {
         let held = Arc::clone(pass);
-        pass.frame(move || Box::new(move || Self::finalize(&held, true)))
+        step(move || Box::new(move || Self::finalize(&held, true)))
     }
 
-    /// Returns the lanes' state, releases the lake and tells the caller. `fenced` is whether the device is through
+    /// Returns the lanes' state, tells the caller. `fenced` is whether the device is through
     /// with the pass: when it is not, the caller is told the buffers are still in use.
     fn finalize(pass: &Arc<Self>, fenced: bool) {
         let result = if !fenced {
@@ -598,7 +545,6 @@ impl<S: Stages> Pass<S> {
             }
             false
         };
-        drop(pass.unit.take());
         let result = match (result, lost) {
             (Ok(()), true) => Err(ForwardError::Invalid("the pass lost a lane's state".to_owned())),
             (result, _) => result,

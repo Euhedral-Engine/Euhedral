@@ -12,55 +12,43 @@
 
 use std::fs;
 use std::io;
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{DummyFrame, Frame};
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
+use euhedral_core::frames::DummyFrame;
 use euhedral_inference_quantization::resume::{HEADER, Header, ResumeError, ResumeFile, Then};
-use euhedral_inference_runtime::{Handoff, lattice_config};
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ModelSettings, Settings};
-use euhedral_io::AsyncIo;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 
 /// The wait for a call whose hang is the likely failure: long enough for a loaded machine, short enough to fail fast.
 const HANG: Duration = Duration::from_secs(10);
 
 struct World {
-    lattice: Arc<ControlPlaneLattice>,
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
 }
 
 impl World {
     fn start() -> World {
         let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-        let io = AsyncIo::open().expect("the asynchronous I/O opens");
-        lattice
-            .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-            .expect("the lattice takes the I/O");
-        let host = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        World { lattice, io, host }
+        let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame));
+        let host = Arc::new(host.expect("the host runtime starts"));
+        World {
+            io: Arc::clone(host.io()),
+            host,
+        }
     }
 
     fn open(&self, path: &Path) -> ResumeFile {
-        call(|then| ResumeFile::open(&self.io, &self.host, path, then)).expect("the file opens")
+        call(|then| ResumeFile::open(&self.io, path, then)).expect("the file opens")
     }
 
     fn finish(self) {
-        self.host.complete_gracefully();
-        self.io.complete();
-        self.lattice.close();
+        self.host.close_gracefully();
     }
 }
 
@@ -70,7 +58,7 @@ fn call<T: Send + 'static>(start: impl FnOnce(Then<T>) -> Result<(), ResumeError
     let sender = Arc::clone(&handoff);
     start(Box::new(move |result| {
         sender.send(result);
-        Box::new(DummyFrame::INSTANCE)
+        DummyFrame::boxed()
     }))?;
     handoff.wait(HANG).expect("the continuation never ran")
 }
@@ -257,7 +245,7 @@ fn a_continuation_may_remove_the_file_it_was_started_from() {
                 Ok(()) => {
                     let removal = handle.remove(Box::new(move |removed| {
                         again.send(removed);
-                        Box::new(DummyFrame::INSTANCE)
+                        DummyFrame::boxed()
                     }));
                     if let Err(error) = removal {
                         tell.send(Err(error));
@@ -265,7 +253,7 @@ fn a_continuation_may_remove_the_file_it_was_started_from() {
                 }
                 Err(error) => tell.send(Err(error)),
             }
-            Box::new(DummyFrame::INSTANCE) as Box<dyn Frame>
+            DummyFrame::boxed()
         };
         file.set_header(&step_header(2), Box::new(continuation)).unwrap();
         drop(file);
@@ -277,29 +265,26 @@ fn a_continuation_may_remove_the_file_it_was_started_from() {
     world.finish();
 }
 
-/// A step that is refused after the call started reaches the continuation as an error: the I/O engine is closed, so
-/// the write of the header is refused. The call itself started (the barrier before the header is a host call), so
-/// the refusal is told to the continuation, not returned.
+/// A call whose first step the closed I/O engine refuses returns the refusal and never calls its continuation.
 #[test]
-fn a_refused_later_step_is_told_to_the_continuation() {
+fn a_refused_call_returns_the_error_and_never_calls_its_continuation() {
     let directory = tempfile::tempdir().unwrap();
     let world = World::start();
     let file = world.open(&directory.path().join("resume.bin"));
     world.io.complete();
-    let report: Arc<Handoff<Result<(), ResumeError>>> = Handoff::new();
-    let tell = Arc::clone(&report);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
     let started = file.set_header(
         &step_header(1),
-        Box::new(move |result| {
-            tell.send(result);
-            Box::new(DummyFrame::INSTANCE)
+        Box::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            DummyFrame::boxed()
         }),
     );
-    assert!(started.is_ok(), "{started:?}");
-    let result = report.wait(HANG).expect("the refusal was never reported");
-    assert!(matches!(result, Err(ResumeError::Io(_))), "{result:?}");
+    assert!(matches!(started, Err(ResumeError::Io(_))), "{started:?}");
     drop(file);
     world.finish();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 /// A read at or past the end names where the file ends or where the read began.
@@ -320,19 +305,21 @@ fn a_read_at_or_past_the_end_names_the_position() {
     world.finish();
 }
 
-/// A lake that no longer takes work refuses the call at once, so a caller learns of it instead of waiting.
+/// An I/O engine that no longer takes work refuses the call at once, so a caller learns of it instead of waiting.
 #[test]
-fn a_closed_host_lake_refuses_to_open_at_once() {
+fn a_closed_io_engine_refuses_to_open_at_once() {
     let directory = tempfile::tempdir().unwrap();
     let world = World::start();
-    world.host.complete_gracefully();
+    world.io.complete();
     let refused = ResumeFile::open(
         &world.io,
-        &world.host,
         &directory.path().join("resume.bin"),
-        Box::new(|_| Box::new(DummyFrame::INSTANCE)),
+        Box::new(|_| DummyFrame::boxed()),
     );
-    assert!(matches!(refused, Err(ResumeError::LakeClosed)), "{refused:?}");
+    assert!(
+        matches!(refused, Err(ResumeError::Io(_) | ResumeError::Closed)),
+        "{refused:?}"
+    );
     world.finish();
 }
 
@@ -437,7 +424,7 @@ fn a_read_only_open_reads_and_cannot_write() {
     call(|then| file.write(0, longs(&[4, 5, 6]), then)).unwrap();
     drop(file);
 
-    let file = call(|then| ResumeFile::open_read_only(&world.io, &world.host, &path, then)).unwrap();
+    let file = call(|then| ResumeFile::open_read_only(&world.io, &path, then)).unwrap();
     assert_eq!(call(|then| file.len(then)).unwrap(), 24);
     assert_eq!(call(|then| file.read(8, 8, then)).unwrap(), longs(&[5]));
     let refused = call(|then| file.write(0, longs(&[9]), then));
@@ -446,7 +433,7 @@ fn a_read_only_open_reads_and_cannot_write() {
     assert_eq!(fs::read(&path).unwrap(), longs(&[4, 5, 6]));
 
     let missing = directory.path().join("missing.bin");
-    let failure = call(|then| ResumeFile::open_read_only(&world.io, &world.host, &missing, then));
+    let failure = call(|then| ResumeFile::open_read_only(&world.io, &missing, then));
     assert!(matches!(failure, Err(ResumeError::Io(error)) if error.kind() == io::ErrorKind::NotFound));
     assert!(!missing.exists());
     world.finish();
@@ -529,7 +516,7 @@ fn finishing_with_a_header_too_large_returns_the_error_and_writes_nothing() {
     let file = world.open(&part);
     let mut header = Header::new();
     header.set("big", "x".repeat(HEADER as usize));
-    let started = file.finish(&header, HEADER, &to, Box::new(|_| Box::new(DummyFrame::INSTANCE)));
+    let started = file.finish(&header, HEADER, &to, Box::new(|_| DummyFrame::boxed()));
     assert!(started.is_err());
     assert!(!to.exists());
     world.finish();

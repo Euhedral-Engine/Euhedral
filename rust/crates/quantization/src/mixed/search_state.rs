@@ -3,9 +3,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_data_structures::sync::ClaimCell;
-use euhedral_graph::Lake;
 use euhedral_io::{AsyncIo, Continuation};
 use serde_json::{Map, Number, Value, from_slice};
 use thiserror::Error;
@@ -120,7 +119,6 @@ impl SearchState {
     /// that holds a search with another `fingerprint`, or anything else, is refused, and the file is left alone.
     pub fn open(
         io: &Arc<AsyncIo>,
-        host: &Arc<Lake>,
         path: &Path,
         fingerprint: &str,
         seed: i64,
@@ -157,18 +155,13 @@ impl SearchState {
                 settle.started(file.len(Box::new(sized)))
             }
         };
-        Ok(ResumeFile::open(io, host, path, Box::new(opened))?)
+        Ok(ResumeFile::open(io, path, Box::new(opened))?)
     }
 
     /// The measured candidates of the search in `path`, whatever search it is: for a new search to start from what
     /// another measured (KL does not depend on the context or the budget a search fits to). A file that is not a
     /// search state is refused, and a missing one is an I/O error: the file is opened for reading only, so nothing is created or changed.
-    pub fn read(
-        io: &Arc<AsyncIo>,
-        host: &Arc<Lake>,
-        path: &Path,
-        then: Then<Vec<Measured>>,
-    ) -> Result<(), SearchError> {
+    pub fn read(io: &Arc<AsyncIo>, path: &Path, then: Then<Vec<Measured>>) -> Result<(), SearchError> {
         let settle = Settle::new(then);
         let path_held = path.to_owned();
         let opened = move |opened: Result<ResumeFile, ResumeError>| match opened {
@@ -191,16 +184,10 @@ impl SearchState {
                 settle.started(file.header(Box::new(header)))
             }
         };
-        Ok(ResumeFile::open_read_only(io, host, path, Box::new(opened))?)
+        Ok(ResumeFile::open_read_only(io, path, Box::new(opened))?)
     }
 
-    fn begin(
-        file: ResumeFile,
-        header: Header,
-        len: u64,
-        identity: Identity,
-        settle: Settle<SearchState>,
-    ) -> Box<dyn Frame> {
+    fn begin(file: ResumeFile, header: Header, len: u64, identity: Identity, settle: Settle<SearchState>) -> FrameBox {
         if header.is_empty() && len != 0 {
             // A file with something in it that is not a search is not ours to overwrite. The one exception is what a
             // stop during the very first header write leaves: no more than a header's bytes, all zero.
@@ -223,7 +210,7 @@ impl SearchState {
     }
 
     /// A new state: its header is the first thing written.
-    fn fresh(file: ResumeFile, identity: Identity, settle: Settle<SearchState>) -> Box<dyn Frame> {
+    fn fresh(file: ResumeFile, identity: Identity, settle: Settle<SearchState>) -> FrameBox {
         {
             let mut header = Header::new();
             header.set("kind", KIND);
@@ -252,7 +239,7 @@ impl SearchState {
     }
 
     /// The state a file holds, if it is this search's.
-    fn resume(file: ResumeFile, header: Header, identity: Identity, settle: Settle<SearchState>) -> Box<dyn Frame> {
+    fn resume(file: ResumeFile, header: Header, identity: Identity, settle: Settle<SearchState>) -> FrameBox {
         if header.get("kind") != Some(KIND) || header.get("fingerprint") != Some(identity.fingerprint.as_str()) {
             return settle.finish(Err(SearchError::DifferentSearch { path: identity.path }));
         }
@@ -478,7 +465,7 @@ impl<T> Settle<T> {
     }
 
     /// Ends the call with `result`; returns the frame its continuation gives, or nothing to do if the call has ended.
-    fn finish(&self, result: Result<T, SearchError>) -> Box<dyn Frame> {
+    fn finish(&self, result: Result<T, SearchError>) -> FrameBox {
         match self.0.try_claim().and_then(|mut claim| claim.take()) {
             Some(then) => then(result),
             None => idle(),
@@ -486,7 +473,7 @@ impl<T> Settle<T> {
     }
 
     /// Ends the call with the error of a step that could not start; a step that started is nothing to do.
-    fn started<E: Into<SearchError>>(&self, started: Result<(), E>) -> Box<dyn Frame> {
+    fn started<E: Into<SearchError>>(&self, started: Result<(), E>) -> FrameBox {
         match started {
             Ok(()) => idle(),
             Err(error) => self.finish(Err(error.into())),
@@ -514,7 +501,7 @@ impl Loader {
         }
     }
 
-    fn step(self) -> Box<dyn Frame> {
+    fn step(self) -> FrameBox {
         if self.measured.len() == self.layout.count {
             return if self.at == self.layout.end {
                 let Loader {
@@ -543,7 +530,7 @@ impl Loader {
         done.started(file.read(at, LENGTH_BYTES as usize, Box::new(length)))
     }
 
-    fn body(self, length: &[u8]) -> Box<dyn Frame> {
+    fn body(self, length: &[u8]) -> FrameBox {
         let length = u64::from(u32::from_le_bytes([length[0], length[1], length[2], length[3]]));
         let start = self.at + LENGTH_BYTES;
         if start + length > self.layout.end {
@@ -560,7 +547,7 @@ impl Loader {
         done.started(file.read(start, length as usize, Box::new(read)))
     }
 
-    fn record(mut self, body: &[u8], next: u64) -> Box<dyn Frame> {
+    fn record(mut self, body: &[u8], next: u64) -> FrameBox {
         match decode(body) {
             Ok(measured) => {
                 self.measured.push(measured);

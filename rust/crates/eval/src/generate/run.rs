@@ -38,7 +38,7 @@ use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::SamplingSettings;
 
 use super::{GenerateError, Prompt, answers_greedily, seed};
-use crate::corpus::{Sequence, Writer};
+use euhedral_inference_quantization::corpus::{Sequence, Writer};
 
 /// Slots in a chunk of the run's inbox.
 const INBOX_CHUNK: usize = 64;
