@@ -16,15 +16,16 @@ use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation, Verification,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::stages::QuantumKind;
+use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_tokenizer::Tokenizer;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::await_value;
-use crate::config::{ConfigError, Options, Scenario, ScenarioKind, SpeculationMode};
+use crate::config::{Options, Scenario, ScenarioKind, SpeculationMode};
+use crate::error::ConfigError;
 use crate::metrics::{self, Ending, Pass, Phase, QuantumRecord, Recorder, Step};
 use crate::result::{
     self, Fork, GpuMemory, IMPLEMENTATION, Provenance, Row, SCHEMA, SCHEMA_VERSION, ScenarioRecord, TOOL, iso_instant,

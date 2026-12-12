@@ -106,8 +106,8 @@ fn package(settings: &Settings, args: PackageArgs) -> Result<Packaged, String> {
 
     let (sender, receiver) = mpsc::channel();
     let started = package_tokenizer(
-        Arc::clone(&rig.io),
-        Arc::clone(&rig.host),
+        Arc::clone(rig.io()),
+        Arc::clone(rig.host()),
         request,
         Box::new(move |result| {
             // The receiver is gone only when the run was abandoned.

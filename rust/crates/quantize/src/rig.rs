@@ -1,52 +1,68 @@
-//! The host runtime of the commands that move files and need no device: a lattice with the asynchronous I/O as a
-//! source and one host lake. The calling thread only starts a run and waits for its one completion.
+//! The host runtime of a command: the one the command owns, or the one of the engine it runs. The calling thread only
+//! starts a run and waits for its one completion.
 
-use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Duration;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
-use euhedral_inference_runtime::lattice_config;
+use euhedral_inference_eval::owned::{HookRefused, OwnedHost};
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::Settings;
 use euhedral_io::AsyncIo;
 
-/// A running lattice, its asynchronous I/O and its host lake.
+/// A host runtime a command runs its work on.
 pub struct Rig {
-    lattice: Arc<ControlPlaneLattice>,
-    pub io: Arc<AsyncIo>,
-    pub host: Arc<Lake>,
+    host: Arc<HostRuntime>,
+    /// Present for a host the command started; the engine's owner closes the host of an engine.
+    owned: Option<OwnedHost>,
 }
 
 impl Rig {
-    /// Starts the runtime the settings describe.
+    /// Starts the runtime the settings describe; its graceful close waits `server.shutdown-timeout`. For a command with
+    /// no engine.
     pub fn start(settings: &Settings) -> Result<Rig, String> {
-        let lattice = ControlPlaneLattice::new(lattice_config(settings)).map_err(|error| format!("{error:?}"))?;
-        let io = AsyncIo::open().map_err(|error| error.to_string())?;
-        lattice
-            .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-            .map_err(|error| format!("{error:?}"))?;
-        let host = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(settings.host.task_parallelism as usize).unwrap_or(NonZeroUsize::MIN),
-            settings.host.idle_release.max(Duration::from_millis(1)),
-        );
-        Ok(Rig { lattice, io, host })
+        let owned = OwnedHost::start(settings).map_err(|error| error.to_string())?;
+        Ok(Rig {
+            host: Arc::clone(owned.host()),
+            owned: Some(owned),
+        })
     }
 
-    /// Has the lattice take frames from one more source, such as a device lane's completions.
-    pub fn attach(&self, source: Arc<dyn LatticeSource>) -> Result<(), String> {
-        self.lattice
-            .add_upstream(source)
-            .map(drop)
-            .map_err(|error| format!("{error:?}"))
+    /// The runtime of the engine the command runs, which the command's work ends on before the engine's owner shuts
+    /// down: [`stop`](Self::stop) leaves the host to it.
+    pub fn over(host: &Arc<HostRuntime>) -> Rig {
+        Rig {
+            host: Arc::clone(host),
+            owned: None,
+        }
     }
 
-    /// Stops the runtime once its work has ended.
+    /// Has `hook` run once the host's close has reached the lattice (see [`OwnedHost::after_close`]). Refused for the
+    /// host of an engine, and for a second hook.
+    pub fn after_close(&self, hook: impl Fn() + Send + Sync + 'static) -> Result<(), HookRefused> {
+        self.owned.as_ref().ok_or(HookRefused::NotOwned)?.after_close(hook)
+    }
+
+    pub fn host(&self) -> &Arc<HostRuntime> {
+        &self.host
+    }
+
+    pub fn io(&self) -> &Arc<AsyncIo> {
+        self.host.io()
+    }
+
+    /// Ends the command's use of the host: closes a host the command started (see [`OwnedHost::stop`]), and leaves an
+    /// engine's to its owner. Called from the command's own thread, never a worker.
     pub fn stop(self) {
-        self.host.complete_gracefully();
-        self.io.complete();
-        self.lattice.close();
+        if let Some(owned) = self.owned {
+            owned.stop();
+        }
     }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test: a failed unwrap is the failure"
+)]
+#[path = "../tests/unit/rig.rs"]
+mod tests;

@@ -27,14 +27,13 @@ use std::time::Instant;
 
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
-use euhedral_graph::{Lake, UnitGuard};
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, HiddenSink, QuantumEvent,
     Speculation,
 };
-use euhedral_inference_engine::sampling::{SamplingConfig, TokenSampler};
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_model::sampling::{SamplingConfig, TokenSampler};
+use euhedral_inference_runtime::{Admission, Handoff, HostRuntime};
 use euhedral_inference_settings::SamplingSettings;
 
 use super::{GenerateError, Prompt, answers_greedily, seed};
@@ -160,8 +159,8 @@ struct State {
     /// Answers that wait for the writer.
     ready: VecDeque<Sequence>,
     writing: bool,
-    /// The host runtime takes frames only while a unit is admitted.
-    unit: Option<UnitGuard>,
+    /// Held until the run ends: a graceful close of the host waits for the run.
+    admission: Option<Admission>,
     failure: Option<GenerateError>,
     summary: Summary,
     done: Option<Arc<Handoff<Result<Summary, GenerateError>>>>,
@@ -187,21 +186,18 @@ struct Generation {
 /// Starts answering `prompts` and appending the answers to `writer`. Returns at once; the hand-off is sent when the run
 /// ends, with what it wrote or why it stopped. The caller waits for it on a thread outside the lattice.
 pub fn start(
-    host: &Arc<Lake>,
+    host: &Arc<HostRuntime>,
     engine: Arc<dyn Answerer>,
     writer: Writer,
     prompts: Vec<Prompt>,
     options: Options,
 ) -> Arc<Handoff<Result<Summary, GenerateError>>> {
     let done = Handoff::new();
-    let unit = match host.admit() {
-        Ok(unit) => unit,
-        Err(error) => {
-            done.send(Err(GenerateError::Corpus(format!(
-                "the host runtime would not take work: {error}"
-            ))));
-            return done;
-        }
+    let Some(admission) = host.admit() else {
+        done.send(Err(GenerateError::Corpus(
+            "the host runtime takes no more work".to_owned(),
+        )));
+        return done;
     };
     let queue = MpscQueue::<Record>::new(INBOX_CHUNK);
     let generation = Arc::new(Generation {
@@ -213,7 +209,7 @@ pub fn start(
             lanes: (0..options.batch.max(1)).map(|_| None).collect(),
             ready: VecDeque::new(),
             writing: false,
-            unit: Some(unit),
+            admission: Some(admission),
             failure: None,
             summary: Summary::default(),
             done: Some(Arc::clone(&done)),
@@ -449,7 +445,7 @@ impl State {
         }
         let result = self.failure.take().map_or(Ok(self.summary), Err);
         self.writer = None;
-        self.unit = None;
+        self.admission = None;
         if let Some(done) = self.done.take() {
             done.send(result);
         }

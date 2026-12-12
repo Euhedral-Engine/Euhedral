@@ -65,50 +65,54 @@ pub fn save(io: &Arc<AsyncIo>, path: PathBuf, bytes: Vec<u8>, then: Saved) {
     finish.send(then);
     let mut temporary = path.clone().into_os_string();
     temporary.push(".tmp");
-    let len = bytes.len() as u64;
     let open_finish = Arc::clone(&finish);
     let opened = ResumeFile::open(
         io,
         &PathBuf::from(temporary),
-        Box::new(move |opened| {
-            let file = match opened {
-                Ok(file) => file,
-                Err(error) => return finished(&open_finish, Err(CalibrateError::failed("open", error))),
-            };
-            let write_finish = Arc::clone(&open_finish);
-            let sealing = file.clone();
-            let wrote = file.write(
-                0,
-                bytes,
-                Box::new(move |wrote| {
-                    if let Err(error) = wrote {
-                        return finished(&write_finish, Err(CalibrateError::failed("write", error)));
-                    }
-                    let seal_finish = Arc::clone(&write_finish);
-                    let renamed = sealing.seal(
-                        len,
-                        &path,
-                        Box::new(move |sealed| {
-                            finished(
-                                &seal_finish,
-                                sealed.map_err(|error| CalibrateError::failed("seal", error)),
-                            )
-                        }),
-                    );
-                    match renamed {
-                        Ok(()) => idle(),
-                        Err(error) => finished(&write_finish, Err(CalibrateError::failed("seal", error))),
-                    }
-                }),
-            );
-            match wrote {
-                Ok(()) => idle(),
-                Err(error) => finished(&open_finish, Err(CalibrateError::failed("write", error))),
-            }
+        Box::new(move |opened| match opened {
+            Ok(file) => save_opened(file, path, bytes, &open_finish),
+            Err(error) => finished(&open_finish, Err(CalibrateError::failed("open", error))),
         }),
     );
     if let Err(error) = opened {
         drop(finished(&finish, Err(CalibrateError::failed("open", error))));
+    }
+}
+
+/// The rest of a save once its temporary file is open: writes `bytes`, then seals the file over `path`. The write takes
+/// the handle and hands it to its continuation, so the seal's handle is the file's last whatever the order in which
+/// the write finishes and this call returns.
+pub fn save_opened(file: ResumeFile, path: PathBuf, bytes: Vec<u8>, finish: &Arc<Handoff<Saved>>) -> FrameBox {
+    let len = bytes.len() as u64;
+    let write_finish = Arc::clone(finish);
+    let wrote = file.write_through(
+        0,
+        bytes,
+        Box::new(move |wrote| {
+            let sealing = match wrote {
+                Ok((sealing, _end)) => sealing,
+                Err(error) => return finished(&write_finish, Err(CalibrateError::failed("write", error))),
+            };
+            let seal_finish = Arc::clone(&write_finish);
+            let renamed = sealing.seal(
+                len,
+                &path,
+                Box::new(move |sealed| {
+                    finished(
+                        &seal_finish,
+                        sealed.map_err(|error| CalibrateError::failed("seal", error)),
+                    )
+                }),
+            );
+            match renamed {
+                Ok(()) => idle(),
+                Err(error) => finished(&write_finish, Err(CalibrateError::failed("seal", error))),
+            }
+        }),
+    );
+    match wrote {
+        Ok(()) => idle(),
+        Err(error) => finished(finish, Err(CalibrateError::failed("write", error))),
     }
 }
 

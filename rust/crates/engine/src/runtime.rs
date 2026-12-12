@@ -1088,6 +1088,12 @@ impl EngineRuntime {
         }
     }
 
+    /// The host runtime the engine runs on: work that shares its lattice and file I/O runs on it, and ends before the
+    /// owner's shutdown, which closes it.
+    pub fn host(&self) -> &Arc<HostRuntime> {
+        &self.core.teardown.host
+    }
+
     /// The residency plan the model was loaded by.
     pub fn plan(&self) -> &ResidencyPlan {
         &self.plan

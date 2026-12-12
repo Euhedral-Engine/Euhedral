@@ -6,12 +6,12 @@ use std::fmt::Display;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use euhedral_inference_eval::reference::DEFAULT_ROWS;
 use euhedral_inference_quantization::mixed::rco::{self, DEFAULT_STEPS};
 use euhedral_inference_quantization::mixed::search::{
     MOST_BANDS, MOST_CANDIDATES, MOST_KNAPSACK_STEPS, MOST_MEMBERS, MOST_WEIGHTS,
 };
 use euhedral_inference_quantization::mixed::{DEFAULT_BANDS, QuantOption, VERIFY_MAX_ROWS};
-use euhedral_inference_quantization::reference::DEFAULT_ROWS;
 
 /// The most rows in flight at once while scoring: `--score-rows` times `--score-batch`.
 const MOST_IN_FLIGHT: usize = 32;

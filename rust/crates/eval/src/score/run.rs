@@ -11,8 +11,8 @@ use euhedral_io::{AsyncIo, IoDoneOwned, OwnedFile};
 
 use super::chunk::ChunkScore;
 use super::scorer::{Job, Scorer};
+use crate::frames::{Kind, frame};
 use crate::reference::Forcer;
-use crate::rows::{Kind, frame};
 use euhedral_inference_quantization::kld::Reference;
 use euhedral_inference_quantization::score::device::ScoreRow;
 

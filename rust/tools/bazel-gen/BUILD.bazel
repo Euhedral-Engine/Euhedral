@@ -86,6 +86,8 @@ rust_test(
         "//rust/crates/edrl:Cargo.toml",
         "//rust/crates/engine:BUILD.bazel",
         "//rust/crates/engine:Cargo.toml",
+        "//rust/crates/eval:BUILD.bazel",
+        "//rust/crates/eval:Cargo.toml",
         "//rust/crates/host-gemv:BUILD.bazel",
         "//rust/crates/host-gemv:Cargo.toml",
         "//rust/crates/hub-deps:BUILD.bazel",

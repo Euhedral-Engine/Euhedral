@@ -23,8 +23,8 @@ use euhedral_inference_quantization::mixed::{
 use euhedral_inference_settings::{Settings, load_for_tool, process_env};
 
 use self::bench::{DeviceBench, fetch};
+use crate::flags_common::default_library;
 use crate::rig::Rig;
-use crate::score::default_library;
 use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
 const MIB: u64 = 1 << 20;
@@ -155,7 +155,7 @@ fn measured_on(rig: &Rig, settings: &Settings, flags: &Flags, library: &Path) ->
     let chunk_bytes = usize::try_from(settings.host.copy_chunk_bytes.bytes()).unwrap_or(usize::MAX);
     let (sender, receiver) = mpsc::channel();
     SourceSet::open(
-        &rig.io,
+        rig.io(),
         &flags.sources,
         flags.base,
         chunk_bytes,
@@ -179,7 +179,7 @@ fn measured_on(rig: &Rig, settings: &Settings, flags: &Flags, library: &Path) ->
     check_sources(&sources).map_err(|error| error.to_string())?;
     check_trellis_objects(rig, &sources, &plan).map_err(|error| error.to_string())?;
     let library = CudaLibrary::load(library).map_err(|error| format!("the CUDA library: {error}"))?;
-    let mut bench = DeviceBench::open(&library, settings, &sources, &rig.io).map_err(|error| error.to_string())?;
+    let mut bench = DeviceBench::open(&library, settings, &sources, rig.io()).map_err(|error| error.to_string())?;
     measure(&sources, &plan, &mut bench, &mut report).map_err(|error| error.to_string())
 }
 
@@ -188,7 +188,7 @@ fn measured_on(rig: &Rig, settings: &Settings, flags: &Flags, library: &Path) ->
 fn check_trellis_objects(rig: &Rig, sources: &SourceSet, plan: &Plan) -> Result<(), MixedError> {
     for (_, name) in measured_objects(sources)? {
         for option in plan.options().filter(|option| *option != QuantOption::Nvfp4) {
-            fetch(&rig.io, sources, option, name)?;
+            fetch(rig.io(), sources, option, name)?;
         }
     }
     Ok(())

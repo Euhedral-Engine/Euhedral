@@ -16,6 +16,7 @@ pub mod config;
 pub mod cpus;
 pub mod drift;
 pub mod dump;
+pub mod error;
 pub mod metrics;
 pub mod result;
 pub mod run;

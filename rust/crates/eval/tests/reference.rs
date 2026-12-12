@@ -12,24 +12,22 @@
 )]
 
 use std::fs;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, LogitsSink};
-use euhedral_inference_quantization::kld::{Reference, encode_head};
-use euhedral_inference_quantization::reference::{
-    Forcer, Options, ReferenceError, Written, encode_record, partial::partial_path, write,
+use euhedral_inference_eval::reference::{
+    Forcer, Options, ReferenceError, Written, encode_record,
+    partial::{Partial, partial_path},
+    write,
 };
-use euhedral_inference_runtime::lattice_config;
-use euhedral_inference_settings::{ModelSettings, Settings};
-use euhedral_io::AsyncIo;
+use euhedral_inference_quantization::kld::{Reference, encode_head};
+use euhedral_inference_runtime::{Handoff, HostRuntime};
+use euhedral_inference_settings::{Auto, CpuList, ModelSettings, Settings};
+use euhedral_io::AsyncIoOptions;
 
 const CONTEXT: usize = 12;
 const VOCABULARY: usize = 21;
@@ -37,25 +35,17 @@ const CHUNKS: usize = 3;
 const HANG: Duration = Duration::from_secs(20);
 
 struct World {
-    lattice: Arc<ControlPlaneLattice>,
-    io: Arc<AsyncIo>,
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
 }
 
 impl World {
     fn start() -> World {
-        let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-        let io = AsyncIo::open().expect("the asynchronous I/O opens");
-        lattice
-            .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-            .expect("the lattice takes the I/O");
-        let host = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        World { lattice, io, host }
+        let mut settings = Settings::with_model(ModelSettings::default());
+        // Two workers: a test host does not need a lattice worker per core, and starting and closing one does.
+        settings.host.cpus = Auto::Value(CpuList::parse("0-1").expect("a CPU list"));
+        let host =
+            HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts");
+        World { host: Arc::new(host) }
     }
 
     fn run(
@@ -71,15 +61,13 @@ impl World {
             vocabulary: VOCABULARY,
             tokens,
         };
-        write(&self.io, &self.host, forcer, out, reference, options)
+        write(&self.host, forcer, out, reference, options)
             .wait(HANG)
             .expect("the run never ended")
     }
 
     fn finish(self) {
-        self.host.complete_gracefully();
-        self.io.complete();
-        self.lattice.close();
+        self.host.close_gracefully(Instant::now() + HANG);
     }
 }
 
@@ -584,4 +572,168 @@ fn the_rows_of_a_pass_reach_the_engine() {
     assert_eq!(fake.rows.load(Ordering::SeqCst), 3);
     assert_eq!(fs::read(&out).unwrap(), expected(&tokens()));
     world.finish();
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "a test fixture: the stand-in keeps the sinks it was given behind a lock until the test lets them go"
+)]
+mod held {
+    use std::mem;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    use euhedral_inference_engine::generation::LogitsSink;
+
+    /// What the engine was asked for and has not answered: the prefix, the forced tokens and the sink of each call.
+    pub type Pending = (Vec<u32>, Vec<u32>, Box<dyn LogitsSink>);
+
+    #[derive(Default)]
+    pub struct Held {
+        calls: Mutex<Vec<Pending>>,
+        asked: Condvar,
+    }
+
+    impl Held {
+        pub fn keep(&self, call: Pending) {
+            self.calls.lock().unwrap().push(call);
+            self.asked.notify_all();
+        }
+
+        /// Waits until `count` calls are held; a hang is the failure.
+        pub fn wait_for(&self, count: usize, hang: Duration) {
+            let calls = self.calls.lock().unwrap();
+            let (_calls, result) = self
+                .asked
+                .wait_timeout_while(calls, hang, |calls| calls.len() < count)
+                .unwrap();
+            assert!(!result.timed_out(), "the run never asked the engine for {count} chunks");
+        }
+
+        pub fn take(&self) -> Vec<Pending> {
+            mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+}
+
+/// A stand-in engine that answers nothing until the test says so.
+#[derive(Default)]
+struct Stalled {
+    held: held::Held,
+}
+
+impl Forcer for Stalled {
+    fn force(&self, prefix: Vec<u32>, forced: Vec<u32>, _rows: usize, sink: Box<dyn LogitsSink>) -> Result<(), String> {
+        self.held.keep((prefix, forced, sink));
+        Ok(())
+    }
+}
+
+/// Starts a run on a stalled stand-in and returns once the engine has been asked for every chunk.
+fn stalled_run(world: &World, out: &Path) -> (Arc<Stalled>, Arc<Handoff<Result<Written, ReferenceError>>>) {
+    let stalled = Arc::new(Stalled::default());
+    let reference = Reference {
+        context: CONTEXT,
+        vocabulary: VOCABULARY,
+        tokens: tokens(),
+    };
+    let options = Options {
+        batch: CHUNKS,
+        ..Options::default()
+    };
+    let forcer: Arc<dyn Forcer> = Arc::clone(&stalled) as Arc<dyn Forcer>;
+    let done = write(&world.host, forcer, out, reference, options);
+    stalled.held.wait_for(CHUNKS, HANG);
+    (stalled, done)
+}
+
+/// A graceful close of the host waits for a run in flight, and the run still writes its rows and renames its file
+/// while the close is under way: it ends whole, and only then does the host report its close.
+#[test]
+fn a_graceful_close_lets_a_run_in_flight_finish_and_then_completes() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = out_path(directory.path());
+    let world = World::start();
+    let (stalled, done) = stalled_run(&world, &out);
+    let closed = Handoff::new();
+    let sender = Arc::clone(&closed);
+    assert!(world.host.on_complete(Box::new(move || sender.send(()))).is_ok());
+    world.host.close_gracefully(Instant::now() + HANG);
+    assert!(!closed.is_set(), "the host closed while a run was in flight");
+
+    for (prefix, forced, mut sink) in stalled.held.take() {
+        for (step, token) in forced.iter().enumerate() {
+            sink.row(step, *token, &logits(prefix[0], step));
+        }
+        sink.finished(outcome(FinishReason::Length, forced.len()));
+    }
+    let written = done.wait(HANG).expect("the run never ended").unwrap();
+    assert_eq!(
+        written,
+        Written {
+            completed: CHUNKS,
+            finished: true
+        }
+    );
+    closed.wait(HANG).expect("the host never reported its close");
+    assert_eq!(fs::read(&out).unwrap(), expected(&tokens()));
+}
+
+/// A forced close of the host ends a run whose engine answers nothing: once the engine lets go of its sinks, the run
+/// reports a failure instead of leaving its caller waiting, and the file is not renamed.
+#[test]
+fn a_forced_close_ends_a_run_in_flight_with_a_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = out_path(directory.path());
+    let world = World::start();
+    let (stalled, done) = stalled_run(&world, &out);
+    world.host.close();
+    drop(stalled.held.take());
+    let error = done.wait(HANG).expect("the run never ended").unwrap_err();
+    assert!(matches!(error, ReferenceError::Engine(_)), "{error}");
+    assert!(!out.exists());
+}
+
+/// A host that has drained takes no run: the refusal comes back as the run's error, with nothing started.
+#[test]
+fn a_run_on_a_closed_host_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = out_path(directory.path());
+    let world = World::start();
+    world.host.close();
+    let fake = Fake::new();
+    let error = world.run(&fake, &out, tokens(), Options::default()).unwrap_err();
+    assert!(matches!(error, ReferenceError::Engine(_)), "{error}");
+    assert_eq!(fake.calls(), 0);
+}
+
+/// Finishing a partial file whose I/O is closed returns the refusal of the durable rename to the caller and leaves the
+/// partial file where it was.
+#[test]
+fn finishing_after_the_io_closed_returns_the_refusal_and_keeps_the_partial_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let out = out_path(directory.path());
+    let world = World::start();
+    let reference = Reference {
+        context: CONTEXT,
+        vocabulary: VOCABULARY,
+        tokens: tokens(),
+    };
+    let opened = Handoff::new();
+    let sender = Arc::clone(&opened);
+    Partial::open(
+        world.host.io(),
+        &out,
+        reference,
+        Box::new(move |partial| sender.send(partial)),
+    );
+    let mut partial = opened.wait(HANG).expect("the partial file never opened").unwrap();
+    partial.set_completed(CHUNKS);
+    world.host.close();
+    let sealed = Handoff::new();
+    let sender = Arc::clone(&sealed);
+    partial.finish(Box::new(move |result| sender.send(result)));
+    assert!(sealed.wait(HANG).expect("finish never answered").is_err());
+    assert!(partial_path(&out).exists());
+    assert!(!out.exists());
 }

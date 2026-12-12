@@ -1,25 +1,24 @@
 //! The `score` command: the logits of an artifact against the references of a model, as a summary per reference.
 
-use std::env::consts;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use euhedral_inference_engine::EngineRuntime;
+use euhedral_inference_eval::reference::{DEFAULT_BATCH, DEFAULT_ROWS, Forcer};
+use euhedral_inference_eval::score::{Scorer, Source, batch_for, score};
 use euhedral_inference_quantization::kld::{self, Reference};
-use euhedral_inference_quantization::reference::{DEFAULT_BATCH, DEFAULT_ROWS, Forcer};
 use euhedral_inference_quantization::score::device::Geometry;
 use euhedral_inference_quantization::score::summary::{self, FIELDS, Shape};
-use euhedral_inference_quantization::score::{Scorer, Source, batch_for, score};
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings, SpeculationMode, load_file, process_env};
+use euhedral_inference_settings::Settings;
 use euhedral_io::OwnedFile;
 
+use crate::flags_common::{LONGEST_RUN, Memory, Pass, default_library, dimensions, engine_settings};
+use crate::rig::Rig;
 use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
-/// The longest a score takes: a bound on the wait, not a rate.
-pub(crate) const LONGEST_RUN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// The most forced rows in one pass.
 const MOST_ROWS: usize = 8;
 /// The most rows in flight at once: `--rows` times `--batch`.
@@ -100,12 +99,6 @@ fn flags(args: &[String]) -> Result<Flags, String> {
     })
 }
 
-/// The library the build puts the CUDA layer in, where this platform has one; other platforms name it.
-pub(crate) fn default_library() -> Option<PathBuf> {
-    (consts::OS == "linux" && consts::ARCH == "x86_64")
-        .then(|| PathBuf::from("build/native/linux-x64/lib/libeuhedral_cuda.so"))
-}
-
 fn failed(message: String) -> Outcome {
     Outcome {
         code: EXIT_RUN_FAILED,
@@ -129,73 +122,6 @@ fn settings(flags: &Flags, context: usize) -> Result<Settings, String> {
             workers: flags.workers,
         },
     )
-}
-
-/// How many chunks the engine holds at once and how many rows each verifies in a pass.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Pass {
-    pub batch: usize,
-    pub rows: usize,
-}
-
-/// The host's share of a run: memory for host-backed weights and the workers taking host work; unset keeps the
-/// engine's defaults.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Memory {
-    pub host_mib: Option<u64>,
-    pub workers: Option<u32>,
-}
-
-/// The engine's settings for scoring `artifact` in chunks of up to `context` tokens.
-pub(crate) fn engine_settings(
-    artifact: &Path,
-    config: Option<&Path>,
-    context: usize,
-    pass: Pass,
-    memory: Memory,
-) -> Result<Settings, String> {
-    let model = ModelSettings {
-        artifact: artifact.to_path_buf(),
-        name: artifact
-            .file_stem()
-            .map_or_else(|| "model".to_owned(), |stem| stem.to_string_lossy().into_owned()),
-    };
-    let mut settings = match config {
-        None => Settings::with_model(model.clone()),
-        Some(path) => load_file(path, &process_env).map_err(|errors| format!("{}: {errors}", path.display()))?,
-    };
-    settings.model = model;
-    settings.context.max_tokens = u32::try_from(context.next_multiple_of(512))
-        .map_err(|_| format!("a context of {context} tokens is too long"))?;
-    settings.prefix_cache.size = ByteSize::mib(0);
-    // Teacher-forced rows never draft: take no draft layer or draft state.
-    settings.speculation.mode = SpeculationMode::None;
-    // The engine holds a sequence for each chunk in flight, each sized to verify `rows` forced tokens in a pass.
-    settings.batching.max_sequences = u32::try_from(pass.batch).map_err(|_| "--batch is too large".to_owned())?;
-    settings.batching.forced_rows = u32::try_from(pass.rows).map_err(|_| "--rows is too large".to_owned())?;
-    if let Some(mib) = memory.host_mib {
-        settings.memory.host_weights_limit = Auto::Value(ByteSize::mib(mib));
-    }
-    if let Some(workers) = memory.workers {
-        settings.host.task_parallelism = workers;
-    }
-    Ok(settings)
-}
-
-/// The context and the chunks in the header of a reference file, read before the engine starts so the engine's
-/// context can hold a chunk.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "a binary: its main thread reads a header before the engine starts"
-)]
-pub(crate) fn dimensions(path: &Path) -> Result<(usize, usize), String> {
-    let mut header = [0u8; 20];
-    File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    let (context, _, chunks) =
-        Reference::parse_header(&header).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok((context, chunks))
 }
 
 /// The values of one reference as `NAME.values`: little-endian int32 chunks, steps and fields, then the float64
@@ -250,7 +176,9 @@ pub fn run(args: &[String]) -> Outcome {
         Ok(Err(error)) => return failed(format!("the engine did not load: {error}")),
         Err(_) => return failed("the engine did not finish loading".to_owned()),
     };
-    let result = scored(&flags, &runtime, chunks);
+    let rig = Rig::over(runtime.host());
+    let result = scored(&flags, &rig, &runtime, chunks);
+    rig.stop();
     let shutdown = owner
         .shutdown(runtime)
         .err()
@@ -267,10 +195,10 @@ pub fn run(args: &[String]) -> Outcome {
 }
 
 /// Scores every reference on the started engine, printing and appending each summary as its reference completes.
-fn scored(flags: &Flags, runtime: &Arc<EngineRuntime>, most_chunks: usize) -> Result<(), String> {
+fn scored(flags: &Flags, rig: &Rig, runtime: &Arc<EngineRuntime>, most_chunks: usize) -> Result<(), String> {
     let vocabulary = runtime.config().vocab_size;
     let batch = batch_for(Some(flags.batch), runtime.sequences(), most_chunks)?;
-    let io = runtime.io();
+    let io = rig.io();
     let mut references = Vec::new();
     for (path, name) in &flags.references {
         let reference = kld::Reference::read(io, path)
@@ -298,10 +226,11 @@ fn scored(flags: &Flags, runtime: &Arc<EngineRuntime>, most_chunks: usize) -> Re
         record_bytes,
         group: batch * flags.rows,
     };
-    let scorer = Scorer::open(runtime, geometry).map_err(|error| format!("the scorer would not open: {error}"))?;
+    let scorer =
+        Scorer::open(runtime, rig.host(), geometry).map_err(|error| format!("the scorer would not open: {error}"))?;
     let mut outcome = Ok(());
     for (path, name, reference, records) in references {
-        outcome = score_one(flags, runtime, &scorer, batch, path, name, reference, records);
+        outcome = score_one(flags, rig, runtime, &scorer, batch, path, name, reference, records);
         if outcome.is_err() {
             break;
         }
@@ -320,6 +249,7 @@ fn scored(flags: &Flags, runtime: &Arc<EngineRuntime>, most_chunks: usize) -> Re
 )]
 fn score_one(
     flags: &Flags,
+    rig: &Rig,
     runtime: &Arc<EngineRuntime>,
     scorer: &Arc<Scorer>,
     batch: usize,
@@ -337,7 +267,7 @@ fn score_one(
     let forcer: Arc<dyn Forcer> = Arc::clone(runtime) as Arc<dyn Forcer>;
     let source = Source {
         forcer,
-        io: Arc::clone(runtime.io()),
+        io: Arc::clone(rig.io()),
         scorer: Arc::clone(scorer),
         reference,
         records,
@@ -378,6 +308,7 @@ fn score_one(
 #[allow(clippy::unwrap_used, reason = "a test: a failed unwrap is the failure")]
 mod tests {
     use super::*;
+    use euhedral_inference_settings::SpeculationMode;
 
     #[test]
     fn the_engine_settings_turn_speculation_off() {

@@ -27,16 +27,23 @@ use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
+use euhedral_inference_eval::generate::run::{Answerer, Options, start};
+use euhedral_inference_eval::generate::{Prompt, seed};
+use euhedral_inference_eval::reference::read_tokenizer;
+use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_quantization::corpus::{self, Writer};
-use euhedral_inference_quantization::generate::run::{Answerer, Options, start};
-use euhedral_inference_quantization::generate::{Prompt, seed};
-use euhedral_inference_quantization::reference::read_tokenizer;
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ByteSize, ModelSettings, SamplingSettings, Settings};
+use euhedral_io::AsyncIoOptions;
 
 const WAIT: Duration = Duration::from_secs(20 * 60);
 const MAX_TOKENS: u32 = 12;
+
+/// The host runtime of the run's own work: the engine keeps its own.
+fn host() -> Arc<HostRuntime> {
+    let settings = Settings::with_model(ModelSettings::default());
+    Arc::new(HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts"))
+}
 
 fn property(key: &str) -> String {
     test_support::test_setting(key).unwrap_or_else(|| panic!("set the property {key}: a device test needs it"))
@@ -120,16 +127,11 @@ fn the_greedy_answer_is_the_artifacts_own_decode_and_every_row_has_the_models_hi
     let own = tokens.lock().unwrap().clone();
     assert!(!own.is_empty());
 
+    let host = host();
     let directory = tempfile::tempdir().unwrap();
-    let writer = Writer::open(
-        directory.path(),
-        width,
-        Arc::clone(runtime.io()),
-        Arc::clone(runtime.host()),
-    )
-    .unwrap();
+    let writer = Writer::open(directory.path(), width, Arc::clone(host.io())).unwrap();
     let ended = start(
-        runtime.host(),
+        &host,
         Arc::clone(&runtime) as Arc<dyn Answerer>,
         writer,
         prompts.clone(),
@@ -178,5 +180,6 @@ fn the_greedy_answer_is_the_artifacts_own_decode_and_every_row_has_the_models_hi
     );
     let last = entries.iter().map(|entry| entry.row + entry.length - 1).max().unwrap() as usize;
     assert_eq!(hidden_file.len(), 2 * width * last);
+    host.close_gracefully(Instant::now() + WAIT);
     owner.shutdown(runtime).expect("the engine shuts down");
 }

@@ -14,14 +14,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
-use euhedral_graph::{Lake, UnitGuard};
-use euhedral_hashing::hasher_api;
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, LogitsSink};
-use euhedral_inference_runtime::{Handoff, raw_file};
-use euhedral_io::{AsyncIo, IoDoneOwned, OwnedFile};
+use euhedral_inference_runtime::{Admission, Handoff, HostRuntime, raw_file};
+use euhedral_io::{IoDoneOwned, OwnedFile};
 use thiserror::Error;
+
+use crate::frames::{Kind, frame};
 
 /// Why a run could not start.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -77,16 +76,15 @@ pub type RunValues = Result<Vec<f64>, String>;
 /// The shared state of a run: the task, the slots, and the way back to the caller.
 struct Run {
     task: Arc<dyn RowTask>,
-    io: Arc<AsyncIo>,
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
     fields: usize,
     slots: Vec<AtomicU64>,
     /// Which steps stored their values: a frame that panics or is dropped leaves its step unset.
     computed: Vec<AtomicBool>,
     fault: OnceLock<String>,
     done: Option<Arc<Handoff<RunValues>>>,
-    /// Held until the run ends: the host runtime takes frames only while a unit is admitted.
-    _unit: UnitGuard,
+    /// Held until the run ends: a graceful close of the host waits for the run.
+    _admission: Admission,
 }
 
 impl Run {
@@ -115,53 +113,6 @@ impl Drop for Run {
             };
             done.send(result);
         }
-    }
-}
-
-/// What a frame of this module is: the kind goes into the id hash with the step.
-#[derive(Clone, Copy)]
-pub(crate) enum Kind {
-    /// A reference record arrived.
-    Arrived = 1,
-    /// A step's values are computed.
-    Computed = 2,
-    /// A reference file was opened or a part of it read.
-    Reading = 3,
-}
-
-/// A frame that runs a closure once; its id hash is distinct per kind and step.
-struct Work {
-    header: FrameHeader,
-    work: Option<Box<dyn FnOnce() + Send>>,
-}
-
-pub(crate) fn frame(kind: Kind, step: usize, work: impl FnOnce() + Send + 'static) -> Box<dyn Frame> {
-    Box::new(Work {
-        header: FrameHeader::new(hasher_api::mix(((kind as u64) << 32) | step as u64 | 1 << 63)),
-        work: Some(Box::new(work)),
-    })
-}
-
-impl Frame for Work {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
-        if let Some(work) = self.work.take() {
-            work();
-        }
-        Ok(())
-    }
-}
-
-impl fmt::Debug for Work {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Work").finish_non_exhaustive()
     }
 }
 
@@ -196,31 +147,28 @@ impl fmt::Debug for RowSink {
 }
 
 impl RowSink {
-    /// A sink for a run of `steps` steps of `task`. `io` reads the task's reference records; the steps' work runs in
-    /// `host`. The first hand-off is sent with the engine's outcome when its run ends, the second with the values once every
+    /// A sink for a run of `steps` steps of `task`. `host`'s I/O reads the task's reference records and its pool runs the steps' work. The first hand-off is sent with the engine's outcome when its run ends, the second with the values once every
     /// step has been computed. Admits a unit on `host` for the run.
     pub fn new(
-        io: Arc<AsyncIo>,
-        host: Arc<Lake>,
+        host: Arc<HostRuntime>,
         task: Arc<dyn RowTask>,
         steps: usize,
     ) -> Result<(RowSink, EngineHandoff, ValuesHandoff), RowsError> {
-        let unit = host
+        let admission = host
             .admit()
-            .map_err(|error| RowsError::Refused(format!("the host runtime would not take work: {error}")))?;
+            .ok_or_else(|| RowsError::Refused("the host runtime takes no more work".to_owned()))?;
         let fields = task.fields();
         let (finished, done) = (Handoff::new(), Handoff::new());
         let (engine, values) = (Arc::clone(&finished), Arc::clone(&done));
         let run = Arc::new(Run {
             task,
-            io,
             host,
             fields,
             slots: (0..steps * fields).map(|_| AtomicU64::new(0)).collect(),
             computed: (0..steps).map(|_| AtomicBool::new(false)).collect(),
             fault: OnceLock::new(),
             done: Some(done),
-            _unit: unit,
+            _admission: admission,
         });
         Ok((
             RowSink {
@@ -240,8 +188,12 @@ fn offer(run: Arc<Run>, input: RowInput) {
     let host = Arc::clone(&run.host);
     let step = input.step;
     let held = Arc::clone(&run);
-    let work = frame(Kind::Computed, step, move || compute(&held, &input));
-    if host.offer(work).is_err() {
+    let refused = host.spawn_unordered(move |ran| {
+        if ran {
+            compute(&held, &input);
+        }
+    });
+    if refused.is_err() {
         run.fail(format!("the host runtime refused the work of step {step}"));
     }
 }
@@ -304,7 +256,11 @@ impl LogitsSink for RowSink {
             })
         });
         // The file is held by the task, which the run holds until its last frame is gone.
-        if let Err(error) = run.io.read_into(raw_file(&source.file), offset, vec![0; wanted], then) {
+        if let Err(error) = run
+            .host
+            .io()
+            .read_into(raw_file(&source.file), offset, vec![0; wanted], then)
+        {
             run.fail(format!(
                 "starting the read of the reference record of step {step}: {error}"
             ));
@@ -318,16 +274,16 @@ impl LogitsSink for RowSink {
     }
 }
 
-/// Starts a teacher-forced run of `task` on `runtime`. Returns the hand-off of the engine's outcome and the hand-off of the
+/// Starts a teacher-forced run of `task` on `runtime`, its steps' work running in `host`. Returns the hand-off of the engine's outcome and the hand-off of the
 /// values, which is set once the engine has finished and every step is computed. The caller waits for them.
 pub fn start(
     runtime: &Arc<EngineRuntime>,
+    host: &Arc<HostRuntime>,
     prefix: Vec<u32>,
     forced: Vec<u32>,
     task: Arc<dyn RowTask>,
 ) -> Result<(EngineHandoff, ValuesHandoff), RowsError> {
-    let (sink, engine, values) =
-        RowSink::new(Arc::clone(runtime.io()), Arc::clone(runtime.host()), task, forced.len())?;
+    let (sink, engine, values) = RowSink::new(Arc::clone(host), task, forced.len())?;
     runtime
         .teacher_forced(prefix, forced, Box::new(sink))
         .map_err(|error| RowsError::Refused(format!("the run was refused: {error}")))?;

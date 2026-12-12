@@ -1,22 +1,21 @@
 //! The `reference` command: the logits of a model over a text, written as a `.kld` file.
 
-use std::env::consts;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use euhedral_inference_engine::EngineRuntime;
+use euhedral_inference_eval::reference::{DEFAULT_BATCH, DEFAULT_ROWS, Forcer, Options, tokenize, write};
 use euhedral_inference_quantization::kld::Reference;
-use euhedral_inference_quantization::reference::{DEFAULT_BATCH, DEFAULT_ROWS, Forcer, Options, tokenize, write};
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings, SpeculationMode, load_file, process_env};
+use euhedral_inference_settings::Settings;
 
+use crate::flags_common::LONGEST_RUN;
+use crate::flags_common::{Memory, Pass, default_library, engine_settings};
+use crate::rig::Rig;
 use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
 /// The context of a chunk when `--context` is not given.
 const DEFAULT_CONTEXT: usize = 2560;
-/// The longest a reference takes: a bound on the wait, not a rate.
-const LONGEST_RUN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// The most forced rows in one pass.
 const MOST_ROWS: usize = 8;
 /// The most rows in flight at once: `--rows` times `--batch`.
@@ -106,42 +105,22 @@ fn flags(args: &[String]) -> Result<Flags, String> {
     })
 }
 
-/// The library the build puts the CUDA layer in, where this platform has one; other platforms name it.
-fn default_library() -> Option<PathBuf> {
-    (consts::OS == "linux" && consts::ARCH == "x86_64")
-        .then(|| PathBuf::from("build/native/linux-x64/lib/libeuhedral_cuda.so"))
-}
-
 /// The engine's settings for a run of `context`-token chunks: the file `config` names, or the defaults, with the
 /// artifact, a context that holds a chunk and no prefix cache, which a fresh sequence per chunk does not use.
 fn settings(flags: &Flags) -> Result<Settings, String> {
-    let model = ModelSettings {
-        artifact: flags.artifact.clone(),
-        name: flags
-            .artifact
-            .file_stem()
-            .map_or_else(|| "model".to_owned(), |stem| stem.to_string_lossy().into_owned()),
-    };
-    let mut settings = match &flags.config {
-        None => Settings::with_model(model.clone()),
-        Some(path) => load_file(path, &process_env).map_err(|errors| format!("{}: {errors}", path.display()))?,
-    };
-    settings.model = model;
-    settings.context.max_tokens = u32::try_from(flags.context.next_multiple_of(512))
-        .map_err(|_| format!("a context of {} tokens is too long", flags.context))?;
-    settings.prefix_cache.size = ByteSize::mib(0);
-    // Teacher-forced rows never draft: take no draft layer or draft state.
-    settings.speculation.mode = SpeculationMode::None;
-    // The engine holds a sequence for each chunk in flight, each sized to verify `rows` forced tokens in a pass.
-    settings.batching.max_sequences = u32::try_from(flags.batch).map_err(|_| "--batch is too large".to_owned())?;
-    settings.batching.forced_rows = u32::try_from(flags.rows).map_err(|_| "--rows is too large".to_owned())?;
-    if let Some(mib) = flags.host_mib {
-        settings.memory.host_weights_limit = Auto::Value(ByteSize::mib(mib));
-    }
-    if let Some(workers) = flags.workers {
-        settings.host.task_parallelism = workers;
-    }
-    Ok(settings)
+    engine_settings(
+        &flags.artifact,
+        flags.config.as_deref(),
+        flags.context,
+        Pass {
+            batch: flags.batch,
+            rows: flags.rows,
+        },
+        Memory {
+            host_mib: flags.host_mib,
+            workers: flags.workers,
+        },
+    )
 }
 
 fn failed(message: String) -> Outcome {
@@ -200,9 +179,9 @@ pub fn run(args: &[String]) -> Outcome {
     let vocabulary = runtime.config().vocab_size;
     let chunks = tokens.len();
     let forcer: Arc<dyn Forcer> = Arc::clone(&runtime) as Arc<dyn Forcer>;
+    let rig = Rig::over(runtime.host());
     let ended = write(
-        runtime.io(),
-        runtime.host(),
+        rig.host(),
         forcer,
         &flags.out,
         Reference {
@@ -217,6 +196,7 @@ pub fn run(args: &[String]) -> Outcome {
         },
     );
     let result = ended.wait(LONGEST_RUN);
+    rig.stop();
     let shutdown = owner
         .shutdown(runtime)
         .err()
@@ -242,6 +222,7 @@ fn summary(out: &Path, chunks: usize) -> String {
 #[allow(clippy::unwrap_used, reason = "a test: a failed unwrap is the failure")]
 mod tests {
     use super::*;
+    use euhedral_inference_settings::{Auto, ByteSize, SpeculationMode};
 
     #[test]
     fn the_engine_settings_turn_speculation_off() {

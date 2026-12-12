@@ -8,8 +8,10 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use euhedral_inference_bench::config::ConfigError;
-use euhedral_inference_bench::score::{FIELDS, percentile, score_row, standard_error, summary_lines, values_bytes};
+use euhedral_inference_bench::error::ConfigError;
+use euhedral_inference_bench::score::{
+    FIELDS, SummaryError, percentile, score_row, standard_error, summary_lines, values_bytes,
+};
 use euhedral_inference_quantization::kld::{self, Reference, Row};
 
 /// BF16 little-endian bytes of values that BF16 holds exactly.
@@ -153,7 +155,7 @@ fn the_summary_has_the_scorers_lines() {
         })
         .collect();
     let when = UNIX_EPOCH + Duration::from_secs(1_790_424_000);
-    let text = summary_lines("candidate", "ref.kld", "a.edrl", &reference, &values, when);
+    let text = summary_lines("candidate", "ref.kld", "a.edrl", &reference, &values, when).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 5, "{text}");
     assert_eq!(
@@ -206,5 +208,37 @@ fn a_reference_token_outside_the_vocabulary_is_refused_naming_the_chunk_and_posi
     assert!(
         message.contains("chunk 2") && message.contains("token 4000 at position 6"),
         "{message}"
+    );
+}
+
+/// A reference's summary that cannot be made is refused with the reference's file and the reason, never an empty
+/// summary.
+#[test]
+fn a_summary_that_cannot_be_made_is_refused_naming_the_file_and_the_reason() {
+    let tokens: Vec<Vec<u32>> = vec![(0..8).collect(); 2];
+    let bytes = kld::encode(8, 4, &tokens, |_, _| (1.0, 0.0, vec![0; 4]));
+    let reference = Reference::parse(&bytes).unwrap();
+    let steps = reference.records();
+    let when = UNIX_EPOCH + Duration::from_secs(1_790_424_000);
+
+    let none = summary_lines("candidate", "ref.kld", "a.edrl", &reference, &[], when).unwrap_err();
+    assert_eq!(
+        none,
+        SummaryError::NoChunks {
+            reference: "ref.kld".to_owned()
+        }
+    );
+    assert!(none.to_string().contains("ref.kld"), "{none}");
+
+    let narrow = vec![vec![0.0; steps * FIELDS], vec![0.0; steps * FIELDS - 1]];
+    let refused = summary_lines("candidate", "ref.kld", "a.edrl", &reference, &narrow, when).unwrap_err();
+    assert_eq!(
+        refused,
+        SummaryError::Width {
+            reference: "ref.kld".to_owned(),
+            chunk: 1,
+            found: steps * FIELDS - 1,
+            expected: steps * FIELDS,
+        }
     );
 }

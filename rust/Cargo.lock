@@ -569,13 +569,11 @@ dependencies = [
 name = "euhedral-inference-bench"
 version = "0.1.0"
 dependencies = [
- "euhedral-core",
- "euhedral-graph",
  "euhedral-hardware-utils",
- "euhedral-hashing",
  "euhedral-inference-cuda",
- "euhedral-inference-edrl",
  "euhedral-inference-engine",
+ "euhedral-inference-eval",
+ "euhedral-inference-model",
  "euhedral-inference-quantization",
  "euhedral-inference-runtime",
  "euhedral-inference-settings",
@@ -585,7 +583,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "test-support",
  "thiserror",
 ]
 
@@ -640,6 +637,28 @@ dependencies = [
  "log",
  "sha2",
  "smallvec",
+ "tempfile",
+ "test-support",
+ "thiserror",
+]
+
+[[package]]
+name = "euhedral-inference-eval"
+version = "0.1.0"
+dependencies = [
+ "euhedral-core",
+ "euhedral-data-structures",
+ "euhedral-gpu",
+ "euhedral-graph",
+ "euhedral-hashing",
+ "euhedral-inference-cuda",
+ "euhedral-inference-engine",
+ "euhedral-inference-model",
+ "euhedral-inference-quantization",
+ "euhedral-inference-runtime",
+ "euhedral-inference-settings",
+ "euhedral-inference-tokenizer",
+ "euhedral-io",
  "tempfile",
  "test-support",
  "thiserror",
@@ -715,13 +734,13 @@ dependencies = [
 name = "euhedral-inference-quantize"
 version = "0.1.0"
 dependencies = [
- "euhedral-core",
  "euhedral-gpu",
  "euhedral-graph",
- "euhedral-hashing",
  "euhedral-inference-cuda",
  "euhedral-inference-edrl",
  "euhedral-inference-engine",
+ "euhedral-inference-eval",
+ "euhedral-inference-model",
  "euhedral-inference-quantization",
  "euhedral-inference-runtime",
  "euhedral-inference-settings",
