@@ -33,7 +33,7 @@ use euhedral_inference_engine::generation::{
     AdmissionError, CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, HiddenSink,
     QuantumEvent, Speculation,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
+use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 

@@ -207,7 +207,7 @@ impl CopyJob {
         self.failed.get().is_some()
     }
 
-    /// The job's number, distinct from every quantum's ([`Quantum::id`](crate::stages::Quantum::id)).
+    /// The job's number, distinct from every quantum's ([`DenseQuantum::id`](crate::stages::DenseQuantum::id)).
     pub fn serial(&self) -> u64 {
         self.serial
     }

@@ -10,7 +10,7 @@ use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 use euhedral_inference_settings::KvFormat;
 
-use super::{Launch, Quantum, QuantumKind, Segment, eager, fatal, launch_u32};
+use super::{DenseQuantum, Launch, QuantumKind, Segment, eager, fatal, launch_u32};
 use euhedral_inference_model::residency::layout::DRAFT_TWIN_ROWS;
 use euhedral_inference_model::state::kv::KvView;
 use euhedral_inference_model::workspace_layout::BufferSlot;
@@ -33,7 +33,7 @@ fn cache(segment: &Segment, source: KvSource) -> Result<&KvView, StageError> {
 
 /// The markers of the work that reserved the rows of every segment's cache `source`: the stages that read or append
 /// to it wait for them.
-fn cache_ready(quantum: &Quantum, source: KvSource) -> Vec<Marker> {
+fn cache_ready(quantum: &DenseQuantum, source: KvSource) -> Vec<Marker> {
     quantum
         .segments()
         .iter()
@@ -43,7 +43,7 @@ fn cache_ready(quantum: &Quantum, source: KvSource) -> Vec<Marker> {
 
 /// Bytes of one row of the attention's projected rows (query then key, or gate then value), as the stages before it
 /// leave them.
-fn projected_row_bytes(quantum: &Quantum) -> u64 {
+fn projected_row_bytes(quantum: &DenseQuantum) -> u64 {
     (quantum.config.attention_query_width() + quantum.config.kv_width()) as u64 * 2
 }
 
@@ -73,7 +73,7 @@ impl QkNormRope {
 }
 
 impl Launch for QkNormRope {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let config = &quantum.config;
         let rotary = launch_u32(
             rotary_dim(config.attention_head_dim, config.partial_rotary_factor),
@@ -131,11 +131,11 @@ impl KvAppend {
 }
 
 impl Launch for KvAppend {
-    fn waits(&self, quantum: &Quantum) -> Vec<Marker> {
+    fn waits(&self, quantum: &DenseQuantum) -> Vec<Marker> {
         cache_ready(quantum, self.source)
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let config = &quantum.config;
         let query_width = launch_u32(config.attention_query_width(), "the query width")?;
         let key_width = launch_u32(config.kv_width(), "the key width")?;
@@ -237,11 +237,11 @@ impl AttentionCausal {
 }
 
 impl Launch for AttentionCausal {
-    fn waits(&self, quantum: &Quantum) -> Vec<Marker> {
+    fn waits(&self, quantum: &DenseQuantum) -> Vec<Marker> {
         cache_ready(quantum, self.source)
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let config = &quantum.config;
         let query_heads = launch_u32(config.num_attention_heads, "the query heads")?;
         let key_heads = launch_u32(config.num_key_value_heads, "the key value heads")?;

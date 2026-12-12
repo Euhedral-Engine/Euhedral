@@ -33,12 +33,15 @@ use std::time::Duration;
 
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr};
 use euhedral_inference_edrl::WeightFormat;
-use euhedral_inference_engine::error::{EngineError, PlanError};
-use euhedral_inference_engine::model::{LayerIndex, NormKind, Residence, Role};
+use euhedral_inference_engine::error::EngineError;
 use euhedral_inference_engine::residency::loader::pieces;
-use euhedral_inference_engine::residency::planner::{DEFAULT_RUNTIME_RESERVE_BYTES, Tier, nvfp4};
-use euhedral_inference_engine::workspace::BufferSlot;
 use euhedral_inference_engine::{EngineRuntime, RuntimeOwner};
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
+use euhedral_inference_model::residency::placement::Tier;
+use euhedral_inference_model::residency::planner::DEFAULT_RUNTIME_RESERVE_BYTES;
+use euhedral_inference_model::weights::{LayerIndex, NormKind, Residence, Role};
+use euhedral_inference_model::workspace_layout::BufferSlot;
 use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.

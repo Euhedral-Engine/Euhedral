@@ -5,7 +5,7 @@
 use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
-use super::{DraftSeed, Launch, Quantum, eager, fatal, launch_u32};
+use super::{DenseQuantum, DraftSeed, Launch, eager, fatal, launch_u32};
 use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// Where the stem's two halves land in a packed row, in bytes: the embedding half first, then the hidden half.
@@ -46,7 +46,7 @@ impl MtpStem {
 }
 
 impl Launch for MtpStem {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let hidden = quantum.config.hidden_size;
         let rows = quantum.rows_u32()?;
         let width = launch_u32(hidden, "the hidden size")?;

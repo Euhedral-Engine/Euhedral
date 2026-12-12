@@ -1,6 +1,6 @@
 //! What a quantum or a prefix-cache copy hands to its place in its sequence's order of conclusion when it ends.
 //!
-//! The place ([`Slot`]) travels with the work: a [`Quantum`] holds one in each segment, and a copy job in its last
+//! The place ([`Slot`]) travels with the work: a [`DenseQuantum`] holds one in each segment, and a copy job in its last
 //! group. The frame that ends the work completes the place with its [`Retirement`]; work that is dropped without
 //! having ended passes its place, so the work behind it still concludes.
 
@@ -8,7 +8,7 @@ use euhedral_gpu::Ran;
 use euhedral_graph::{Marker, QuantumOutcome};
 
 use super::sampling::SelectionLease;
-use super::{Outcome, Quantum, QuantumKind};
+use super::{DenseQuantum, Outcome, QuantumKind};
 use crate::state::FlightGuard;
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,11 +24,11 @@ pub(crate) enum Retirement {
 /// What an owner keeps of a retired quantum until the work queued on its lane has run.
 pub(crate) enum Kept {
     /// A quantum of the sequence alone.
-    Whole(Box<Quantum>),
+    Whole(Box<DenseQuantum>),
     /// A pass of several sequences, which every member's owner keeps (the last to let go frees its input record), and the
     /// selection lease of this member's part.
     Part {
-        batch: Arc<Quantum>,
+        batch: Arc<DenseQuantum>,
         _lease: Option<SelectionLease>,
         /// The part's count in flight on its sequence, which is its own: the sequence settles when this part is let go
         /// of, whatever the other members do.
@@ -66,7 +66,7 @@ pub(crate) struct Retired {
 
 impl Retired {
     /// A quantum of one sequence that retired.
-    pub(crate) fn whole(quantum: Quantum, outcome: QuantumOutcome) -> Retired {
+    pub(crate) fn whole(quantum: DenseQuantum, outcome: QuantumOutcome) -> Retired {
         Retired {
             serial: quantum.id(),
             start: quantum.start_position(),
@@ -84,7 +84,7 @@ impl Retired {
     /// Segment `segment` of the pass `batch` that retired as `outcome`: how it ended for its own sequence (a member that
     /// was cancelled concludes cancelled, whatever the pass did), with the lease its owner gives back.
     pub(crate) fn part(
-        batch: &Arc<Quantum>,
+        batch: &Arc<DenseQuantum>,
         segment: usize,
         lease: Option<SelectionLease>,
         flight: Option<FlightGuard>,

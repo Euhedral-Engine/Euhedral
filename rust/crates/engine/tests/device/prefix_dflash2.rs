@@ -29,7 +29,7 @@ use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation, Verification,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
+use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
 use typed::Typed;

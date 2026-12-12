@@ -14,10 +14,11 @@ use std::sync::Arc;
 
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
-use euhedral_inference_engine::formats::{LinearFormat, LinearMode, Nvfp4Linear, Q3Linear, TrellisLinear};
-use euhedral_inference_engine::model::{LayerIndex, Residence, Role, WeightRef, object_key};
 use euhedral_inference_engine::plan::{Formats, Plan, PlanBuildError, StageKind, View, WeightLookup};
-use euhedral_inference_engine::residency::planner::{ResidencyPlan, nvfp4, plan as residency};
+use euhedral_inference_model::formats::{LinearFormat, LinearMode, Nvfp4Linear, Q3Linear, TrellisLinear};
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
+use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency};
+use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef, object_key};
 use euhedral_inference_settings::TrellisKernelSettings;
 
 mod common;

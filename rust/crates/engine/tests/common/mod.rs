@@ -23,10 +23,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use euhedral_inference_cuda::CudaLibrary;
-use euhedral_inference_engine::error::PlanError;
-use euhedral_inference_engine::residency::budget;
-use euhedral_inference_engine::residency::offload::{EMBEDDING, mapped};
-use euhedral_inference_engine::residency::planner::{PlanInputs, plan_with};
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::offload::{EMBEDDING, mapped};
+use euhedral_inference_model::residency::planner::{PlanInputs, plan_with};
 use euhedral_inference_settings::{Auto, ByteSize};
 
 use euhedral_inference_edrl::{
@@ -34,9 +33,9 @@ use euhedral_inference_edrl::{
     TokenizerFooter, content_end,
 };
 use euhedral_inference_engine::error::EngineError;
-use euhedral_inference_engine::model::ModelConfig;
-use euhedral_inference_engine::model::dflash2::Dflash2Config;
 use euhedral_inference_engine::{EngineRuntime, RuntimeOwner};
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::dflash2::Dflash2Config;
 use euhedral_inference_settings::{ModelSettings, Settings};
 
 pub fn fixture() -> &'static str {
@@ -538,55 +537,10 @@ fn host_memory() -> String {
             .unwrap_or_default()
     };
     format!(
-        "process {}, machine available {}; {}",
+        "process {}, machine available {}",
         read("/proc/self/status", "VmRSS:"),
-        read("/proc/meminfo", "MemAvailable:"),
-        cgroup_budget()
+        read("/proc/meminfo", "MemAvailable:")
     )
-}
-
-/// The figures an engine start reads to size its host budget, from the process's cgroup and its parents, with the
-/// budget they give (the engine's own rule, from its public parts): one line per group, `max`, `current`, the
-/// reclaimable page cache (`-` when `memory.stat` is unreadable, which counts the cache as used) and the headroom.
-pub fn cgroup_budget() -> String {
-    let root = Path::new("/sys/fs/cgroup");
-    let own = fs::read_to_string("/proc/self/cgroup").ok();
-    let mut group = own
-        .as_deref()
-        .and_then(budget::cgroup_path)
-        .map(|path| root.join(path.trim_start_matches('/')));
-    let mut least: Option<u64> = None;
-    let mut lines = Vec::new();
-    while let Some(path) = group.take().filter(|path| path.starts_with(root)) {
-        let read = |name: &str| fs::read_to_string(path.join(name));
-        let (max, current) = (read("memory.max").ok(), read("memory.current").ok());
-        let stat = read("memory.stat").ok();
-        let headroom = max.as_deref().zip(current.as_deref()).and_then(|(max, current)| {
-            let stat = (max.trim() != "max").then_some(stat.as_deref()).flatten();
-            budget::cgroup_headroom(max, current, stat)
-        });
-        least = match (least, headroom) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        lines.push(format!(
-            "[{} max {} current {} reclaimable {} headroom {}]",
-            path.display(),
-            max.as_deref().map_or("-", str::trim),
-            current.as_deref().map_or("-", str::trim),
-            stat.as_deref()
-                .and_then(budget::reclaimable_file_bytes)
-                .map_or_else(|| "-".to_owned(), |bytes| bytes.to_string()),
-            headroom.map_or_else(|| "-".to_owned(), |bytes| bytes.to_string()),
-        ));
-        if path != root {
-            group = path.parent().map(Path::to_path_buf);
-        }
-    }
-    let meminfo = fs::read_to_string("/proc/meminfo").ok();
-    let available = budget::available_bytes(meminfo.as_deref().and_then(budget::mem_available), least);
-    let host = available.map(|bytes| budget::HostBudget::of_available(bytes, Auto::Auto).pinnable_bytes);
-    format!("cgroups {}; spare {available:?}; host budget {host:?}", lines.join(" "))
 }
 
 /// Counts one model load in the log: a test that starts an engine itself, to see how the start ends, calls this.

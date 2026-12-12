@@ -12,7 +12,7 @@
 use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::{ChunkControl, ConvolutionRecord, CudaError, DevicePtr, KernelOps, RecurrenceRecord};
 
-use super::{Launch, Quantum, QuantumKind, Segment, eager, fatal, launch_u32};
+use super::{DenseQuantum, Launch, QuantumKind, Segment, eager, fatal, launch_u32};
 use euhedral_inference_model::state::gdn::{GdnSpeculative, GdnState};
 use euhedral_inference_model::workspace_layout::BufferSlot;
 
@@ -81,7 +81,7 @@ impl GdnProjectControl {
 }
 
 impl Launch for GdnProjectControl {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         kernels
             .gdn_project_control_fp32(
                 quantum.slot(self.input),
@@ -134,7 +134,7 @@ impl GdnConvolution {
     /// of those rows leaves.
     fn replay(
         &self,
-        quantum: &Quantum,
+        quantum: &DenseQuantum,
         kernels: &mut dyn KernelOps,
         state: &GdnState,
         rows: usize,
@@ -194,7 +194,7 @@ impl GdnConvolution {
 }
 
 /// The widths of the GDN query/key rows, the value rows and the convolved channels, as launches take them.
-fn widths(quantum: &Quantum) -> Result<(u32, u32, u32), StageError> {
+fn widths(quantum: &DenseQuantum) -> Result<(u32, u32, u32), StageError> {
     let config = &quantum.config;
     Ok((
         launch_u32(config.gdn_query_key_width(), "the query/key width")?,
@@ -204,7 +204,7 @@ fn widths(quantum: &Quantum) -> Result<(u32, u32, u32), StageError> {
 }
 
 impl Launch for GdnConvolution {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let config = &quantum.config;
         let (query_key_width, value_width, channels) = widths(quantum)?;
         // Each segment runs against its own sequence's state; its rows are those from its offset on.
@@ -286,7 +286,7 @@ impl GdnRecurrence {
 }
 
 impl Launch for GdnRecurrence {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let config = &quantum.config;
         let value_heads = launch_u32(config.linear_num_value_heads, "the value heads")?;
         let (_, value_width, channels) = widths(quantum)?;
@@ -357,7 +357,7 @@ impl GdnGatedRmsNorm {
 }
 
 impl Launch for GdnGatedRmsNorm {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let config = &quantum.config;
         kernels
             .gdn_gated_rms_norm_bf16(

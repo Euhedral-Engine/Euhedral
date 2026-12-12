@@ -35,7 +35,7 @@ use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
 use euhedral_inference_engine::quantum::body_fault::{BodyFault, HoldEvent, Sighting};
-use euhedral_inference_engine::sampling::SamplingConfig;
+use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
 
