@@ -38,7 +38,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use euhedral_gpu::{GpuError, Lane};
-use euhedral_graph::{LanePool, Marker, QuantumOutcome, Slot, Stage, StageCx, StageError, Submitted, Timeline};
+use euhedral_graph::{
+    LaneId, LanePool, Marker, QuantumOutcome, QueueId, Slot, Stage, StageCx, StageError, Submitted, Timeline,
+};
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::{AllocationId, DevicePtr, KernelOps, PooledPinned, SubmitMode};
 use smallvec::{SmallVec, smallvec};
@@ -1425,11 +1427,16 @@ impl StageQuantum for DenseQuantum {
 /// a failure to do so: the abandonment goes on.
 pub fn await_failed<Q: StageQuantum>(quantum: &Q, home: Option<&dyn Timeline>) {
     let lanes = quantum.lanes();
-    for error in home.into_iter().flat_map(|home| {
-        quantum
-            .failed_markers()
-            .await_on(home, |lane| lanes.get(lane).map(|queue| queue.id()))
-    }) {
+    if let Some(home) = home {
+        order_behind(quantum.failed_markers(), home, |lane| {
+            lanes.get(lane).map(|queue| queue.id())
+        });
+    }
+}
+
+/// Orders `home` behind the markers `unmarked` kept, and logs each lane that could not be ordered: the caller goes on.
+pub(crate) fn order_behind(unmarked: &Unmarked, home: &dyn Timeline, queue_of: impl Fn(LaneId) -> Option<QueueId>) {
+    for error in unmarked.await_on(home, queue_of) {
         log::error!("{error}");
     }
 }

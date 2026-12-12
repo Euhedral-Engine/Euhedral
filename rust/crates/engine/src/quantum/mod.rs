@@ -6,12 +6,13 @@
 //! - **Stage by stage**: the view's stage graph, each stage on the lane the plan placed it on, ordered behind its
 //!   predecessors by markers. Prefill, a quantum whose reservation allocated pages, a quantum that cannot be keyed
 //!   (see [`DenseQuantum::capture_key`]), and every quantum when `kernels.graphs.captures-per-view` is 0 run so.
-//! - **One graph body**: a quantum with a capture key is one stage on its home lane that runs every launch of the view
+//! - **One graph body**: a quantum with a capture key is one stage that runs every launch of the view
 //!   in order as a body of the sequence's [`SharedGraphCache`], behind the input record's upload and the reservation
 //!   that backs its cache rows. The cache follows RustEE's model: the first sight of a key runs the body as direct
 //!   launches, the second records it as a graph, and every sight after replays the recording as it is (the key covers
 //!   every argument, so a replay needs no checking pass; a build with debug assertions still runs one and names a key
-//!   that forgot a field). It runs on the quantum's home lane, which RustEE's retirement covers whether the run
+//!   that forgot a field). Each captured variant has one graph over every stage lane, which the quantum is started on with
+//!   its home hash ([`home`]): it runs on its home lane, which RustEE's retirement covers whether the run
 //!   succeeded or not, and what the run keeps alive for the device is held by the quantum until it is dropped, after
 //!   it retired.
 //!
@@ -902,7 +903,8 @@ pub struct Executor {
     stage_lanes: usize,
     /// The reading of the monotonic clock the home hash is seeded with is the time since this instant.
     origin: Instant,
-    /// By variant, the stage-by-stage graph for each home lane.
+    /// By variant, the stage-by-stage graph for each home lane: the plan fixes each stage's lane as an offset from the
+    /// home, so the graph is made for one.
     eager: Vec<Vec<Arc<StageGraph<DenseQuantum>>>>,
     /// The graph of a graph body for each captured variant, run on every stage lane.
     whole: BodyGraphs<DenseQuantum>,

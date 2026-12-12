@@ -4,7 +4,7 @@
 //!
 //! [`ops`] holds the launches of the Flash-Next kernel table, one function per entry with the kernel's grid, block and
 //! argument order; [`hyper`], [`gdn`], [`embed`] and [`ple`] are the stages; [`plan`] lays them out as the nodes and edges of one
-//! layer. The stages run on the dense [`crate::flash::quantum::FlashQuantum`] and its lanes: they read its rows and tokens and hold
+//! layer. The stages run on the [`crate::flash::quantum::FlashQuantum`] and its lanes: they read its rows and tokens and hold
 //! the device addresses of their own weights, scratch and state ([`buffers`]), which a session supplies.
 
 /// Makes `$stage` a `Stage<FlashQuantum>` that runs eagerly, as the dense stages do.

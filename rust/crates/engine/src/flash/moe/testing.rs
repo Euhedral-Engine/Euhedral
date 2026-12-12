@@ -13,6 +13,7 @@ use euhedral_graph::{Marker, StageCx, StageError, Submitted, Timeline};
 
 use super::source::{Arrival, Arrived, ExpertSource, HeldExpert};
 use crate::residency::experts::ExpertId;
+use crate::stages::{Unmarked, order_behind};
 
 /// What happened to leases and requests, in order.
 #[derive(Clone, Debug, Default)]
@@ -221,6 +222,8 @@ pub(crate) struct Host {
     pub(crate) fits: bool,
     pub(crate) rows: usize,
     pub(crate) log: Log,
+    /// The markers of failed work the quantum kept, which no lane of the host has a queue for.
+    pub(crate) unmarked: Unmarked,
     routing: Handoff<Box<Routing>>,
     picks: Vec<(i32, u16)>,
     words: Vec<AtomicU32>,
@@ -239,6 +242,7 @@ impl Host {
             fits: true,
             rows: 3,
             log: Log::default(),
+            unmarked: Unmarked::new(2),
             routing,
             picks: Vec::new(),
             words: (0..layout.bytes() / 4).map(|_| AtomicU32::new(0)).collect(),
@@ -316,8 +320,9 @@ impl MoeHost for Host {
         self.words[word].store(value, Ordering::Relaxed);
     }
 
-    fn await_unmarked(&self, _home: &dyn Timeline) {
+    fn await_unmarked(&self, home: &dyn Timeline) {
         self.log.push("await unmarked".to_owned());
+        order_behind(&self.unmarked, home, |_| None);
     }
 
     fn queue(

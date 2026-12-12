@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use euhedral_graph::{GateRef, Marker, Stage, StageCx, StageError, Submitted, Timeline};
 use euhedral_inference_cuda::{DevicePtr, HostWeightsArena, KernelOps, PinnedBuffer};
 
-use super::{DenseQuantum, Launch, fatal, run_stage};
+use super::{DenseQuantum, Launch, await_failed, fatal, run_stage};
 use crate::frames::{Kind, step};
 use crate::residency::disk::{Claimed, DiskError, DiskReader, DiskUse, FailHandle};
 use crate::tasks::Tasks;
@@ -440,13 +440,7 @@ impl Stage<DenseQuantum> for DiskTransfer {
     }
 
     fn abandoned(&self, quantum: &DenseQuantum, home: Option<&(dyn Timeline + 'static)>) {
-        for error in home.into_iter().flat_map(|home| {
-            quantum
-                .unmarked
-                .await_on(home, |lane| quantum.lanes.get(lane).map(|queue| queue.id()))
-        }) {
-            log::error!("{error}");
-        }
+        await_failed(quantum, home);
         self.ended(quantum.disk.as_deref());
     }
 }
