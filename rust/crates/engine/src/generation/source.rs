@@ -18,9 +18,9 @@
 //! device (the graph's external edge waits for its sink), and takes its token id from the selection the earlier one
 //! wrote ([`Quantum::token_from`]), so the host need not have read it: there is no gap between the end of one step and
 //! the start of the next. The cost is one quantum that may run for nothing, the one that follows a stop token or a
-//! failure. When the request stops, the quanta in flight are told to stop (their kill switches are set): a quantum
-//! that stopped part-way retires behind the work it queued, and its rows never become part of the sequence
-//! (`discard`).
+//! failure. When the request stops, the quanta in flight run to their end (their kill flags are set, which cancels
+//! only reads of the disk window that have not begun): a quantum retires behind the work it queued, and its rows never
+//! become part of the sequence (`discard`). Cancellation takes effect between quanta.
 //!
 //! **The records.** The owner reserves a quantum's cache rows and uploads its input record on its own lane
 //! when it admits it. Each quantum in flight reads a record of its own: a greedy request alternates between two, so the
@@ -500,7 +500,7 @@ pub(super) struct Flying {
     pub(super) row: Option<RowReadbackLease>,
     pub(super) retained: KvRetained,
     pub(super) admitted: Instant,
-    /// Set to stop the quantum when the request stops while it is in flight.
+    /// Set when the request stops while the quantum is in flight: cancels the reads of the disk window that have not begun.
     pub(super) kill: Arc<AtomicBool>,
     /// When the quantum retired.
     pub(super) retired_at: Option<Instant>,
@@ -701,8 +701,8 @@ impl Run {
         }
     }
 
-    /// Ends the request with `reason` unless it already ends: no more steps. The quanta in flight are told to stop and
-    /// are discarded when they retire: see the module documentation.
+    /// Ends the request with `reason` unless it already ends: no more steps. The quanta in flight run to their end
+    /// and are discarded when they retire: cancellation takes effect between quanta, see the module documentation.
     pub(super) fn stop(&mut self, reason: FinishReason) {
         if self.stopping.is_none() {
             self.stopping = Some(reason);
@@ -1204,7 +1204,7 @@ impl Owner {
         }
     }
 
-    /// A turn of the owner panicked: the request fails, the quanta in flight are stopped, and the turns that follow
+    /// A turn of the owner panicked: the request fails, the quanta in flight are discarded when they end, and the turns that follow
     /// conclude them and end the request as any failed one. A turn that panics again ends the request here, leaking what
     /// was in flight, which can no longer be accounted for.
     pub(crate) fn panicked(&mut self, payload: &(dyn Any + Send)) {

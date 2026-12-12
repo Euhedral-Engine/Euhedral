@@ -1,5 +1,6 @@
 #![allow(
     clippy::disallowed_types,
+    clippy::disallowed_methods,
     reason = "the test thread, not a worker, receives what the tasks tell"
 )]
 use std::collections::VecDeque;
@@ -50,7 +51,7 @@ impl LatticeReceiver for Worker {
 struct Rig {
     tasks: Tasks,
     worker: Arc<Worker>,
-    source: Arc<WorkSource<EngineTask>>,
+    sources: Vec<Arc<WorkSource<EngineTask>>>,
     clock: Arc<StepClock>,
     timeline: Arc<FakeTimeline>,
     poisoned: Arc<AtomicBool>,
@@ -59,6 +60,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
+        Rig::with_partitions(1)
+    }
+
+    fn with_partitions(partitions: usize) -> Rig {
         let clock = StepClock::new();
         let (lanes, mut timelines) = FakeTimeline::pool_stepped(&["lane"], &clock);
         let poisoned = Arc::new(AtomicBool::new(false));
@@ -67,7 +72,7 @@ impl Rig {
         let downstream = Arc::clone(&worker);
         let dead_letters = DeadLetterHandle::new(Arc::new(QueueIngestSink::new()), |_frame, _reason| {});
         let tasks = Tasks::on(
-            1,
+            partitions,
             1,
             dead_letters,
             move || flag.load(Ordering::Acquire),
@@ -80,12 +85,12 @@ impl Rig {
             },
         )
         .expect("the pool is built");
-        let source = Arc::clone(&tasks.pool.sources()[0]);
+        let sources: Vec<_> = tasks.pool.sources().iter().map(Arc::clone).collect();
         tasks.watch(lanes).expect("the lanes open once");
         Rig {
             tasks,
             worker,
-            source,
+            sources,
             clock,
             timeline: timelines.remove(0),
             poisoned,
@@ -96,7 +101,9 @@ impl Rig {
     /// Runs every frame the pool has ready.
     fn drain(&self) {
         loop {
-            self.source.request(1);
+            for source in &self.sources {
+                source.request(1);
+            }
             let Some(frame) = locked(&self.worker.pushed).pop_front() else {
                 return;
             };
@@ -116,13 +123,26 @@ impl Rig {
 }
 
 #[test]
-fn the_tasks_of_one_chain_run_in_the_order_they_were_offered() {
-    let rig = Rig::new();
-    for name in ["first", "second", "third"] {
-        assert!(rig.tasks.run(Kind::Startup, 3, rig.logging(name)));
+fn the_tasks_of_one_chain_reach_one_partition_and_run_in_the_order_they_were_offered() {
+    // The pool's partitions are drained one after the other, so a chain whose tasks were spread over two partitions
+    // would run out of the order it was offered in.
+    let rig = Rig::with_partitions(3);
+    let offered: Vec<(usize, usize)> = (0..5).flat_map(|step| (0..8).map(move |chain| (chain, step))).collect();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    for &(chain, position) in &offered {
+        let log = Arc::clone(&log);
+        assert!(
+            rig.tasks
+                .run(Kind::Startup, chain, move || locked(&log).push((chain, position)))
+        );
     }
     rig.drain();
-    assert_eq!(rig.ran(), ["first", "second", "third"]);
+    let ran = locked(&log).clone();
+    assert_eq!(ran.len(), offered.len(), "a task was lost");
+    for chain in 0..8 {
+        let positions: Vec<usize> = ran.iter().filter(|(c, _)| *c == chain).map(|&(_, p)| p).collect();
+        assert_eq!(positions, [0, 1, 2, 3, 4], "chain {chain} ran out of order");
+    }
 }
 
 #[test]
@@ -266,6 +286,10 @@ fn a_forced_close_sends_the_tasks_a_pool_holds_to_the_dead_letters_unrun() {
     let marker = live.timeline.submit(COST, &[]);
     assert!(live.tasks.after(marker, telling(&told)));
     live.tasks.complete();
+    assert!(
+        matches!(live.letters.wait(HANG), Ok(DeadLetterReason::SourceDropped)),
+        "the held task reached no dead letter"
+    );
     assert_eq!(
         told.wait(HANG).ok(),
         Some(false),

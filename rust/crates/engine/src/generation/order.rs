@@ -94,8 +94,8 @@ pub(crate) trait Launch: Send + Sync + 'static {
     fn batchable(&self, members: &[(SequenceId, &Self::Job)]) -> bool;
 
     /// Starts `members` (a sequence, the job it offered and the flag its request is cancelled by, each) as one job
-    /// behind each of `after`. `kill` stops the whole job: the pass sets it once every member is cancelled, never for
-    /// one.
+    /// behind each of `after`. `kill` cancels the whole job's reads of the disk window that have not begun: the pass sets it once every member is
+    /// cancelled, never for one. A started job runs to its end and is discarded.
     fn start_pass(
         &self,
         members: Vec<(SequenceId, Self::Job, Arc<AtomicBool>)>,

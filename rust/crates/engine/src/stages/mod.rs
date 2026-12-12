@@ -910,7 +910,7 @@ impl Quantum {
     }
 
     /// Whether every segment's request was cancelled, so that nothing of the quantum is wanted: the only case in which
-    /// the quantum as a whole may be stopped. The executor takes one `Arc<AtomicBool>` as its kill flag, which is no
+    /// the quantum as a whole may be cancelled. The executor takes one `Arc<AtomicBool>` as its kill flag, which is no
     /// member's own flag: the pass that runs the batch owns a flag of its own and sets it when this turns true.
     pub fn stop_requested(&self) -> bool {
         self.segments.iter().all(Segment::cancelled)

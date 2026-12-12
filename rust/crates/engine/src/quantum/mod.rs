@@ -1058,7 +1058,8 @@ impl Executor {
     }
 
     /// Starts one quantum that is the batch of `members` (each a verification of its sequence, with the flag its
-    /// request is cancelled by): the batch's input record is the first member's own, and it is stopped only by `kill`.
+    /// request is cancelled by): the batch's input record is the first member's own. A started quantum runs to its end: `kill` cancels only its reads
+    /// of the disk window that have not begun, and the owner discards what a cancelled quantum made.
     /// A member refused leaves nothing queued: the record is uploaded last.
     pub(crate) fn start_batch(
         &self,

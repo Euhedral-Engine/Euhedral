@@ -236,6 +236,30 @@ fn spawn_reporting(runtime: &HostRuntime) -> Arc<Handoff<bool>> {
 }
 
 #[test]
+fn a_frame_sent_to_the_runtimes_dead_letters_reaches_the_handler_it_was_started_with() {
+    let heard = Handoff::<DeadLetterReason>::new();
+    let told = Arc::clone(&heard);
+    let runtime = HostRuntime::start(&settings(), AsyncIoOptions::default(), move |frame, reason| {
+        drop(frame);
+        told.send(reason);
+    })
+    .expect("the runtime starts with default settings");
+    let frame = OnceFrame::unordered(0, |_ran| {}).into_box();
+    assert!(
+        runtime
+            .dead_letters()
+            .try_send(frame, DeadLetterReason::SourceCompleted)
+            .is_ok(),
+        "the open dead letters refused a frame"
+    );
+    assert!(
+        matches!(heard.wait(HANG), Ok(DeadLetterReason::SourceCompleted)),
+        "the handler never heard the frame sent to the dead letters"
+    );
+    runtime.close();
+}
+
+#[test]
 fn a_spawned_frame_runs_on_a_worker() {
     let runtime = started();
     let lattice = Arc::clone(runtime.lattice());
