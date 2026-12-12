@@ -25,7 +25,7 @@ use std::fmt::Display;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -141,6 +141,8 @@ struct World {
     pinned: Arc<PinnedPool>,
     released: Arc<ReleasedBuffers>,
     host: Arc<HostRuntime>,
+    /// The graphs the test built, ended before the host closes.
+    graphs: Mutex<Vec<Arc<StageGraph<DenseQuantum>>>>,
 }
 
 impl World {
@@ -174,6 +176,7 @@ impl World {
             config,
             workspace,
             host,
+            graphs: Mutex::default(),
         })
     }
 
@@ -188,7 +191,15 @@ impl World {
         self.typed.sync();
     }
 
+    /// Keeps `graph` to end it at the close.
+    fn keep(&self, graph: &Arc<StageGraph<DenseQuantum>>) {
+        self.graphs.lock().unwrap().push(Arc::clone(graph));
+    }
+
     fn close(self) {
+        for graph in self.graphs.lock().unwrap().drain(..) {
+            graph.complete_gracefully();
+        }
         self.host.close();
         self.typed.sync();
     }
@@ -335,6 +346,7 @@ fn chain(
     )
     .unwrap();
     slot.set(Arc::downgrade(&graph)).ok();
+    world.keep(&graph);
     (graph, ran)
 }
 
@@ -666,6 +678,7 @@ fn a_stage_that_fails_through_its_own_submission_keeps_its_marker_for_the_abando
         move |quantum, outcome| log.retire(&quantum, &outcome),
     )
     .unwrap();
+    world.keep(&graph);
     let mut sequence = world.sequence(1024);
     let quantum = world.quantum(&mut sequence, 0);
     let _ = graph.start(quantum, [], None);
@@ -734,6 +747,7 @@ fn a_failed_submission_on_another_lane_retires_only_after_its_kernel_ended() {
         move |quantum, outcome| log.retire(&quantum, &outcome),
     )
     .unwrap();
+    world.keep(&graph);
     let mut sequence = world.sequence(1024);
     let quantum = world.quantum(&mut sequence, 0);
     let begun = Instant::now();

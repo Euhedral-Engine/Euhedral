@@ -696,6 +696,7 @@ impl Run {
     /// Ends the run: the sequence closes with no quantum in flight, and its graphs go with the executor.
     fn close(self, world: &World) {
         let Run { sequence, executor, .. } = self;
+        executor.drain_graphs();
         executor.clear_graphs();
         drop(executor);
         sequence.close().unwrap();

@@ -348,6 +348,9 @@ fn two_sequences_capture_and_restore_their_own_bytes_at_once() {
         cache.close(Duration::from_secs(30)),
         "the copies ended and the cache closed"
     );
+    for sequence in &sequences {
+        sequence.copier.drain_graph();
+    }
     drop(sequences);
     world.close();
 }

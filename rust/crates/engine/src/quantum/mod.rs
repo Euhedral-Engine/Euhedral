@@ -1044,6 +1044,15 @@ impl Executor {
         layers
     }
 
+    /// Ends every stage graph of the executor the way the teardown's drain does: they take no new quantum and end once
+    /// the quanta they hold retire.
+    #[cfg(feature = "test-oracles")]
+    pub fn drain_graphs(&self) {
+        for layer in self.layers() {
+            layer.drain();
+        }
+    }
+
     /// The executor that also uploads the input record of the quanta it is given unprepared.
     #[must_use]
     pub fn with_preparer(mut self, preparer: Preparer) -> Executor {
