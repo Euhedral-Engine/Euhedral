@@ -4,8 +4,8 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
@@ -18,6 +18,7 @@ use euhedral_graph::{Clock, WorkPool, WorkPoolError, WorkPoolSpec};
 use euhedral_inference_settings::{Auto, Settings};
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 
+use crate::admission::Admissions;
 use crate::closing::{Closing, Layer, Layers};
 use crate::config::lattice_config;
 use crate::once::OnceFrame;
@@ -62,8 +63,9 @@ impl Error for StartError {}
 /// [`start`](Self::start).
 ///
 /// - [`close_gracefully`](Self::close_gracefully) closes from the top down: the pool, then the I/O, then the dead
-///   letters, then the lattice, each once the layer above it reported it is empty. The lattice runs the frames queued
-///   in it before it closes.
+///   letters, then the lattice, each once the layer above it reported it is empty. The pool is empty once every frame
+///   it admitted was called, so the follow-ups and I/O of a running frame are taken. The lattice runs the frames
+///   queued in it before it closes.
 /// - [`close`](Self::close) closes from the bottom up: the lattice at once, then the pool, the I/O and the dead letters.
 /// - [`on_complete`](Self::on_complete) hears that the lattice's close has started; after a graceful start the
 ///   lattice still runs its queued frames, unless [`close`](Self::close) cuts it short.
@@ -80,7 +82,7 @@ pub struct HostRuntime {
 
 /// The layers a [`HostRuntime`] closes.
 struct Parts {
-    pool: WorkPool<(), OnceFrame>,
+    pool: Arc<HostPool>,
     io: Arc<AsyncIo>,
     dead_letters: Arc<QueueIngestSink>,
     lattice: Arc<ControlPlaneLattice>,
@@ -89,7 +91,11 @@ struct Parts {
 impl Layers for Parts {
     fn complete_gracefully(&self, layer: Layer) {
         match layer {
-            Layer::Pool => self.pool.complete_gracefully(),
+            Layer::Pool => {
+                if self.pool.admissions.close() {
+                    self.pool.frames.complete_gracefully();
+                }
+            }
             Layer::Io => self.io.complete_gracefully(),
             Layer::DeadLetters => self.dead_letters.complete_gracefully(),
         }
@@ -97,7 +103,10 @@ impl Layers for Parts {
 
     fn complete(&self, layer: Layer) {
         match layer {
-            Layer::Pool => self.pool.complete(),
+            Layer::Pool => {
+                self.pool.admissions.close();
+                self.pool.frames.complete();
+            }
             Layer::Io => self.io.complete(),
             Layer::DeadLetters => {
                 self.dead_letters.complete();
@@ -108,7 +117,7 @@ impl Layers for Parts {
 
     fn on_complete(&self, layer: Layer, callback: Callback) -> Result<(), Callback> {
         match layer {
-            Layer::Pool => self.pool.on_complete(callback),
+            Layer::Pool => self.pool.frames.on_complete(callback),
             Layer::Io => self.io.on_complete(callback),
             Layer::DeadLetters => self.dead_letters.delegate().on_complete(callback),
         }
@@ -122,6 +131,32 @@ impl Layers for Parts {
 
     fn lattice_close(&self) {
         self.lattice.close();
+    }
+}
+
+/// The host pool and the count of the frames it admitted. A graceful close ends the pool once the count drained.
+struct HostPool {
+    frames: WorkPool<(), OnceFrame>,
+    admissions: Admissions,
+}
+
+impl HostPool {
+    /// Retires one admitted frame; the retire that drains the count after a graceful close ends the pool.
+    fn retire(&self) {
+        if self.admissions.retire() {
+            self.frames.complete_gracefully();
+        }
+    }
+}
+
+/// One admitted frame, retired when dropped: after its closure returned or unwound, or with a closure never called.
+struct Admitted(Weak<HostPool>);
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0.upgrade() {
+            pool.retire();
+        }
     }
 }
 
@@ -186,7 +221,10 @@ impl HostRuntime {
         }
         Ok(HostRuntime {
             closing: Closing::attach(Parts {
-                pool,
+                pool: Arc::new(HostPool {
+                    frames: pool,
+                    admissions: Admissions::default(),
+                }),
                 io,
                 dead_letters: sink,
                 lattice,
@@ -209,17 +247,23 @@ impl HostRuntime {
     /// Offers `work` to the host pool as an unordered frame: a worker calls it with `true`, or it is called with `false`
     /// when the frame is ended without running (see [`OnceFrame`]). It is called exactly once either way.
     ///
-    /// The pool accepts the frame until it has ended, also during a graceful close. A frame it refuses goes to the dead
-    /// letters with [`DeadLetterReason::SourceCompleted`], uncalled, until they have ended; after that it comes back
-    /// to the caller. Thread safe.
+    /// The pool admits the frame until a graceful close has drained it: before that close, and after it while a frame
+    /// it admitted has not yet been called, so the follow-up a running frame spawns is admitted. A frame it refuses
+    /// goes to the dead letters with [`DeadLetterReason::SourceCompleted`], uncalled, until they have ended; after that
+    /// it comes back to the caller. Thread safe.
     pub fn spawn_unordered(&self, work: impl FnOnce(bool) + Send + 'static) -> Result<(), FrameBox> {
         let seed = self.seeds.fetch_add(1, Ordering::Relaxed);
-        match self
-            .closing
-            .layers()
-            .pool
-            .offer_by_hash(OnceFrame::unordered(seed, work))
-        {
+        let pool = &self.closing.layers().pool;
+        let frame = if pool.admissions.admit() {
+            let admitted = Admitted(Arc::downgrade(pool));
+            OnceFrame::unordered(seed, move |ran| {
+                let _admitted = admitted;
+                work(ran);
+            })
+        } else {
+            OnceFrame::unordered(seed, work)
+        };
+        match pool.frames.offer_by_hash(frame) {
             Ok(()) => Ok(()),
             Err(refused) => self
                 .dead_letters
@@ -227,18 +271,20 @@ impl HostRuntime {
         }
     }
 
-    /// Starts the graceful close: the pool ends once it holds nothing, then the I/O once nothing is in flight, then
-    /// the dead letters once none is queued, then the lattice closes once its workers have run every frame queued in
-    /// them. A frame waiting on a gate that never opens keeps it waiting: [`close`](Self::close) forces. Returns at
-    /// once; idempotent; a no-op after [`close`](Self::close). Thread safe.
+    /// Starts the graceful close: the pool ends once every frame it admitted was called, then the I/O once nothing is
+    /// in flight, then the dead letters once none is queued, then the lattice closes once its workers have run every
+    /// frame queued in them. A frame waiting on a gate that never opens keeps it waiting: [`close`](Self::close)
+    /// forces. A continuation an I/O completion spawns after the pool ended goes to the dead letters. Returns at once;
+    /// idempotent; a no-op after [`close`](Self::close). Thread safe.
     pub fn close_gracefully(&self) {
         self.closing.close_gracefully();
     }
 
     /// Forces the close: closes the lattice at once, freeing the frames queued in it unrun, then ends the pool, the
     /// I/O and the dead letters, dropping what they hold. Takes over a graceful close under way, the lattice's wait
-    /// included. Returns at once. Thread safe.
-    pub fn close(self) {
+    /// included, so the owner that started a graceful close forces it through a shared handle. Returns at once;
+    /// idempotent. Thread safe.
+    pub fn close(&self) {
         self.closing.force();
     }
 

@@ -1,8 +1,8 @@
 //! A value handed from a frame (or any holder of the sending end) to a thread outside the lattice.
 //!
-//! RustEE removed its latch: the user holds what they hand over. This is the engine's hold: an `AtomicPtr` to a boxed
-//! value, set once and taken once. The thread that waits is a caller's own (the binary's `main`, a test), never a
-//! worker; every holder of a sending end must send in its `Drop` when it has not sent, or the waiter never ends.
+//! The value is held in an `AtomicPtr` to a boxed value, set once and taken once. The thread that waits is a caller's
+//! own (the binary's `main`, a test), never a worker; every holder of a sending end must send in its `Drop` when it
+//! has not sent, or the waiter never ends.
 
 use std::error::Error;
 use std::fmt;
@@ -151,32 +151,28 @@ impl<T> Handoff<T> {
     /// Waits for the value for at most `deadline`, checking at growing pauses (50 microseconds up to 1 ms).
     ///
     /// For threads outside the lattice only: a debug build panics when a hot scope is open on the calling thread.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "outside the lattice: the caller's own thread waits, never a worker"
+    )]
     pub fn wait(&self, deadline: Duration) -> Result<T, TimedOut> {
-        poll_paced(deadline, || self.take()).ok_or(TimedOut)
-    }
-}
-
-#[allow(
-    clippy::disallowed_methods,
-    reason = "outside the lattice: the caller's own thread waits, never a worker"
-)]
-fn poll_paced<R>(deadline: Duration, mut poll: impl FnMut() -> Option<R>) -> Option<R> {
-    assert!(
-        !HotScope::active(),
-        "a wait inside the lattice: only a thread outside it may wait"
-    );
-    let start = Instant::now();
-    let mut pause = SHORTEST_PAUSE;
-    loop {
-        if let Some(value) = poll() {
-            return Some(value);
+        debug_assert!(
+            !HotScope::active(),
+            "a wait inside the lattice: only a thread outside it may wait"
+        );
+        let start = Instant::now();
+        let mut pause = SHORTEST_PAUSE;
+        loop {
+            if let Some(value) = self.take() {
+                return Ok(value);
+            }
+            let left = deadline.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(TimedOut);
+            }
+            thread::sleep(pause.min(left));
+            pause = (pause * 2).min(LONGEST_PAUSE);
         }
-        let left = deadline.saturating_sub(start.elapsed());
-        if left.is_zero() {
-            return None;
-        }
-        thread::sleep(pause.min(left));
-        pause = (pause * 2).min(LONGEST_PAUSE);
     }
 }
 

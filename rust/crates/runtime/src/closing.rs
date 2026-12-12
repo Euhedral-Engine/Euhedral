@@ -9,7 +9,7 @@ use euhedral_data_structures::sync::{Callback, CompletionHook};
 /// A layer a [`Closing`] steps through above the lattice, top to bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Layer {
-    /// The pool of frames.
+    /// The pool of frames; it ends once every frame it admitted was called.
     Pool,
     /// The I/O the pool's frames submit to.
     Io,
