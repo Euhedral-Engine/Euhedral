@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use euhedral_inference_quantization::mtp::export::{Settings as Export, export};
 use euhedral_inference_settings::{Settings, load_for_tool, process_env};
 
-use crate::assemble::split_config;
+use crate::flags_common::split_config;
 use crate::rig::Rig;
 use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
@@ -98,7 +98,7 @@ pub fn run(args: &[String]) -> Outcome {
 fn export_on_rig(settings: &Settings, export_settings: &Export) -> Result<(), String> {
     let rig = Rig::start(settings)?;
     let copy = usize::try_from(settings.host.copy_chunk_bytes.bytes()).unwrap_or(usize::MAX);
-    let result = export(export_settings, &rig.io, &rig.host, copy).map_err(|error| error.to_string());
+    let result = export(export_settings, rig.io(), rig.host(), copy).map_err(|error| error.to_string());
     rig.stop();
     result
 }

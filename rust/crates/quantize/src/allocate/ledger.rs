@@ -1,6 +1,6 @@
 //! The search's files: the resume state, the out directory and the log on standard error.
 //!
-//! The state is a [`SearchState`] on the host runtime, which hands itself to a continuation after each call; the
+//! The state is a [`SearchState`] on the host runtime's I/O, which hands itself to a continuation after each call; the
 //! command's own thread waits for each answer, so the search sees plain calls. A call that fails loses the state (it
 //! belongs to the call), and every later call is refused with that said: what was recorded is in the file.
 
@@ -10,10 +10,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
-use euhedral_core::frames::DummyFrame;
-use euhedral_graph::Lake;
 use euhedral_inference_quantization::mixed::search::{Ledger, SearchFailure};
 use euhedral_inference_quantization::mixed::{Allocation, Measured, Progress, SearchError, SearchState, SearchThen};
+use euhedral_inference_runtime::OnceFrame;
 use euhedral_io::AsyncIo;
 
 const FRONT_DIRECTORY: &str = "allocations";
@@ -26,7 +25,7 @@ pub(super) fn blocking<T: Send + 'static>(
     start(Box::new(move |answer| {
         // The receiver is gone only when the run was abandoned.
         let _ = sender.send(answer);
-        Box::new(DummyFrame::INSTANCE)
+        OnceFrame::unordered(0, |_| {}).into_box()
     }))?;
     Ok(receiver
         .recv()
@@ -34,8 +33,8 @@ pub(super) fn blocking<T: Send + 'static>(
 }
 
 /// The measured candidates of another search's state file.
-pub(super) fn read_measured(io: &Arc<AsyncIo>, host: &Arc<Lake>, path: &Path) -> Result<Vec<Measured>, SearchFailure> {
-    blocking(|then| SearchState::read(io, host, path, then))
+pub(super) fn read_measured(io: &Arc<AsyncIo>, path: &Path) -> Result<Vec<Measured>, SearchFailure> {
+    blocking(|then| SearchState::read(io, path, then))
 }
 
 /// The resume file of one search and its out directory.
@@ -54,7 +53,6 @@ impl FileLedger {
     /// search is refused.
     pub(super) fn open(
         io: &Arc<AsyncIo>,
-        host: &Arc<Lake>,
         path: &Path,
         fingerprint: &str,
         seed: i64,
@@ -63,7 +61,7 @@ impl FileLedger {
     ) -> Result<FileLedger, SearchFailure> {
         create_dir_all(out.join(FRONT_DIRECTORY))
             .map_err(|error| SearchFailure::Output(format!("{}: {error}", out.display())))?;
-        let state = blocking(|then| SearchState::open(io, host, path, fingerprint, seed, free_bytes, then))?;
+        let state = blocking(|then| SearchState::open(io, path, fingerprint, seed, free_bytes, then))?;
         Ok(FileLedger {
             measured: state.measured().to_vec(),
             known: state.measured().iter().map(|each| each.allocation.clone()).collect(),
@@ -173,7 +171,6 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs::{read_to_string, write};
 
-    use euhedral_core::generics::LatticeSource;
     use euhedral_inference_quantization::mixed::QuantOption;
     use euhedral_inference_settings::load_for_tool;
 
@@ -200,8 +197,7 @@ mod tests {
 
     fn open(rig: &Rig, directory: &Path, fingerprint: &str) -> Result<FileLedger, SearchFailure> {
         FileLedger::open(
-            &rig.io,
-            &rig.host,
+            rig.io(),
             &directory.join("search.resume"),
             fingerprint,
             9,
@@ -249,8 +245,8 @@ mod tests {
         let (rig, directory) = (rig(), tempfile::tempdir().unwrap());
         let mut ledger = open(&rig, directory.path(), "one").unwrap();
         ledger.add(measured("a", 0.5)).unwrap();
-        // With the asynchronous I/O ended, the next write to the file fails.
-        rig.io.complete();
+        // With the host closed, the next write to the file is refused.
+        rig.host().close();
         let failed = ledger.add(measured("b", 0.1)).unwrap_err().to_string();
         assert!(
             !failed.contains("lost"),

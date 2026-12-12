@@ -3,7 +3,7 @@
 //! `--state` file.
 //!
 //! The search is [`Search`]; this command parses and checks the flags, reads the inputs, opens the sources, the state
-//! and the engine's settings, and hands the search what it runs on: a [`FileLedger`] for the files, a [`LakeFan`] for
+//! and the engine's settings, and hands the search what it runs on: a [`FileLedger`] for the files, a [`HostFan`] for
 //! the host tasks, [`Device`] for scoring and [`Resident`] for the bytes of an assembled candidate. Everything it can
 //! refuse is refused before the card is opened.
 
@@ -18,7 +18,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use euhedral_inference_cuda::CudaLibrary;
-use euhedral_inference_engine::model::ModelConfig;
+use euhedral_inference_eval::reference::DEFAULT_BATCH;
+use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_quantization::assemble::{SourceSet, view};
 use euhedral_inference_quantization::mixed::search::{
     Assembly, Outcome as Found, Search, SearchFailure, Settings as SearchSettings, World,
@@ -26,15 +27,14 @@ use euhedral_inference_quantization::mixed::search::{
 use euhedral_inference_quantization::mixed::{
     Allocation, CostTable, MixedError, PlannerFeasibility, Priors, read_seeds,
 };
-use euhedral_inference_quantization::reference::DEFAULT_BATCH;
 use euhedral_inference_settings::{Settings, load_for_tool, process_env};
 
 use self::device::Device;
-use self::fan::LakeFan;
+use self::fan::HostFan;
 use self::flags::{Flags, parse};
 use self::ledger::{FileLedger, read_measured};
+use crate::flags_common::{Memory, Pass, default_library, dimensions, engine_settings};
 use crate::rig::Rig;
-use crate::score::{Memory, Pass, default_library, dimensions, engine_settings};
 use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
 const MIB: u64 = 1 << 20;
@@ -169,7 +169,7 @@ fn open_sources(rig: &Rig, settings: &Settings, flags: &Flags) -> Result<SourceS
     let chunk_bytes = usize::try_from(settings.host.copy_chunk_bytes.bytes()).unwrap_or(usize::MAX);
     let (sender, receiver) = mpsc::channel();
     SourceSet::open(
-        &rig.io,
+        rig.io(),
         &flags.sources,
         flags.base,
         chunk_bytes,
@@ -197,7 +197,7 @@ fn free_bytes(flags: &Flags, library: &Path) -> Result<u64, String> {
 }
 
 /// The engine's side of scoring: its settings and what each candidate's engine is started with.
-fn device(settings_for: &Flags, library: &Path, mtp: bool) -> Result<Device, String> {
+fn device(rig: &Rig, settings_for: &Flags, library: &Path, mtp: bool) -> Result<Device, String> {
     let (mut context, mut chunks) = (0, 0);
     for path in &settings_for.references {
         let (wide, count) = dimensions(path)?;
@@ -226,6 +226,7 @@ fn device(settings_for: &Flags, library: &Path, mtp: bool) -> Result<Device, Str
     )?;
     let depth = u8::try_from(settings_for.verify_rows - 1).map_err(|_| "--verify-rows is too large".to_owned())?;
     Ok(Device {
+        host: Arc::clone(rig.host()),
         settings,
         library: library.to_path_buf(),
         base: settings_for.base,
@@ -249,15 +250,14 @@ fn searched_on(rig: &Rig, settings: &Settings, flags: &Flags, library: &Path, in
         .map_err(|error| error.to_string())?
         .metadata();
     let config = ModelConfig::from(metadata);
-    let mut device = device(flags, library, metadata.mtp_layer_count > 0)?;
+    let mut device = device(rig, flags, library, metadata.mtp_layer_count > 0)?;
     let imported = match &flags.import_state {
-        Some(path) => read_measured(&rig.io, &rig.host, path).map_err(|error| format!("--import-state: {error}"))?,
+        Some(path) => read_measured(rig.io(), path).map_err(|error| format!("--import-state: {error}"))?,
         None => Vec::new(),
     };
     let measured_free = free_bytes(flags, library)?;
     let mut ledger = FileLedger::open(
-        &rig.io,
-        &rig.host,
+        rig.io(),
         &flags.state,
         &search.fingerprint(),
         flags.seed,
@@ -272,7 +272,7 @@ fn searched_on(rig: &Rig, settings: &Settings, flags: &Flags, library: &Path, in
     let sinks = flags
         .host_sinks
         .unwrap_or_else(|| usize::try_from(settings.host.task_parallelism).unwrap_or(1));
-    let fan = LakeFan::new(Arc::clone(&rig.host), sinks, Duration::from_secs(flags.wave_secs))
+    let fan = HostFan::new(Arc::clone(rig.host()), sinks, Duration::from_secs(flags.wave_secs))
         .map_err(|error| error.to_string())?;
     let assembly = Resident(Arc::clone(&sources));
     let outcome = search

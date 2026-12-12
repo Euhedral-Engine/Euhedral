@@ -1,5 +1,5 @@
 {
-  "checksum": "2303a5b28a2ffb7bf867cc0eb4c08ae7d7704549b11f6b52f6e09ecabed1c5da",
+  "checksum": "b71f83aafa887b876bb3ab5d6fc05e82bd3689a9de0dfdc9b74fab60879dbcdf",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -2753,20 +2753,8 @@
       "common_attrs": {
         "deps": [
           {
-            "id": "euhedral-core 0.1.0",
-            "target": "euhedral_core"
-          },
-          {
-            "id": "euhedral-graph 0.1.0",
-            "target": "euhedral_graph"
-          },
-          {
             "id": "euhedral-hardware-utils 0.1.0",
             "target": "euhedral_hardware_utils"
-          },
-          {
-            "id": "euhedral-hashing 0.1.0",
-            "target": "euhedral_hashing"
           },
           {
             "id": "euhedral-io 0.1.0",
@@ -3257,20 +3245,12 @@
       "common_attrs": {
         "deps": [
           {
-            "id": "euhedral-core 0.1.0",
-            "target": "euhedral_core"
-          },
-          {
             "id": "euhedral-gpu 0.1.0",
             "target": "euhedral_gpu"
           },
           {
             "id": "euhedral-graph 0.1.0",
             "target": "euhedral_graph"
-          },
-          {
-            "id": "euhedral-hashing 0.1.0",
-            "target": "euhedral_hashing"
           },
           {
             "id": "euhedral-io 0.1.0",

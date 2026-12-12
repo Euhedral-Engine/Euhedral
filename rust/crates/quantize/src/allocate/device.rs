@@ -10,18 +10,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use euhedral_inference_engine::{Composite, EngineRuntime, Replacement};
+use euhedral_inference_eval::reference::Forcer;
+use euhedral_inference_eval::score::{Scorer, Source, batch_for, score};
 use euhedral_inference_quantization::kld::{self, Reference};
 use euhedral_inference_quantization::mixed::search::{Score, Scoring, SearchFailure};
 use euhedral_inference_quantization::mixed::{Allocation, QuantOption};
-use euhedral_inference_quantization::reference::Forcer;
 use euhedral_inference_quantization::score::device::Geometry;
-use euhedral_inference_quantization::score::{Scorer, Source, batch_for, score};
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::Settings;
 
-use crate::score::LONGEST_RUN;
+use crate::flags_common::LONGEST_RUN;
 
 /// What scoring a candidate needs besides the candidate.
 pub(super) struct Device {
+    /// The host runtime the scorer's chains and the references' reads run on.
+    pub host: Arc<HostRuntime>,
     /// The engine's settings: the base artifact, a context that holds a reference's chunk, no speculation.
     pub settings: Settings,
     pub library: PathBuf,
@@ -71,7 +74,7 @@ impl Device {
     fn scored(&self, runtime: &Arc<EngineRuntime>) -> Result<Score, String> {
         let vocabulary = runtime.config().vocab_size;
         let batch = batch_for(Some(self.batch), runtime.sequences(), self.chunks)?;
-        let io = runtime.io();
+        let io = self.host.io();
         let mut references = Vec::new();
         for path in &self.references {
             let reference = kld::Reference::read(io, path)
@@ -100,7 +103,8 @@ impl Device {
             record_bytes,
             group: batch * self.rows,
         };
-        let scorer = Scorer::open(runtime, geometry).map_err(|error| format!("the scorer would not open: {error}"))?;
+        let scorer = Scorer::open(runtime, &self.host, geometry)
+            .map_err(|error| format!("the scorer would not open: {error}"))?;
         let mut pooled: Vec<Vec<f64>> = Vec::new();
         let mut outcome = Ok(());
         for (reference, records) in references {
@@ -149,12 +153,20 @@ impl Scoring for Device {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a test: a failed unwrap is the failure")]
 mod tests {
-    use euhedral_inference_settings::load_for_tool;
+    use euhedral_inference_settings::{ModelSettings, load_for_tool};
+    use euhedral_io::AsyncIoOptions;
 
     use super::*;
 
     fn device(sources: &[(QuantOption, &str)]) -> Device {
+        let host = HostRuntime::start(
+            &Settings::with_model(ModelSettings::default()),
+            AsyncIoOptions::default(),
+            |frame, _| drop(frame),
+        )
+        .unwrap();
         Device {
+            host: Arc::new(host),
             settings: load_for_tool(&[], &|_| None).unwrap(),
             library: PathBuf::from("library"),
             base: QuantOption::Trellis3_0,

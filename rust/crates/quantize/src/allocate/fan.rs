@@ -1,14 +1,10 @@
-//! The search's host tasks (the members' fits and the RCO cells) as frames on the host lake.
+//! The search's host tasks (the members' fits and the RCO cells) as work on the host runtime's pool.
 
-use std::fmt::{self, Formatter};
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
-use euhedral_graph::Lake;
-use euhedral_hashing::hasher_api;
 use euhedral_inference_quantization::mixed::search::{Fan, SearchFailure};
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 
 /// Why a task has no answer: its frame was dropped before it ran, or its closure ended without sending (it panicked).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,46 +39,19 @@ impl<T> Drop for Slot<T> {
     }
 }
 
-/// A frame that runs one task and sends its answer.
-struct Task {
-    header: FrameHeader,
-    work: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl Frame for Task {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
-        if let Some(work) = self.work.take() {
-            work();
-        }
-        Ok(())
-    }
-}
-
-impl fmt::Debug for Task {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Task").finish_non_exhaustive()
-    }
-}
-
-/// Runs the tasks of the search on the host lake, `sinks` at a time, and joins them in the order they were given.
-/// The calling thread, outside the lattice, waits for each wave, at most `longest_wave` for a task.
-pub(super) struct LakeFan {
-    host: Arc<Lake>,
+/// Runs the tasks of the search on the host runtime's pool, `sinks` at a time, and joins them in the order they were given.
+/// The calling thread, outside the lattice, waits for each wave, at most `longest_wave` for a task. A map holds an
+/// admission of the host for its whole run, so a graceful close of the host waits for it, the waves it has yet to
+/// offer included; a forced close drops the tasks queued, and the map fails naming the loss.
+pub(super) struct HostFan {
+    host: Arc<HostRuntime>,
     sinks: usize,
     longest_wave: Duration,
 }
 
-impl LakeFan {
+impl HostFan {
     /// Refuses no sinks and no time to wait: either would fail every wave.
-    pub(super) fn new(host: Arc<Lake>, sinks: usize, longest_wave: Duration) -> Result<LakeFan, SearchFailure> {
+    pub(super) fn new(host: Arc<HostRuntime>, sinks: usize, longest_wave: Duration) -> Result<HostFan, SearchFailure> {
         if sinks == 0 {
             return Err(SearchFailure::Host(
                 "a host fan needs at least one sink, not 0".to_owned(),
@@ -93,7 +62,7 @@ impl LakeFan {
                 "a host fan needs a wave bound above 0 seconds, not 0".to_owned(),
             ));
         }
-        Ok(LakeFan {
+        Ok(HostFan {
             host,
             sinks,
             longest_wave,
@@ -101,26 +70,28 @@ impl LakeFan {
     }
 }
 
-impl Fan for LakeFan {
+impl Fan for HostFan {
     fn map<T: Send + 'static>(&self, tasks: Vec<Box<dyn FnOnce() -> T + Send>>) -> Result<Vec<T>, SearchFailure> {
         let lost = |why: &str| SearchFailure::Host(why.to_owned());
-        let _unit = self
+        let _admission = self
             .host
             .admit()
-            .map_err(|error| SearchFailure::Host(format!("the host lake would not take work: {error}")))?;
+            .ok_or_else(|| lost("the host runtime takes no more work"))?;
         let mut answers = Vec::with_capacity(tasks.len());
-        let mut waiting = tasks.into_iter().enumerate();
+        let mut waiting = tasks.into_iter();
         loop {
             let mut wave = Vec::with_capacity(self.sinks);
-            for (index, task) in waiting.by_ref().take(self.sinks) {
+            for task in waiting.by_ref().take(self.sinks) {
                 let done = Handoff::new();
                 let slot = Slot::new(&done);
-                let frame = Task {
-                    header: FrameHeader::new(hasher_api::mix((index as u64) | 1 << 63)),
-                    work: Some(Box::new(move || slot.send(task()))),
+                // A task the pool drops unrun drops its slot, which sends the loss.
+                let run = move |ran: bool| {
+                    if ran {
+                        slot.send(task());
+                    }
                 };
-                if self.host.offer(Box::new(frame)).is_err() {
-                    return Err(lost("the host lake refused a task"));
+                if self.host.spawn_unordered(run).is_err() {
+                    return Err(lost("the host runtime refused a task"));
                 }
                 wave.push(done);
             }
@@ -139,11 +110,17 @@ impl Fan for LakeFan {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "a test: a failed unwrap is the failure")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test: a failed unwrap is the failure, and a hang deadline names what never happened"
+)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::thread;
+
+    use std::time::Instant;
 
     use euhedral_inference_settings::load_for_tool;
 
@@ -164,7 +141,7 @@ mod tests {
     #[test]
     fn answers_come_back_in_the_order_the_tasks_were_given() {
         let rig = rig();
-        let fan = LakeFan::new(Arc::clone(&rig.host), 3, HANG).unwrap();
+        let fan = HostFan::new(Arc::clone(rig.host()), 3, HANG).unwrap();
         let tasks: Vec<Job<usize>> = (0..10usize).map(|i| Box::new(move || i * i) as Job<usize>).collect();
         assert_eq!(fan.map(tasks).unwrap(), (0..10usize).map(|i| i * i).collect::<Vec<_>>());
         assert_eq!(fan.map(Vec::<Job<usize>>::new()).unwrap(), Vec::<usize>::new());
@@ -222,7 +199,7 @@ mod tests {
         settings.host.task_parallelism = 3;
         let rig = Rig::start(&settings).unwrap();
         let (sinks, count) = (1, 4);
-        let fan = Arc::new(LakeFan::new(Arc::clone(&rig.host), sinks, HANG).unwrap());
+        let fan = Arc::new(HostFan::new(Arc::clone(rig.host()), sinks, HANG).unwrap());
         let gate = Gate::new();
         let opened = Arc::new(AtomicBool::new(false));
         let tasks: Vec<Job<bool>> = (0..count)
@@ -257,7 +234,7 @@ mod tests {
     fn a_fan_without_sinks_or_without_time_is_refused() {
         let rig = rig();
         for (sinks, wave, named) in [(0, HANG, "sink"), (1, Duration::ZERO, "wave bound")] {
-            let refusal = LakeFan::new(Arc::clone(&rig.host), sinks, wave).err().unwrap();
+            let refusal = HostFan::new(Arc::clone(rig.host()), sinks, wave).err().unwrap();
             assert!(
                 matches!(&refusal, SearchFailure::Host(why) if why.contains(named)),
                 "{refusal}"
@@ -269,7 +246,7 @@ mod tests {
     #[test]
     fn a_panicking_task_fails_the_wave_at_once_naming_the_cause() {
         let rig = rig();
-        let fan = LakeFan::new(Arc::clone(&rig.host), 2, SHORT_WAVE).unwrap();
+        let fan = HostFan::new(Arc::clone(rig.host()), 2, SHORT_WAVE).unwrap();
         let tasks: Vec<Job<usize>> = vec![
             Box::new(|| 1usize),
             Box::new(|| panic!("a task's own panic")),
@@ -280,7 +257,7 @@ mod tests {
             matches!(&refusal, SearchFailure::Host(why) if why.contains("panicked")),
             "{refusal}"
         );
-        // The lake still takes work after a task was lost.
+        // The host still takes work after a task was lost.
         assert_eq!(fan.map(vec![Box::new(|| 7usize) as Job<usize>]).unwrap(), [7]);
         rig.stop();
     }
@@ -296,14 +273,81 @@ mod tests {
     }
 
     #[test]
-    fn a_lake_that_has_stopped_refuses_the_wave() {
+    fn a_host_that_has_stopped_refuses_the_wave() {
         let rig = rig();
-        let host = Arc::clone(&rig.host);
+        let host = Arc::clone(rig.host());
         rig.stop();
-        let refusal = LakeFan::new(host, 2, HANG)
+        let refusal = HostFan::new(host, 2, HANG)
             .unwrap()
             .map(vec![Box::new(|| 1usize) as Job<usize>])
             .unwrap_err();
         assert!(matches!(refusal, SearchFailure::Host(_)), "{refusal}");
+    }
+
+    /// A graceful close of the host waits for a map in flight: the wave it has yet to offer is still taken after the
+    /// close began, and the host reports its close only once the map has returned.
+    #[test]
+    fn a_graceful_close_of_the_host_waits_for_the_map_and_its_later_waves() {
+        let rig = rig();
+        let host = Arc::clone(rig.host());
+        let fan = Arc::new(HostFan::new(Arc::clone(&host), 1, HANG).unwrap());
+        let gate = Gate::new();
+        let tasks: Vec<Job<usize>> = (0..2usize)
+            .map(|index| {
+                let gate = Arc::clone(&gate);
+                Box::new(move || {
+                    if index == 0 {
+                        gate.arrive_and_wait();
+                    }
+                    index
+                }) as Job<usize>
+            })
+            .collect();
+        let running = {
+            let fan = Arc::clone(&fan);
+            thread::spawn(move || fan.map(tasks))
+        };
+        gate.await_arrivals(1);
+        let closed = Handoff::new();
+        let sender = Arc::clone(&closed);
+        rig.after_close(move || sender.send(()));
+        host.close_gracefully(Instant::now() + HANG);
+        assert!(!closed.is_set(), "the host closed while a map was in flight");
+        gate.open();
+        assert_eq!(running.join().unwrap().unwrap(), [0, 1]);
+        closed.wait(HANG).expect("the host never reported its close");
+        rig.stop();
+    }
+
+    /// A forced close of the host while a task waits ends the map's wait at once with the loss of the tasks the pool
+    /// dropped, or lets the running task finish: either way the map returns and never waits for its bound.
+    #[test]
+    fn a_forced_close_of_the_host_ends_a_map_whose_task_is_cut_off() {
+        let rig = rig();
+        let host = Arc::clone(rig.host());
+        let fan = Arc::new(HostFan::new(Arc::clone(&host), 1, HANG).unwrap());
+        let gate = Gate::new();
+        let tasks: Vec<Job<usize>> = (0..2usize)
+            .map(|index| {
+                let gate = Arc::clone(&gate);
+                Box::new(move || {
+                    if index == 0 {
+                        gate.arrive_and_wait();
+                    }
+                    index
+                }) as Job<usize>
+            })
+            .collect();
+        let running = {
+            let fan = Arc::clone(&fan);
+            thread::spawn(move || fan.map(tasks))
+        };
+        gate.await_arrivals(1);
+        host.close();
+        gate.open();
+        // The second wave is offered after the force: the pool refuses it.
+        let refusal = running.join().unwrap().unwrap_err();
+        assert!(matches!(refusal, SearchFailure::Host(_)), "{refusal}");
+        rig.stop();
     }
 }

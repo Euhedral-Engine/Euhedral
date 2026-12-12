@@ -26,14 +26,14 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 
 use euhedral_inference_quantization::calibrate::allocation::Allocation;
 use euhedral_inference_quantization::calibrate::device::{Calibration, Settings as RunSettings, TrellisRun};
 use euhedral_inference_quantization::calibrate::draft_ids::read_draft_ids;
 use euhedral_inference_quantization::calibrate::manifest::{HEADS_DIRECTORY, inspect};
 use euhedral_inference_quantization::calibrate::plan::{model_identity, resume_key, values_digest};
-use euhedral_inference_quantization::calibrate::{Plan, drive};
+use euhedral_inference_quantization::calibrate::{Plan, Stages, drive};
 use euhedral_inference_quantization::checkpoint::objects::Qwen38Objects;
 use euhedral_inference_quantization::checkpoint::safetensors::Safetensors;
 use euhedral_inference_quantization::exl3::linears::qwen38_of;
@@ -42,6 +42,7 @@ use euhedral_inference_quantization::npy::Npy;
 use euhedral_inference_quantization::recipe::{Quantization, Recipe};
 use euhedral_inference_settings::{load_for_tool, process_env};
 
+use crate::flags_common::default_library;
 use crate::rig::Rig;
 use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
@@ -332,13 +333,6 @@ pub(crate) fn flags(args: &[String]) -> Result<Flags, String> {
     })
 }
 
-/// The library the build puts the CUDA layer in, relative to the repository root, where this platform has one; other
-/// platforms name it with `--cuda-library`.
-fn default_library() -> Option<PathBuf> {
-    (consts::OS == "linux" && consts::ARCH == "x86_64")
-        .then(|| PathBuf::from("build/native/linux-x64/lib/libeuhedral_cuda.so"))
-}
-
 /// Where the CUDA math libraries are on a platform that has them in one place; other platforms name the directory with
 /// `--cuda-libraries`.
 fn default_math_directory() -> Option<PathBuf> {
@@ -587,7 +581,7 @@ fn calibrated(
     let (sender, receiver) = mpsc::channel();
     let sent = sender.clone();
     Safetensors::open(
-        &rig.io,
+        rig.io(),
         &flags.model,
         Arc::new(move |opened| {
             let _ = sent.send(opened);
@@ -695,23 +689,37 @@ fn calibrated(
         run.chunk_bytes = usize::try_from(mib_bytes("--upload-chunk-mib", mib)?)
             .map_err(|_| format!("--upload-chunk-mib {mib} is too many bytes"))?;
     }
-    let (calibration, completions) = Calibration::open(
+    let calibration = Calibration::open(
         run,
         objects,
         library,
         math_directory,
-        Arc::clone(&rig.io),
-        Arc::clone(&rig.host),
+        Arc::clone(rig.io()),
+        Arc::clone(rig.host()),
     )
     .map_err(|error| error.to_string())?;
-    for source in completions {
-        rig.attach(source)?;
-    }
     // Everything the run needs is open: only now does it change the directory.
     prepared.apply().map_err(|error| error.to_string())?;
+    drive_to_end(rig, Arc::new(calibration), plan, Calibration::strand)
+}
+
+/// Drives `stages` through `plan` and waits for the frame that ends it. When the host is closed by force, `strand`
+/// runs after the lattice's close on the pass that still runs, which tells this caller its run was cut off. Without
+/// it the caller would wait for a continuation no frame can run.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a binary: its main thread waits for the one completion of the run"
+)]
+fn drive_to_end<S: Stages>(rig: &Rig, stages: Arc<S>, plan: Plan, strand: fn(&S)) -> Result<Ended, String> {
+    let running: Weak<S> = Arc::downgrade(&stages);
+    rig.after_close(move || {
+        if let Some(stages) = running.upgrade() {
+            strand(&stages);
+        }
+    });
     let (sender, receiver) = mpsc::channel();
     drive(
-        Arc::new(calibration),
+        stages,
         plan,
         Box::new(move |result| {
             let _ = sender.send(result);
@@ -723,6 +731,16 @@ fn calibrated(
         .map_err(|error| error.to_string())?;
     Ok(Ended::Ran)
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    reason = "a test: a failed unwrap is the failure, and it waits on its own thread"
+)]
+#[path = "../tests/unit/calibrate_run.rs"]
+mod run_tests;
 
 #[cfg(test)]
 #[allow(

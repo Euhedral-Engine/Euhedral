@@ -577,6 +577,7 @@ fn the_rows_of_a_pass_reach_the_engine() {
     reason = "a test fixture: the stand-in keeps the sinks it was given behind a lock until the test lets them go"
 )]
 mod held {
+    use std::mem;
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
 
@@ -608,7 +609,7 @@ mod held {
         }
 
         pub fn take(&self) -> Vec<Pending> {
-            std::mem::take(&mut *self.calls.lock().unwrap())
+            mem::take(&mut *self.calls.lock().unwrap())
         }
     }
 }

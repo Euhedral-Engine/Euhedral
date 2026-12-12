@@ -2,7 +2,6 @@
 //! the draft head and the token embedding of the artifact. The output is `best.bin` (the best held-out parameters) and
 //! `resume.bin` (the state a stopped run continues from) in `--out`.
 
-use std::env::consts;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,6 +11,7 @@ use euhedral_inference_quantization::mtp::train::wait::STALL;
 use euhedral_inference_quantization::mtp::train::{Host, Log, Options, train};
 use euhedral_inference_settings::{Settings, load_for_tool, process_env};
 
+use crate::flags_common::default_library;
 use crate::rig::Rig;
 use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
@@ -131,12 +131,6 @@ fn flags(args: &[String]) -> Result<Flags, String> {
     })
 }
 
-/// The library the build puts the CUDA layer in, where this platform has one; other platforms name it.
-fn default_library() -> Option<PathBuf> {
-    (consts::OS == "linux" && consts::ARCH == "x86_64")
-        .then(|| PathBuf::from("build/native/linux-x64/lib/libeuhedral_cuda.so"))
-}
-
 /// The line of the log: the seconds since the run began, then the message.
 #[allow(clippy::print_stderr, reason = "a binary's progress log")]
 fn logger() -> Log {
@@ -191,12 +185,7 @@ pub fn run(args: &[String]) -> Outcome {
         fail_in_save: flags.fail_in_save,
         stall: flags.stall,
     };
-    let attach = |source| rig.attach(source);
-    let host = Host {
-        io: &rig.io,
-        lake: &rig.host,
-        attach: &attach,
-    };
+    let host = Host { runtime: rig.host() };
     let result = train(&options, &host, &logger());
     rig.stop();
     match result {
