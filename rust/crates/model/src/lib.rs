@@ -4,13 +4,16 @@
 //!
 //! Modules are layered, each using only the ones below it:
 //! - bottom: [`error`], [`kernels`], [`config`], [`dflash2`], [`flash_config`], [`weights`], [`sampling`],
-//!   [`residency::budget`], [`residency::layout`], [`residency::nvfp4_layout`], [`residency::scratch`],
-//!   [`flash::buffers`], [`flash::qsa_sizing`];
-//! - frames (they queue launches): [`formats`], [`flash::sequence`];
-//! - top (what owns the plan): [`inventory`].
+//!   [`workspace_layout`], [`residency::budget`], [`residency::layout`], [`residency::nvfp4_layout`],
+//!   [`residency::scratch`], [`residency::placement`], [`residency::consumers`], [`residency::footprint`],
+//!   [`residency::offload`], [`residency::p2e2`], [`flash::buffers`], [`flash::qsa_sizing`];
+//! - frames (they queue launches or hold device memory): [`formats`], [`workspace`], [`state`], [`flash::sequence`],
+//!   [`flash::chunk`], [`flash::gdn_state`], [`flash::qsa_state`], [`flash::seq_state`];
+//! - top (what owns the plan): [`inventory`], [`residency::planner`], [`residency::flash`],
+//!   [`residency::accounting`].
 //!
-//! Nothing here opens a device or a thread. Whatever launches goes through a [`KernelOps`] the caller supplies; the
-//! one read of the machine is [`residency::budget::HostBudget::probe`].
+//! Nothing here opens a device or a thread. Whatever launches or allocates goes through the library or the
+//! [`KernelOps`] the caller supplies; the one read of the machine is [`residency::budget::HostBudget::probe`].
 //!
 //! [`KernelOps`]: euhedral_inference_cuda::KernelOps
 
@@ -24,4 +27,7 @@ pub mod inventory;
 pub mod kernels;
 pub mod residency;
 pub mod sampling;
+pub mod state;
 pub mod weights;
+pub mod workspace;
+pub mod workspace_layout;

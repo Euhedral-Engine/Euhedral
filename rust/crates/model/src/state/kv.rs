@@ -36,8 +36,8 @@ use euhedral_inference_cuda::{
 use euhedral_inference_settings::KvFormat;
 use thiserror::Error;
 
-use super::released::ReleasedBuffers;
-use crate::residency::footprint::{PAGE_TOKENS, plane_page_bytes};
+use crate::residency::layout::{PAGE_TOKENS, plane_page_bytes};
+use euhedral_inference_cuda::released::ReleasedBuffers;
 
 /// Rows of the quanta whose host page copies depend only on the reservation: decode, verification and draft quanta,
 /// which append at the end of the reserved rows and touch at most its last two pages.
@@ -643,7 +643,7 @@ impl KvView {
     }
 
     /// The reservation this view followed: the number of [`KvCache::reserve`] calls the cache had had when the view
-    /// was taken. [`SequenceState::refs`](crate::state::SequenceState::refs) checks that exactly one call separates
+    /// was taken. `SequenceState::refs` of the engine checks that exactly one call separates
     /// the views of two quanta.
     pub fn epoch(&self) -> u64 {
         self.epoch

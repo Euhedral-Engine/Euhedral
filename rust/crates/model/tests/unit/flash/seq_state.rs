@@ -1,5 +1,6 @@
 use super::*;
 use crate::flash::buffers::ALIGNMENT;
+use crate::flash::qsa_state::QsaBuffers;
 
 fn at(address: u64) -> DevicePtr {
     // SAFETY: a test address, never dereferenced.
@@ -46,10 +47,7 @@ fn the_layout_hands_out_aligned_disjoint_ranges_inside_its_bytes() {
             LayerState::Attention(qsa) => {
                 let buffers = qsa.buffers();
                 starts.push((buffers.block_keys.get(), 1));
-                starts.push((
-                    buffers.tails.get(),
-                    2 * super::super::qsa::state::QsaBuffers::TAIL_BYTES,
-                ));
+                starts.push((buffers.tails.get(), 2 * QsaBuffers::TAIL_BYTES));
             }
         }
     }

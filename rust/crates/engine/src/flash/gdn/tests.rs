@@ -50,7 +50,7 @@ fn body_on(device: Nvfp4Device) -> GdnBody {
         norm: weight(0x170000),
         out: nvfp4(0x180000),
     };
-    let state = GdnState {
+    let state = FlashGdnState {
         conv_history: at(0x190000),
         recurrent: at(0x1a0000),
     };

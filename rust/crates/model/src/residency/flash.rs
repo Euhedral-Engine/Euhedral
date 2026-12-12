@@ -31,12 +31,13 @@ pub mod selection;
 pub use euhedral_inference_edrl::{ComponentGroup, ExpertBank, FlashTensor};
 use euhedral_inference_settings::MemorySettings;
 
+use super::budget::{BudgetSource, HOST_ALIGNMENT, HostBudget};
+use super::consumers::{Consumer, ConsumerBytes};
+use super::offload::{SELECTION_STEP, StagingGeometry};
+use super::placement::ARENA_ALIGNMENT;
+use super::planner::DEFAULT_STAGING_SLOTS;
 use crate::error::PlanError;
-use crate::model::FlashModelConfig;
-use crate::residency::accounting::{Consumer, ConsumerBytes};
-use crate::residency::budget::{BudgetSource, HostBudget};
-use crate::residency::offload::{HOST_ALIGNMENT, SELECTION_STEP, StagingGeometry};
-use crate::residency::planner::{ARENA_ALIGNMENT, DEFAULT_STAGING_SLOTS};
+use crate::flash_config::{FlashModelConfig, LARGEST_PREFILL_CHUNK_TOKENS, PREFILL_CHUNK_TOKENS, SequenceState};
 use selection::{Movable, Selection, offload_rank, read_in_place, select};
 
 /// What `memory.runtime-reserve: auto` means for a Flash-Next plan: the CUDA context, kernel modules and graph pools
@@ -634,4 +635,5 @@ fn ring_geometry(selection: &Selection, slots: usize) -> Option<StagingGeometry>
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/residency/flash.rs"]
 mod tests;

@@ -14,124 +14,37 @@ use std::fmt;
 use std::sync::Arc;
 
 use euhedral_memory::{
-    Claim, LeakReport, LocationId, LocationKind, LocationSpec, OwnerId, OwnerSpec, Placed, PlanItem, PlanRequest,
-    Planner, Priority, Reservation, Scope, TierPool,
+    Claim, LeakReport, LocationId, LocationKind, LocationSpec, OwnerId, OwnerSpec, Placed, PlanRequest, Planner,
+    Priority, Reservation, Scope, TierPool,
 };
+use thiserror::Error;
 
-use crate::error::{EngineError, PlanError};
-use crate::residency::flash::FlashPlan;
-use crate::residency::planner::{CAPACITY_CAP, LocationBytes, ResidencyPlan};
+use super::consumers::{Consumer, ConsumerBytes, plan_items};
+use super::flash::FlashPlan;
+use super::planner::{CAPACITY_CAP, LocationBytes, ResidencyPlan};
+use crate::error::PlanError;
 
-/// What the plan sets memory aside for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Consumer {
-    /// The weight arena.
-    Weights,
-    /// What the runtime needs beyond the weights, the cache and the shared scratch: the workspace's slots and its
-    /// second scratch region, the first sequence's state, and the kernel modules.
-    RuntimeReserve,
-    /// The workspace's first scratch region, the linear routes' expansion.
-    Scratch,
-    /// The device cache of every sequence.
-    Cache,
-    /// The state of every sequence beyond the first, besides its cache.
-    ExtraSequences,
-    /// The device ring that weights held outside the device are copied through before they are read.
-    StagingRing,
-    /// The pinned host pages of the cache of every sequence.
-    HostPages,
-    /// The pinned host arena of the weights the device does not hold, the embedding and the output head among them.
-    HostWeights,
-    /// The pinned host slots that reads of the artifact file land in.
-    DiskWindow,
-    /// The prefix cache's pinned arena, the one consumer the plan may drop.
-    PrefixCache,
-    /// The device slots the routed experts of a Flash-Next model are cached in.
-    ExpertCache,
-    /// The pinned host slots every Flash-Next expert record passes through on its way to the device.
-    ExpertStaging,
+/// An allocation the account refused.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum AccountError {
+    /// An allocation of `consumer` larger than what the plan admitted for it.
+    #[error(
+        "the {consumer} needs {bytes} bytes and the plan admitted {left} bytes more for it{}",
+        setting_to_raise(*consumer)
+    )]
+    Exceeds { consumer: Consumer, bytes: u64, left: u64 },
+    #[error("{count} expert slots of {slot_bytes} bytes overflow 64 bits")]
+    ExpertSlotsOverflow { count: u32, slot_bytes: u64 },
+    #[error("the planner has no budget for {count} expert slots of {slot_bytes} bytes on the device")]
+    NoExpertBudget { count: u32, slot_bytes: u64 },
 }
 
-impl Consumer {
-    /// The name the memory planner and the errors know it by.
-    pub fn name(self) -> &'static str {
-        match self {
-            Consumer::Weights => "weights",
-            Consumer::RuntimeReserve => "runtime reserve",
-            Consumer::Scratch => "scratch",
-            Consumer::Cache => "cache",
-            Consumer::ExtraSequences => "state of the sequences beyond the first",
-            Consumer::StagingRing => "staging ring",
-            Consumer::HostPages => "cache pages on the host",
-            Consumer::HostWeights => "weights on the host",
-            Consumer::DiskWindow => "disk window",
-            Consumer::PrefixCache => "prefix cache",
-            Consumer::ExpertCache => "expert cache",
-            Consumer::ExpertStaging => "expert staging",
-        }
+/// The setting that raises what `consumer` is admitted, as the refusal's advice.
+fn setting_to_raise(consumer: Consumer) -> &'static str {
+    match consumer {
+        Consumer::RuntimeReserve => " (raise memory.runtime-reserve)",
+        _ => "",
     }
-}
-
-impl fmt::Display for Consumer {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
-    }
-}
-
-/// What the plan asks of one consumer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConsumerBytes {
-    pub consumer: Consumer,
-    /// Pinned host memory when true, else the device.
-    pub host: bool,
-    pub bytes: u64,
-    /// A required consumer is never dropped: the plan is refused instead.
-    pub required: bool,
-}
-
-impl ConsumerBytes {
-    pub(crate) fn device(consumer: Consumer, bytes: u64) -> ConsumerBytes {
-        ConsumerBytes {
-            consumer,
-            host: false,
-            bytes,
-            required: true,
-        }
-    }
-
-    pub(crate) fn host(consumer: Consumer, bytes: u64) -> ConsumerBytes {
-        ConsumerBytes {
-            consumer,
-            host: true,
-            bytes,
-            required: true,
-        }
-    }
-
-    pub(crate) fn optional_host(consumer: Consumer, bytes: u64) -> ConsumerBytes {
-        ConsumerBytes {
-            consumer,
-            host: true,
-            bytes,
-            required: false,
-        }
-    }
-}
-
-/// The items of the memory planner's request for `consumers`: one each, in their order, the one that is not required
-/// at the lowest priority.
-pub(crate) fn plan_items(consumers: &[ConsumerBytes], host: LocationId, device: LocationId) -> Vec<PlanItem> {
-    consumers
-        .iter()
-        .map(|asked| {
-            let location = if asked.host { host } else { device };
-            if asked.required {
-                PlanItem::required(asked.consumer.name(), location, asked.bytes)
-            } else {
-                PlanItem::optional(asked.consumer.name(), Priority(0), location, asked.bytes)
-            }
-        })
-        .collect()
 }
 
 /// The process's memory planner and the owners the engine's allocations are accounted to.
@@ -259,16 +172,13 @@ impl MemoryAccount {
         base: u64,
         slot_bytes: u64,
         count: u32,
-    ) -> Result<Arc<TierPool>, EngineError> {
-        let bytes = slot_bytes.checked_mul(u64::from(count)).ok_or_else(|| {
-            EngineError::Runtime(format!("{count} expert slots of {slot_bytes} bytes overflow 64 bits"))
-        })?;
+    ) -> Result<Arc<TierPool>, AccountError> {
+        let bytes = slot_bytes
+            .checked_mul(u64::from(count))
+            .ok_or(AccountError::ExpertSlotsOverflow { count, slot_bytes })?;
         drop(reservation.claim(Consumer::ExpertCache, bytes)?);
-        TierPool::new(&self.planner, self.holders, self.device, base, slot_bytes, count).ok_or_else(|| {
-            EngineError::Runtime(format!(
-                "the planner has no budget for {count} expert slots of {slot_bytes} bytes on the device"
-            ))
-        })
+        TierPool::new(&self.planner, self.holders, self.device, base, slot_bytes, count)
+            .ok_or(AccountError::NoExpertBudget { count, slot_bytes })
     }
 
     /// The owner of the claims the allocations hold: what the expert cache leases its slots for.
@@ -324,16 +234,8 @@ impl PlanReservation {
 
     /// A claim of `bytes` of `consumer`'s share, to be held for as long as the allocation it accounts for. Refused,
     /// naming the consumer, when the plan has not that many bytes left for it: the allocation is larger than planned.
-    pub fn claim(&mut self, consumer: Consumer, bytes: u64) -> Result<Claim, EngineError> {
-        let refused = |left: u64| {
-            let setting = match consumer {
-                Consumer::RuntimeReserve => " (raise memory.runtime-reserve)",
-                _ => "",
-            };
-            EngineError::Runtime(format!(
-                "the {consumer} needs {bytes} bytes and the plan admitted {left} bytes more for it{setting}"
-            ))
-        };
+    pub fn claim(&mut self, consumer: Consumer, bytes: u64) -> Result<Claim, AccountError> {
+        let refused = |left: u64| AccountError::Exceeds { consumer, bytes, left };
         let Some(asked) = self.left.iter_mut().find(|asked| asked.consumer == consumer) else {
             return Err(refused(0));
         };
@@ -348,3 +250,7 @@ impl PlanReservation {
         Ok(claim)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/residency/accounting.rs"]
+mod tests;

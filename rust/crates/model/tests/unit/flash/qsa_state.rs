@@ -1,4 +1,5 @@
 use super::*;
+use crate::flash::qsa_sizing::indexer_layer_bytes;
 
 fn at(address: u64) -> DevicePtr {
     // SAFETY: the tests never dereference it.

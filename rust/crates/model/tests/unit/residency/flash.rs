@@ -6,7 +6,7 @@ use euhedral_inference_edrl::{
 use euhedral_inference_settings::{Auto, ByteSize, MemorySettings, WeightStreamingSettings};
 
 use super::*;
-use crate::model::flash_config::fixtures::flash_config;
+use crate::flash_config::fixtures::flash_config;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;

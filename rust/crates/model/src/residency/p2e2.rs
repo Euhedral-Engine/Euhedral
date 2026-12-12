@@ -79,7 +79,7 @@ impl P2e2Geometry {
     /// plane they reach, and the row bases they hold. `from` and the length are multiples of 4, as every piece of the
     /// load is.
     pub fn scan(&self, from: u64, bytes: &[u8]) -> Result<P2e2Scan, String> {
-        let end = from + bytes.len() as u64;
+        let end = from.saturating_add(bytes.len() as u64);
         if !from.is_multiple_of(4) || !bytes.len().is_multiple_of(4) || end > self.bytes {
             return Err(format!(
                 "P2E2 piece of {} bytes at {from} is not whole words of a tensor of {} bytes",
@@ -201,4 +201,5 @@ pub fn validate(payload: &[u8], rows: u64, k: u64) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/residency/p2e2.rs"]
 mod tests;

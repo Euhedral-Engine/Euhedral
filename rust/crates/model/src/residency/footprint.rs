@@ -1,51 +1,21 @@
-//! What the sequence state costs on the device: the KV pages, the GDN state and the rest of a sequence's buffers.
+//! What the sequence state costs on the device for a model: the KV pages, the GDN state and the rest of a sequence's
+//! buffers.
 
 use euhedral_inference_cuda::launch::attention::prefill_partials_bytes as kernel_partials_bytes;
 use euhedral_inference_settings::KvFormat;
 
-use crate::model::{ModelConfig, Speculation};
-use crate::residency::planner::ResidencyPlan;
-use crate::state::attention::{DRAFT_TOKEN_SLOTS, DrafterBuffers};
-
-/// Tokens in one KV page.
-pub const PAGE_TOKENS: u64 = 256;
-
-/// Rows `GdnState.speculative` allocates at least, however few are verified.
-pub const MINIMUM_VERIFY_ROWS: u64 = 8;
+use super::layout::{
+    DRAFT_TOKENS_BYTES, DRAFT_TWIN_ROWS, MINIMUM_VERIFY_ROWS, decode_scratch_bytes, pages_for, plane_page_bytes,
+};
+use crate::config::{ModelConfig, Speculation};
+use crate::dflash2::Dflash2Config;
 
 /// The device bytes of one selected row: its 8-byte key.
 const SELECTION_KEY_BYTES: u64 = 8;
 
-/// Most rows of a draft quantum (MTP catch-up) that run on the decode row twins.
-pub const DRAFT_TWIN_ROWS: u64 = 8;
-
-/// Split areas of one decode row's attention scratch, and the floats of each (`AttentionStates`).
-const DECODE_SPLITS: u64 = 64;
-const DECODE_SPLIT_FLOATS: u64 = 258;
-
-/// Bytes of one 256-value head row: NVFP4 packs 128 code bytes and 16 scale bytes, FP8 holds 256 code bytes and 16
-/// scale bytes (one per 16 values), BF16 the 256 values as computed.
-pub fn head_row_bytes(format: KvFormat) -> u64 {
-    match format {
-        KvFormat::Nvfp4 => 144,
-        KvFormat::Fp8 => 272,
-        KvFormat::Bf16 => 512,
-    }
-}
-
-/// Bytes of one plane (K or V) of one page of `kv_width`-wide rows.
-pub fn plane_page_bytes(kv_width: u64, format: KvFormat) -> u64 {
-    PAGE_TOKENS * head_row_bytes(format) * (kv_width / 256)
-}
-
 /// Bytes of one cache page of a full-attention layer: its K plane then its V plane.
 pub fn page_bytes(config: &ModelConfig, format: KvFormat) -> u64 {
     2 * plane_page_bytes(config.kv_width() as u64, format)
-}
-
-/// Pages that hold `tokens` positions.
-pub fn pages_for(tokens: u64) -> u64 {
-    tokens.div_ceil(PAGE_TOKENS)
 }
 
 /// KV bytes of one sequence of `tokens` positions in `format`, in whole pages.
@@ -82,11 +52,6 @@ pub fn gdn_bytes(config: &ModelConfig, verified_rows: u64) -> u64 {
     layers * (recurrent + convolution + verification)
 }
 
-/// Bytes of the split-KV decode scratch for `rows` rows of `query_heads` heads.
-pub fn decode_scratch_bytes(query_heads: u64, rows: u64) -> u64 {
-    query_heads * rows * DECODE_SPLITS * DECODE_SPLIT_FLOATS * 4
-}
-
 /// Bytes of the folded prefill attention's state of a sequence whose prompt quanta have up to `rows` rows, with
 /// relaxed or `exact_numerics`: the same on every device. 0 where the fold can never run.
 pub fn prefill_partials_bytes(config: &ModelConfig, rows: u64, exact_numerics: bool) -> u64 {
@@ -97,9 +62,6 @@ pub fn prefill_partials_bytes(config: &ModelConfig, rows: u64, exact_numerics: b
         exact_numerics,
     )
 }
-
-/// Bytes of the draft token buffer of a drafting sequence (`AttentionScratch`): one int32 per slot.
-const DRAFT_TOKENS_BYTES: u64 = 4 * DRAFT_TOKEN_SLOTS;
 
 /// What one more sequence needs on the device beyond its attention KV, as `SequenceState::allocate` allocates it for a
 /// sequence that verifies `verified_rows` rows (0 when it does not draft):
@@ -156,18 +118,16 @@ pub fn first_state_bytes(
     extra_sequence_bytes(config, format, 0, verified_rows, drafts, seed_rows)
 }
 
-/// The device bytes the first sequence's state takes beyond its cache when it is allocated: what
-/// `ResidencyPlan::extra_sequence_bytes` is for each one beyond it, without the MTP layer's cache
-/// ([`mtp_cache_bytes_of`]). The runtime reserve pays for it.
-pub fn first_sequence_bytes(plan: &ResidencyPlan, config: &ModelConfig) -> u64 {
-    first_state_bytes(
-        config,
-        plan.kv_format,
-        plan.verified_rows(),
-        plan.drafts_with() == Speculation::Mtp,
-        plan.rows.rows,
-    ) + drafter_bytes(config, plan.profile.speculation, plan.draft_depth, plan.rows.rows)
-        + plan.prefill_partials_bytes
+/// Bytes of one layer's ring of keys (or of values) of the DFlash2 drafter: the window's rows of the key/value width,
+/// BF16.
+pub fn drafter_ring_bytes(config: &Dflash2Config) -> u64 {
+    (config.sliding_window * config.kv_width() * 2) as u64
+}
+
+/// Bytes the DFlash2 drafter's buffers hold for `tap_rows` tap rows: the tap rows and the key and value rings of every
+/// layer.
+pub fn drafter_buffer_bytes(config: &Dflash2Config, tap_rows: u64) -> u64 {
+    tap_rows * config.tap_width() as u64 * 2 + 2 * config.layers as u64 * drafter_ring_bytes(config)
 }
 
 /// What a sequence that drafts with the DFlash2 drafter holds beyond what a plain sequence does (0 for any other
@@ -180,40 +140,8 @@ pub fn drafter_bytes(config: &ModelConfig, speculation: Speculation, draft_depth
     };
     let verified_rows = 1 + draft_depth as u64;
     let hidden = config.hidden_size as u64;
-    DrafterBuffers::bytes(drafter, tap_rows.max(verified_rows).max(MINIMUM_VERIFY_ROWS))
+    drafter_buffer_bytes(drafter, tap_rows.max(verified_rows).max(MINIMUM_VERIFY_ROWS))
         + DRAFT_TOKENS_BYTES
         + 2 * hidden * 2
         + (verified_rows + 1) * verified_rows * SELECTION_KEY_BYTES
-}
-
-/// The MTP layer's cache of the plan's first sequence at `max_context_tokens`: 0 without a drafter. The runtime
-/// reserve pays for it.
-pub fn mtp_cache_bytes_of(plan: &ResidencyPlan, config: &ModelConfig) -> u64 {
-    if plan.drafts_with() == Speculation::Mtp {
-        mtp_cache_bytes(config, plan.kv_format, plan.max_context_tokens as u64)
-    } else {
-        0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_head_row_costs_its_codes_and_scales() {
-        // 256 E4M3 codes and 16 scale bytes.
-        assert_eq!(head_row_bytes(KvFormat::Fp8), 256 + 16);
-        // 128 packed code bytes and 16 scale bytes.
-        assert_eq!(head_row_bytes(KvFormat::Nvfp4), 128 + 16);
-        assert_eq!(head_row_bytes(KvFormat::Bf16), 512);
-    }
-
-    #[test]
-    fn a_plane_page_is_its_tokens_times_the_rows_of_every_kv_head() {
-        // Four KV heads of 256 values.
-        assert_eq!(plane_page_bytes(1024, KvFormat::Fp8), PAGE_TOKENS * 272 * 4);
-        assert!(plane_page_bytes(1024, KvFormat::Nvfp4) < plane_page_bytes(1024, KvFormat::Fp8));
-        assert!(plane_page_bytes(1024, KvFormat::Fp8) < plane_page_bytes(1024, KvFormat::Bf16));
-    }
 }

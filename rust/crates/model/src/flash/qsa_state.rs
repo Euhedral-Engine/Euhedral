@@ -10,16 +10,16 @@
 //!
 //! The state belongs to the sequence's owner, which calls
 //! [`QsaState::begin_chunk`] when it builds a chunk's operations and [`QsaState::commit`] or [`QsaState::discard`]
-//! once the quantum retired, and the body is a function of the [`ChunkAt`](crate::flash::block::ChunkAt) it is
+//! once the quantum retired, and the body is a function of the [`ChunkAt`](crate::flash::chunk::ChunkAt) it is
 //! handed.
 //!
 //! Bytes per token: 64 of block keys (256 per block of four tokens).
 
 use euhedral_inference_cuda::DevicePtr;
+use euhedral_inference_cuda::flash_error::FlashError;
+use euhedral_inference_cuda::launch::qsa_ops::{BLOCK_TOKENS, INDEX_WIDTH};
 
-use super::ops::{BLOCK_TOKENS, INDEX_WIDTH};
-use crate::flash::FlashError;
-use crate::flash::buffers::{ALIGNMENT, Carver};
+use super::buffers::{ALIGNMENT, Carver};
 
 /// Raw keys kept of the incomplete block.
 pub const TAIL_SLOTS: u32 = BLOCK_TOKENS - 1;
@@ -135,4 +135,5 @@ impl QsaState {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/flash/qsa_state.rs"]
 mod tests;

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use euhedral_inference_cuda::{AllocationId, CudaError, CudaLibrary, DeviceBuffer, KernelOps};
 
-use crate::model::{LayerKind, ModelConfig};
-use crate::residency::footprint::MINIMUM_VERIFY_ROWS;
+use crate::config::{LayerKind, ModelConfig};
+use crate::residency::layout::MINIMUM_VERIFY_ROWS;
 
 /// The state before the latest verification, its recorded inputs, and the replay scratch, for up to `capacity`
 /// verified rows.

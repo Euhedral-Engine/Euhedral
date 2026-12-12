@@ -145,6 +145,13 @@ fn a_piece_that_is_not_whole_words_is_refused() {
     assert!(geometry.scan(0, &bytes[..6]).is_err());
 }
 
+#[test]
+fn a_piece_whose_end_passes_the_largest_offset_is_refused() {
+    let bytes = tensor(2, pattern, 0);
+    let geometry = P2e2Geometry::new(2, K, bytes.len() as u64).unwrap();
+    assert!(geometry.scan(u64::MAX - 3, &bytes[..4]).is_err());
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the test runs real threads against one check to see that its verdict does not depend on their order"

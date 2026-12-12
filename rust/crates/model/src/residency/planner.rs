@@ -8,7 +8,7 @@
 //! after the model) and the prefill scratch of the largest trellis object. When
 //! those do not fit, the cache pages past `context.kv-cache-on-gpu-tokens` move to pinned host memory, which the
 //! host budget must hold, before anything else is considered. Then weights leave the device
-//! ([`offload`](crate::residency::offload)), the output head last: they are held in pinned host memory or read from
+//! ([`offload`]), the output head last: they are held in pinned host memory or read from
 //! the artifact file. A plan that does not fit even then is refused with the bytes it needed and the bytes there
 //! were, naming the memory that is short.
 
@@ -19,28 +19,26 @@ use euhedral_inference_cuda::launch::gdn::CHUNK_ROWS;
 use euhedral_inference_cuda::launch::nvfp4::{SKINNY_MAX_ROWS, nvfp4_native_scratch_bytes};
 use euhedral_inference_cuda::launch::q3::linear_scratch_bytes_upto;
 use euhedral_inference_cuda::types::skinny_target_ctas;
-use euhedral_inference_edrl::{TensorDataType, TensorEntry, TensorTable, WeightFormat, WeightLayout};
-use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
+use euhedral_inference_edrl::{TensorEntry, TensorTable, WeightFormat, WeightLayout};
 use euhedral_inference_settings::{Auto, BatchingSettings, GdnPromptRecurrence, KvFormat, Settings};
 
 use euhedral_memory::{
     LocationId, LocationKind, LocationSpec, OwnerSpec, Placed, PlanRequest, Planner, Priority, Scope,
 };
 
+use super::budget::{DiskReadPiece, HOST_ALIGNMENT};
+use super::consumers::{Consumer, ConsumerBytes, plan_items};
+use super::footprint;
+use super::layout::{DRAFT_TWIN_ROWS, PAGE_TOKENS, pages_for};
+use super::nvfp4_layout as nvfp4;
+use super::offload::{self, Offload, OffloadInputs, Reach};
+use super::placement::{ARENA_ALIGNMENT, Placement, PlacementSource, Tier};
+use super::scratch::{MAX_SEGMENTS, TRELLIS_BLOCK, TrellisThresholds, trellis_mma_bytes, trellis_plan_bytes};
+use crate::config::{ArtifactProfile, ModelConfig, POSITION_GRANULE, Speculation};
 use crate::error::{HostFigures, PlanError};
-use crate::model::{
-    ArtifactProfile, LayerIndex, MTP_ATTENTION_PACK, MTP_PACK_HALVES, ModelConfig, Role, Speculation, object_key,
-    trellis_logical, validate_inventory,
-};
-use crate::prefix::POSITION_GRANULE;
-use crate::residency::accounting::{Consumer, ConsumerBytes, plan_items};
-use crate::residency::disk::DiskReadPiece;
-use crate::residency::footprint::{self, PAGE_TOKENS};
-use crate::residency::offload::{self, Offload, OffloadInputs, Reach};
-use crate::residency::scratch::{
-    MAX_SEGMENTS, TRELLIS_BLOCK, TrellisThresholds, trellis_mma_bytes, trellis_plan_bytes,
-};
-use crate::workspace::{self, WorkspaceRows};
+use crate::inventory::validate_inventory;
+use crate::weights::{MTP_ATTENTION_PACK, MTP_PACK_HALVES, Role, trellis_logical};
+use crate::workspace_layout::{self as workspace, WorkspaceRows};
 
 /// What `memory.runtime-reserve: auto` means. The reserve is everything
 /// outside the weights and the cache that one running sequence needs on the device: its GDN state, the execution
@@ -73,64 +71,9 @@ pub fn auto_runtime_headroom(multiprocessors: Option<u32>) -> u64 {
         .max(DEFAULT_RUNTIME_HEADROOM_BYTES)
 }
 
-/// Device allocations start on this many bytes, like the driver's.
-pub const ARENA_ALIGNMENT: u64 = 256;
-
 /// The rows a draft quantum may have beyond a verification's: the most the decode row twins run.
 /// The logits of the workspace hold at least this many rows.
-const DRAFT_LOGITS_ROWS: u64 = footprint::DRAFT_TWIN_ROWS;
-
-/// Where an object's bytes come from in the artifact.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PlacementSource {
-    /// The object's whole payload, as the artifact stores it.
-    Object,
-    /// Rows `first_row..first_row + rows` of the packed MTP attention projection `object`.
-    Rows {
-        object: String,
-        first_row: u64,
-        object_rows: u64,
-    },
-}
-
-/// Where an object's bytes are held while the model runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tier {
-    /// In the device arena, at the placement's `offset`.
-    Device,
-    /// In the pinned host arena, at `offset` (a multiple of [`HOST_ALIGNMENT`](offload::HOST_ALIGNMENT)).
-    Host { offset: u64 },
-    /// In the artifact file, read through the disk window.
-    Disk,
-}
-
-/// One object of the model: what it is, where its bytes are in the artifact and where they are held.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Placement {
-    /// The artifact's name for the object (the name of the half for a split MTP projection).
-    pub name: String,
-    pub source: PlacementSource,
-    pub shape: Vec<u64>,
-    pub dtype: TensorDataType,
-    pub format: WeightFormat,
-    pub layout: WeightLayout,
-    /// The first payload byte of the source object in the artifact.
-    pub file_offset: u64,
-    /// The bytes the object occupies on the device.
-    pub bytes: u64,
-    /// Where the object starts in the device weight arena (a multiple of [`ARENA_ALIGNMENT`]); 0 for an object that
-    /// is not on the device, whose place is in `tier`.
-    pub offset: u64,
-    /// Where the object is held.
-    pub tier: Tier,
-}
-
-impl Placement {
-    /// The `(layer, role)` the object is found by, if it is an object and not a companion.
-    pub fn key(&self, layers: usize) -> Option<(LayerIndex, Role)> {
-        object_key(&self.name, layers)
-    }
-}
+const DRAFT_LOGITS_ROWS: u64 = DRAFT_TWIN_ROWS;
 
 /// The speculation a plan of `draft_depth` drafts with: `speculation` when the depth is above 0, else
 /// [`Speculation::None`].
@@ -255,6 +198,30 @@ pub fn forced_rows_of(batching: &BatchingSettings) -> usize {
 }
 
 impl ResidencyPlan {
+    /// The device bytes the first sequence's state takes beyond its cache when it is allocated: what
+    /// `ResidencyPlan::extra_sequence_bytes` is for each one beyond it, without the MTP layer's cache
+    /// ([`ResidencyPlan::mtp_cache_bytes_of`]). The runtime reserve pays for it.
+    pub fn first_sequence_bytes(&self, config: &ModelConfig) -> u64 {
+        footprint::first_state_bytes(
+            config,
+            self.kv_format,
+            self.verified_rows(),
+            self.drafts_with() == Speculation::Mtp,
+            self.rows.rows,
+        ) + footprint::drafter_bytes(config, self.profile.speculation, self.draft_depth, self.rows.rows)
+            + self.prefill_partials_bytes
+    }
+
+    /// The MTP layer's cache of the plan's first sequence at `max_context_tokens`: 0 without a drafter. The runtime
+    /// reserve pays for it.
+    pub fn mtp_cache_bytes_of(&self, config: &ModelConfig) -> u64 {
+        if self.drafts_with() == Speculation::Mtp {
+            footprint::mtp_cache_bytes(config, self.kv_format, self.max_context_tokens as u64)
+        } else {
+            0
+        }
+    }
+
     /// The speculation the plan's requests draft with: the profile's when the plan drafts (`draft_depth` above 0),
     /// else [`Speculation::None`].
     pub fn drafts_with(&self) -> Speculation {
@@ -516,7 +483,7 @@ fn prefill_chunk_candidates(ceiling: Option<u64>, max_tokens: u64) -> Vec<u64> {
     successors(Some(top), |chunk| (chunk / 2 >= floor).then_some(chunk / 2)).collect()
 }
 
-/// The largest candidate ([`prefill_chunk_candidates`]) whose plan against `inputs` fits and moves no more weights and
+/// The largest candidate (`prefill_chunk_candidates`) whose plan against `inputs` fits and moves no more weights and
 /// no more cache to the host than the smallest candidate's does; the smallest when none does. Returns the smallest
 /// candidate's refusal when even it does not fit.
 fn resolve_auto_chunk(
@@ -551,7 +518,7 @@ fn resolve_auto_chunk(
 }
 
 /// The prefill chunk the plan runs: `batching.prefill-chunk-tokens` as stated, or for `auto` the largest candidate
-/// ([`prefill_chunk_candidates`]) whose plan against `inputs` fits and moves no more weights and no more cache to the
+/// (`prefill_chunk_candidates`) whose plan against `inputs` fits and moves no more weights and no more cache to the
 /// host than the smallest candidate's does.
 ///
 /// A stated value is refused, naming it and the limit, when it is above the drafter's window or the prefix cache's
@@ -636,7 +603,7 @@ pub fn plan_with(
 /// Plans residency against `inputs` as [`plan_with`] does, and when the plan is refused for want of memory returns the
 /// plan that came closest (everything offloadable offloaded) beside the refusal, so that what the refusal is about can
 /// be read: the sets, the cache pages and the bytes. The plan beside a refusal is never to be run. Under an `auto`
-/// prefill chunk the plan is made at the smallest candidate ([`prefill_chunk_candidates`]), whatever fits: the verdict
+/// prefill chunk the plan is made at the smallest candidate (`prefill_chunk_candidates`), whatever fits: the verdict
 /// does not depend on a chunk the caller did not state ([`plan_with`] and [`resolve_prefill_chunk`] resolve it).
 pub fn plan_closest(
     config: &ModelConfig,
@@ -743,8 +710,8 @@ pub fn plan_closest(
         .map_or(DEFAULT_RUNTIME_RESERVE_BYTES, |size| size.bytes());
 
     let whole_kv = footprint::kv_bytes(config, max_tokens, kv_format);
-    let pages = footprint::pages_for(max_tokens);
-    let device_pages = pages.min(footprint::pages_for(u64::from(context.kv_cache_on_gpu_tokens)));
+    let pages = pages_for(max_tokens);
+    let device_pages = pages.min(pages_for(u64::from(context.kv_cache_on_gpu_tokens)));
     let host_pages = pages - device_pages;
     let page = footprint::page_bytes(config, kv_format);
     let region = host_pages * page;
@@ -957,14 +924,14 @@ pub const DEFAULT_STAGING_SLOTS: u32 = 4;
 
 /// Gives every placement its tier and its place there: device objects take the arena in artifact order, each aligned to
 /// [`ARENA_ALIGNMENT`]; host objects take the host arena in artifact order, each aligned to
-/// [`HOST_ALIGNMENT`](offload::HOST_ALIGNMENT). Returns the payload bytes of the device objects.
+/// [`HOST_ALIGNMENT`](HOST_ALIGNMENT). Returns the payload bytes of the device objects.
 fn assign(placements: &mut [Placement], offload: &Offload) -> u64 {
     let (mut device, mut host, mut payload) = (0u64, 0u64, 0u64);
     for placement in placements {
         if offload.holds_on_host(&placement.name) {
             placement.offset = 0;
             placement.tier = Tier::Host { offset: host };
-            host += placement.bytes.div_ceil(offload::HOST_ALIGNMENT) * offload::HOST_ALIGNMENT;
+            host += placement.bytes.div_ceil(HOST_ALIGNMENT) * HOST_ALIGNMENT;
         } else if offload.holds_on_disk(&placement.name) {
             placement.offset = 0;
             placement.tier = Tier::Disk;
@@ -1386,263 +1353,5 @@ fn split_pack(entry: &TensorEntry) -> Result<[Placement; 2], PlanError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::slice;
-
-    use euhedral_inference_cuda::launch::q3::{P2E2_EXPAND_LIMIT, linear_scratch_bytes, q3_byte_size};
-
-    use super::*;
-
-    #[test]
-    fn a_plan_drafts_with_its_speculation_only_when_its_depth_is_above_zero() {
-        for speculation in [Speculation::None, Speculation::Mtp, Speculation::Dflash2] {
-            assert_eq!(drafts_with(0, speculation), Speculation::None, "{speculation:?}");
-            assert_eq!(drafts_with(3, speculation), speculation, "{speculation:?}");
-        }
-    }
-
-    /// The rows of a forced step size nothing unless they ask for more than one, and a pass holds as many of them as
-    /// the settings allow.
-    #[test]
-    fn forced_rows_size_the_passes_only_when_they_are_several() {
-        let mut batching = BatchingSettings::default();
-        assert_eq!(forced_rows_of(&batching), 0, "the default asks for nothing");
-        batching.forced_rows = 1;
-        assert_eq!(forced_rows_of(&batching), 0, "one row is the decode path");
-        batching.forced_rows = 8;
-        assert_eq!(forced_rows_of(&batching), 8);
-        let (rows, parts) = pass_bounds(&batching, 4, 8);
-        assert_eq!(parts, 4);
-        assert_eq!(rows, 32.min(pass_rows_limit(&batching)));
-    }
-
-    fn nvfp4(shape: &[u64]) -> Placement {
-        Placement {
-            name: "object".to_string(),
-            source: PlacementSource::Object,
-            shape: shape.to_vec(),
-            dtype: TensorDataType::Bf16,
-            format: WeightFormat::Nvfp4,
-            layout: WeightLayout::RowInterleavedNvfp4V1,
-            file_offset: 0,
-            bytes: 0,
-            offset: 0,
-            tier: Tier::Device,
-        }
-    }
-
-    fn p2e2(name: &str, shape: &[u64]) -> Placement {
-        Placement {
-            name: name.to_string(),
-            format: WeightFormat::Q3G64Fp16,
-            layout: WeightLayout::RowSplitP2e2V1,
-            ..nvfp4(shape)
-        }
-    }
-
-    /// A compressed head over the expansion limit is run in chunks that grow as the rows shrink, so the plan covers
-    /// the scratch of a launch of any row count up to the head's rows, not only of the most rows; the largest head
-    /// that fits is sized for its whole expansion. The fused decode reads a head of few rows in place, so only the
-    /// exact kernels give it scratch there.
-    #[test]
-    fn a_compressed_head_over_the_expansion_limit_is_planned_for_every_launch_up_to_its_rows() {
-        let width = 5120u32;
-        let mut fits = 1024u32;
-        while q3_byte_size(fits + 16, width) <= P2E2_EXPAND_LIMIT {
-            fits += 16;
-        }
-        let largest = p2e2("text/draft_head", &[fits.into(), width.into()]);
-        let over = p2e2("text/draft_head", &[u64::from(fits) + 16, width.into()]);
-        let whole = q3_byte_size(fits, width);
-        let needed =
-            |out: u32, launch: u32, exact| linear_scratch_bytes(true, launch, width, out, true, Some(70), exact);
-        for exact in [false, true] {
-            for logits_rows in [1, 8, 9, 17, 18, 24, 64, 512] {
-                let planned = grouped_scratch(slice::from_ref(&largest), 64, 8, logits_rows, Some(70), exact);
-                assert!(
-                    exact || logits_rows > 8 || planned == 0,
-                    "{logits_rows} rows: no scratch for a decode"
-                );
-                assert!(
-                    !exact || planned >= whole,
-                    "{logits_rows} rows: {planned} for a head of {whole} bytes"
-                );
-                let chunked = grouped_scratch(slice::from_ref(&over), 64, 8, logits_rows, Some(70), exact);
-                for launch in 1..=logits_rows as u32 {
-                    let wanted = needed(fits + 16, launch, exact);
-                    assert!(
-                        chunked >= wanted,
-                        "{logits_rows} rows, a launch of {launch}, exact {exact}: planned {chunked}, needed {wanted}"
-                    );
-                }
-                assert!(exact || logits_rows <= 8 || chunked > 0);
-            }
-        }
-    }
-
-    /// An artifact with no trellis objects has the native route's scratch as its first region: the largest of its
-    /// NVFP4 objects at the chunk's rows, which only the NVFP4 objects decide.
-    #[test]
-    fn the_native_scratch_is_the_largest_of_the_nvfp4_objects_and_nothing_else_decides_it() {
-        let objects = [nvfp4(&[4096, 1024]), nvfp4(&[1024, 17_408]), nvfp4(&[8, 8, 8])];
-        let target = skinny_target_ctas(70);
-        let scratch = nvfp4_native_scratch(&objects, 512, target);
-        assert_eq!(
-            scratch,
-            nvfp4_native_scratch_bytes(512, 1024, 4096, target)
-                .max(nvfp4_native_scratch_bytes(512, 17_408, 1024, target))
-        );
-        assert!(scratch > 0);
-        assert!(nvfp4_native_scratch(&objects, 2048, target) > scratch);
-        // Past 64 rows the skinny route's partials at 64 rows are larger than the tile route's scratch: a chunk of 65
-        // rows is sized by them, as is the linear's own answer.
-        let wide = [nvfp4(&[5120, 17_408])];
-        let skinny = nvfp4_native_scratch_bytes(64, 17_408, 5120, target);
-        assert!(skinny > nvfp4_native_scratch_bytes(65, 17_408, 5120, target));
-        assert_eq!(nvfp4_native_scratch(&wide, 65, target), skinny);
-        assert_eq!(nvfp4_native_scratch(&wide, 64, target), skinny);
-        // A device that is not known is sized for the widest split.
-        assert!(nvfp4_native_scratch(&objects, 8, u64::MAX) >= nvfp4_native_scratch(&objects, 8, target));
-        let mut other = nvfp4(&[4096, 1024]);
-        other.format = WeightFormat::Trellis;
-        assert_eq!(nvfp4_native_scratch(&[other], 512, 140), 0);
-        assert_eq!(nvfp4_native_scratch(&[], 512, 140), 0);
-    }
-
-    /// A model of 1550 device bytes with the whole cache on the device, and the same with a part of the cache
-    /// (250 bytes of the device's 400) moved to 300 bytes of pinned host pages.
-    fn layouts() -> (Layout, Layout) {
-        let whole = Layout {
-            weights: 1000,
-            runtime_reserve: 100,
-            scratch: 50,
-            cache_device: 400,
-            cache_host: 0,
-            sequences: 1,
-            extra_sequence_bytes: 0,
-            staging_ring: 0,
-            host_weights: 0,
-            disk_window: 0,
-        };
-        let split = Layout {
-            cache_device: 150,
-            cache_host: 300,
-            ..whole
-        };
-        (whole, split)
-    }
-
-    #[test]
-    fn the_whole_layout_is_chosen_whenever_the_device_holds_it() {
-        let (whole, split) = layouts();
-        assert_eq!(whole.device_bytes(), 1550);
-        assert_eq!(split.device_bytes(), 1300);
-        for host in [0, 300, u64::MAX] {
-            for with_split in [None, Some(split)] {
-                let budgets = Budgets { device: 1550, host };
-                let Ok((layout, spills)) = decide(budgets, whole, with_split) else {
-                    panic!("the device holds the whole layout at host {host}");
-                };
-                assert!(!spills && layout.cache_host == 0 && layout.cache_device == 400);
-            }
-        }
-    }
-
-    #[test]
-    fn the_cache_spills_when_the_device_is_short_and_the_host_holds_the_pages() {
-        let (whole, split) = layouts();
-        for (device, host) in [(1549, 300), (1300, 300), (1300, u64::MAX), (u64::MAX - 1, u64::MAX)] {
-            let Ok((layout, spilled)) = decide(Budgets { device, host }, whole, Some(split)) else {
-                panic!("device {device}, host {host} holds the split layout");
-            };
-            let short = device < 1550;
-            assert_eq!(spilled, short, "device {device}, host {host}");
-            assert_eq!(layout.cache_host, if short { 300 } else { 0 });
-        }
-    }
-
-    #[test]
-    fn a_refusal_reports_the_split_layout_only_when_the_host_holds_its_pages() {
-        let (whole, split) = layouts();
-        // The device is short of the split, the host holds its pages: the split's numbers are reported.
-        let Err(reported) = decide(
-            Budgets {
-                device: 1299,
-                host: 300,
-            },
-            whole,
-            Some(split),
-        ) else {
-            panic!("1299 device bytes cannot hold the split layout");
-        };
-        assert_eq!((reported.cache_device, reported.cache_host), (150, 300));
-        // The host is short of the pages by a byte: the whole layout's numbers are reported, whatever the device.
-        for device in [0, 1300, 1549] {
-            let Err(reported) = decide(Budgets { device, host: 299 }, whole, Some(split)) else {
-                panic!("299 host bytes cannot hold the pages");
-            };
-            assert_eq!(
-                (reported.cache_device, reported.cache_host),
-                (400, 0),
-                "device {device}"
-            );
-        }
-        // With no split the whole layout is refused one byte short of it.
-        let Err(reported) = decide(
-            Budgets {
-                device: 1549,
-                host: u64::MAX,
-            },
-            whole,
-            None,
-        ) else {
-            panic!("1549 device bytes cannot hold 1550");
-        };
-        assert_eq!(reported.cache_device, 400);
-    }
-
-    #[test]
-    fn a_need_above_the_cap_is_judged_against_the_budget_itself() {
-        let (mut whole, _) = layouts();
-        whole.runtime_reserve = u64::MAX / 4 + 1;
-        let need = whole.device_bytes();
-        for device in [u64::MAX, need] {
-            assert!(
-                decide(Budgets { device, host: u64::MAX }, whole, None).is_ok(),
-                "device {device}"
-            );
-        }
-        assert!(
-            decide(
-                Budgets {
-                    device: need - 1,
-                    host: u64::MAX
-                },
-                whole,
-                None
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn unknown_budgets_do_not_overflow() {
-        let whole = Layout {
-            weights: 1 << 40,
-            runtime_reserve: 1 << 30,
-            scratch: 1 << 30,
-            cache_device: 1 << 36,
-            cache_host: 0,
-            sequences: 1,
-            extra_sequence_bytes: 0,
-            staging_ring: 0,
-            host_weights: 0,
-            disk_window: 0,
-        };
-        let budgets = Budgets {
-            device: u64::MAX,
-            host: u64::MAX,
-        };
-        assert!(matches!(decide(budgets, whole, None), Ok((_, false))));
-    }
-}
+#[path = "../../tests/unit/residency/planner.rs"]
+mod tests;

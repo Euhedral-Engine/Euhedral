@@ -14,11 +14,12 @@ use std::sync::Arc;
 
 use euhedral_inference_cuda::{CudaError, DeviceBuffer, DevicePtr, KernelOps, LaneOps, PinnedPool};
 
-use super::FlashError;
-use super::block::ChunkPlacement;
+use euhedral_inference_cuda::flash_error::FlashError;
+
 use super::buffers::{ALIGNMENT, Carver};
-use super::gdn::GdnState;
-use super::qsa::state::QsaState;
+use super::chunk::ChunkPlacement;
+use super::gdn_state::FlashGdnState;
+use super::qsa_state::QsaState;
 use crate::state::kv::{KvCache, KvError, KvRetained};
 
 const OP: &str = "sequence state";
@@ -68,7 +69,7 @@ impl SequenceSpec {
 /// What one layer keeps, at its addresses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayerState {
-    Gdn(GdnState),
+    Gdn(FlashGdnState),
     Attention(QsaState),
 }
 
@@ -102,7 +103,7 @@ impl SequenceLayout {
                 LayerSizes::GatedDeltaNet {
                     history_bytes,
                     recurrent_bytes,
-                } => LayerState::Gdn(GdnState {
+                } => LayerState::Gdn(FlashGdnState {
                     conv_history: carver.take(history_bytes),
                     recurrent: carver.take(recurrent_bytes),
                 }),
@@ -398,4 +399,5 @@ impl From<KvError> for FlashError {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/flash/seq_state.rs"]
 mod tests;
