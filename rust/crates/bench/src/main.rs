@@ -36,8 +36,8 @@ use euhedral_inference_bench::dump::{split_document, teacher_forced_report, writ
 use euhedral_inference_bench::error::ConfigError;
 use euhedral_inference_bench::result::{Fork, ResultWriter, SUCCESS, iso_instant, summary};
 use euhedral_inference_bench::run::{self, Context, prepare, provenance, run_id};
-use euhedral_inference_bench::score::{score, summary_lines, values_bytes};
-use euhedral_inference_bench::tools::{Host, append_text, open_record_files, read_references, tool_settings};
+use euhedral_inference_bench::score::{SummaryError, score, summary_lines, values_bytes};
+use euhedral_inference_bench::tools::{append_text, open_record_files, read_references, reading_host, tool_settings};
 use euhedral_inference_cuda::CudaLibrary;
 use euhedral_inference_engine::{EngineRuntime, RuntimeOwner};
 use euhedral_inference_quantization::kld::KldError;
@@ -103,6 +103,10 @@ fn main() -> ExitCode {
             eprintln!("not run: the engine did not load: {message}");
             ExitCode::from(3)
         }
+        Err(Failure::RunFailed(message)) => {
+            eprintln!("run failed: {message}");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -111,6 +115,14 @@ enum Failure {
     Usage(String),
     /// The engine did not start.
     NotLoaded(String),
+    /// A run finished without a result the command can report.
+    RunFailed(String),
+}
+
+impl From<SummaryError> for Failure {
+    fn from(error: SummaryError) -> Self {
+        Failure::RunFailed(error.to_string())
+    }
 }
 
 impl From<KldError> for Failure {
@@ -385,12 +397,15 @@ fn score_command(args: &[String]) -> Result<u8, Failure> {
             "score needs --cuda-library on this platform".to_string(),
         ));
     };
-    let host = Host::start(&Settings::with_model(ModelSettings::default()))?;
-    let opened = read_references(host.runtime().io(), &references)?;
+    let reading = reading_host(&artifact, config.as_deref())?;
+    let opened = read_references(reading.host().io(), &references);
+    // The engine's host runtime does the rest of the run's work, so this one ends before the engine starts.
+    drop(reading);
+    let opened = opened?;
     let context = opened.iter().map(|reference| reference.context).max().unwrap_or(0);
     let settings = tool_settings(&artifact, config.as_deref(), context)?;
     let (runtime, owner) = start_engine(&settings, &library)?;
-    let files = match open_record_files(host.runtime().io(), &references) {
+    let files = match open_record_files(runtime.host().io(), &references) {
         Ok(files) => files,
         Err(error) => {
             shutdown(owner, runtime);
@@ -399,35 +414,39 @@ fn score_command(args: &[String]) -> Result<u8, Failure> {
     };
     let mut outcome = Ok(0);
     for ((reference, file), (path, name)) in opened.iter().zip(&files).zip(references.iter().zip(&names)) {
-        let step = score(&runtime, host.runtime(), reference, file).and_then(|scored| {
-            let summary = summary_lines(
-                name,
-                &path.display().to_string(),
-                &artifact.display().to_string(),
-                reference,
-                &scored.values,
-                SystemTime::now(),
-            );
-            print!("{summary}");
-            append_text(&results, &summary)?;
-            if let Some(directory) = &values {
-                write_report(
-                    &directory.join(format!("{name}.values")),
-                    &values_bytes(&scored.values, reference.records()),
+        let step = score(&runtime, runtime.host(), reference, file)
+            .map_err(Failure::from)
+            .and_then(|scored| {
+                let summary = summary_lines(
+                    name,
+                    &path.display().to_string(),
+                    &artifact.display().to_string(),
+                    reference,
+                    &scored.values,
+                    SystemTime::now(),
                 )?;
-            }
-            println!(
-                "scored {name}: {} chunks in {:.1} s",
-                scored.values.len(),
-                scored.seconds
-            );
-            Ok(())
-        });
+                print!("{summary}");
+                append_text(&results, &summary)?;
+                if let Some(directory) = &values {
+                    write_report(
+                        &directory.join(format!("{name}.values")),
+                        &values_bytes(&scored.values, reference.records()),
+                    )?;
+                }
+                println!(
+                    "scored {name}: {} chunks in {:.1} s",
+                    scored.values.len(),
+                    scored.seconds
+                );
+                Ok(())
+            });
         if let Err(error) = step {
-            outcome = Err(error.into());
+            outcome = Err(error);
             break;
         }
     }
+    // The record files were opened on the engine's file I/O: they close before it does.
+    drop(files);
     shutdown(owner, runtime);
     outcome
 }
@@ -515,11 +534,10 @@ fn drift_command(args: &[String]) -> Result<u8, Failure> {
     let exact = (candidate == Candidate::ExactNumerics)
         .then(|| ExactNumerics::select(&library))
         .transpose()?;
-    let host = Host::start(&first)?;
     let (mut runtime, mut owner) = start_engine(&first, &library)?;
     let store = Arc::new(RowStore::new(steps + 1));
     let started = Instant::now();
-    let collected = drift::collect(&runtime, host.runtime(), prefix_ids.clone(), forced.clone(), &store);
+    let collected = drift::collect(&runtime, runtime.host(), prefix_ids.clone(), forced.clone(), &store);
     eprintln!("drift: first run took {:.1} s", started.elapsed().as_secs_f64());
     if let (Ok(()), Some(exact)) = (&collected, &exact) {
         shutdown(owner, runtime);
@@ -534,7 +552,7 @@ fn drift_command(args: &[String]) -> Result<u8, Failure> {
     }
     let started = Instant::now();
     let ran = collected.is_ok();
-    let compared = collected.and_then(|()| drift::compare(&runtime, host.runtime(), prefix_ids, forced, &store));
+    let compared = collected.and_then(|()| drift::compare(&runtime, runtime.host(), prefix_ids, forced, &store));
     if ran {
         eprintln!("drift: second run took {:.1} s", started.elapsed().as_secs_f64());
     }

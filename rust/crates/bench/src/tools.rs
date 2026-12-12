@@ -1,17 +1,15 @@
 //! What the quality commands share: the engine settings of a tool run, and the few blocking file calls of the
 //! binary's main thread.
 
-use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
+use euhedral_inference_eval::owned::OwnedHost;
 use euhedral_inference_quantization::kld::{KldError, Reference, open_records};
-use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ByteSize, ModelSettings, Settings, load_file, process_env};
-use euhedral_io::{AsyncIo, AsyncIoOptions, OwnedFile};
+use euhedral_io::{AsyncIo, OwnedFile};
 
 use crate::await_value;
 use crate::error::ConfigError;
@@ -57,56 +55,12 @@ pub fn append_text(path: &Path, text: &str) -> Result<(), ConfigError> {
         .or_else(|error| invalid(format!("{}: {error}", path.display())))
 }
 
-/// The host runtime of a tool run: its asynchronous file I/O reads the references and the records, and its pool runs
-/// the scoring of the rows. Dropping it closes the runtime gracefully, for up to the settings' shutdown timeout, and
-/// forces the close past that, so drop it after the engine has shut down.
-pub struct Host {
-    runtime: Arc<HostRuntime>,
-    timeout: Duration,
-    closed: Arc<Handoff<()>>,
-}
-
-impl fmt::Debug for Host {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Host").finish_non_exhaustive()
-    }
-}
-
-impl Host {
-    /// Starts the host runtime `settings` describe.
-    pub fn start(settings: &Settings) -> Result<Host, ConfigError> {
-        let runtime = HostRuntime::start(settings, AsyncIoOptions::default(), |frame, _| drop(frame))
-            .map_err(|error| ConfigError::Invalid(format!("the host runtime would not start: {error}")))?;
-        let closed = Handoff::new();
-        let sender = Arc::clone(&closed);
-        runtime
-            .on_complete(Box::new(move || sender.send(())))
-            .map_err(|_| ConfigError::Invalid("the host runtime's close was already claimed".to_owned()))?;
-        Ok(Host {
-            runtime: Arc::new(runtime),
-            timeout: settings.server.shutdown_timeout,
-            closed,
-        })
-    }
-
-    /// The runtime, to start runs on and to read files through.
-    pub fn runtime(&self) -> &Arc<HostRuntime> {
-        &self.runtime
-    }
-}
-
-impl Drop for Host {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the binary's main thread, after the engine has shut down: it waits for the close it started"
-    )]
-    fn drop(&mut self) {
-        self.runtime.close_gracefully(Instant::now() + self.timeout);
-        if self.closed.wait(self.timeout).is_err() {
-            self.runtime.close();
-            let _ = self.closed.wait(self.timeout);
-        }
-    }
+/// The host runtime that reads a score run's references, started on the settings the run's `--config` names: its
+/// cpus, task parallelism and shutdown timeout govern the reads. The run's context is known only once the references
+/// are read, so it starts before the engine's settings are made; close it before the engine starts, whose host runtime
+/// does the rest of the run's work.
+pub fn reading_host(artifact: &Path, config: Option<&Path>) -> Result<OwnedHost, ConfigError> {
+    Ok(OwnedHost::start(&tool_settings(artifact, config, 0)?)?)
 }
 
 /// Reads the references at `paths` (the headers and tokens, not the records) through `io`: a run's context, which its

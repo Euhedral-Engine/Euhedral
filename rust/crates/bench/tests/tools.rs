@@ -1,71 +1,34 @@
-//! The host runtime of a tool run: what dropping it does to the work admitted on it.
+//! The host runtime that reads a score run's references: it takes the run's settings file.
 
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
+    reason = "a test file: a failed unwrap is the failure"
+)]
+#![allow(
     clippy::disallowed_methods,
-    reason = "a test file: a failed unwrap is the failure, and the drop it waits for runs on a thread of its own"
+    reason = "a test file: it writes its settings file before anything runs"
 )]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
-use euhedral_inference_bench::tools::Host;
-use euhedral_inference_runtime::Handoff;
-use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_inference_bench::tools::reading_host;
 
-const HANG: Duration = Duration::from_secs(60);
-
-fn settings(timeout: Duration) -> Settings {
-    let mut settings = Settings::with_model(ModelSettings::default());
-    settings.server.shutdown_timeout = timeout;
-    settings
-}
-
-/// Dropping an idle host closes it gracefully: the runtime admits nothing afterwards.
+/// The host that reads the references is configured by `--config`: its graceful close waits the file's shutdown
+/// timeout, not the default's. A run without a file takes the defaults.
 #[test]
-fn dropping_an_idle_host_closes_its_runtime() {
-    let host = Host::start(&settings(Duration::from_secs(60))).unwrap();
-    let runtime = Arc::clone(host.runtime());
-    assert!(runtime.admit().is_some());
-    drop(host);
-    assert!(runtime.admit().is_none());
-}
-
-/// A graceful drop waits for the work already spawned on the host.
-#[test]
-fn dropping_a_host_waits_for_the_work_spawned_on_it() {
-    let host = Host::start(&settings(Duration::from_secs(60))).unwrap();
-    let ran = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&ran);
-    assert!(
-        host.runtime()
-            .spawn_unordered(move |ran| flag.store(ran, Ordering::SeqCst))
-            .is_ok()
-    );
-    drop(host);
-    assert!(
-        ran.load(Ordering::SeqCst),
-        "the drop returned before the spawned work ran"
-    );
-}
-
-/// A host whose graceful close cannot end, because a unit stays admitted, is closed by force at the timeout, so the
-/// drop returns.
-#[test]
-fn a_host_that_cannot_close_gracefully_is_closed_by_force_at_the_timeout() {
-    let host = Host::start(&settings(Duration::ZERO)).unwrap();
-    let admission = host.runtime().admit().unwrap();
-    let dropped = Handoff::new();
-    let sender = Arc::clone(&dropped);
-    thread::spawn(move || {
-        drop(host);
-        sender.send(());
-    });
-    dropped
-        .wait(HANG)
-        .expect("the drop waited for work the graceful close could not finish");
-    drop(admission);
+fn the_reading_host_takes_the_configured_shutdown_timeout() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("settings.yaml");
+    fs::write(
+        &config,
+        "model:\n  artifact: model.edrl\n  name: model\nserver:\n  shutdown-timeout: 7s\n",
+    )
+    .unwrap();
+    let configured = reading_host(Path::new("model.edrl"), Some(&config)).unwrap();
+    assert_eq!(configured.timeout(), Duration::from_secs(7));
+    let default = reading_host(Path::new("model.edrl"), None).unwrap();
+    assert_ne!(default.timeout(), Duration::from_secs(7));
 }

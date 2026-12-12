@@ -195,9 +195,25 @@ pub fn values_bytes(values: &[Vec<f64>], steps: usize) -> Vec<u8> {
     bytes
 }
 
+/// Why a reference's summary could not be made.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SummaryError {
+    /// No chunk was scored.
+    #[error("{reference}: the summary could not be made: no chunk was scored")]
+    NoChunks { reference: String },
+    /// A chunk's values are not `steps * FIELDS` wide.
+    #[error("{reference}: the summary could not be made: chunk {chunk} holds {found} values, not {expected}")]
+    Width {
+        reference: String,
+        chunk: usize,
+        found: usize,
+        expected: usize,
+    },
+}
+
 /// The summary of one reference, in the scorer's text (the quantization library's `score::summary`): a comment line,
-/// the chunk line, the column titles, the reference's own mean NLL and perplexity, and the artifact's row. Empty when
-/// `values` holds no complete chunk.
+/// the chunk line, the column titles, the reference's own mean NLL and perplexity, and the artifact's row. A refusal
+/// names the reference file and what was wrong with `values`.
 pub fn summary_lines(
     name: &str,
     reference_path: &str,
@@ -205,10 +221,30 @@ pub fn summary_lines(
     reference: &Reference,
     values: &[Vec<f64>],
     when: SystemTime,
-) -> String {
+) -> Result<String, SummaryError> {
     let shape = Shape {
         context: reference.context,
         steps: reference.records(),
+    };
+    let expected = shape.steps * FIELDS;
+    let refused = |reference: &str| {
+        if values.is_empty() || shape.steps == 0 {
+            return SummaryError::NoChunks {
+                reference: reference.to_owned(),
+            };
+        }
+        let (chunk, found) = values
+            .iter()
+            .enumerate()
+            .map(|(chunk, row)| (chunk, row.len()))
+            .find(|(_, found)| *found != expected)
+            .unwrap_or((0, expected));
+        SummaryError::Width {
+            reference: reference.to_owned(),
+            chunk,
+            found,
+            expected,
+        }
     };
     let seconds = when.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     summary::lines(
@@ -219,5 +255,5 @@ pub fn summary_lines(
         shape,
         values,
     )
-    .unwrap_or_default()
+    .ok_or_else(|| refused(reference_path))
 }
