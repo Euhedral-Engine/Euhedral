@@ -119,6 +119,7 @@ impl P2e2Geometry {
             }
         }
         Ok(P2e2Scan {
+            geometry: *self,
             bytes: bytes.len() as u64,
             first_row,
             big,
@@ -131,6 +132,8 @@ impl P2e2Geometry {
 /// What one piece of a tensor says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct P2e2Scan {
+    /// The geometry the scan was made against: only a validation of the same one takes it in.
+    geometry: P2e2Geometry,
     bytes: u64,
     first_row: u64,
     /// BIG codes of the primary plane's rows from `first_row` that the piece reaches.
@@ -168,6 +171,9 @@ impl P2e2Validation {
     /// Takes in one piece's scan. When it is the tensor's last bytes the tensor is judged: the error is why it is not
     /// valid.
     pub fn absorb(&self, scan: P2e2Scan) -> Result<(), String> {
+        if scan.geometry != self.geometry {
+            return Err("a P2E2 scan was made against another tensor geometry".to_string());
+        }
         for (offset, big) in scan.big.iter().enumerate() {
             self.big[scan.first_row as usize + offset].fetch_add(*big, Ordering::Relaxed);
         }

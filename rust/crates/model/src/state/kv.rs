@@ -50,6 +50,8 @@ pub enum KvError {
     NotContiguous { start: u64, submitted: u64 },
     #[error("an attention cache of {required} rows is longer than the {planned} rows planned for it")]
     TooLong { required: u64, planned: u64 },
+    #[error("a KV append of {rows} rows at {start} reaches past the largest row count")]
+    RowsOverflow { start: u64, rows: u64 },
     #[error("{what}: {rows} rows exceed the {limit} rows available")]
     Frontier { what: &'static str, rows: u64, limit: u64 },
     #[error("a KV cache is truncated between quanta, but an append is in flight")]
@@ -289,7 +291,33 @@ impl KvCache {
     /// Whether appending `rows` rows at `start` fits the reserved pages, so that reserving neither allocates nor
     /// uploads a page table.
     pub fn reserves(&self, start: u64, rows: u64) -> bool {
-        start + rows <= self.reserved
+        start.checked_add(rows).is_some_and(|end| end <= self.reserved)
+    }
+
+    /// Counts a reservation of `rows` rows at `start`: the pages a layer must hold for it when that is more than the
+    /// reserved rows, `None` when the reserved rows already hold it. Refuses a request that does not continue the
+    /// submitted frontier, one whose end overflows, and one beyond the pages planned.
+    fn pages_to_reserve(&mut self, start: u64, rows: u64) -> Result<Option<u64>, KvError> {
+        if start != self.submitted || rows == 0 {
+            return Err(KvError::NotContiguous {
+                start,
+                submitted: self.submitted,
+            });
+        }
+        self.reserved_before = self.reserved;
+        self.epoch += 1;
+        let required = start.checked_add(rows).ok_or(KvError::RowsOverflow { start, rows })?;
+        if required <= self.reserved {
+            return Ok(None);
+        }
+        let count = required.div_ceil(PAGE_TOKENS);
+        if count > self.max_pages {
+            return Err(KvError::TooLong {
+                required,
+                planned: self.planned_rows(),
+            });
+        }
+        Ok(Some(count))
     }
 
     /// Reserves `rows` contiguous append rows at `start`, without publishing them. The rows continue the submitted
@@ -307,25 +335,9 @@ impl KvCache {
         rows: u64,
         retained: &mut KvRetained,
     ) -> Result<(), KvError> {
-        if start != self.submitted || rows == 0 {
-            return Err(KvError::NotContiguous {
-                start,
-                submitted: self.submitted,
-            });
-        }
-        self.reserved_before = self.reserved;
-        self.epoch += 1;
-        let required = start + rows;
-        if required <= self.reserved {
+        let Some(count) = self.pages_to_reserve(start, rows)? else {
             return Ok(());
-        }
-        let count = required.div_ceil(PAGE_TOKENS);
-        if count > self.max_pages {
-            return Err(KvError::TooLong {
-                required,
-                planned: self.planned_rows(),
-            });
-        }
+        };
         let device = self.host.as_ref().map_or(count, |host| count.min(host.device_pages));
         let mut slots = self.table_slots.max(1);
         while slots < count {
@@ -388,14 +400,15 @@ impl KvCache {
     /// Records that the writes for `rows` reserved rows after the submitted frontier were queued on the owning
     /// quantum's lane (a prompt's chunks, one after another).
     pub fn appended(&mut self, rows: u64) -> Result<(), KvError> {
-        if rows == 0 || self.submitted + rows > self.reserved {
+        let end = self.submitted.saturating_add(rows);
+        if rows == 0 || end > self.reserved {
             return Err(KvError::Frontier {
                 what: "a KV append exceeds the reserved rows",
-                rows: self.submitted + rows,
+                rows: end,
                 limit: self.reserved,
             });
         }
-        self.submitted += rows;
+        self.submitted = end;
         Ok(())
     }
 
@@ -407,14 +420,15 @@ impl KvCache {
     /// Publishes the `rows` rows a quantum appended, every one of them, once its device work retired. Rows a later
     /// quantum appended meanwhile stay submitted.
     pub fn commit(&mut self, rows: u64) -> Result<(), KvError> {
-        if self.committed + rows > self.submitted {
+        let end = self.committed.saturating_add(rows);
+        if end > self.submitted {
             return Err(KvError::Frontier {
                 what: "committed rows exceed the submitted frontier",
-                rows: self.committed + rows,
+                rows: end,
                 limit: self.submitted,
             });
         }
-        self.committed += rows;
+        self.committed = end;
         Ok(())
     }
 
@@ -475,19 +489,9 @@ impl KvCache {
         self.epoch
     }
 
-    /// The device region the host pages are read and written through, when the cache has host pages.
-    pub fn host_region(&self) -> Option<&DeviceBuffer> {
-        self.host.as_ref().map(|host| &*host.region)
-    }
-
     /// The pinned arena that holds the host pages, one run of pages per layer, when the cache has host pages.
     pub fn host_arena(&self) -> Option<&HostWeightsArena> {
         self.host.as_ref().map(|host| &*host.arena)
-    }
-
-    /// The arena, for writing, while no quantum's view holds it.
-    pub fn host_arena_mut(&mut self) -> Option<&mut HostWeightsArena> {
-        self.host.as_mut().and_then(|host| Arc::get_mut(&mut host.arena))
     }
 
     /// The device pages of layer `layer`, each its K plane then its V plane.
@@ -643,8 +647,7 @@ impl KvView {
     }
 
     /// The reservation this view followed: the number of [`KvCache::reserve`] calls the cache had had when the view
-    /// was taken. `SequenceState::refs` of the engine checks that exactly one call separates
-    /// the views of two quanta.
+    /// was taken. Two views of consecutive quanta differ by exactly one.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -654,7 +657,7 @@ impl KvView {
     /// A graph cannot repeat such a reservation, so the quantum runs stage by stage. Call `reserve` once for every
     /// quantum, whether or not it grows.
     pub fn grew_for(&self, start: u64, rows: u64) -> bool {
-        start + rows > self.reserved_before
+        start.saturating_add(rows) > self.reserved_before
     }
 
     /// The allocation serial of every page table of the view and of the device region host pages pass through, in
@@ -763,3 +766,7 @@ fn write_entry(entries: &mut [u8], index: u64, address: u64) {
     let at = (index * 8) as usize;
     entries[at..at + 8].copy_from_slice(&address.to_ne_bytes());
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/state/kv.rs"]
+mod tests;

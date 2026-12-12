@@ -19,6 +19,8 @@
 //!
 //! [`Tier`]: super::placement::Tier
 
+use std::num::NonZeroU64;
+
 use euhedral_inference_edrl::{TensorEntry, TensorTable, WeightFormat, WeightLayout};
 
 use super::budget::HOST_ALIGNMENT;
@@ -243,7 +245,7 @@ impl<'a, 'b> Selector<'a, 'b> {
         let embedding = objects.iter().position(|object| object.name == EMBEDDING);
         let mut families: Vec<Vec<(u64, usize)>> = vec![Vec::new(); FAMILIES.len()];
         for (index, object) in objects.iter().enumerate() {
-            if !object.stageable {
+            if !object.stageable || object.bytes == 0 {
                 continue;
             }
             let Some((layer, family)) = layer_object(object.name) else {
@@ -291,7 +293,10 @@ impl<'a, 'b> Selector<'a, 'b> {
                 remaining -= i128::from(family_bytes);
             } else {
                 // The last family: as many layers as the room takes, spread evenly over all of them.
-                let size = i128::from(self.objects[*first].bytes).max(1);
+                let Some(size) = NonZeroU64::new(self.objects[*first].bytes) else {
+                    continue;
+                };
+                let size = i128::from(size.get());
                 let count = (members.len() as i128).min((remaining + size - 1) / size) as usize;
                 for index in 0..count {
                     selected.push(members[index * members.len() / count]);

@@ -18,14 +18,16 @@
 use std::collections::HashSet;
 
 use euhedral_inference_edrl::{TensorTable, WeightFormat};
-use euhedral_inference_engine::error::PlanError;
-use euhedral_inference_engine::model::{ArtifactProfile, ModelConfig};
-use euhedral_inference_engine::residency::footprint::PAGE_TOKENS;
-use euhedral_inference_engine::residency::offload::{
-    EMBEDDING, HOST_ALIGNMENT, MAPPED_HEAD_MAX_ROWS, OUTPUT_HEAD, mapped, weight_objects,
+use euhedral_inference_model::config::{ArtifactProfile, ModelConfig};
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
+use euhedral_inference_model::residency::layout::PAGE_TOKENS;
+use euhedral_inference_model::residency::offload::{
+    EMBEDDING, MAPPED_HEAD_MAX_ROWS, OUTPUT_HEAD, mapped, weight_objects,
 };
-use euhedral_inference_engine::residency::planner::{
-    ARENA_ALIGNMENT, DEFAULT_STAGING_SLOTS, PlanInputs, ResidencyPlan, Tier, plan_closest, plan_with, sequences_for,
+use euhedral_inference_model::residency::placement::{ARENA_ALIGNMENT, Tier};
+use euhedral_inference_model::residency::planner::{
+    DEFAULT_STAGING_SLOTS, PlanInputs, ResidencyPlan, plan_closest, plan_with, sequences_for,
 };
 use euhedral_inference_settings::Settings;
 

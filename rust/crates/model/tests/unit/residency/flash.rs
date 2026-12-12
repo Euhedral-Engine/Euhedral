@@ -144,21 +144,38 @@ fn everything_stays_on_the_device_and_the_cache_takes_the_rest_in_whole_slots() 
     assert_eq!(plan.device.planned() + plan.device.slack, free);
     assert_eq!(plan.prefill_chunk_tokens, 512);
     for name in ["text/layers/0/router", "text/layers/0/norm"] {
-        assert_eq!(plan.storage_of(name), Some(StorageClass::DeviceResident));
+        assert_eq!(storage_of(&plan, name), Some(StorageClass::DeviceResident));
     }
-    assert_eq!(plan.storage_of("text/token_embedding"), Some(StorageClass::HostMapped));
     assert_eq!(
-        (plan.ngram, plan.storage_of("ngram/shard")),
+        storage_of(&plan, "text/token_embedding"),
+        Some(StorageClass::HostMapped)
+    );
+    assert_eq!(
+        (plan.ngram, storage_of(&plan, "ngram/shard")),
         (NgramMode::PinnedArena, Some(StorageClass::HostStaged))
     );
-    assert_eq!(plan.storage_of("mtp/proj"), Some(StorageClass::Deferred));
-    assert_eq!(plan.storage_of("vision/proj"), Some(StorageClass::Deferred));
+    assert_eq!(storage_of(&plan, "mtp/proj"), Some(StorageClass::Deferred));
+    assert_eq!(storage_of(&plan, "vision/proj"), Some(StorageClass::Deferred));
     assert_eq!(
-        plan.storage_of("text/layers/1/experts"),
+        storage_of(&plan, "text/layers/1/experts"),
         Some(StorageClass::DeviceCached)
     );
-    assert_eq!(plan.storage_of("mtp/layers/0/experts"), Some(StorageClass::Deferred));
-    assert_eq!(plan.storage_of("no/such/object"), None);
+    assert_eq!(storage_of(&plan, "mtp/layers/0/experts"), Some(StorageClass::Deferred));
+    assert_eq!(storage_of(&plan, "no/such/object"), None);
+}
+
+/// The storage class of the object or bank named `name`.
+fn storage_of(plan: &FlashPlan, name: &str) -> Option<StorageClass> {
+    plan.objects
+        .iter()
+        .find(|object| object.name == name)
+        .map(|object| object.storage)
+        .or_else(|| {
+            plan.banks
+                .iter()
+                .find(|bank| bank.name == name)
+                .map(|bank| bank.storage)
+        })
 }
 
 #[test]
@@ -303,9 +320,9 @@ fn the_output_head_leaves_first_and_is_read_in_place() {
     // frees 100 MiB, which is enough.
     let free = reserved(&config(), 700, 256) + 200 * MIB;
     let plan = plan(&tensors, &memory(700), inputs(free, 256)).unwrap();
-    assert_eq!(plan.storage_of("text/output_head"), Some(StorageClass::HostMapped));
+    assert_eq!(storage_of(&plan, "text/output_head"), Some(StorageClass::HostMapped));
     assert_eq!(
-        plan.storage_of("text/layers/0/shared"),
+        storage_of(&plan, "text/layers/0/shared"),
         Some(StorageClass::DeviceResident)
     );
     assert_eq!(plan.staging, None);
@@ -329,7 +346,7 @@ fn staged_objects_pass_through_a_ring_of_the_largest_one_and_spread_across_the_l
     let free = reserved(&config(), 700, 256) + 4 * MIB + 2 * MIB + 479 * MIB;
     let plan = plan(&tensors, &memory(700), inputs(free, 256)).unwrap();
     let staged: Vec<usize> = (0..16)
-        .filter(|layer| plan.storage_of(&format!("text/layers/{layer}/gdn/proj")) == Some(StorageClass::HostStaged))
+        .filter(|layer| storage_of(&plan, &format!("text/layers/{layer}/gdn/proj")) == Some(StorageClass::HostStaged))
         .collect();
     assert_eq!(staged, [0, 1, 3, 4, 6, 8, 9, 11, 12, 14]);
     assert_eq!(
@@ -403,9 +420,9 @@ fn selecting_the_mtp_layer_loads_it_and_its_bank_and_leaves_vision_deferred() {
         vision: false,
     };
     let plan = plan(&immovable(), &memory(700), mtp).unwrap();
-    assert_eq!(plan.storage_of("mtp/proj"), Some(StorageClass::DeviceResident));
+    assert_eq!(storage_of(&plan, "mtp/proj"), Some(StorageClass::DeviceResident));
     assert_eq!(
-        plan.storage_of("mtp/layers/0/experts"),
+        storage_of(&plan, "mtp/layers/0/experts"),
         Some(StorageClass::DeviceCached)
     );
     assert_eq!((plan.host.deferred_mtp, plan.host.deferred_vision), (0, 20 * MIB));
@@ -445,7 +462,7 @@ fn an_embedding_the_host_cannot_pin_stays_on_the_device() {
     inputs.host = HostBudget::stated(8 * MIB);
     let plan = plan(&immovable(), &memory(700), inputs).unwrap();
     assert_eq!(
-        plan.storage_of("text/token_embedding"),
+        storage_of(&plan, "text/token_embedding"),
         Some(StorageClass::DeviceResident)
     );
     assert_eq!(plan.device.fixed_resident, 12 * MIB);
@@ -486,7 +503,7 @@ fn the_expert_records_are_held_in_ram_cached_or_read_from_the_file_by_what_the_h
     let tight = with_resident(14 * MIB + 200 * MIB + 50 * MIB - 1);
     assert_eq!(tight.expert_store, ExpertStoreMode::RamResident);
     assert_eq!((tight.ngram, tight.host.ngram_file), (NgramMode::MappedFile, 50 * MIB));
-    assert_eq!(tight.storage_of("ngram/shard"), Some(StorageClass::FileMapped));
+    assert_eq!(storage_of(&tight, "ngram/shard"), Some(StorageClass::FileMapped));
     let cached = with_resident(14 * MIB + 120 * MIB);
     assert_eq!(
         (cached.expert_store, cached.host.expert_ram_slots),
@@ -659,12 +676,12 @@ fn the_ngram_tables_are_staged_only_when_every_expert_is_resident_in_ram_and_the
         (resident.expert_store, resident.ngram),
         (ExpertStoreMode::RamResident, NgramMode::PinnedArena)
     );
-    assert_eq!(resident.storage_of("ngram/shard"), Some(StorageClass::HostStaged));
+    assert_eq!(storage_of(&resident, "ngram/shard"), Some(StorageClass::HostStaged));
     // Records cached in RAM leave 0.75 MiB over, enough for the tables, but they are not all resident.
     let cached = with(14 * MIB + 120 * MIB + MIB * 3 / 4);
     assert_eq!(
         (cached.expert_store, cached.ngram),
         (ExpertStoreMode::RamCached, NgramMode::MappedFile)
     );
-    assert_eq!(cached.storage_of("ngram/shard"), Some(StorageClass::FileMapped));
+    assert_eq!(storage_of(&cached, "ngram/shard"), Some(StorageClass::FileMapped));
 }

@@ -51,3 +51,46 @@ fn an_expert_pool_whose_bytes_overflow_is_refused_before_any_claim() {
     );
     assert_eq!(reservation.left(Consumer::ExpertCache), 100);
 }
+
+#[test]
+fn an_expert_pool_of_no_slots_or_of_no_bytes_is_refused_before_any_claim() {
+    let (account, mut reservation) = reservation();
+    for (slot_bytes, count) in [(10, 0), (0, 4), (0, 0)] {
+        assert_eq!(
+            account.expert_pool(&mut reservation, 0, slot_bytes, count).unwrap_err(),
+            AccountError::EmptyExpertPool { count, slot_bytes }
+        );
+    }
+    assert_eq!(reservation.left(Consumer::ExpertCache), 100);
+}
+
+#[test]
+fn an_expert_pool_of_more_slots_than_a_pool_numbers_names_the_cap_not_the_budget() {
+    let (account, mut reservation) = reservation();
+    assert_eq!(
+        account.expert_pool(&mut reservation, 0, 1, u32::MAX).unwrap_err(),
+        AccountError::TooManyExpertSlots { count: u32::MAX }
+    );
+    assert_eq!(reservation.left(Consumer::ExpertCache), 100);
+}
+
+#[test]
+fn an_expert_pool_the_planner_has_no_budget_for_is_refused_by_the_budget() {
+    let (account, mut reservation) = reservation();
+    account.planner.set_capacity(account.device, 450);
+    assert_eq!(
+        account.expert_pool(&mut reservation, 0, 25, 4).unwrap_err(),
+        AccountError::NoExpertBudget {
+            count: 4,
+            slot_bytes: 25
+        }
+    );
+}
+
+#[test]
+fn an_expert_pool_within_the_admitted_bytes_is_leased_and_the_account_closes_clean() {
+    let (account, mut reservation) = reservation();
+    let pool = account.expert_pool(&mut reservation, 0, 25, 4).unwrap();
+    drop((pool, reservation));
+    assert!(account.close().is_clean());
+}

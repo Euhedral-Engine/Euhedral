@@ -152,6 +152,15 @@ fn a_piece_whose_end_passes_the_largest_offset_is_refused() {
     assert!(geometry.scan(u64::MAX - 3, &bytes[..4]).is_err());
 }
 
+#[test]
+fn a_scan_of_another_geometry_is_refused_by_a_validation() {
+    let bytes = tensor(2, pattern, 0);
+    let geometry = P2e2Geometry::new(2, K, bytes.len() as u64).unwrap();
+    let other = P2e2Geometry::new(6, K, tensor(6, pattern, 0).len() as u64).unwrap();
+    let scan = other.scan(0, &tensor(6, pattern, 0)[..8]).unwrap();
+    assert!(P2e2Validation::new(geometry).absorb(scan).is_err());
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the test runs real threads against one check to see that its verdict does not depend on their order"

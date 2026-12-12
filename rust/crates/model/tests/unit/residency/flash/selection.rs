@@ -3,12 +3,7 @@ use super::*;
 const MIB: u64 = 1 << 20;
 
 fn object(name: &str, mib: u64, rank: usize) -> Movable<'_> {
-    Movable {
-        name,
-        bytes: mib * MIB,
-        rank,
-        mapped: false,
-    }
+    Movable::new(name, mib * MIB, rank, false).expect("a non-empty object")
 }
 
 fn names<'a>(movable: &[Movable<'a>], selection: &Selection) -> Vec<&'a str> {
@@ -73,12 +68,7 @@ fn the_last_family_gives_layers_spread_evenly_not_the_first_ones() {
 
 #[test]
 fn objects_read_in_place_count_as_mapped_and_need_no_staging_slot() {
-    let movable = [Movable {
-        name: "text/output_head",
-        bytes: 30 * MIB,
-        rank: 1,
-        mapped: true,
-    }];
+    let movable = [Movable::new("text/output_head", 30 * MIB, 1, true).expect("a non-empty object")];
     let selection = select(&movable, MIB);
     assert_eq!(
         (selection.mapped_bytes, selection.staged_bytes, selection.staged_max),
@@ -102,8 +92,10 @@ fn only_the_layer_segment_of_a_name_is_the_family() {
 }
 
 #[test]
-fn a_family_whose_first_object_is_empty_is_still_selected_without_dividing_by_its_size() {
-    let movable = [object("a/layers/0/w", 0, 0), object("a/layers/1/w", 8, 0)];
-    let selection = select(&movable, MIB);
-    assert_eq!(names(&movable, &selection), ["a/layers/0/w", "a/layers/1/w"]);
+fn an_object_of_no_bytes_is_refused_rather_than_built() {
+    assert!(Movable::new("a/layers/0/w", 0, 0, false).is_none());
+    assert_eq!(
+        Movable::new("a/layers/0/w", 1, 0, false).map(|object| object.bytes()),
+        Some(1)
+    );
 }

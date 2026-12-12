@@ -8,7 +8,7 @@ use euhedral_inference_cuda::{AllocationId, CudaError, CudaLibrary, DeviceBuffer
 
 use crate::config::ModelConfig;
 use crate::dflash2::Dflash2Config;
-use crate::residency::footprint::{drafter_buffer_bytes, drafter_ring_bytes, prefill_partials_bytes};
+use crate::residency::footprint::{drafter_ring_bytes, prefill_partials_bytes};
 use crate::residency::layout::{DRAFT_TOKEN_SLOTS, decode_scratch_bytes};
 
 /// What drafting adds to a sequence's scratch.
@@ -40,11 +40,6 @@ impl DrafterBuffers {
     /// Bytes of one layer's ring of keys (or of values): the window's rows of the key/value width, BF16.
     pub fn ring_bytes_for(config: &Dflash2Config) -> u64 {
         drafter_ring_bytes(config)
-    }
-
-    /// Bytes the buffers hold for `tap_rows` tap rows.
-    pub fn bytes(config: &Dflash2Config, tap_rows: u64) -> u64 {
-        drafter_buffer_bytes(config, tap_rows)
     }
 
     /// Buffers for `tap_rows` tap rows (the most rows one base quantum has). The waiting allocator: startup only.

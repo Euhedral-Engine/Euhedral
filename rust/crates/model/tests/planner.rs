@@ -22,15 +22,16 @@ use euhedral_inference_cuda::launch::gdn::control_bytes;
 use euhedral_inference_cuda::launch::nvfp4::nvfp4_native_scratch_bytes;
 use euhedral_inference_cuda::types::skinny_target_ctas;
 use euhedral_inference_edrl::{TensorTable, WeightFormat};
-use euhedral_inference_engine::error::PlanError;
-use euhedral_inference_engine::model::{ArtifactProfile, ModelConfig, Quantization, Speculation};
-use euhedral_inference_engine::residency::footprint;
-use euhedral_inference_engine::residency::planner::{
-    ARENA_ALIGNMENT, DEFAULT_RUNTIME_HEADROOM_BYTES, DEFAULT_RUNTIME_RESERVE_BYTES, PlacementSource, PlanInputs,
-    ResidencyPlan, auto_runtime_headroom, plan, plan_closest, plan_with, resolve_prefill_chunk, sequences_for,
+use euhedral_inference_model::config::{ArtifactProfile, ModelConfig, Quantization, Speculation};
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::footprint;
+use euhedral_inference_model::residency::layout::decode_scratch_bytes;
+use euhedral_inference_model::residency::placement::{ARENA_ALIGNMENT, PlacementSource};
+use euhedral_inference_model::residency::planner::{
+    DEFAULT_RUNTIME_HEADROOM_BYTES, DEFAULT_RUNTIME_RESERVE_BYTES, PlanInputs, ResidencyPlan, auto_runtime_headroom,
+    plan, plan_closest, plan_with, resolve_prefill_chunk, sequences_for,
 };
-use euhedral_inference_engine::runtime::{resolve_sequences, sized_settings};
-use euhedral_inference_engine::workspace::{
+use euhedral_inference_model::workspace_layout::{
     BufferSlot, WorkspaceError, WorkspaceRows, input_records, slot_bytes, workspace_bytes, workspace_bytes_with_records,
 };
 use euhedral_inference_settings::{Auto, ByteSize, GdnPromptRecurrence, KvFormat, Settings, SpeculationMode};
@@ -426,8 +427,8 @@ fn reserve_demand(plan: &ResidencyPlan) -> u64 {
     let config = config();
     plan.workspace_bytes
         + plan.decode_scratch_bytes
-        + footprint::first_sequence_bytes(plan, &config)
-        + footprint::mtp_cache_bytes_of(plan, &config)
+        + plan.first_sequence_bytes(&config)
+        + plan.mtp_cache_bytes_of(&config)
         + DEFAULT_RUNTIME_HEADROOM_BYTES
 }
 
@@ -466,7 +467,7 @@ fn the_mtp_cache_of_a_long_bf16_context_is_counted_and_a_device_it_overflows_is_
     long.context.kv_cache_format = Auto::Value(KvFormat::Bf16);
     long.context.kv_cache_on_gpu_tokens = 262_144;
     let big = plan_with(&config(), &rco_table(), &long, inputs(64 * GIB)).unwrap();
-    let mtp = footprint::mtp_cache_bytes_of(&big, &config());
+    let mtp = big.mtp_cache_bytes_of(&config());
     assert!(mtp > 1000 * MIB, "the layer's cache at 262144 tokens is {mtp}");
     assert!(big.runtime_reserve_bytes > DEFAULT_RUNTIME_RESERVE_BYTES);
     assert_eq!(big.runtime_reserve_bytes, reserve_demand(&big));
@@ -572,7 +573,7 @@ fn a_plan_without_the_mtp_layer_counts_no_mtp_cache() {
     long.context.kv_cache_on_gpu_tokens = 262_144;
     let plan = plan_with(&config, &table, &long, inputs(64 * GIB)).unwrap();
     assert_eq!(plan.draft_depth, 0);
-    assert_eq!(footprint::mtp_cache_bytes_of(&plan, &config), 0);
+    assert_eq!(plan.mtp_cache_bytes_of(&config), 0);
     assert_eq!(plan.runtime_reserve_bytes, DEFAULT_RUNTIME_RESERVE_BYTES);
     assert!(reserve_demand(&plan) < DEFAULT_RUNTIME_RESERVE_BYTES);
 }
@@ -591,7 +592,7 @@ fn speculation_none_plans_no_drafts_and_no_draft_tensors_on_an_mtp_artifact() {
     assert_eq!(plan.draft_depth, 0);
     assert_eq!(plan.profile.speculation, Speculation::None);
     assert!(!names_a_draft_object(&plan));
-    assert_eq!(footprint::mtp_cache_bytes_of(&plan, &config()), 0);
+    assert_eq!(plan.mtp_cache_bytes_of(&config()), 0);
 }
 
 #[test]
@@ -871,43 +872,6 @@ fn more_sequences_fit_when_each_keeps_part_of_its_cache_on_the_host() {
 }
 
 #[test]
-fn an_explicit_count_is_the_count_and_zero_is_the_most_that_fit() {
-    let (config, table) = (config(), rco_table());
-    let mut settings = settings(32_768);
-    let roomy = inputs(16 * GIB);
-    settings.batching.max_sequences = 3;
-    assert_eq!(resolve_sequences(&config, &table, &settings, roomy), Ok(3));
-    // An explicit count is not judged here: the plan refuses it with the bytes it needed.
-    settings.batching.max_sequences = 100_000;
-    assert_eq!(resolve_sequences(&config, &table, &settings, inputs(GIB)), Ok(100_000));
-
-    settings.batching.max_sequences = 0;
-    // The cap is the rows a pass holds over a verification's rows: 512 / (1 + 4 drafts).
-    assert_eq!(
-        resolve_sequences(&config, &table, &settings, inputs(1024 * GIB)),
-        Ok(102)
-    );
-    settings.batching.max_tokens_per_pass = Auto::Value(20);
-    assert_eq!(resolve_sequences(&config, &table, &settings, inputs(1024 * GIB)), Ok(4));
-    settings.batching.max_tokens_per_pass = Auto::Value(1);
-    assert_eq!(resolve_sequences(&config, &table, &settings, inputs(1024 * GIB)), Ok(1));
-    // A pass cannot hold more rows than a prefill chunk.
-    settings.batching.max_tokens_per_pass = Auto::Value(5000);
-    assert_eq!(
-        resolve_sequences(&config, &table, &settings, inputs(1024 * GIB)),
-        Ok(102)
-    );
-    // Limited by the device.
-    settings.batching.max_tokens_per_pass = Auto::Auto;
-    let one = plan_with(&config, &table, &settings, with_sequences(16 * GIB, 1)).unwrap();
-    let each = RCO_KV_32768 + extra_of(&one);
-    assert_eq!(
-        resolve_sequences(&config, &table, &settings, inputs(one.device_bytes + 2 * each)),
-        Ok(3)
-    );
-}
-
-#[test]
 fn the_extra_state_of_a_sequence_without_drafts_is_its_gdn_state_scratch_and_selections() {
     let config = config();
     let plain = footprint::extra_sequence_bytes(&config, KvFormat::Nvfp4, 32_768, 0, false, 512);
@@ -926,9 +890,7 @@ fn the_extra_state_of_a_sequence_without_drafts_is_its_gdn_state_scratch_and_sel
     );
     assert_eq!(
         plain,
-        footprint::gdn_bytes(&config, 0)
-            + footprint::decode_scratch_bytes(config.num_attention_heads as u64, 1)
-            + selections
+        footprint::gdn_bytes(&config, 0) + decode_scratch_bytes(config.num_attention_heads as u64, 1) + selections
     );
     let verified = 5;
     let drafting = footprint::extra_sequence_bytes(&config, KvFormat::Nvfp4, 32_768, verified, true, 512);
@@ -937,7 +899,7 @@ fn the_extra_state_of_a_sequence_without_drafts_is_its_gdn_state_scratch_and_sel
     assert_eq!(
         drafting,
         footprint::gdn_bytes(&config, verified)
-            + footprint::decode_scratch_bytes(config.num_attention_heads as u64, 8)
+            + decode_scratch_bytes(config.num_attention_heads as u64, 8)
             + 6 * verified * 8
             + 512 * hidden * 2
             + hidden * 2
@@ -1004,7 +966,7 @@ fn an_artifact_with_the_dflash2_drafter_plans_its_drafts_its_weights_and_its_sta
     assert!(plan.placement("dflash2/fc").is_some());
     assert!(plan.device.iter().all(|placement| !placement.name.starts_with("mtp/")));
     // No MTP cache is planned; the drafter's buffers are paid for by the sequence's state.
-    assert_eq!(footprint::mtp_cache_bytes_of(&plan, &config), 0);
+    assert_eq!(plan.mtp_cache_bytes_of(&config), 0);
     let drafter = footprint::drafter_bytes(&config, plan.profile.speculation, plan.draft_depth, plan.rows.rows);
     let shape = config.dflash2.as_ref().unwrap();
     let rings = 2 * (shape.layers * shape.sliding_window * shape.kv_width() * 2) as u64;
@@ -1477,48 +1439,6 @@ fn auto_is_the_smallest_candidates_plan_beside_its_refusal_when_none_fits() {
         plan.rows.rows, 512,
         "the plan beside the refusal is the smallest candidate's"
     );
-}
-
-#[test]
-fn the_sequences_a_start_holds_fall_before_its_chunk_is_resolved() {
-    let (config, table) = (config(), rco_table());
-    let device_for_two = |free: u64| {
-        let fixed = with_chunk(settings(32_768), Auto::Value(512));
-        let inputs = PlanInputs {
-            sequences: 2,
-            ..resident_only(free)
-        };
-        plan_with(&config, &table, &fixed, inputs)
-    };
-    let need = device_for_two(64 * GIB).unwrap().device_bytes;
-    // Setup: two sequences fit at 512 with `need` free and not with one byte less.
-    assert!(device_for_two(need).is_ok() && device_for_two(need - 1).is_err());
-    let mut auto = with_chunk(settings(32_768), Auto::Auto);
-    auto.batching.max_sequences = 0;
-    let first = 2;
-    let short = resident_only(need - 1);
-    assert!(
-        resolve_prefill_chunk(
-            &config,
-            &table,
-            &auto,
-            PlanInputs {
-                sequences: first,
-                ..short
-            }
-        )
-        .is_err(),
-        "no chunk holds two sequences here"
-    );
-    let (sizing, resolved) = sized_settings(&config, &table, &auto, short, first).unwrap();
-    assert_eq!(sizing.sequences, 1, "the count falls to the one that fits");
-    let chunk = resolved
-        .batching
-        .prefill_chunk_tokens
-        .into_value()
-        .expect("a resolved chunk");
-    assert!(chunk >= 512);
-    plan_with(&config, &table, &resolved, PlanInputs { sequences: 1, ..short }).unwrap();
 }
 
 #[test]

@@ -147,11 +147,6 @@ impl GdnStates {
         self.layers.get(layer)?.as_ref()
     }
 
-    /// The state of layer `layer`, mutably, if it is a GDN layer.
-    pub fn layer_mut(&mut self, layer: usize) -> Option<&mut GdnState> {
-        self.layers.get_mut(layer)?.as_mut()
-    }
-
     /// The device bytes every layer holds.
     pub fn device_bytes(&self) -> u64 {
         self.layers.iter().flatten().map(GdnState::device_bytes).sum()

@@ -7,6 +7,7 @@
 //! would have to hold all of it.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use euhedral_inference_edrl::ComponentGroup;
 
@@ -36,14 +37,30 @@ pub fn read_in_place(group: ComponentGroup) -> bool {
     group == ComponentGroup::OutputHead
 }
 
-/// An object that may leave the device.
+/// An object that may leave the device. It holds bytes: an object of none frees nothing, so none is built.
 #[derive(Clone, Copy, Debug)]
 pub struct Movable<'a> {
     pub name: &'a str,
-    pub bytes: u64,
+    bytes: NonZeroU64,
     pub rank: usize,
     /// Read in place from pinned host memory once moved, instead of staged.
     pub mapped: bool,
+}
+
+impl<'a> Movable<'a> {
+    /// The object, or `None` for one of no bytes.
+    pub fn new(name: &'a str, bytes: u64, rank: usize, mapped: bool) -> Option<Movable<'a>> {
+        Some(Movable {
+            name,
+            bytes: NonZeroU64::new(bytes)?,
+            rank,
+            mapped,
+        })
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes.get()
+    }
 }
 
 /// The objects chosen to leave the device, with the sums the plan needs.
@@ -92,25 +109,25 @@ pub fn select(movable: &[Movable<'_>], bytes: u64) -> Selection {
     for families in ranks.into_values() {
         let mut ordered: Vec<(String, Vec<usize>)> = families.into_iter().collect();
         // The map's order is the name's: a stable sort by size leaves equal sizes in name order.
-        ordered.sort_by_key(|(_, members)| movable[members[0]].bytes);
+        ordered.sort_by_key(|(_, members)| movable[members[0]].bytes());
         for (_, members) in ordered {
-            let family_bytes: u64 = members.iter().map(|index| movable[*index].bytes).sum();
+            let family_bytes: u64 = members.iter().map(|index| movable[*index].bytes()).sum();
             let take: Vec<usize> = if family_bytes <= remaining {
                 members
             } else {
-                let size = movable[members[0]].bytes.max(1);
+                let size = movable[members[0]].bytes.get();
                 let count = members.len().min(remaining.div_ceil(size) as usize);
                 (0..count).map(|slot| members[slot * members.len() / count]).collect()
             };
             for index in take {
                 let object = &movable[index];
                 selection.taken.push(index);
-                remaining = remaining.saturating_sub(object.bytes);
+                remaining = remaining.saturating_sub(object.bytes());
                 if object.mapped {
-                    selection.mapped_bytes += object.bytes;
+                    selection.mapped_bytes += object.bytes();
                 } else {
-                    selection.staged_bytes += object.bytes;
-                    selection.staged_max = selection.staged_max.max(object.bytes);
+                    selection.staged_bytes += object.bytes();
+                    selection.staged_max = selection.staged_max.max(object.bytes());
                 }
             }
             if remaining == 0 {

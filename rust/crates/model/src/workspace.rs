@@ -24,7 +24,7 @@ pub struct Workspace {
     slots: Vec<DeviceBuffer>,
     /// The expansion scratch regions of the linear routes.
     scratch: Vec<DeviceBuffer>,
-    /// The buffers' bytes in the engine's memory account, released when the buffers are freed (declared last).
+    /// The buffers' bytes in the memory account, released when the buffers are freed (declared last).
     claims: Vec<Claim>,
 }
 

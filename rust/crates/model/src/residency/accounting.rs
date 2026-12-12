@@ -24,6 +24,9 @@ use super::flash::FlashPlan;
 use super::planner::{CAPACITY_CAP, LocationBytes, ResidencyPlan};
 use crate::error::PlanError;
 
+/// The most slots one expert pool numbers: the capacity of the index of its free slots.
+pub const MAX_EXPERT_SLOTS: u32 = u32::MAX - 1;
+
 /// An allocation the account refused.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AccountError {
@@ -36,6 +39,12 @@ pub enum AccountError {
     /// The bytes of the expert slots asked for do not fit 64 bits.
     #[error("{count} expert slots of {slot_bytes} bytes overflow 64 bits")]
     ExpertSlotsOverflow { count: u32, slot_bytes: u64 },
+    /// An expert pool of no slots, or of slots of no bytes.
+    #[error("an expert pool needs at least one slot of at least one byte, not {count} slots of {slot_bytes} bytes")]
+    EmptyExpertPool { count: u32, slot_bytes: u64 },
+    /// More expert slots than a pool numbers.
+    #[error("{count} expert slots are more than a pool holds ({MAX_EXPERT_SLOTS})")]
+    TooManyExpertSlots { count: u32 },
     /// The memory planner has no device budget for the expert pool, whatever the plan admitted.
     #[error("the planner has no budget for {count} expert slots of {slot_bytes} bytes on the device")]
     NoExpertBudget { count: u32, slot_bytes: u64 },
@@ -175,6 +184,12 @@ impl MemoryAccount {
         slot_bytes: u64,
         count: u32,
     ) -> Result<Arc<TierPool>, AccountError> {
+        if count == 0 || slot_bytes == 0 {
+            return Err(AccountError::EmptyExpertPool { count, slot_bytes });
+        }
+        if count > MAX_EXPERT_SLOTS {
+            return Err(AccountError::TooManyExpertSlots { count });
+        }
         let bytes = slot_bytes
             .checked_mul(u64::from(count))
             .ok_or(AccountError::ExpertSlotsOverflow { count, slot_bytes })?;

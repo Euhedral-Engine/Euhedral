@@ -2,7 +2,9 @@
 //! settings, the model's dimensions and tensor identities, the linear formats and the Flash-Next operation list,
 //! host sampling, and the residency arithmetic.
 //!
-//! Modules are layered, each using only the ones below it:
+//! Modules are layered. Bottom and frames use only the layers below them; top modules use the layers below and
+//! each other in one direction ([`residency::planner`] uses [`inventory`]; [`residency::flash`] uses the planner;
+//! [`residency::accounting`] uses both):
 //! - bottom: [`error`], [`kernels`], [`config`], [`dflash2`], [`flash_config`], [`weights`], [`sampling`],
 //!   [`workspace_layout`], [`residency::budget`], [`residency::layout`], [`residency::nvfp4_layout`],
 //!   [`residency::scratch`], [`residency::placement`], [`residency::consumers`], [`residency::footprint`],

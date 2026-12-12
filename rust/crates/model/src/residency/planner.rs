@@ -924,7 +924,7 @@ pub const DEFAULT_STAGING_SLOTS: u32 = 4;
 
 /// Gives every placement its tier and its place there: device objects take the arena in artifact order, each aligned to
 /// [`ARENA_ALIGNMENT`]; host objects take the host arena in artifact order, each aligned to
-/// [`HOST_ALIGNMENT`](HOST_ALIGNMENT). Returns the payload bytes of the device objects.
+/// [`HOST_ALIGNMENT`]. Returns the payload bytes of the device objects.
 fn assign(placements: &mut [Placement], offload: &Offload) -> u64 {
     let (mut device, mut host, mut payload) = (0u64, 0u64, 0u64);
     for placement in placements {

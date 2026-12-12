@@ -8,13 +8,14 @@
     reason = "a test file: a failed unwrap is the failure"
 )]
 
-use euhedral_inference_engine::error::PlanError;
-use euhedral_inference_engine::residency::accounting::{Consumer, MemoryAccount, PlanReservation};
-use euhedral_inference_engine::residency::footprint::{first_sequence_bytes, mtp_cache_bytes_of};
-use euhedral_inference_engine::residency::planner::{
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::accounting::{MemoryAccount, PlanReservation};
+use euhedral_inference_model::residency::consumers::Consumer;
+use euhedral_inference_model::residency::planner::{
     DEFAULT_RUNTIME_HEADROOM_BYTES, DEFAULT_RUNTIME_RESERVE_BYTES, LocationBytes, PlanInputs, ResidencyPlan, plan_with,
 };
-use euhedral_inference_engine::workspace::{Workspace, input_records_for};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::input_records_for;
 use euhedral_inference_settings::{Auto, ByteSize, KvFormat};
 
 mod common;
@@ -184,7 +185,7 @@ fn take_startup_claims(plan: &ResidencyPlan, reservation: &mut PlanReservation) 
         if index == 0 {
             take(
                 Consumer::RuntimeReserve,
-                first_sequence_bytes(plan, &config) + mtp_cache_bytes_of(plan, &config),
+                plan.first_sequence_bytes(&config) + plan.mtp_cache_bytes_of(&config),
             )?;
         } else {
             take(Consumer::ExtraSequences, plan.extra_sequence_bytes)?;
@@ -262,7 +263,7 @@ fn a_reserve_overrun_is_refused_not_warned_about() {
 
     // An allocation larger than planned is refused: the MTP cache of one more sequence.
     let (_account, mut reservation) = admit(&plan);
-    let mtp = mtp_cache_bytes_of(&plan, &config);
+    let mtp = plan.mtp_cache_bytes_of(&config);
     let others = plan.runtime_reserve_bytes - mtp;
     drop(reservation.claim(Consumer::RuntimeReserve, others).unwrap());
     assert!(reservation.claim(Consumer::RuntimeReserve, mtp + 1).is_err());

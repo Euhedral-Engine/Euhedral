@@ -90,6 +90,19 @@ fn what_is_not_a_stageable_projection_is_never_selected() {
     assert_eq!(selector.select(1 << 30), [0]);
 }
 
+#[test]
+fn a_layer_of_no_bytes_is_never_selected_and_does_not_set_the_size_of_the_last_family() {
+    let layer_names: Vec<String> = (0..4).map(|layer| format!("text/layers/{layer}/mlp/down")).collect();
+    let objects: Vec<WeightObject<'_>> = layer_names
+        .iter()
+        .enumerate()
+        .map(|(layer, name)| object(name, if layer == 0 { 0 } else { 10 }, true))
+        .collect();
+    let selector = Selector::new(&objects);
+    assert_eq!(selector.select(10), [1]);
+    assert_eq!(selector.select(1 << 20), [1, 2, 3]);
+}
+
 /// An artifact of the reference's planner tests: an embedding, a head, and eight layers of a 10 MiB and a 100 MiB
 /// projection, a 50 MiB object of the drafter and a 70 MiB draft head that stay.
 struct Fixture {

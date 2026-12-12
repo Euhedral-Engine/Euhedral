@@ -245,20 +245,6 @@ pub struct FlashPlan {
 }
 
 impl FlashPlan {
-    /// The storage class of the object or bank named `name`.
-    pub fn storage_of(&self, name: &str) -> Option<StorageClass> {
-        self.objects
-            .iter()
-            .find(|object| object.name == name)
-            .map(|object| object.storage)
-            .or_else(|| {
-                self.banks
-                    .iter()
-                    .find(|bank| bank.name == name)
-                    .map(|bank| bank.storage)
-            })
-    }
-
     /// What the plan asks of the memory planner, by consumer: the same list the dense plan is admitted by.
     pub fn consumers(&self) -> Vec<ConsumerBytes> {
         let device = &self.device;
@@ -441,19 +427,15 @@ pub fn plan_flash(
         .filter_map(|index| {
             let object = &objects[*index];
             let rank = offload_rank(object.group, object.bytes)?;
-            (!(mode.mtp && object.group == ComponentGroup::Mtp)).then_some((
-                *index,
-                Movable {
-                    name: &tensors[*index].name,
-                    bytes: object.bytes,
-                    rank,
-                    mapped: read_in_place(object.group),
-                },
-            ))
+            if mode.mtp && object.group == ComponentGroup::Mtp {
+                return None;
+            }
+            let movable = Movable::new(&tensors[*index].name, object.bytes, rank, read_in_place(object.group))?;
+            Some((*index, movable))
         })
         .collect();
     let movable_objects: Vec<Movable<'_>> = movable.iter().map(|(_, object)| *object).collect();
-    let movable_bytes: u64 = movable_objects.iter().map(|object| object.bytes).sum();
+    let movable_bytes: u64 = movable_objects.iter().map(Movable::bytes).sum();
     let minimum_cache = minimum.saturating_mul(slot_bytes);
     let ring_of = |selection: &Selection| ring_geometry(selection, ring_slots).map_or(0, |ring| ring.bytes());
     let device_need = |selection: &Selection| {
@@ -461,7 +443,7 @@ pub fn plan_flash(
             .taken
             .iter()
             .filter_map(|index| movable.get(*index))
-            .map(|(_, object)| object.bytes.next_multiple_of(ARENA_ALIGNMENT))
+            .map(|(_, object)| object.bytes().next_multiple_of(ARENA_ALIGNMENT))
             .sum();
         fixed_bytes - left + ring_of(selection)
     };
@@ -542,7 +524,7 @@ pub fn plan_flash(
         .iter()
         .filter_map(|index| movable.get(*index))
         .filter(|(_, object)| object.mapped)
-        .map(|(_, object)| object.bytes.next_multiple_of(HOST_ALIGNMENT))
+        .map(|(_, object)| object.bytes().next_multiple_of(HOST_ALIGNMENT))
         .sum();
     let pinned = mapped_embedding + selection.staged_bytes + mapped_taken + expert_staging.bytes();
     if pinned > pinnable {
