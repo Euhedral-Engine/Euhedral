@@ -125,12 +125,6 @@ impl From<SummaryError> for Failure {
     }
 }
 
-impl From<KldError> for Failure {
-    fn from(error: KldError) -> Self {
-        Failure::Usage(error.to_string())
-    }
-}
-
 impl From<ConfigError> for Failure {
     fn from(error: ConfigError) -> Self {
         let ConfigError::Invalid(message) = error;
@@ -365,6 +359,16 @@ fn shutdown(owner: RuntimeOwner, runtime: Arc<EngineRuntime>) {
     }
 }
 
+/// Why the reference at `path`, scored as `name`, could not be read. The reader's truncation and refusal messages do not
+/// carry the file, so it is named here; an I/O failure already names it.
+fn reference_failure(name: &str, path: &Path, error: &KldError) -> Failure {
+    let message = match error {
+        KldError::Io(_) => error.to_string(),
+        _ => format!("{}: {error}", path.display()),
+    };
+    Failure::RunFailed(format!("reference {name}: {message}"))
+}
+
 fn score_command(args: &[String]) -> Result<u8, Failure> {
     let (mut artifact, mut results, mut values, mut config, mut library) = (None, None, None, None, None);
     let (mut references, mut names) = (Vec::new(), Vec::new());
@@ -398,10 +402,15 @@ fn score_command(args: &[String]) -> Result<u8, Failure> {
         ));
     };
     let reading = reading_host(&artifact, config.as_deref())?;
-    let opened = read_references(reading.host().io(), &references);
+    let reads = read_references(reading.host().io(), &references);
     // The engine's host runtime does the rest of the run's work, so this one ends before the engine starts.
     drop(reading);
-    let opened = opened?;
+    let opened = references
+        .iter()
+        .zip(&names)
+        .zip(reads)
+        .map(|((path, name), read)| read.map_err(|error| reference_failure(name, path, &error)))
+        .collect::<Result<Vec<_>, _>>()?;
     let context = opened.iter().map(|reference| reference.context).max().unwrap_or(0);
     let settings = tool_settings(&artifact, config.as_deref(), context)?;
     let (runtime, owner) = start_engine(&settings, &library)?;
@@ -409,7 +418,7 @@ fn score_command(args: &[String]) -> Result<u8, Failure> {
         Ok(files) => files,
         Err(error) => {
             shutdown(owner, runtime);
-            return Err(error.into());
+            return Err(Failure::RunFailed(error.to_string()));
         }
     };
     let mut outcome = Ok(0);
@@ -565,6 +574,10 @@ fn drift_command(args: &[String]) -> Result<u8, Failure> {
     }
     Ok(u8::from(!breaches.is_empty()))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/score_command.rs"]
+mod score_command;
 
 #[cfg(test)]
 mod tests {

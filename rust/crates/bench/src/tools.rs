@@ -63,10 +63,10 @@ pub fn reading_host(artifact: &Path, config: Option<&Path>) -> Result<OwnedHost,
     Ok(OwnedHost::start(&tool_settings(artifact, config, 0)?)?)
 }
 
-/// Reads the references at `paths` (the headers and tokens, not the records) through `io`: a run's context, which its
-/// engine's settings need, is known only once the headers are read. Waits for the reads: called by the binary's main
-/// thread only.
-pub fn read_references(io: &Arc<AsyncIo>, paths: &[PathBuf]) -> Result<Vec<Reference>, KldError> {
+/// Reads the references at `paths` (the headers and tokens, not the records) through `io`, one result per path in
+/// order: a run's context, which its engine's settings need, is known only once the headers are read. Waits for the
+/// reads: called by the binary's main thread only.
+pub fn read_references(io: &Arc<AsyncIo>, paths: &[PathBuf]) -> Vec<Result<Reference, KldError>> {
     let pending: Vec<_> = paths.iter().map(|path| Reference::read(io, path)).collect();
     pending.iter().map(|handoff| await_value(handoff)).collect()
 }
