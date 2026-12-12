@@ -575,16 +575,17 @@ impl<C: Calls> Pipeline<C> {
         Ok(())
     }
 
-    /// Starts the graceful close of the graph: it takes no new pass and ends once the batches that run retired.
+    /// Starts the graceful close of the graph: it takes no new batch and ends once the batches that run retired.
     pub fn close_gracefully(&self) {
         self.graph.complete_gracefully();
     }
 }
 
 impl<C: Calls> Drop for Pipeline<C> {
-    /// A forced close: running batches end killed and retire, and the state the pipeline holds is freed (the KV leases
-    /// of the slots with it) whether or not a stage still has it in hand.
+    /// The graph ends gracefully, and what still runs is killed: running batches end killed and retire, and the state
+    /// the pipeline holds is freed (the KV leases of the slots with it) whether or not a stage still has it in hand.
     fn drop(&mut self) {
+        self.close_gracefully();
         self.graph.kill_all_and_complete();
         drop(self.shared.main.abandon());
         for cell in &self.shared.slots {
