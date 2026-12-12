@@ -1,5 +1,5 @@
 {
-  "checksum": "437f4db36878c2941611f5f18a4c32be21ae6ee3d50bc3d058e573c196ad9f8b",
+  "checksum": "fc9341ca2949aeac548cd563d3c72fbe40483749ea8c96c0107f6cbc4780992e",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -3371,6 +3371,10 @@
           {
             "id": "serde_json 1.0.154",
             "target": "serde_json"
+          },
+          {
+            "id": "sha2 0.10.9",
+            "target": "sha2"
           },
           {
             "id": "thiserror 2.0.21",
