@@ -47,12 +47,13 @@ pub struct Limits {
     pub request_limit: Duration,
     /// The most bytes of a streamed reply the transport holds unsent for one client. `None`: no cap, and only the
     /// client's own flow control limits what a stream queues. With a cap, a client whose stream fills it is dropped:
-    /// its generation is cancelled and its stream reset. A cap below [`MIN_STREAM_TX_BYTES`] is refused when the
-    /// server starts; one event larger than the cap drops its stream.
+    /// its generation is cancelled and its stream reset. A cap below [`MIN_STREAM_TX_BYTES`] is refused by
+    /// [`Limits::validate`], before a server is built on it; one event larger than the cap drops its stream.
     pub max_stream_tx_bytes: Option<usize>,
 }
 
-/// The least cap on a stream's unsent bytes: room for an event's envelope and an ordinary piece of text, so that a
+/// The least cap on a stream's unsent bytes (the settings' 16KiB floor): room for an event's envelope and an ordinary
+/// piece of text, so that a
 /// client that reads is never dropped for one event.
 pub const MIN_STREAM_TX_BYTES: usize = 16 * 1024;
 

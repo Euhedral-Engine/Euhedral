@@ -195,39 +195,6 @@ fn a_peer_that_closes_its_half_cancels_its_running_and_its_queued_unary_requests
 }
 
 #[test]
-fn a_queued_streaming_request_that_half_closes_keeps_its_stream() {
-    let fx = Fixture::with(limits(), Some(2));
-    fx.backend.set_max_active(1);
-    fx.backend.set_script(Script::Hung);
-    let streaming = raw_post(CHAT, &body(CHAT, r#","stream":true"#));
-    let mut running = Raw::connect(fx.addr);
-    running.send(&streaming);
-    fx.until("the first generation launched", || {
-        fx.backend.generations().first().is_some_and(|g| g.started().is_some())
-    });
-    let mut queued = Raw::connect(fx.addr);
-    queued.send(&streaming);
-    fx.until("the second request waits", || {
-        fx.server.admission().counts().waiting == 1
-    });
-    queued.half_close();
-    // The first ends and the queued one starts, its client half-closed, and it still gets its whole stream.
-    assert!(fx.backend.generations()[0].finish_held_ok(0, true));
-    fx.until("the second generation launched", || {
-        fx.backend.generations().get(1).is_some_and(|g| g.started().is_some())
-    });
-    let second = fx.backend.generations()[1].clone();
-    assert!(!second.is_cancelled());
-    assert!(second.emit_held("Hi"));
-    assert!(second.finish_held_ok(1, true));
-    let seen = queued.read_until("0\r\n\r\n");
-    assert!(seen.contains("[DONE]") && seen.contains("Hi"), "{seen}");
-    assert!(!second.is_cancelled());
-    drop(running);
-    fx.finish();
-}
-
-#[test]
 fn a_graceful_stop_over_http2_waits_for_the_stream_in_flight_and_finishes_it() {
     let fx = Fixture::with(limits(), Some(2));
     fx.backend.set_script(Script::Hung);
@@ -291,6 +258,31 @@ fn a_graceful_stop_finishes_the_stream_in_flight_and_refuses_new_requests() {
     assert!(fx.backend.generations()[0].finish_held_ok(1, true));
     let seen = stream.read_until("0\r\n\r\n");
     assert!(seen.contains("[DONE]") && seen.contains("Hi"), "{seen}");
+    reported
+        .recv_timeout(HANG_GUARD)
+        .expect("the server did not report that it stopped");
+    fx.finish_after_stop();
+}
+
+#[test]
+fn a_graceful_stop_serves_a_request_whose_head_was_accepted_before_it_and_whose_body_arrives_after_it() {
+    let fx = Fixture::with(limits(), Some(2));
+    let payload = body(CHAT, "");
+    let (first, rest) = payload.split_at(payload.len() - 10);
+    let mut slow = Raw::connect(fx.addr);
+    // The transport answers `100 Continue` once it accepted the head: the request is begun, its body still to come.
+    slow.send(&format!(
+        "POST {CHAT} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n{first}",
+        payload.len()
+    ));
+    slow.read_until("100 Continue");
+    let (stopped, reported) = channel();
+    fx.server.stop(once(move || {
+        stopped.send(()).ok();
+    }));
+    slow.send(rest);
+    let (status, answer) = read_response(&mut slow);
+    assert_eq!(status, 200, "{answer}");
     reported
         .recv_timeout(HANG_GUARD)
         .expect("the server did not report that it stopped");

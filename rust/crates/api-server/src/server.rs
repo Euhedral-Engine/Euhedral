@@ -204,8 +204,8 @@ impl ApiServer {
     /// Stops the server gracefully and offers `stopped` when it is done; returns at once.
     ///
     /// The transport accepts no new connection and no new request, and the requests in flight, the waiting ones
-    /// included, run to their end however long that takes; admission refuses every new offer from now on. `stopped` is
-    /// offered once the transport has reaped its connections and admission is empty. The caller that wants a bound
+    /// included, run to their end however long that takes; a request the transport accepted before the stop is still
+    /// served. `stopped` is offered once the transport has reaped its connections and admission is empty. The caller that wants a bound
     /// calls [`stop_now`](ApiServer::stop_now) when its deadline passes.
     pub fn stop(&self, stopped: FrameBox) {
         let join = Join::new(stopped, self.sink.clone());
@@ -216,12 +216,17 @@ impl ApiServer {
     }
 
     /// Stops the server at once and returns at once. The transport kills its connections and offers `stopped` when
-    /// every operation it had pending is reaped, which does not wait for the backend; admission refuses the waiting
-    /// entries and interrupts the running generations, which end as the backend ends them. It escalates a
-    /// [`stop`](ApiServer::stop) already running.
+    /// every operation it had pending is reaped, which does not wait for the backend. Only when the transport reports
+    /// that, admission refuses the waiting entries and interrupts the running generations, which end as the backend
+    /// ends them: a generation interrupted by the shutdown never reaches a client whose connection is still open.
+    /// It escalates a [`stop`](ApiServer::stop) already running.
     pub fn stop_now(&self, stopped: FrameBox) {
-        self.handle.stop_now(stopped);
-        self.admission.force(|| {});
+        let admission = self.admission.clone();
+        let sink = self.sink.clone();
+        self.handle.stop_now(once(move || {
+            admission.force(|| {});
+            drop(sink.offer(stopped));
+        }));
     }
 
     /// Completes everything the server opened: its sink, its timers and, if it opened it, the sockets' engine. Call it

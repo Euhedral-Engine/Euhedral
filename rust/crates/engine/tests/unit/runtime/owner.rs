@@ -4,6 +4,8 @@ use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
+use std::sync::atomic::AtomicBool;
+
 use super::*;
 use crate::frames::Kind;
 
@@ -48,17 +50,22 @@ fn teardown_over_host(bound: Duration) -> (Arc<Teardown>, Arc<HostRuntime>) {
     (Teardown::with_cancel_bound(Arc::clone(&host), tasks, bound), host)
 }
 
-/// A layer that ends when its drain is asked for, or never; it says when it was forced.
+/// A layer that ends when its drain is asked for, or never; it says when it was forced, whether the lattice was
+/// already closed then, and whether it was ever asked to end.
 struct Layer {
     ends: bool,
+    host: Arc<HostRuntime>,
+    asked: AtomicBool,
     held: Arc<Handoff<Callback>>,
-    forced: Arc<Handoff<()>>,
+    forced: Arc<Handoff<bool>>,
 }
 
 impl Layer {
-    fn new(ends: bool) -> Arc<Layer> {
+    fn new(ends: bool, host: &Arc<HostRuntime>) -> Arc<Layer> {
         Arc::new(Layer {
             ends,
+            host: Arc::clone(host),
+            asked: AtomicBool::new(false),
             held: Handoff::new(),
             forced: Handoff::new(),
         })
@@ -66,9 +73,12 @@ impl Layer {
 }
 
 impl Drains for Layer {
-    fn drain(&self) {}
+    fn drain(&self) {
+        self.asked.store(true, Ordering::Release);
+    }
 
     fn when_drained(&self, callback: Callback) -> Result<(), Callback> {
+        self.asked.store(true, Ordering::Release);
         if self.ends {
             callback();
         } else {
@@ -78,14 +88,14 @@ impl Drains for Layer {
     }
 
     fn force(&self) {
-        self.forced.send(());
+        self.forced.send(self.host.admit().is_none());
     }
 }
 
 #[test]
 fn a_graceful_close_whose_layers_all_end_is_graceful_and_forces_nothing() {
     let (teardown, host) = teardown_over_host(HANG);
-    let layer = Layer::new(true);
+    let layer = Layer::new(true, &host);
     teardown.hold_layers(vec![Arc::clone(&layer) as Arc<dyn Drains>]);
     assert_eq!(
         teardown.close_by(Closing::Within(Instant::now() + HANG)),
@@ -99,7 +109,7 @@ fn a_graceful_close_whose_layers_all_end_is_graceful_and_forces_nothing() {
 fn a_graceful_close_ends_at_the_deadline_it_was_given_and_not_at_the_teardowns_own_bound() {
     // The teardown's own bound is the hang guard: a close that waited on it would not return.
     let (teardown, host) = teardown_over_host(HANG);
-    let stuck = Layer::new(false);
+    let stuck = Layer::new(false, &host);
     teardown.hold_layers(vec![Arc::clone(&stuck) as Arc<dyn Drains>]);
     assert_eq!(teardown.close_by(Closing::Within(Instant::now())), Ended::Forced);
     assert!(
@@ -110,12 +120,27 @@ fn a_graceful_close_ends_at_the_deadline_it_was_given_and_not_at_the_teardowns_o
 }
 
 #[test]
-fn a_forced_close_forces_every_layer_without_asking_them_to_end_and_reports_nothing_stuck() {
+fn a_forced_close_closes_the_lattice_before_it_forces_each_layer_and_never_asks_one_to_end() {
     let (teardown, host) = teardown_over_host(HANG);
-    let layer = Layer::new(false);
-    teardown.hold_layers(vec![Arc::clone(&layer) as Arc<dyn Drains>]);
+    let first = Layer::new(false, &host);
+    let second = Layer::new(true, &host);
+    teardown.hold_layers(vec![
+        Arc::clone(&first) as Arc<dyn Drains>,
+        Arc::clone(&second) as Arc<dyn Drains>,
+    ]);
+    assert!(host.admit().is_some(), "the lattice was closed before the close");
     assert_eq!(teardown.close_by(Closing::Forced), Ended::Forced);
-    assert!(layer.forced.take().is_some(), "the layer was not forced");
+    for layer in [&first, &second] {
+        assert_eq!(
+            layer.forced.take(),
+            Some(true),
+            "the layer was not forced, or was forced while the lattice still ran"
+        );
+        assert!(
+            !layer.asked.load(Ordering::Acquire),
+            "a forced close asked a layer to end"
+        );
+    }
     assert!(host.admit().is_none(), "the host runtime was left open");
     assert!(!teardown.disk_stuck(), "nothing was reading");
 }

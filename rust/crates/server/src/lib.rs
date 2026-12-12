@@ -255,6 +255,12 @@ pub fn serve(
             return EXIT_START_FAILED;
         }
     };
+    // The limits are refused before the backend loads: a refusal that waits for the model wastes its load.
+    let limits = limits(settings);
+    if let Err(error) = limits.validate() {
+        say(&format!("invalid server settings: {error}"));
+        return EXIT_START_FAILED;
+    }
     let started = match start_backend(settings) {
         Ok(started) => started,
         Err(error) => {
@@ -271,7 +277,7 @@ pub fn serve(
     let model = backend.model_id().to_owned();
     let config = ApiConfig {
         address: SocketAddr::new(host, port),
-        limits: limits(settings),
+        limits,
         backend,
         created_at: now_seconds(),
         defaults: defaults(settings),
@@ -375,6 +381,8 @@ pub fn ignored_arguments(args: &[OsString]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use euhedral_inference_settings::{ByteSize, ModelSettings};
+
     use super::*;
 
     #[test]
@@ -383,6 +391,22 @@ mod tests {
         let bound = listen(bind(host, 0)?)?.local_addr()?;
         assert_eq!(bound.ip(), host);
         assert_ne!(bound.port(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stream_buffer_below_the_least_is_refused_before_the_backend_starts() -> Result<(), String> {
+        let mut settings = Settings::with_model(ModelSettings::default());
+        settings.server.host = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        settings.server.port = 0;
+        let below = ByteSize::parse("1KiB")?;
+        settings.server.requests.max_stream_buffer = Auto::Value(below);
+        let code = serve(
+            &settings,
+            |_| panic!("the backend started with a stream buffer the server refuses"),
+            |_| panic!("the server listened with a stream buffer it refuses"),
+        );
+        assert_eq!(code, EXIT_START_FAILED);
         Ok(())
     }
 

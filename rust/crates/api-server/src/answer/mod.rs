@@ -231,10 +231,10 @@ impl Shared {
         self.post(Command::ClientGone);
     }
 
-    /// The client half-closed its side: a request that is not answered by a stream is not wanted any more. A streaming
-    /// request keeps its stream, queued or running.
+    /// The client half-closed its side: a request that is not answered by a stream is not wanted any more (it is
+    /// withdrawn when queued, cancelled when running). A streaming request keeps its stream, queued or running.
     fn peer_eof(&self) {
-        if !self.planned.request.stream {
+        if half_close_ends(self.planned.request.stream) {
             self.client_gone();
         }
     }
@@ -250,6 +250,12 @@ impl Shared {
             Streamer::new(sender, Encoder::new(&self.planned, self.backend.model_id()))
         }))
     }
+}
+
+/// Whether a client's half close ends its request: only a request answered by one reply does, since a client that
+/// sent its request and closed its sending side still reads a stream.
+fn half_close_ends(stream: bool) -> bool {
+    !stream
 }
 
 impl Entry for Shared {
@@ -839,6 +845,15 @@ mod tests {
             },
             streamed_calls: 0,
         }))
+    }
+
+    #[test]
+    fn a_half_close_ends_a_request_answered_by_one_reply_and_not_one_answered_by_a_stream() {
+        assert!(
+            half_close_ends(false),
+            "a unary request outlived its client's half close"
+        );
+        assert!(!half_close_ends(true), "a stream was cut by its client's half close");
     }
 
     #[test]

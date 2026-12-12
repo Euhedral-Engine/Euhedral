@@ -126,8 +126,7 @@ impl FlashRuntime {
             ));
         };
         let FlashRuntime { model, engine } = runtime;
-        let ended = engine.close();
-        model.shutdown_closing(owner, ended, closing)
+        model.shutdown_closing(owner, |bound| engine.close(bound), closing)
     }
 }
 

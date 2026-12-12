@@ -160,43 +160,45 @@ impl FlashModel {
     pub fn shutdown(self, owner: RuntimeOwner, engine_ended: bool) {
         // The refusal is already logged, and a start that failed has no caller to tell.
         let bound = self.core.teardown.cancel_bound;
-        let _ = self.shutdown_closing(owner, engine_ended, Closing::within(bound));
+        let _ = self.shutdown_closing(owner, |_| engine_ended, Closing::within(bound));
     }
 
-    /// [`shutdown`](FlashModel::shutdown) as `closing` says. A graceful close waits for the cache's loads and for the
-    /// layers until its deadline and forces what has not ended; a forced close closes the lattice first, which ends the
-    /// cache's source, and frees only if the cache then reports no load left. A model that is not freed is forgotten,
-    /// its bytes logged, and the reason returned as the error.
+    /// [`shutdown`](FlashModel::shutdown) as `closing` says. `close_engine` closes the engine's sequence, waiting at
+    /// most the bound it is given for the claim, and answers as [`FlashEngine::close`] does. A graceful close calls it
+    /// first, with what is left of the deadline, then waits for the cache's loads and for the layers until the deadline
+    /// and forces what has not ended; a forced close closes the lattice first, which ends the cache's source and the
+    /// engine's graphs, then calls it with no wait, and frees only if the engine ended and the cache then reports no
+    /// load left. A model that is not freed is forgotten, its bytes logged, and the reason returned as the error.
+    ///
+    /// [`FlashEngine::close`]: super::engine::FlashEngine::close
     pub fn shutdown_closing(
         self,
         owner: RuntimeOwner,
-        engine_ended: bool,
+        close_engine: impl FnOnce(Duration) -> bool,
         closing: Closing,
     ) -> Result<(), EngineError> {
         // A graceful close decides before the lattice closes: the cache's loads end on it.
-        let before = matches!(closing, Closing::Within(_)).then(|| {
-            Release::decide(engine_ended, || {
-                self.held
-                    .cache
-                    .as_deref()
-                    .is_none_or(|cache| wait_closed(cache, closing.left()))
-            })
-        });
+        let before = match closing {
+            Closing::Within(_) => Ok(Release::decide(close_engine(closing.left()), || {
+                self.cache_ended(closing.left())
+            })),
+            Closing::Forced => Err(close_engine),
+        };
         let allocated = self.core.teardown.device_bytes.load(Ordering::Acquire);
         let teardown = Arc::clone(&self.core.teardown);
         let result = owner.shutdown_with(closing, move || {
-            let decided = before.unwrap_or_else(|| {
-                Release::decide(engine_ended, || {
-                    self.held
-                        .cache
-                        .as_deref()
-                        .is_none_or(|cache| wait_closed(cache, Duration::ZERO))
-                })
+            let decided = before.unwrap_or_else(|close_engine| {
+                Release::decide(close_engine(Duration::ZERO), || self.cache_ended(Duration::ZERO))
             });
             conclude(decided, allocated, self, FlashModel::release, mem::forget)
         });
         counted(&result, &teardown.device_bytes, allocated);
         result
+    }
+
+    /// Whether the expert cache's loads ended within `bound` (no cache: they did).
+    fn cache_ended(&self, bound: Duration) -> bool {
+        self.held.cache.as_deref().is_none_or(|cache| wait_closed(cache, bound))
     }
 
     #[allow(

@@ -4,8 +4,8 @@
 //! waits in order, up to [`Limits::max_queued`], and is refused when the queue is full. A request is refused with the
 //! timeout error when it has waited longer than [`Limits::queue_limit`] or has been in the server longer than
 //! [`Limits::request_limit`] (a running one is interrupted instead); it leaves the queue when its owner cancels it.
-//! [`Admission::drain`] refuses every new offer and reports when the requests in flight (the waiting ones included)
-//! have finished; [`Admission::force`] also refuses the waiting ones and interrupts the running ones, and reports when
+//! [`Admission::drain`] reports when the requests in flight (the waiting ones included) have finished, and refuses
+//! nothing itself: a request the transport accepted before the stop may still be planned and offered; [`Admission::force`] also refuses the waiting ones and interrupts the running ones, and reports when
 //! every slot is free. Neither has a timeout: the owner that wants one calls `force` when it passes.
 //!
 //! **Who owns what.** The state (the waiting queue, the running entries, the stop) has one owner at a time: a
@@ -147,7 +147,7 @@ enum Command {
     },
     Release(u64),
     Cancel(u64),
-    Drain(Continuation, Instant),
+    Drain(Continuation),
     Force(Continuation),
     /// A timer fired.
     Sweep,
@@ -181,7 +181,7 @@ struct Running {
 enum Mode {
     /// Nothing is refused for the stop's sake.
     Open,
-    /// New offers are refused; the requests in flight finish.
+    /// The requests in flight finish; an offer is still admitted (the transport refuses new requests).
     Draining,
     /// New offers and the waiting entries are refused; the running ones are interrupted.
     Forced,
@@ -189,11 +189,8 @@ enum Mode {
 
 struct Stopping {
     mode: Mode,
-    /// The continuations were sent: every request in flight has ended.
-    done: bool,
+    /// Kept until every request in flight has ended, then sent.
     continuations: Vec<Continuation>,
-    /// When the drain began: a request that arrived by then is still admitted while draining.
-    since: Option<Instant>,
 }
 
 /// The state the claim guards.
@@ -223,8 +220,8 @@ impl Owner {
                 }
                 Command::Release(id) => self.running.retain(|running| running.id != id),
                 Command::Cancel(id) => self.cancel(id, effects),
-                Command::Drain(continuation, at) => self.stop(Mode::Draining, Some(at), continuation, effects),
-                Command::Force(continuation) => self.stop(Mode::Forced, None, continuation, effects),
+                Command::Drain(continuation) => self.stop(Mode::Draining, continuation, effects),
+                Command::Force(continuation) => self.stop(Mode::Forced, continuation, effects),
                 Command::Sweep => self.armed = None,
             }
         }
@@ -243,8 +240,7 @@ impl Owner {
         effects: &mut Vec<Effect>,
     ) {
         let admitted = match self.stopping.mode {
-            Mode::Open => true,
-            Mode::Draining => self.stopping.since.is_some_and(|since| arrived < since),
+            Mode::Open | Mode::Draining => true,
             Mode::Forced => false,
         };
         if !admitted {
@@ -285,15 +281,12 @@ impl Owner {
     }
 
     /// Moves the stop to `mode` (never back), and keeps `continuation` for the moment every request in flight has ended.
-    fn stop(&mut self, mode: Mode, at: Option<Instant>, continuation: Continuation, effects: &mut Vec<Effect>) {
-        if self.stopping.done {
-            effects.push(Effect::Stopped(vec![continuation]));
-            return;
-        }
+    /// A forced stop interrupts what runs whatever the stop's state: also a request admitted after an earlier drain
+    /// reported.
+    fn stop(&mut self, mode: Mode, continuation: Continuation, effects: &mut Vec<Effect>) {
         self.stopping.continuations.push(continuation);
         if self.stopping.mode == Mode::Open {
             self.stopping.mode = Mode::Draining;
-            self.stopping.since = at;
         }
         if mode == Mode::Forced && self.stopping.mode != Mode::Forced {
             self.stopping.mode = Mode::Forced;
@@ -344,10 +337,13 @@ impl Owner {
     /// Reports the stop once every request in flight has ended: nothing runs and nothing waits.
     fn finish_stop(&mut self, effects: &mut Vec<Effect>) {
         let stopping = &mut self.stopping;
-        if stopping.mode == Mode::Open || stopping.done || !self.running.is_empty() || !self.waiting.is_empty() {
+        if stopping.mode == Mode::Open
+            || stopping.continuations.is_empty()
+            || !self.running.is_empty()
+            || !self.waiting.is_empty()
+        {
             return;
         }
-        stopping.done = true;
         effects.push(Effect::Stopped(take(&mut stopping.continuations)));
     }
 
@@ -559,9 +555,7 @@ impl Admission {
             running: Vec::new(),
             stopping: Stopping {
                 mode: Mode::Open,
-                done: false,
                 continuations: Vec::new(),
-                since: None,
             },
             armed: None,
         };
@@ -613,19 +607,18 @@ impl Admission {
         self.shared.post(Command::Cancel(handle.0));
     }
 
-    /// Drains admission. From now on an offer is refused with [`ApiError::shutting_down`] unless its request arrived
-    /// before this call (the transport accepted it before the stop and it is still being planned); the requests in
-    /// flight, the waiting ones included, finish. `then` runs, on a worker, once none is left (at once when none is, or when
-    /// the stop already finished). Nothing interrupts a request: the caller forces the stop with
-    /// [`force`](Admission::force) when it wants the requests cut.
+    /// Drains admission: the requests in flight, the waiting ones included, finish. An offer is still admitted: the
+    /// transport that stopped accepting requests is what refuses new ones, and a request it accepted before the stop
+    /// may still be planned and offered. `then` runs, on a worker, once none is left (at once when none is). Nothing
+    /// interrupts a request: the caller forces the stop with [`force`](Admission::force) when it wants the requests cut.
     pub fn drain(&self, then: impl FnOnce() + Send + 'static) {
-        let at = self.now();
-        self.shared.post(Command::Drain(Box::new(then), at));
+        self.shared.post(Command::Drain(Box::new(then)));
     }
 
     /// Forces admission to stop: every offer is refused with [`ApiError::shutting_down`], the waiting entries are
     /// refused the same way and the running ones are interrupted with [`Interruption::Shutdown`]. `then` runs, on a
-    /// worker, once every slot is free (at once when none is held, or when the stop already finished).
+    /// worker, once every slot is free (at once when none is held). Also after a stop that finished: a request admitted
+    /// since is interrupted.
     pub fn force(&self, then: impl FnOnce() + Send + 'static) {
         self.shared.post(Command::Force(Box::new(then)));
     }

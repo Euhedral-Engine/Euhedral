@@ -676,10 +676,10 @@ impl Teardown {
         // The quanta of the engine have ended by now (the owner stopped the request first), and the reads still in
         // flight end on the lattice's frames: the reader is closed before the layers are, and its window is freed
         // only with the weights, after both.
-        if let Some(reader) = self.disk.take()
+        let reader = self.disk.take();
+        if let Some(reader) = &reader
             && reader.close().wait(left()).is_err()
         {
-            self.disk_stuck.store(true, Ordering::Release);
             log::error!("the disk reader did not end its reads before the close's deadline");
         }
         let reached = Handoff::new();
@@ -700,6 +700,7 @@ impl Teardown {
             }
         };
         self.host.lattice().close_gracefully(Duration::ZERO).wait();
+        self.mark_stuck_if_reading(reader.as_ref());
         ended
     }
 
@@ -713,11 +714,15 @@ impl Teardown {
         let held = self.held_layers();
         self.force_bottom_up(&held);
         self.host.lattice().close_gracefully(Duration::ZERO).wait();
-        if let Some(reader) = reader
-            && reader.reads_in_flight() > 0
-        {
+        self.mark_stuck_if_reading(reader.as_ref());
+    }
+
+    /// The window may still be written to when `reader` has a read in flight once the lattice, which ends the reads on
+    /// the I/O, is closed.
+    fn mark_stuck_if_reading(&self, reader: Option<&DiskReader>) {
+        if reader.is_some_and(|reader| reader.reads_in_flight() > 0) {
             self.disk_stuck.store(true, Ordering::Release);
-            log::error!("the disk reader still has reads in flight after the forced close");
+            log::error!("the disk reader still has reads in flight after the close");
         }
     }
 
@@ -866,13 +871,29 @@ impl RuntimeOwner {
 
     fn shutdown_closing(mut self, runtime: Arc<EngineRuntime>, closing: Closing) -> Result<(), EngineError> {
         let teardown = self.teardown.take();
-        // The running request ends on the lattice's workers, so before the lattice closes.
-        let mut stopped = runtime.generations.stop(closing.left());
-        if let Some(teardown) = &teardown {
-            teardown.close_by(closing);
-            // A read that did not end would write into the window after it is freed.
-            stopped &= !teardown.disk_stuck();
-        }
+        let stopped = match closing {
+            Closing::Within(_) => {
+                // The running request ends on the lattice's workers, so before the lattice closes.
+                let ended = runtime.generations.stop(closing.left());
+                // A read that did not end would write into the window after it is freed.
+                let clear = teardown.as_ref().is_none_or(|teardown| {
+                    teardown.close_by(closing);
+                    !teardown.disk_stuck()
+                });
+                ended && clear
+            }
+            Closing::Forced => {
+                // Bottom up: the request is told to cancel and not waited for, the lattice closes and the layers drop
+                // what they hold, and only then are the owners looked at: nothing runs on the lattice any more, so an
+                // owner that is idle is idle for good.
+                runtime.generations.refuse_and_cancel();
+                let stuck = teardown.as_ref().is_some_and(|teardown| {
+                    teardown.close_by(closing);
+                    teardown.disk_stuck()
+                });
+                runtime.generations.idle_now() && !stuck
+            }
+        };
         if !stopped {
             // A quantum may still be in flight: nothing it uses is freed. The runtime is forgotten, not dropped, because
             // dropping it frees the sequence's buffers, which waits for the device.

@@ -1200,8 +1200,6 @@ fn a_backend_failure_after_the_head_is_an_error_event() {
     fx.finish();
 }
 
-// What the review asked for.
-
 /// Reads the stream of a raw connection to its end.
 fn rest(raw: &mut Raw, head: String) -> Vec<String> {
     let wire = head + &raw.read_until(END);

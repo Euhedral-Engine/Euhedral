@@ -121,13 +121,25 @@ fn spawn_with(arguments: &[&str], stdout: Stdio) -> Server {
     }
 }
 
+/// Ends the process `pid` at once. A `Child` cannot be killed while another thread waits on it, so the watchdog that
+/// bounds the wait goes through the system's own tool.
+fn kill_process(pid: u32) {
+    #[cfg(unix)]
+    let (tool, flag) = ("kill", "-KILL");
+    #[cfg(windows)]
+    let (tool, flag) = ("taskkill", "/F /PID");
+    let mut command = Command::new(tool);
+    command.args(flag.split(' ')).arg(pid.to_string());
+    command.status().ok();
+}
+
 /// The exit code of the child. A watchdog kills a child that outlasts `limit`, which the wait then reports as a hang.
 fn exit_code(server: &mut Server, limit: Duration) -> i32 {
     let (exited, watched) = channel::<()>();
     let pid = server.child.id();
     let watchdog = spawn_thread(move || {
         if watched.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
-            Command::new("kill").arg("-KILL").arg(pid.to_string()).status().ok();
+            kill_process(pid);
         }
     });
     let status = server.child.wait().expect("a status");
@@ -292,7 +304,7 @@ fn a_stop_by_signal_that_the_requests_outlast_is_forced_at_the_shutdown_timeout(
     let directory = tempfile::tempdir().expect("a directory");
     let (mut server, addr) = serving(directory.path(), "hung", "1s");
     let mut running = started_stream(addr, &chat(true, 10));
-    // Whether this request is queued or refused by the stop that follows, it gets no reply.
+    // Queued, or still being planned when the stop begins: the stop admits it, and the forced close kills its connection.
     let queued = spawn_thread(move || try_exchange(addr, "POST", "/v1/chat/completions", Some(&chat(false, 10))));
     signal(&server, "TERM");
     assert_eq!(exit_code(&mut server, HANG_GUARD), 143);

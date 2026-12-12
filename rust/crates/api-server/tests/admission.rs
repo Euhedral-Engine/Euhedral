@@ -542,16 +542,16 @@ fn force_interrupts_running_generations_and_completes_when_they_ended() {
 }
 
 #[test]
-fn drain_refuses_new_offers_and_completes_when_what_is_in_flight_ended() {
+fn drain_admits_offers_and_completes_when_what_is_in_flight_ended() {
     let rig = Rig::new(1, limits(4));
     let (first, _) = rig.offer(0);
     let (second, _) = rig.offer(1);
     assert_eq!(rig.next(), Event::Started(0));
     let (done, drained) = channel();
     rig.admission.drain(move || done.send(()).unwrap_or_default());
-    rig.offer(2);
-    assert_eq!(rig.next(), Event::Refused(2, ApiError::shutting_down()));
-    // Nothing is interrupted: the running entry holds its slot and the waiting one is still to start.
+    // The request the transport accepted before the stop is offered after it: it waits its turn like the others.
+    let (third, _) = rig.offer(2);
+    // Nothing is interrupted: the running entry holds its slot and the waiting ones are still to start.
     assert_eq!(
         drained.try_recv(),
         Err(TryRecvError::Empty),
@@ -559,36 +559,38 @@ fn drain_refuses_new_offers_and_completes_when_what_is_in_flight_ended() {
     );
     first.finish();
     assert_eq!(rig.next(), Event::Started(1));
+    second.finish();
+    assert_eq!(rig.next(), Event::Started(2));
     assert_eq!(
         drained.try_recv(),
         Err(TryRecvError::Empty),
         "the drain ended with a slot held"
     );
-    second.finish();
+    third.finish();
     drained.recv_timeout(HANG_GUARD).expect("the drain completed");
     rig.finish();
 }
 
 #[test]
-fn a_drain_admits_a_request_that_arrived_before_it_and_refuses_one_that_arrived_after() {
+fn a_force_interrupts_a_request_admitted_after_the_drain_reported() {
     let rig = Rig::new(1, limits(4));
-    let arrived = rig.clock.now();
-    rig.clock.advance(Duration::from_millis(1));
     let (done, drained) = channel();
     rig.admission.drain(move || done.send(()).unwrap_or_default());
     drained
         .recv_timeout(HANG_GUARD)
         .expect("the drain completed with nothing in flight");
-    let early = rig.probe(0);
-    rig.admission.offer_at(early.clone(), arrived);
+    let (late, _) = rig.offer(0);
+    assert_eq!(rig.next(), Event::Started(0), "the late request was not admitted");
+    let (force_done, forced) = channel();
+    rig.admission.force(move || force_done.send(()).unwrap_or_default());
+    assert_eq!(rig.next(), Event::Interrupted(0, Interruption::Shutdown));
     assert_eq!(
-        rig.next(),
-        Event::Started(0),
-        "a request accepted before the drain is served"
+        forced.try_recv(),
+        Err(TryRecvError::Empty),
+        "the force reported with a slot held"
     );
-    rig.offer(1);
-    assert_eq!(rig.next(), Event::Refused(1, ApiError::shutting_down()));
-    early.finish();
+    late.finish();
+    forced.recv_timeout(HANG_GUARD).expect("the force completed");
     rig.finish();
 }
 

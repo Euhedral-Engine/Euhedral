@@ -560,17 +560,30 @@ impl<O: Turn> Mailbox<O> {
         Some(idle)
     }
 
-    /// Takes the owner out, for its teardown, while it is idle: now if the claim is free, else once the holder or the
-    /// next to take the claim ran the request. `None` when a request is in flight, it is taken already, or
-    /// [`OPERATION_BOUND`] passed; the mailbox is closed from here on. For threads outside the lattice.
+    /// Whether the owner is idle right now: the posted operations are run first, and the claim is not waited for. `false`
+    /// when a request is in flight, another holds the claim, or the owner is taken. For threads outside the lattice;
+    /// it works after the lattice closed, since nothing here needs a worker.
+    pub(crate) fn idle_now(self: &Arc<Self>) -> bool {
+        !Holding::by_this_thread(Arc::as_ptr(self).addr())
+            && self.claimed(true, |_| ()).is_ok_and(|idle| idle.is_some())
+    }
+
+    /// [`close_within`](Mailbox::close_within) with [`OPERATION_BOUND`].
     pub(crate) fn close(self: &Arc<Self>) -> Option<O> {
+        self.close_within(OPERATION_BOUND)
+    }
+
+    /// Takes the owner out, for its teardown, while it is idle: now if the claim is free, else once the holder or the
+    /// next to take the claim ran the request. `None` when a request is in flight, it is taken already, or `bound`
+    /// passed; the mailbox is closed from here on. For threads outside the lattice.
+    pub(crate) fn close_within(self: &Arc<Self>, bound: Duration) -> Option<O> {
         if Holding::by_this_thread(Arc::as_ptr(self).addr()) {
             return None;
         }
         let Some(mut claim) = self.owner.try_claim() else {
             let (reply, cell) = Reply::new();
             self.post_operation(Operation::Close(reply));
-            return cell.wait(OPERATION_BOUND).ok().flatten().flatten();
+            return cell.wait(bound).ok().flatten().flatten();
         };
         let held = Holding::mark(Arc::as_ptr(self).addr());
         let state = &mut *claim;
@@ -1121,6 +1134,53 @@ mod tests {
             .expect("the refusals gave the claim back");
         assert!(mailbox.ask(true, |_| ()).is_some());
         assert!(mailbox.close().is_some());
+    }
+
+    #[test]
+    fn idle_now_runs_the_cancel_a_worker_never_ran_and_answers_without_waiting() {
+        // The hand-off to a worker waits in the queue for good: the lattice is closed.
+        let (mailbox, _address, _handoffs) = queued(Probe::new);
+        mailbox.with(|probe| probe.busy = true).expect("free");
+        let shuts = mailbox.with(|probe| Arc::clone(&probe.shuts)).expect("free");
+        let told = mailbox.stopping().expect("posted from outside a turn");
+        assert_eq!(shuts.load(Ordering::SeqCst), 0, "the cancel ran without a worker");
+        assert!(
+            mailbox.idle_now(),
+            "the cancel was not run, or the owner is not idle after it"
+        );
+        assert_eq!(shuts.load(Ordering::SeqCst), 1);
+        assert!(told.wait(Duration::ZERO).is_ok(), "the owner's end was not reported");
+    }
+
+    #[test]
+    fn idle_now_is_false_while_a_request_runs_and_when_called_from_inside_a_turn() {
+        let (mailbox, _address, _handoffs) = queued(Probe::new);
+        mailbox.with(|probe| probe.busy = true).expect("free");
+        assert!(!mailbox.idle_now(), "a request in flight was called idle");
+        mailbox.with(|probe| probe.busy = false).expect("free");
+        let held = mailbox.with(|_| {
+            let other = Arc::clone(&mailbox);
+            other.idle_now()
+        });
+        assert_eq!(held, Some(false), "a call from inside a turn was called idle");
+        assert!(mailbox.idle_now());
+    }
+
+    #[test]
+    fn close_within_zero_does_not_wait_for_a_claim_another_holds() {
+        let (mailbox, _address, _handoffs) = queued(Probe::new);
+        let seen = mailbox.with(|_| {
+            let other = Arc::clone(&mailbox);
+            thread::spawn(move || other.close_within(Duration::ZERO))
+                .join()
+                .expect("the closer ended")
+                .is_none()
+        });
+        assert_eq!(
+            seen,
+            Some(true),
+            "a close with no time left took the owner from under the claim"
+        );
     }
 
     #[test]
