@@ -17,6 +17,7 @@ mod gptq_rig;
 use std::fs::read;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use checkpoint_support::World;
 use euhedral_inference_cuda::DeviceBuffer;
@@ -119,8 +120,10 @@ fn a_linear_rounded_in_slices_by_the_calibration_equals_the_library_called_direc
             Box::new(move |result| sink.send(result)),
         );
     }
-    rig.pump_until(|| ended.is_set());
-    let Ended { mut lanes, .. } = ended.take().unwrap().unwrap();
+    let Ended { mut lanes, .. } = ended
+        .wait(Duration::from_secs(60))
+        .expect("the rounding did not end in a minute")
+        .unwrap();
     rig.restore_lane(lanes.remove(0));
     world.finish();
 
