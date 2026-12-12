@@ -277,6 +277,25 @@ pub struct GraphSeat {
     pub(crate) poisoned: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
+#[cfg(feature = "test-oracles")]
+impl GraphSeat {
+    /// A seat for tests that run graphs with no engine runtime: `runtime` on `lattice`, in `partitions` partitions, with
+    /// the device poisoned when `poisoned` says so.
+    pub fn over(
+        runtime: GraphRuntime,
+        lattice: Arc<ControlPlaneLattice>,
+        partitions: NonZeroUsize,
+        poisoned: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> GraphSeat {
+        GraphSeat {
+            runtime,
+            lattice,
+            partitions,
+            poisoned: Arc::new(poisoned),
+        }
+    }
+}
+
 impl GraphSeat {
     /// Fits `spec` to the seat: the lanes outside `compute` are reserved for the engine's other work, so that the
     /// hash a graph is started with picks the home among `compute` alone, and a poisoned device declares the lanes dead,
@@ -1461,6 +1480,10 @@ fn build_composite(
 #[cfg(test)]
 #[path = "../tests/unit/runtime/seat.rs"]
 mod seat_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/runtime/owner.rs"]
+mod owner_tests;
 
 #[cfg(test)]
 #[allow(

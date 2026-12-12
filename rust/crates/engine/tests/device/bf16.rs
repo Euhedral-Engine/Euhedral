@@ -17,8 +17,8 @@ use crate::linear_gpu;
 
 use euhedral_inference_cuda::DeviceBuffer;
 use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
-use euhedral_inference_engine::formats::{Bf16Linear, LinearMode, TokenEmbedding};
-use euhedral_inference_engine::model::{Residence, WeightRef};
+use euhedral_inference_model::formats::{Bf16Linear, LinearMode, TokenEmbedding};
+use euhedral_inference_model::weights::{Residence, WeightRef};
 use linear_gpu::{Random, activations, assert_close, bf16, bf16_value, rig, upload, values};
 
 const DECODE: LinearMode = LinearMode {

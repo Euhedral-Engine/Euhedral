@@ -25,20 +25,19 @@ use std::sync::{Arc, OnceLock};
 
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, KernelOps, PinnedPool};
 use euhedral_inference_edrl::{NgramLayout, TensorDataType, WeightFormat, WeightLayout};
-use euhedral_inference_engine::flash::Weight;
-use euhedral_inference_engine::flash::buffers::{FlashRegions, ScratchSizes, StreamShape};
 use euhedral_inference_engine::flash::embed::EmbedStreams;
 use euhedral_inference_engine::flash::hyper::{HyperShape, HyperWeights};
-use euhedral_inference_engine::flash::linear::{Expansion, Nvfp4Device, Nvfp4Weight};
 use euhedral_inference_engine::flash::ops::{
     conv_history, gdn_control, gdn_conv, gdn_gated_norm, ngram_expand, ple_conv, ple_gate,
 };
 use euhedral_inference_engine::flash::ple::{
     MemoryShard, NgramIds, NgramRows, PARTS, PleGatherStage, PleIdsStage, PleRows, ShardBytes,
 };
-use euhedral_inference_engine::flash::sequence::{Op, queue_all};
-use euhedral_inference_engine::formats::{LinearMode, Nvfp4Linear};
-use euhedral_inference_engine::model::{Residence, WeightRef};
+use euhedral_inference_model::flash::buffers::{Expansion, FlashRegions, ScratchSizes, StreamShape, Weight};
+use euhedral_inference_model::flash::sequence::{Op, queue_all};
+use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
+use euhedral_inference_model::formats::{LinearMode, Nvfp4Linear};
+use euhedral_inference_model::weights::{Residence, WeightRef};
 use linear_gpu::{Random, Rig, assert_close, bf16, bf16_value, empty, rig, upload};
 
 use crate::common;

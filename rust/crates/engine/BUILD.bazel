@@ -64,6 +64,7 @@ rust_test(
     deps = [
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/model:euhedral_inference_model",
         "//rust/crates/test-support:test_support",
         "//rust/crates/tokenizer:euhedral_inference_tokenizer",
         "@euhedral_crates//:crc32fast",
@@ -83,6 +84,7 @@ rust_doc_test(
     deps = [
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/model:euhedral_inference_model",
         "//rust/crates/test-support:test_support",
         "//rust/crates/tokenizer:euhedral_inference_tokenizer",
         "@euhedral_crates//:crc32fast",

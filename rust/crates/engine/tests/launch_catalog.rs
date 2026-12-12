@@ -1,7 +1,7 @@
 //! The launch catalog's table entries are the engine's own tables, in order.
 
 use euhedral_inference_cuda::launch::catalog::{linear_table, qwen4_table};
-use euhedral_inference_engine::formats::{LinearKernel, ROW_EXACT_KERNELS};
+use euhedral_inference_model::formats::{LinearKernel, ROW_EXACT_KERNELS};
 
 #[test]
 fn the_linear_table_entries_equal_the_linear_kernels_in_order() {

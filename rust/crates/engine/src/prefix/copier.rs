@@ -282,6 +282,12 @@ impl Copier {
         Arc::clone(&self.graph) as Arc<dyn Drains>
     }
 
+    /// Ends the copy graph as the teardown's drain does.
+    #[cfg(feature = "test-oracles")]
+    pub fn drain_graph(&self) {
+        self.layer().drain();
+    }
+
     /// Starts `job` behind each of `after`: its first group's stage waits on the device for their sinks. The job runs
     /// in groups of at most the piece size, a frame each, each behind the one before; the last, which reports, is the
     /// one returned.

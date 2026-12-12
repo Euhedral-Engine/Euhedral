@@ -21,16 +21,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use euhedral_graph::Marker;
+use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DeviceBuffer, LaneOps, PinnedPool};
 use euhedral_inference_edrl::{LayerType, ModelMetadata};
-use euhedral_inference_engine::model::ModelConfig;
-use euhedral_inference_engine::residency::footprint;
-use euhedral_inference_engine::residency::planner::plan;
 use euhedral_inference_engine::state::SequenceState;
-use euhedral_inference_engine::state::gdn::GdnStates;
-use euhedral_inference_engine::state::kv::{KvCache, KvError, KvRetained};
-use euhedral_inference_engine::state::released::ReleasedBuffers;
-use euhedral_inference_engine::workspace::{BufferSlot, Workspace, WorkspaceError, WorkspaceRows, workspace_bytes};
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::residency::planner::plan;
+use euhedral_inference_model::residency::{footprint, layout};
+use euhedral_inference_model::state::gdn::GdnStates;
+use euhedral_inference_model::state::kv::{KvCache, KvError, KvRetained};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceError, WorkspaceRows, workspace_bytes};
 use euhedral_inference_settings::KvFormat;
 use typed::Typed;
 
@@ -327,7 +328,7 @@ fn the_extra_state_of_a_sequence_is_what_its_buffers_hold() {
     let selections = if drafts { (verified + 1).max(2) } else { 2 } * verified.max(1) * 8;
     // The MTP layer's cache holds its pages once they are reserved: none yet.
     let mtp_pages = if drafts {
-        footprint::pages_for(plan.max_context_tokens as u64) * footprint::page_bytes(&config, plan.kv_format)
+        layout::pages_for(plan.max_context_tokens as u64) * footprint::page_bytes(&config, plan.kv_format)
     } else {
         0
     };
@@ -338,7 +339,7 @@ fn the_extra_state_of_a_sequence_is_what_its_buffers_hold() {
             plan.max_context_tokens as u64,
             verified,
             drafts,
-            (plan.rows.rows as u64).max(footprint::MINIMUM_VERIFY_ROWS),
+            (plan.rows.rows as u64).max(layout::MINIMUM_VERIFY_ROWS),
         ),
         state.device_bytes() - state.kv.device_bytes() + selections + mtp_pages
             - footprint::prefill_partials_bytes(&config, plan.rows.rows as u64, library.exact_numerics())

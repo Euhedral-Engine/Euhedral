@@ -36,8 +36,8 @@ use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
     Verification,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::stages::QuantumKind;
+use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
 
 /// The longest a device test waits for one hand-off; past it the test fails.

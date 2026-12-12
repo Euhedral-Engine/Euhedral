@@ -11,8 +11,11 @@ mod common;
 use common::{config, q3_table, rco_table, settings};
 use euhedral_inference_edrl::WeightLayout;
 use euhedral_inference_engine::residency::loader::{Check, Piece, Ring, Target, check_piece, pieces};
-use euhedral_inference_engine::residency::offload::{EMBEDDING, HOST_ALIGNMENT, OUTPUT_HEAD};
-use euhedral_inference_engine::residency::planner::{PlanInputs, ResidencyPlan, Tier, nvfp4, plan, plan_with};
+use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
+use euhedral_inference_model::residency::offload::{EMBEDDING, OUTPUT_HEAD};
+use euhedral_inference_model::residency::placement::Tier;
+use euhedral_inference_model::residency::planner::{PlanInputs, ResidencyPlan, plan, plan_with};
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;

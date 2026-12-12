@@ -32,13 +32,13 @@ use euhedral_inference_cuda::launch::q3::P2E2_EXPAND_LIMIT;
 use euhedral_inference_cuda::types::skinny_target_ctas;
 use euhedral_inference_cuda::{DeviceBuffer, HostWeightsArena};
 use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
-use euhedral_inference_engine::formats::{
+use euhedral_inference_model::formats::{
     LinearFormat, LinearKernel, LinearMode, Nvfp4Linear, Q3Linear, ROW_EXACT_KERNELS, ShapeRecorder, TokenEmbedding,
     TrellisLinear, nvfp4_native_scratch_bytes,
 };
-use euhedral_inference_engine::model::{Residence, WeightRef};
-use euhedral_inference_engine::residency::offload::{MAPPED_HEAD_MAX_ROWS, OUTPUT_HEAD};
-use euhedral_inference_engine::residency::planner::nvfp4;
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
+use euhedral_inference_model::residency::offload::{MAPPED_HEAD_MAX_ROWS, OUTPUT_HEAD};
+use euhedral_inference_model::weights::{Residence, WeightRef};
 use euhedral_inference_settings::TrellisKernelSettings;
 use linear_gpu::{
     Artifact, Random, Rig, Trellis, activations, assert_close, bf16, bf16_value, compressed_head, relative_rms, rig,

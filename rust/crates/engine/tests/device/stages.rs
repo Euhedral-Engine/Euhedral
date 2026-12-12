@@ -32,22 +32,19 @@ use std::path::PathBuf;
 use std::process::abort;
 use std::slice;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_gpu::cuda::CudaQueue;
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, Lake, LaneId, LanePool, Marker,
-    QuantumOutcome, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
+    EdgeKind, LaneId, Marker, QuantumOutcome, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
+    Submitted, Timeline,
 };
+use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_cuda::{
     CudaError, CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, LaneOps, PinnedPool, SubmitMode,
 };
 use euhedral_inference_edrl::{LayerType, ModelMetadata, TensorDataType, WeightFormat, WeightLayout};
-use euhedral_inference_engine::formats::{LinearFormat, LinearMode, ScratchRegion, TokenEmbedding};
-use euhedral_inference_engine::model::{ModelConfig, Residence, WeightRef};
 use euhedral_inference_engine::stages::attention::{AttentionCausal, KvAppend, KvSource, QkNormRope};
 use euhedral_inference_engine::stages::elementwise::{ResidualAdd, Swiglu};
 use euhedral_inference_engine::stages::embed::Embed;
@@ -60,14 +57,19 @@ use euhedral_inference_engine::stages::{
     DenseQuantum, DraftSeed, DraftTokenWrite, InputRecordRef, LaneTable, Launch, QuantumError, QuantumKind,
     SequenceRefs,
 };
-use euhedral_inference_engine::state::attention::AttentionScratch;
-use euhedral_inference_engine::state::gdn::GdnStates;
-use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
-use euhedral_inference_engine::state::released::ReleasedBuffers;
-use euhedral_inference_engine::state::{KvView, SequenceDevice, SequenceState};
-use euhedral_inference_engine::workspace::{BufferSlot, Workspace, WorkspaceRows};
+use euhedral_inference_engine::state::SequenceState;
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::formats::{LinearFormat, LinearMode, ScratchRegion, TokenEmbedding};
+use euhedral_inference_model::state::SequenceDevice;
+use euhedral_inference_model::state::attention::AttentionScratch;
+use euhedral_inference_model::state::gdn::GdnStates;
+use euhedral_inference_model::state::kv::KvView;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
+use euhedral_inference_model::weights::{Residence, WeightRef};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
 use euhedral_inference_runtime::Handoff;
-use euhedral_inference_runtime::lattice_config;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::{Auto, GdnPromptRecurrence, KvFormat, ModelSettings, Settings};
 
 // The rig.
@@ -129,11 +131,8 @@ struct Rig {
     /// RustEE's lanes, the ones the stages run on.
     typed: typed::Typed,
     lanes: LaneTable,
-    /// The pool of the one lane, and the lattice that runs a stage under test in a one-stage graph.
-    pool: Arc<LanePool>,
-    completions: Arc<Completions>,
-    lake: Arc<Lake>,
-    lattice: Arc<ControlPlaneLattice>,
+    /// The lattice that runs a stage under test in a one-stage graph.
+    host: Arc<HostRuntime>,
     pinned: Arc<PinnedPool>,
     released: Arc<ReleasedBuffers>,
 }
@@ -147,35 +146,20 @@ fn rig_in(kernels: &Settings) -> Option<Rig> {
     let library = library()?;
     let typed = typed::Typed::open_in(&library, 1, 256, kernels);
     LANE.with(|slot| *slot.borrow_mut() = Some((typed.table.clone(), Arc::clone(typed.lane(0)))));
-    let pool = Arc::clone(&typed.queues);
-    let settings = Settings::with_model(ModelSettings::default());
-    let lattice = ControlPlaneLattice::new(lattice_config(&settings)).unwrap();
-    let lake = Lake::new(
-        Arc::clone(&lattice),
-        NonZeroUsize::new(2).unwrap(),
-        Duration::from_secs(1),
-    );
-    let completions = Completions::new(&pool);
-    lattice
-        .add_upstream(Arc::clone(&completions) as Arc<dyn LatticeSource>)
-        .unwrap();
+    let host = typed::host();
     Some(Rig {
-        completions,
-        lake,
-        lattice,
+        host,
         lanes: typed.table.clone(),
         typed,
         pinned: PinnedPool::new(&library, 64 << 20),
         released: Arc::new(ReleasedBuffers::new()),
         library,
-        pool,
     })
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        self.lake.complete_gracefully();
-        self.lattice.close();
+        self.host.close();
     }
 }
 
@@ -233,31 +217,25 @@ impl Rig {
         let mut spec = StageGraphSpec::new();
         spec.stage(StageSpec {
             name: "under test",
-            ordered: None,
             lanes: vec![LaneId(0)],
         });
         let done = Arc::clone(&retired);
         let graph = StageGraph::new(
             spec,
             vec![under_test as Arc<dyn Stage<Borrowed>>],
-            GraphRuntime {
-                stages: Arc::clone(&self.lake) as Arc<dyn FrameSink>,
-                completions: Arc::clone(&self.completions),
-                lanes: Arc::clone(&self.pool),
-                retries: Arc::new(RetryCounts::default()),
-                retry_backstop: DEFAULT_RETRY_BACKSTOP,
-            },
+            self.typed.runtime(),
+            self.host.lattice(),
+            NonZeroUsize::MIN,
             move |_borrowed, outcome| done.send(outcome),
         )
         .unwrap();
-        let unit = self.lake.admit().unwrap();
-        let _ = graph.start(Borrowed(quantum), Arc::new(AtomicBool::new(false)), Vec::new());
+        let _ = graph.start(Borrowed(quantum), [], None);
         let Ok(outcome) = retired.wait(Duration::from_secs(60)) else {
             // Unwinding would free the stage and the quantum while graph frames may still use them: abort instead.
             eprintln!("the graph did not retire the quantum in time");
             abort();
         };
-        drop(unit);
+        graph.complete_gracefully();
         assert_eq!(
             outcome,
             QuantumOutcome::Completed,
@@ -1412,7 +1390,7 @@ fn argmax_lowest_id_tie_break() {
     let marker = rig.run(&every, &verify).expect("a marker for the argmax stage");
     rig.sync();
     assert!(
-        DeviceQueue::completed(&**rig.typed.lane(0)) >= marker.value,
+        Timeline::completed(&**rig.typed.lane(0)) >= marker.value,
         "the lane has completed the argmax stage's marker"
     );
     let selected: Vec<Option<u32>> = (0..5).map(|row| selection.token(row)).collect();
@@ -1610,18 +1588,7 @@ fn a_completion_edge_after_the_argmax_finds_its_keys_on_the_host() {
         .with_selection(Arc::clone(&selection));
 
     // The argmax runs on a lane of the graph, and the host stage after it by a completion edge.
-    let settings = Settings::with_model(ModelSettings::default());
-    let lattice = ControlPlaneLattice::new(lattice_config(&settings)).unwrap();
-    let lake = Lake::new(
-        Arc::clone(&lattice),
-        NonZeroUsize::new(2).unwrap(),
-        Duration::from_secs(1),
-    );
-    let lanes = Arc::clone(&rig.typed.queues);
-    let completions = Completions::new(&lanes);
-    lattice
-        .add_upstream(Arc::clone(&completions) as Arc<dyn LatticeSource>)
-        .unwrap();
+    let host = typed::host();
     // The key the host stage read, and whether the quantum completed when it retired.
     let seen = Handoff::new();
     let completed = Handoff::new();
@@ -1629,15 +1596,13 @@ fn a_completion_edge_after_the_argmax_finds_its_keys_on_the_host() {
     let mut spec = StageGraphSpec::new();
     let argmax = spec.stage(StageSpec {
         name: "argmax",
-        ordered: None,
         lanes: vec![LaneId(0)],
     });
     let read = spec.stage(StageSpec {
         name: "read",
-        ordered: None,
         lanes: vec![],
     });
-    spec.edge(argmax, read, EdgeKind::Completion);
+    spec.edge(argmax, read, EdgeKind::Completion).unwrap();
     let graph = StageGraph::new(
         spec,
         vec![
@@ -1646,23 +1611,17 @@ fn a_completion_edge_after_the_argmax_finds_its_keys_on_the_host() {
                 seen: Arc::clone(&seen),
             }),
         ],
-        GraphRuntime {
-            stages: Arc::clone(&lake) as Arc<dyn FrameSink>,
-            completions,
-            lanes,
-            retries: Arc::new(RetryCounts::default()),
-            retry_backstop: DEFAULT_RETRY_BACKSTOP,
-        },
+        rig.typed.runtime(),
+        host.lattice(),
+        NonZeroUsize::MIN,
         move |_quantum, outcome| retired.send(outcome == QuantumOutcome::Completed),
     )
     .unwrap();
-    let unit = lake.admit().unwrap();
-    let _ = graph.start(quantum, Arc::new(AtomicBool::new(false)), Vec::new());
+    let _ = graph.start(quantum, [], None);
     let wait = Duration::from_secs(60);
     let (key, completed) = (seen.wait(wait), completed.wait(wait));
-    drop(unit);
-    lake.complete_gracefully();
-    lattice.close();
+    graph.complete_gracefully();
+    host.close();
     assert_eq!(completed, Ok(true), "the quantum completed");
     assert_eq!(key.map(|key| key & 0xFFFF_FFFF), Ok(0xFFFF_FFFF - 4242));
 }
@@ -2253,7 +2212,7 @@ fn every_stage_launches_eagerly_on_a_lane_and_the_selection_is_made() {
         Ok::<(), CudaError>(())
     });
     rig.sync();
-    assert!(DeviceQueue::completed(&**rig.typed.lane(0)) >= marker.value);
+    assert!(Timeline::completed(&**rig.typed.lane(0)) >= marker.value);
     assert_eq!(selection.token(0), Some(31_337));
     let tokens = download(&sequence.device.scratch.draft().unwrap().tokens);
     assert_eq!(tokens[4..8], 31_337i32.to_ne_bytes(), "the drafted token was passed on");

@@ -19,17 +19,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use euhedral_inference_cuda::PinnedPool;
+use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_cuda::{CudaLibrary, SubmitMode};
-use euhedral_inference_engine::model::{LayerKind, ModelConfig};
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::SelectionPool;
 use euhedral_inference_engine::stages::{DenseQuantum, InputRecordRef, QuantumKind};
-use euhedral_inference_engine::state::attention::AttentionScratch;
-use euhedral_inference_engine::state::gdn::GdnStates;
-use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
-use euhedral_inference_engine::state::released::ReleasedBuffers;
-use euhedral_inference_engine::state::{SequenceDevice, SequenceState};
-use euhedral_inference_engine::workspace::{Workspace, WorkspaceRows};
+use euhedral_inference_engine::state::SequenceState;
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::state::SequenceDevice;
+use euhedral_inference_model::state::attention::AttentionScratch;
+use euhedral_inference_model::state::gdn::GdnStates;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::WorkspaceRows;
 use euhedral_inference_settings::KvFormat;
 
 #[test]

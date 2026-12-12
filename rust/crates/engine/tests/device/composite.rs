@@ -28,9 +28,10 @@ use euhedral_inference_edrl::{
 use euhedral_inference_engine::generation::{
     GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
-use euhedral_inference_engine::model::{TRELLIS_COMPANIONS, is_companion};
-use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::{Composite, EngineRuntime, Replacement};
+use euhedral_inference_model::inventory::TRELLIS_COMPANIONS;
+use euhedral_inference_model::sampling::SamplingConfig;
+use euhedral_inference_model::weights::is_companion;
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{ModelSettings, Settings};
 

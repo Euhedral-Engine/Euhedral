@@ -7,24 +7,37 @@
     reason = "a test helper: a failed unwrap is the failure"
 )]
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
 use euhedral_gpu::{StreamOptions, open_shared_lanes};
-use euhedral_graph::{LaneId, LanePool};
+use euhedral_graph::{Clock, DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, LanePool, RetryCounts};
 use euhedral_inference_cuda::lanes::{open_device, open_lane_set};
 use euhedral_inference_cuda::launch::load::load;
 use euhedral_inference_cuda::{CudaLibrary, DevicePtr, PinnedBuffer};
-use euhedral_inference_engine::kernels::kernel_sources;
+use euhedral_inference_engine::runtime::GraphSeat;
 use euhedral_inference_engine::stages::LaneTable;
+use euhedral_inference_model::kernels::kernel_sources;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_io::AsyncIoOptions;
+
+/// A host runtime whose lattice runs the frames of the graphs a test builds, and whose dead letters drop theirs.
+pub fn host() -> Arc<HostRuntime> {
+    let settings = Settings::with_model(ModelSettings::default());
+    Arc::new(
+        HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _reason| drop(frame))
+            .expect("the host starts"),
+    )
+}
 
 /// The lanes of a test: `compute` lanes with ids from 0, then the owner's lane, which graphs are not
 /// homed on, and the kernels loaded on the device.
 pub struct Typed {
     pub gpu: Arc<CudaGpu>,
     pub table: LaneTable,
-    /// The lanes as queues, for the graph runtime and the completions.
+    /// The lanes as queues, for the graph runtime.
     pub queues: Arc<LanePool>,
     pub library: Arc<CudaLibrary>,
 }
@@ -68,6 +81,21 @@ impl Typed {
             gpu,
             library: Arc::clone(library),
         }
+    }
+
+    /// What a graph on these lanes shares: the lanes, a wall clock and the retry counts.
+    pub fn runtime(&self) -> GraphRuntime {
+        GraphRuntime {
+            lanes: Arc::clone(&self.queues),
+            clock: Clock::wall(),
+            retries: Arc::new(RetryCounts::default()),
+            retry_backstop: DEFAULT_RETRY_BACKSTOP,
+        }
+    }
+
+    /// Where the graphs of an executor run: these lanes, on the lattice of `host`, one partition, a healthy device.
+    pub fn seat(&self, host: &HostRuntime) -> GraphSeat {
+        GraphSeat::over(self.runtime(), Arc::clone(host.lattice()), NonZeroUsize::MIN, || false)
     }
 
     /// The lane `id`.

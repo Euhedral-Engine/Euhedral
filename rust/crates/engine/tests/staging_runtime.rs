@@ -10,42 +10,37 @@
     reason = "a test file: a failed unwrap is the failure, and the test locks its records and waits, bounded"
 )]
 
-use std::any::Any;
 use std::collections::{BTreeSet, HashMap};
-use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
-use euhedral_core::generics::{FrameSink, LatticeSource};
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::fake::{FakeGpu, FakeKernel, FakeModule, FakeQueue};
 use euhedral_gpu::{Args, CompileOptions, LaneEnqueue, Launch, Module};
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, Gate, GateRef, GraphRuntime, Lake, LaneId,
-    QuantumOutcome, QuantumRef, Stage, StageCx, StageError, StageGraph, StageId, Submitted, UnitGuard,
+    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, Gate, GateRef, GraphRuntime, LaneId, QuantumOutcome,
+    QuantumRef, Stage, StageCx, StageError, StageGraph, StageId, Submitted,
 };
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_cuda::lanes::open_lane_set;
-use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
 use euhedral_inference_engine::generation::{check_marker_rings, markers_in_flight, staging_ring};
-use euhedral_inference_engine::model::{LayerIndex, ModelConfig, Residence, Role, WeightRef, object_key};
 use euhedral_inference_engine::plan::{Formats, Plan, PlanBuildError, StageKind, StagingRing, View, WeightLookup};
 use euhedral_inference_engine::quantum::{Dependency, Predecessor, external_edges};
-use euhedral_inference_engine::residency::offload::StagingGeometry;
-use euhedral_inference_engine::residency::planner::{ResidencyPlan, plan as residency};
 use euhedral_inference_engine::runtime::stage_ring_for;
 use euhedral_inference_engine::stages::{Unmarked, submit_on};
-use euhedral_inference_runtime::lattice_config;
-use euhedral_inference_settings::{ModelSettings, Settings, TrellisKernelSettings};
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
+use euhedral_inference_model::residency::offload::StagingGeometry;
+use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency};
+use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef, object_key};
+use euhedral_inference_settings::TrellisKernelSettings;
 
 mod common;
 
 use common::{config, rco_table, settings};
 
-const BOUND: Duration = Duration::from_secs(20);
 const SLOTS: usize = 3;
 
 type Logs = (
@@ -173,11 +168,7 @@ impl Fixture {
 /// What a quantum of `plan`'s `view` offers the quantum behind it, as the executor's `Started` does.
 fn offered(plan: &Plan, view: View) -> (StageId, StageId, Vec<Option<StageId>>) {
     let units = plan.unit_stages(view).unwrap().len();
-    (
-        StageId(0),
-        StageId((units - 1) as u16),
-        plan.slot_readers(view).to_vec(),
-    )
+    (StageId(0), StageId(units - 1), plan.slot_readers(view).to_vec())
 }
 
 fn predecessor(offer: &(StageId, StageId, Vec<Option<StageId>>)) -> Predecessor<'_> {
@@ -454,96 +445,34 @@ impl Stage<Q, FakeQueue> for Unit {
     }
 }
 
-/// What the rig handed to the lake and what came back: every frame is counted in and counted out when it finishes.
-#[derive(Default)]
-struct Traffic {
-    offered: AtomicUsize,
-    finished: AtomicUsize,
+/// The receiver of the graph's source: the frames a request delivers wait in its queue for the test thread.
+struct Collect(Producer<FrameBox, Multi>);
+
+impl LatticeTerminal for Collect {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
 }
 
-impl Traffic {
-    /// Whether every frame handed to the lake has finished.
-    fn balanced(&self) -> bool {
-        self.finished.load(Ordering::SeqCst) == self.offered.load(Ordering::SeqCst)
-    }
-}
-
-/// A frame that counts its own end and is otherwise the frame it wraps.
-struct Counted {
-    inner: Box<dyn Frame>,
-    traffic: Arc<Traffic>,
-}
-
-impl Frame for Counted {
-    fn header(&self) -> &FrameHeader {
-        self.inner.header()
+impl LatticeReceiver for Collect {
+    fn push(&self, frame: FrameBox) {
+        assert!(self.0.offer(frame).is_ok(), "the delivery queue has room");
     }
 
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        self.inner.header_mut()
-    }
+    fn on_complete(&self) {}
 
-    fn execute(&mut self) -> Result<(), FrameError> {
-        self.inner.execute()
-    }
-
-    fn is_alive(&self) -> bool {
-        self.inner.is_alive()
-    }
-
-    fn kill(&self) {
-        self.inner.kill();
-    }
-
-    fn do_finally(self: Box<Self>) {
-        let Counted { inner, traffic } = *self;
-        inner.do_finally();
-        traffic.finished.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn do_finally_with_error(self: Box<Self>, error: FrameError) {
-        let Counted { inner, traffic } = *self;
-        inner.do_finally_with_error(error);
-        traffic.finished.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-/// The lake, counting what is offered to it.
-struct Counting {
-    lake: Arc<Lake>,
-    traffic: Arc<Traffic>,
-}
-
-impl FrameSink for Counting {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
-        self.traffic.offered.fetch_add(1, Ordering::SeqCst);
-        let counted = Box::new(Counted {
-            inner: frame,
-            traffic: Arc::clone(&self.traffic),
-        });
-        self.lake.offer(counted).inspect_err(|_| {
-            // Refused: the frame goes back to its owner, who does not run it.
-            self.traffic.offered.fetch_sub(1, Ordering::SeqCst);
-        })
-    }
+    fn on_error(&self, _failure: Failure) {}
 }
 
 struct Rig {
-    traffic: Arc<Traffic>,
     gpu: Arc<FakeGpu>,
     graph: Arc<StageGraph<Q, FakeQueue>>,
-    lattice: Arc<ControlPlaneLattice>,
-    lake: Arc<Lake>,
-    unit: Option<UnitGuard>,
-    completions: Arc<Completions>,
+    source: Arc<dyn LatticeSource>,
+    frames: Consumer<FrameBox, Multi>,
     log: Arc<Mutex<Vec<(u32, usize)>>>,
     held: Arc<Mutex<Vec<(u32, usize)>>>,
     gates: Arc<Mutex<HashMap<(u32, usize), Gate>>>,
     retired: Arc<Mutex<Vec<(u32, QuantumOutcome)>>>,
     view: View,
     plan: Arc<Plan>,
-    /// The completions hold the lanes weakly: the rig keeps them alive.
-    _lanes: Box<dyn Any>,
 }
 
 fn rig(view: View) -> Rig {
@@ -564,18 +493,6 @@ fn rig(view: View) -> Rig {
     let lanes = open_lane_set(&gpu, compute, 4096, 2, 4).unwrap().lanes;
     let staging_lane = LaneId((compute + 2) as u16);
     let plan = Arc::new(fixture.staged(&fixture.selection(), staging_lane));
-    let completions = Completions::new(&lanes.queues);
-    let keep: Box<dyn Any> = Box::new((Arc::clone(&lanes.queues), Arc::clone(&lanes.pool)));
-    let lattice = ControlPlaneLattice::new(lattice_config(&Settings::with_model(ModelSettings::default()))).unwrap();
-    let lake = Lake::new(
-        Arc::clone(&lattice),
-        NonZeroUsize::new(2).unwrap(),
-        Duration::from_secs(1),
-    );
-    lattice
-        .add_upstream(Arc::clone(&completions) as Arc<dyn LatticeSource>)
-        .unwrap();
-    let unit = lake.admit().unwrap();
     let units = plan.unit_stages(view).unwrap().len();
     let word = gpu.alloc(4);
     let (log, held, gates): Logs = Default::default();
@@ -592,45 +509,39 @@ fn rig(view: View) -> Rig {
         })
         .collect();
     let retired: Arc<Mutex<Vec<(u32, QuantumOutcome)>>> = Arc::default();
-    let traffic = Arc::new(Traffic::default());
     let record = Arc::clone(&retired);
-    let graph = StageGraph::new(
+    let graph = StageGraph::new_unattached(
         plan.spec_homed(view, 0, compute).unwrap().unwrap(),
         stages,
         GraphRuntime {
-            stages: Arc::new(Counting {
-                lake: Arc::clone(&lake),
-                traffic: Arc::clone(&traffic),
-            }),
-            completions: Arc::clone(&completions),
             lanes: Arc::clone(&lanes.pool),
+            clock: Clock::wall(),
             retries: Arc::default(),
             retry_backstop: DEFAULT_RETRY_BACKSTOP,
         },
         move |quantum: Q, outcome| lock(&record).push((quantum.0, outcome)),
     )
     .unwrap();
+    let source = graph.source().expect("an unattached graph has a source");
+    let queue = MpmcQueue::<FrameBox>::bounded(256);
+    Arc::clone(&source).add_downstream(Arc::new(Collect(queue.producer())));
     Rig {
-        traffic,
         gpu,
         graph,
-        lattice,
-        lake,
-        unit: Some(unit),
-        completions,
+        source,
+        frames: queue.consumer(),
         log,
         held,
         gates,
         retired,
         view,
         plan,
-        _lanes: keep,
     }
 }
 
 impl Rig {
     /// Starts quantum `id` behind `after` (each with the quantum it names), with the edges the executor gives it.
-    fn start(&self, id: u32, kill: &Arc<AtomicBool>, after: &[(&QuantumRef, &Offer)]) -> QuantumRef {
+    fn start(&self, id: u32, after: &[(&QuantumRef, &Offer)]) -> QuantumRef {
         let predecessors: Vec<Predecessor<'_>> = after.iter().map(|(_, offer)| predecessor(offer)).collect();
         let external = external_edges(self.plan.first_transfers(self.view), &predecessors)
             .into_iter()
@@ -640,57 +551,56 @@ impl Rig {
                 to_stage: edge.to_stage,
                 kind: EdgeKind::Submission,
             });
-        self.graph.start(Q(id), Arc::clone(kill), external)
+        self.graph
+            .start(Q(id), external, Some(0))
+            .unwrap_or_else(|_| panic!("the graph refused quantum {id}"))
     }
 
     fn offer(&self) -> Offer {
         offered(&self.plan, self.view)
     }
 
-    /// Runs the device until everything the rig handed to the lake has finished and no completion is in flight: what
-    /// can run has run. Bounded: a frame that never finishes fails the test, naming what is left.
-    fn settle(&self) {
-        let deadline = Instant::now() + BOUND;
+    /// Runs the frames the graph has ready, on this thread; whether any ran.
+    fn pump(&self) -> bool {
+        let mut ran = false;
         loop {
-            let ran = self.gpu.run_until_idle();
-            if ran == 0 && self.completions.pending() == 0 && self.traffic.balanced() {
-                return;
+            let mut frame = self.frames.poll();
+            if frame.is_none() {
+                self.source.pull(&mut |next| frame = Some(next), &mut |_| false, 1);
             }
-            assert!(
-                Instant::now() < deadline,
-                "the frames never finished: {} offered, {} finished, {} completions pending",
-                self.traffic.offered.load(Ordering::SeqCst),
-                self.traffic.finished.load(Ordering::SeqCst),
-                self.completions.pending()
-            );
-            thread::yield_now();
+            if frame.is_none() {
+                self.source.request(1);
+                frame = self.frames.poll();
+            }
+            let Some(frame) = frame else { return ran };
+            DefaultExecutor::new().run(frame);
+            ran = true;
         }
     }
 
-    fn settle_until(&self, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + BOUND;
-        while !done() {
-            let (ran, last) = {
-                let log = lock(&self.log);
-                (log.len(), log.last().copied())
-            };
-            let tail: Vec<String> = {
-                let ops = self.gpu.log();
-                ops.iter().rev().take(4).map(|op| format!("{op:?}")).collect()
-            };
-            assert!(
-                Instant::now() < deadline,
-                "pending {} idle {} tail {tail:?}; the quanta did not finish in time: {} units ran of {} per quantum, {:?} retired, {} held, last {:?}",
-                self.completions.pending(),
-                self.gpu.run_until_idle(),
-                ran,
-                self.plan.unit_stages(self.view).unwrap().len(),
-                lock(&self.retired).iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                lock(&self.gates).len(),
-                last
-            );
-            self.settle();
+    /// Runs the device and the frames until nothing moves: what can run has run.
+    fn settle(&self) {
+        for _ in 0..10_000 {
+            let ran = self.gpu.run_until_idle();
+            if !self.pump() && ran == 0 {
+                return;
+            }
         }
+        panic!("the device never went idle: work keeps being submitted");
+    }
+
+    /// Settles, then checks `done`: nothing is left that could still make it true.
+    fn settle_until(&self, done: impl Fn() -> bool) {
+        self.settle();
+        assert!(
+            done(),
+            "the quanta did not finish: {} units ran of {} per quantum, {:?} retired, {} held, last {:?}",
+            lock(&self.log).len(),
+            self.plan.unit_stages(self.view).unwrap().len(),
+            lock(&self.retired).iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            lock(&self.gates).len(),
+            lock(&self.log).last().copied()
+        );
     }
 
     fn ran(&self, quantum: u32, unit: usize) -> bool {
@@ -707,7 +617,6 @@ impl Rig {
 }
 
 type Offer = (StageId, StageId, Vec<Option<StageId>>);
-
 /// The unit of the predecessor whose slot is read last, and the other first transfers of the next quantum.
 #[test]
 fn a_copy_overlaps_the_tail_of_the_previous_quantum_and_never_its_reader() {
@@ -717,21 +626,21 @@ fn a_copy_overlaps_the_tail_of_the_previous_quantum_and_never_its_reader() {
         .2
         .iter()
         .enumerate()
-        .filter_map(|(slot, reader)| reader.map(|reader| (slot, usize::from(reader.0))))
+        .filter_map(|(slot, reader)| reader.map(|reader| (slot, reader.0)))
         .max_by_key(|&(_, reader)| reader)
         .unwrap();
     let transfers: Vec<(usize, usize)> = rig
         .plan
         .first_transfers(rig.view)
         .iter()
-        .map(|&(slot, unit)| (slot, usize::from(unit.0)))
+        .map(|&(slot, unit)| (slot, unit.0))
         .collect();
     lock(&rig.held).push((1, late_reader));
-    let first = rig.start(1, &Arc::default(), &[]);
+    let first = rig.start(1, &[]);
     rig.settle();
     assert!(rig.ran(1, 0), "the first quantum started");
     assert!(!rig.ran(1, late_reader), "its last reader is held");
-    let second = rig.start(2, &Arc::default(), &[(&first, &offer)]);
+    let second = rig.start(2, &[(&first, &offer)]);
     drop(first);
     rig.settle_until(|| {
         transfers
@@ -764,57 +673,10 @@ fn a_copy_overlaps_the_tail_of_the_previous_quantum_and_never_its_reader() {
     );
 }
 
-/// A killed quantum's stages never run, and a later quantum's slot edges still arrive: its copies run and it retires.
-#[test]
-fn a_killed_predecessors_slot_edges_still_arrive() {
-    let rig = rig(View::Decode);
-    let offer = rig.offer();
-    let reader = offer
-        .2
-        .iter()
-        .flatten()
-        .map(|reader| usize::from(reader.0))
-        .min()
-        .unwrap();
-    lock(&rig.held).push((1, reader));
-    let kill = Arc::new(AtomicBool::new(false));
-    let first = rig.start(1, &kill, &[]);
-    rig.settle();
-    let second = rig.start(2, &Arc::default(), &[(&first, &offer)]);
-    drop(first);
-    rig.settle();
-    for &(_, unit) in rig.plan.first_transfers(rig.view) {
-        assert!(!rig.ran(2, usize::from(unit.0)), "the copies wait for the held reader");
-    }
-    kill.store(true, Ordering::Release);
-    rig.release(1, reader);
-    drop(second);
-    rig.settle_until(|| lock(&rig.retired).len() == 2);
-    let retired = lock(&rig.retired);
-    let outcome = |id: u32| {
-        retired
-            .iter()
-            .find(|(quantum, _)| *quantum == id)
-            .map(|(_, outcome)| outcome.clone())
-    };
-    assert_eq!(
-        outcome(2),
-        Some(QuantumOutcome::Completed),
-        "the next quantum ran to its end"
-    );
-    assert_ne!(
-        outcome(1),
-        Some(QuantumOutcome::Completed),
-        "the killed quantum did not"
-    );
-    assert!(rig.ran(2, 0));
-    assert!(!rig.ran(1, reader));
-}
-
 #[test]
 fn control_one_quantum_alone_retires() {
     let rig = rig(View::Decode);
-    drop(rig.start(1, &Arc::default(), &[]));
+    drop(rig.start(1, &[]));
     rig.settle_until(|| lock(&rig.retired).len() == 1);
 }
 
@@ -822,9 +684,9 @@ fn control_one_quantum_alone_retires() {
 fn control_a_second_quantum_after_a_finished_one_retires() {
     let rig = rig(View::Decode);
     let offer = rig.offer();
-    let first = rig.start(1, &Arc::default(), &[]);
+    let first = rig.start(1, &[]);
     rig.settle();
-    let second = rig.start(2, &Arc::default(), &[(&first, &offer)]);
+    let second = rig.start(2, &[(&first, &offer)]);
     drop((first, second));
     rig.settle_until(|| lock(&rig.retired).len() == 2);
 }
@@ -832,16 +694,14 @@ fn control_a_second_quantum_after_a_finished_one_retires() {
 #[test]
 fn control_a_second_quantum_with_no_edges_retires() {
     let rig = rig(View::Decode);
-    let first = rig.start(1, &Arc::default(), &[]);
-    let second = rig.start(2, &Arc::default(), &[]);
+    let first = rig.start(1, &[]);
+    let second = rig.start(2, &[]);
     drop((first, second));
     rig.settle_until(|| lock(&rig.retired).len() == 2);
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        self.unit.take();
-        self.lake.complete_gracefully();
-        self.lattice.close();
+        self.graph.complete();
     }
 }

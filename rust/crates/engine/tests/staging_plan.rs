@@ -12,17 +12,19 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use euhedral_graph::{Completions, LaneId};
+use euhedral_graph::LaneId;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, HostWeightsArena};
-use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
-use euhedral_inference_engine::model::{LayerIndex, ModelConfig, Residence, Role, WeightRef, Weights, object_key};
 use euhedral_inference_engine::plan::{
     DECODE_MAX_ROWS, Formats, Plan, PlanBuildError, StageKind, StagingRing, View, WeightLookup,
 };
 use euhedral_inference_engine::residency::disk::{DiskReader, ReadDone, ReadPort, ReadSpec};
-use euhedral_inference_engine::residency::offload::WindowGeometry;
-use euhedral_inference_engine::residency::planner::{ResidencyPlan, plan as residency};
+use euhedral_inference_engine::residency::weights::Weights;
 use euhedral_inference_engine::stages::transfer::DiskTier;
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
+use euhedral_inference_model::residency::offload::WindowGeometry;
+use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency};
+use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef, object_key};
 use euhedral_inference_settings::TrellisKernelSettings;
 
 mod common;
@@ -586,7 +588,7 @@ fn check_units(staged: &Plan, resident: &Plan, view: View) {
             .rfind(|(index, _)| index % slots == slot)
             .unwrap()
             .1;
-        let unit = &units[usize::from(reader.0)];
+        let unit = &units[reader.0];
         assert_eq!(
             unit.last(),
             Some(last),
@@ -694,13 +696,13 @@ fn the_plan_names_each_slots_last_reader_and_first_transfer() {
             for (slot, reader) in readers.iter().enumerate() {
                 let last = uses.iter().enumerate().rfind(|(index, _)| index % slots == slot);
                 let expected = last.map(|(_, &(_, consumer))| unit_of(&plan, view, consumer));
-                assert_eq!(reader.map(|id| usize::from(id.0)), expected, "{view:?}: slot {slot}");
+                assert_eq!(reader.map(|id| id.0), expected, "{view:?}: slot {slot}");
             }
             let first = plan.first_transfers(view);
             assert_eq!(first.len(), slots.min(uses.len()), "{view:?}");
             for &(slot, id) in first {
                 let (transfer, _) = uses[slot];
-                let unit = usize::from(id.0);
+                let unit = id.0;
                 assert_eq!(plan.units(view).unwrap()[unit], vec![transfer], "{view:?}: slot {slot}");
                 assert!(
                     plan.unit_edges(view).unwrap()[unit].is_empty(),
@@ -775,7 +777,7 @@ fn a_view_with_disk_uses_is_never_captured_and_the_draft_views_still_are() {
         slot_bytes: 1 << 30,
     };
     let reader = DiskReader::new(Arc::new(NoPort), geometry, Box::new(|_| false));
-    let tier = DiskTier::detached(reader, geometry, Completions::without_lanes());
+    let tier = DiskTier::detached(reader, geometry);
     let ring = fixture.ring(&chosen, 2);
     let plan = Plan::build_tiered(
         &fixture.config,

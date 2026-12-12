@@ -27,8 +27,8 @@ use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
-use euhedral_inference_engine::state::kv::KvCache;
+use euhedral_inference_model::sampling::SamplingConfig;
+use euhedral_inference_model::state::kv::KvCache;
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{
     Auto, ByteSize, GdnPromptRecurrence, KvFormat, ModelSettings, Settings, SingleTermMask,
