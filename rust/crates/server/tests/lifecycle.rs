@@ -19,9 +19,10 @@ use std::thread::spawn;
 use std::time::{Duration, Instant};
 
 use common::{HANG_GUARD, chat, closed_by_server, exchange, gauge, idle_connection, status, try_exchange, until};
+use euhedral_inference_api_server::Generation;
 use euhedral_inference_api_server::scripted::{MODEL_ID, Script};
 use euhedral_inference_server::exit_codes::{EXIT_SIGINT, EXIT_SIGTERM, EXIT_START_FAILED};
-use euhedral_inference_server::scripted::{start, start_scripted, start_with};
+use euhedral_inference_server::scripted::{start, start_scripted};
 use euhedral_inference_server::{Close, StartError, defaults, limits, load_settings, serve};
 use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
 
@@ -103,12 +104,13 @@ fn a_stop_that_a_hung_generation_outlasts_is_forced_at_the_timeout() {
     // The generation never ends, so the graceful stop cannot finish: the timeout forces it. It is the only deadline,
     // and what it forces is the connections and the backend.
     settings.server.shutdown_timeout = Duration::from_millis(1);
-    let code = returns({
+    let (code, generations) = returns({
         let clients = clients.clone();
         move || {
-            serve(
+            let (started, backend) = start_scripted(&settings, Script::Hung).expect("a scripted backend");
+            let code = serve(
                 &settings,
-                |settings| start_with(settings, Script::Hung),
+                |_| Ok(started),
                 |addr| {
                     let running = clients.clone();
                     spawn(move || {
@@ -130,10 +132,14 @@ fn a_stop_that_a_hung_generation_outlasts_is_forced_at_the_timeout() {
                     });
                     EXIT_SIGTERM
                 },
-            )
+            );
+            (code, backend.generations())
         }
     });
     assert_eq!(code, EXIT_SIGTERM);
+    // The generation that ignored the interruption was ended by the backend's close.
+    assert_eq!(generations.len(), 1);
+    assert!(generations[0].is_cancelled());
     drop(clients);
     let (running, queued) = answered(&answers);
     // The connections were killed: the queued request got no reply and the running one's stream never ended.

@@ -117,9 +117,10 @@ fn unary_and_refused_requests_complete_on_one_http1_connection() {
         let (status, answer) = read_response(&mut raw);
         assert_eq!(status, refused, "{target}: {answer}");
     }
-    // The connection is still open after all of them.
-    assert_eq!(raw.read_for(Duration::from_millis(50)), Some(String::new()));
     fx.backend.set_available(true);
+    // The connection is still usable after all of them.
+    raw.send("GET /health HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert_eq!(read_response(&mut raw).0, 200);
     fx.finish();
 }
 
@@ -228,7 +229,7 @@ fn a_graceful_stop_finishes_the_stream_in_flight_and_refuses_new_requests() {
     assert!(fx.backend.generations()[0].emit_held("Hi"));
     assert!(fx.backend.generations()[0].finish_held_ok(1, true));
     let seen = stream.read_until("0\r\n\r\n");
-    assert!(seen.contains("[DONE]") || seen.contains("Hi"), "{seen}");
+    assert!(seen.contains("[DONE]") && seen.contains("Hi"), "{seen}");
     reported
         .recv_timeout(HANG_GUARD)
         .expect("the server did not report that it stopped");
