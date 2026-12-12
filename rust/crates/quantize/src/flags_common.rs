@@ -10,7 +10,7 @@ use std::time::Duration;
 use euhedral_inference_quantization::kld::Reference;
 use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings, SpeculationMode, load_file, process_env};
 
-/// The longest a score takes: a bound on the wait, not a rate.
+/// The longest a command's run takes: a bound on the wait, not a rate.
 pub(crate) const LONGEST_RUN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// The library the build puts the CUDA layer in, where this platform has one; other platforms name it.

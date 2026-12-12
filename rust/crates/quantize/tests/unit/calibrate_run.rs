@@ -4,15 +4,15 @@ use std::time::Duration;
 
 use euhedral_inference_quantization::calibrate::{CalibrateError, Plan, Stages, Then};
 use euhedral_inference_runtime::Handoff;
-use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, CpuList, ModelSettings, Settings};
 
 use super::{Ended, drive_to_end};
 use crate::rig::Rig;
 
-/// The longest a test waits for an end that must come.
 /// What a run of `drive_to_end` ends with.
 type Outcome = Result<Ended, String>;
 
+/// The longest a test waits for an end that must come.
 const HANG: Duration = Duration::from_secs(60);
 
 /// Stages whose first call never ends by itself: it holds its continuation, as a pass on the card does.
@@ -54,7 +54,10 @@ impl Stages for Held {
 }
 
 fn rig() -> Rig {
-    Rig::start(&Settings::with_model(ModelSettings::default())).unwrap()
+    let mut settings = Settings::with_model(ModelSettings::default());
+    // Two workers: a test host does not need a lattice worker per core, and starting and closing one does.
+    settings.host.cpus = Auto::Value(CpuList::parse("0-1").unwrap());
+    Rig::start(&settings).unwrap()
 }
 
 /// Runs `drive_to_end` on its own thread over stages that never end; gives the rig and the handoff of its result.

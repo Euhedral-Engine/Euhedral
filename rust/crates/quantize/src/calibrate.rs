@@ -703,9 +703,10 @@ fn calibrated(
     drive_to_end(rig, Arc::new(calibration), plan, Calibration::strand)
 }
 
-/// Drives `stages` through `plan` and waits for the frame that ends it. When the host is closed by force, `strand`
-/// runs after the lattice's close on the pass that still runs, which tells this caller its run was cut off. Without
-/// it the caller would wait for a continuation no frame can run.
+/// Drives `stages` through `plan` and waits for the frame that ends it. Once the host's close has reached the lattice,
+/// graceful or forced, `strand` runs on the pass that still runs, which tells this caller its run was cut off; a run
+/// that has ended is gone by then and is not touched. Without it the caller would wait for a continuation no frame
+/// can run.
 #[allow(
     clippy::disallowed_methods,
     reason = "a binary: its main thread waits for the one completion of the run"
@@ -716,7 +717,8 @@ fn drive_to_end<S: Stages>(rig: &Rig, stages: Arc<S>, plan: Plan, strand: fn(&S)
         if let Some(stages) = running.upgrade() {
             strand(&stages);
         }
-    });
+    })
+    .map_err(|refused| format!("the calibration could not hook the host's close: {refused}"))?;
     let (sender, receiver) = mpsc::channel();
     drive(
         stages,

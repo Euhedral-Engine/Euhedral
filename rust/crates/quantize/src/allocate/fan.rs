@@ -122,13 +122,16 @@ mod tests {
 
     use std::time::Instant;
 
-    use euhedral_inference_settings::load_for_tool;
+    use euhedral_inference_settings::{Auto, CpuList, load_for_tool};
 
     use super::*;
     use crate::rig::Rig;
 
     fn rig() -> Rig {
-        Rig::start(&load_for_tool(&[], &|_| None).unwrap()).unwrap()
+        let mut settings = load_for_tool(&[], &|_| None).unwrap();
+        // Two workers: a test host does not need a lattice worker per core, and starting and closing one does.
+        settings.host.cpus = Auto::Value(CpuList::parse("0-1").unwrap());
+        Rig::start(&settings).unwrap()
     }
 
     /// The deadline for a step that must happen; a run that reaches it is hung, and its failure says which step.
@@ -197,6 +200,7 @@ mod tests {
         let mut settings = load_for_tool(&[], &|_| None).unwrap();
         // Workers enough that a task offered too early would start while the first wave still holds the gate.
         settings.host.task_parallelism = 3;
+        settings.host.cpus = Auto::Value(CpuList::parse("0-1").unwrap());
         let rig = Rig::start(&settings).unwrap();
         let (sinks, count) = (1, 4);
         let fan = Arc::new(HostFan::new(Arc::clone(rig.host()), sinks, HANG).unwrap());
@@ -310,7 +314,7 @@ mod tests {
         gate.await_arrivals(1);
         let closed = Handoff::new();
         let sender = Arc::clone(&closed);
-        rig.after_close(move || sender.send(()));
+        rig.after_close(move || sender.send(())).unwrap();
         host.close_gracefully(Instant::now() + HANG);
         assert!(!closed.is_set(), "the host closed while a map was in flight");
         gate.open();

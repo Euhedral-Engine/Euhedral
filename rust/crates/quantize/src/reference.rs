@@ -3,21 +3,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_eval::reference::{DEFAULT_BATCH, DEFAULT_ROWS, Forcer, Options, tokenize, write};
 use euhedral_inference_quantization::kld::Reference;
 use euhedral_inference_settings::Settings;
 
+use crate::flags_common::LONGEST_RUN;
 use crate::flags_common::{Memory, Pass, default_library, engine_settings};
 use crate::rig::Rig;
 use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
 /// The context of a chunk when `--context` is not given.
 const DEFAULT_CONTEXT: usize = 2560;
-/// The longest a reference takes: a bound on the wait, not a rate.
-const LONGEST_RUN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// The most forced rows in one pass.
 const MOST_ROWS: usize = 8;
 /// The most rows in flight at once: `--rows` times `--batch`.
@@ -181,39 +179,36 @@ pub fn run(args: &[String]) -> Outcome {
     let vocabulary = runtime.config().vocab_size;
     let chunks = tokens.len();
     let forcer: Arc<dyn Forcer> = Arc::clone(&runtime) as Arc<dyn Forcer>;
-    let result = Rig::start(&settings).map(|rig| {
-        let ended = write(
-            rig.host(),
-            forcer,
-            &flags.out,
-            Reference {
-                context: flags.context,
-                vocabulary,
-                tokens,
-            },
-            Options {
-                stop_after: None,
-                rows: flags.rows,
-                batch: flags.batch,
-            },
-        );
-        let result = ended.wait(LONGEST_RUN);
-        rig.stop();
-        result
-    });
+    let rig = Rig::over(runtime.host());
+    let ended = write(
+        rig.host(),
+        forcer,
+        &flags.out,
+        Reference {
+            context: flags.context,
+            vocabulary,
+            tokens,
+        },
+        Options {
+            stop_after: None,
+            rows: flags.rows,
+            batch: flags.batch,
+        },
+    );
+    let result = ended.wait(LONGEST_RUN);
+    rig.stop();
     let shutdown = owner
         .shutdown(runtime)
         .err()
         .map_or_else(String::new, |error| format!("shutdown: {error}\n"));
     let mut outcome = match result {
-        Err(message) => failed(message),
-        Ok(Ok(Ok(written))) if written.finished => Outcome {
+        Ok(Ok(written)) if written.finished => Outcome {
             code: EXIT_OK,
             message: summary(&flags.out, chunks),
         },
-        Ok(Ok(Ok(written))) => failed(format!("stopped after {} of {chunks} chunks", written.completed)),
-        Ok(Ok(Err(error))) => failed(error.to_string()),
-        Ok(Err(_)) => failed("the reference did not finish in time".to_owned()),
+        Ok(Ok(written)) => failed(format!("stopped after {} of {chunks} chunks", written.completed)),
+        Ok(Err(error)) => failed(error.to_string()),
+        Err(_) => failed("the reference did not finish in time".to_owned()),
     };
     outcome.message.push_str(&shutdown);
     outcome

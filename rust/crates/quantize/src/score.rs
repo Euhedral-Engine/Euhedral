@@ -176,11 +176,9 @@ pub fn run(args: &[String]) -> Outcome {
         Ok(Err(error)) => return failed(format!("the engine did not load: {error}")),
         Err(_) => return failed("the engine did not finish loading".to_owned()),
     };
-    let result = Rig::start(&settings).and_then(|rig| {
-        let result = scored(&flags, &rig, &runtime, chunks);
-        rig.stop();
-        result
-    });
+    let rig = Rig::over(runtime.host());
+    let result = scored(&flags, &rig, &runtime, chunks);
+    rig.stop();
     let shutdown = owner
         .shutdown(runtime)
         .err()

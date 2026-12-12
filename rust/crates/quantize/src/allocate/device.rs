@@ -16,15 +16,13 @@ use euhedral_inference_quantization::kld::{self, Reference};
 use euhedral_inference_quantization::mixed::search::{Score, Scoring, SearchFailure};
 use euhedral_inference_quantization::mixed::{Allocation, QuantOption};
 use euhedral_inference_quantization::score::device::Geometry;
-use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::Settings;
 
 use crate::flags_common::LONGEST_RUN;
 
-/// What scoring a candidate needs besides the candidate.
+/// What scoring a candidate needs besides the candidate: each candidate's reads and scoring run on the host runtime of
+/// the engine it starts.
 pub(super) struct Device {
-    /// The host runtime the scorer's chains and the references' reads run on.
-    pub host: Arc<HostRuntime>,
     /// The engine's settings: the base artifact, a context that holds a reference's chunk, no speculation.
     pub settings: Settings,
     pub library: PathBuf,
@@ -74,7 +72,7 @@ impl Device {
     fn scored(&self, runtime: &Arc<EngineRuntime>) -> Result<Score, String> {
         let vocabulary = runtime.config().vocab_size;
         let batch = batch_for(Some(self.batch), runtime.sequences(), self.chunks)?;
-        let io = self.host.io();
+        let io = runtime.host().io();
         let mut references = Vec::new();
         for path in &self.references {
             let reference = kld::Reference::read(io, path)
@@ -103,7 +101,7 @@ impl Device {
             record_bytes,
             group: batch * self.rows,
         };
-        let scorer = Scorer::open(runtime, &self.host, geometry)
+        let scorer = Scorer::open(runtime, runtime.host(), geometry)
             .map_err(|error| format!("the scorer would not open: {error}"))?;
         let mut pooled: Vec<Vec<f64>> = Vec::new();
         let mut outcome = Ok(());
@@ -153,20 +151,12 @@ impl Scoring for Device {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a test: a failed unwrap is the failure")]
 mod tests {
-    use euhedral_inference_settings::{ModelSettings, load_for_tool};
-    use euhedral_io::AsyncIoOptions;
+    use euhedral_inference_settings::load_for_tool;
 
     use super::*;
 
     fn device(sources: &[(QuantOption, &str)]) -> Device {
-        let host = HostRuntime::start(
-            &Settings::with_model(ModelSettings::default()),
-            AsyncIoOptions::default(),
-            |frame, _| drop(frame),
-        )
-        .unwrap();
         Device {
-            host: Arc::new(host),
             settings: load_for_tool(&[], &|_| None).unwrap(),
             library: PathBuf::from("library"),
             base: QuantOption::Trellis3_0,

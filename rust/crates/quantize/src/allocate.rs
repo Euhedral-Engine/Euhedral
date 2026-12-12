@@ -197,7 +197,7 @@ fn free_bytes(flags: &Flags, library: &Path) -> Result<u64, String> {
 }
 
 /// The engine's side of scoring: its settings and what each candidate's engine is started with.
-fn device(rig: &Rig, settings_for: &Flags, library: &Path, mtp: bool) -> Result<Device, String> {
+fn device(settings_for: &Flags, library: &Path, mtp: bool) -> Result<Device, String> {
     let (mut context, mut chunks) = (0, 0);
     for path in &settings_for.references {
         let (wide, count) = dimensions(path)?;
@@ -226,7 +226,6 @@ fn device(rig: &Rig, settings_for: &Flags, library: &Path, mtp: bool) -> Result<
     )?;
     let depth = u8::try_from(settings_for.verify_rows - 1).map_err(|_| "--verify-rows is too large".to_owned())?;
     Ok(Device {
-        host: Arc::clone(rig.host()),
         settings,
         library: library.to_path_buf(),
         base: settings_for.base,
@@ -250,7 +249,7 @@ fn searched_on(rig: &Rig, settings: &Settings, flags: &Flags, library: &Path, in
         .map_err(|error| error.to_string())?
         .metadata();
     let config = ModelConfig::from(metadata);
-    let mut device = device(rig, flags, library, metadata.mtp_layer_count > 0)?;
+    let mut device = device(flags, library, metadata.mtp_layer_count > 0)?;
     let imported = match &flags.import_state {
         Some(path) => read_measured(rig.io(), path).map_err(|error| format!("--import-state: {error}"))?,
         None => Vec::new(),

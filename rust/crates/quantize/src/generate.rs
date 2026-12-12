@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_eval::generate::run::{Answerer, Options, start};
@@ -14,6 +13,7 @@ use euhedral_inference_eval::reference::read_tokenizer;
 use euhedral_inference_quantization::corpus::{self, Writer};
 use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings, load_file, process_env};
 
+use crate::flags_common::LONGEST_RUN;
 use crate::flags_common::default_library;
 use crate::rig::Rig;
 use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
@@ -26,8 +26,6 @@ const DEFAULT_BATCH: usize = 12;
 const MOST_BATCH: usize = 32;
 /// The share of prompts answered greedily when `--greedy-fraction` is not given.
 const DEFAULT_GREEDY_FRACTION: f64 = 0.25;
-/// The longest a run takes: a bound on the wait, not a rate.
-const LONGEST_RUN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// What the command line accepts, for the message that refuses another option.
 const OPTIONS: &str = "--artifact, --tokenizer (a checkpoint directory or an artifact), --out, --prompts (repeatable), \
 --max-tokens, --batch, --greedy-fraction, --limit, --host-mib, --workers, --config, --library (or --cuda-library)";
@@ -277,11 +275,9 @@ pub fn run(args: &[String]) -> Outcome {
         Ok(Err(error)) => return failed(format!("the engine did not load: {error}")),
         Err(_) => return failed("the engine did not finish loading".to_owned()),
     };
-    let result = Rig::start(&settings).and_then(|rig| {
-        let result = answered(&rig, &runtime, &flags, &settings, prompts, stops);
-        rig.stop();
-        result
-    });
+    let rig = Rig::over(runtime.host());
+    let result = answered(&rig, &runtime, &flags, &settings, prompts, stops);
+    rig.stop();
     let shutdown = owner
         .shutdown(runtime)
         .err()

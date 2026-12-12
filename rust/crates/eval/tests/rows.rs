@@ -19,7 +19,7 @@ use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, Log
 use euhedral_inference_eval::rows::{ReferenceRows, RowInput, RowSink, RowTask};
 use euhedral_inference_quantization::kld::{self, Reference};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, CpuList, ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 const FIELDS: usize = 2;
@@ -53,7 +53,9 @@ fn expected_fields(logits: &[u8], row: &kld::Row<'_>, forced: usize) -> [f64; FI
 }
 
 fn host() -> Arc<HostRuntime> {
-    let settings = Settings::with_model(ModelSettings::default());
+    let mut settings = Settings::with_model(ModelSettings::default());
+    // Two workers: a test host does not need a lattice worker per core, and starting and closing one does.
+    settings.host.cpus = Auto::Value(CpuList::parse("0-1").expect("a CPU list"));
     Arc::new(HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts"))
 }
 

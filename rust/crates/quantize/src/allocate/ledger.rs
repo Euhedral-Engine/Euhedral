@@ -172,13 +172,16 @@ mod tests {
     use std::fs::{read_to_string, write};
 
     use euhedral_inference_quantization::mixed::QuantOption;
-    use euhedral_inference_settings::load_for_tool;
+    use euhedral_inference_settings::{Auto, CpuList, load_for_tool};
 
     use super::*;
     use crate::rig::Rig;
 
     fn rig() -> Rig {
-        Rig::start(&load_for_tool(&[], &|_| None).unwrap()).unwrap()
+        let mut settings = load_for_tool(&[], &|_| None).unwrap();
+        // Two workers: a test host does not need a lattice worker per core, and starting and closing one does.
+        settings.host.cpus = Auto::Value(CpuList::parse("0-1").unwrap());
+        Rig::start(&settings).unwrap()
     }
 
     fn measured(name: &str, kl: f64) -> Measured {

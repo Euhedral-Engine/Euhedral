@@ -26,7 +26,7 @@ use euhedral_inference_eval::reference::{
 };
 use euhedral_inference_quantization::kld::{Reference, encode_head};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, CpuList, ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 const CONTEXT: usize = 12;
@@ -40,7 +40,9 @@ struct World {
 
 impl World {
     fn start() -> World {
-        let settings = Settings::with_model(ModelSettings::default());
+        let mut settings = Settings::with_model(ModelSettings::default());
+        // Two workers: a test host does not need a lattice worker per core, and starting and closing one does.
+        settings.host.cpus = Auto::Value(CpuList::parse("0-1").expect("a CPU list"));
         let host =
             HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts");
         World { host: Arc::new(host) }
