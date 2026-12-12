@@ -15,9 +15,8 @@
 
 use std::f64::consts::TAU;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::thread::yield_now;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{Gpu, StreamOptions};
@@ -26,7 +25,7 @@ use euhedral_inference_quantization::chain_pool;
 use euhedral_inference_quantization::kernels::{ModuleOptions, Modules};
 use euhedral_inference_quantization::score::device::{Finished, Geometry, Refused, ScoreKernels, ScoreLane, ScoreRow};
 use euhedral_inference_quantization::score::summary::FIELDS;
-use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
@@ -148,27 +147,20 @@ fn row(case: &Case) -> ScoreRow {
 
 /// Runs one group on `lane`, waiting for the host runtime to deliver the lane's retirement until it is done (a minute at most).
 fn run(lane: ScoreLane, rows: Vec<ScoreRow>) -> (ScoreLane, Vec<f64>) {
-    let slot: Arc<Mutex<Option<Finished>>> = Arc::default();
+    let slot = Handoff::<Finished>::new();
     let sink = Arc::clone(&slot);
-    let begun = lane.score(rows, Box::new(move |finished| *sink.lock().unwrap() = Some(finished)));
+    let begun = lane.score(rows, Box::new(move |finished| sink.send(finished)));
     if let Err(refused) = begun {
         let Refused { error, .. } = *refused;
         panic!("the group was refused: {error}");
     }
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        yield_now();
-        if let Some(finished) = slot.lock().unwrap().take() {
-            let values = finished
-                .result
-                .unwrap_or_else(|error| panic!("the group failed: {error}"));
-            return (finished.lane, values);
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the group never finished: its retirement did not arrive"
-        );
-    }
+    let finished = slot
+        .wait(Duration::from_secs(60))
+        .expect("the group never finished: its retirement did not arrive");
+    let values = finished
+        .result
+        .unwrap_or_else(|error| panic!("the group failed: {error}"));
+    (finished.lane, values)
 }
 
 fn close(label: &str, actual: f64, wanted: f64) {

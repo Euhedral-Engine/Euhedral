@@ -11,9 +11,8 @@
 
 use std::f64::consts::TAU;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{Gpu, Stream, StreamOptions};
@@ -26,7 +25,7 @@ use euhedral_inference_quantization::trellis::{
     Finished, QuantizeError, Quantized, Refused, Request, TrellisLane, TrellisSettings,
 };
 use euhedral_inference_quantization::{ChainPool, chain_pool};
-use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 use euhedral_memory::{LocationId, LocationKind, LocationSpec, OwnerId, OwnerSpec, Planner, Priority, Scope};
@@ -115,7 +114,7 @@ pub fn rig(settings: TrellisSettings) -> Rig {
     }
 }
 
-type Slot = Arc<Mutex<Option<Finished<TrellisLane, Quantized, QuantizeError>>>>;
+type Slot = Arc<Handoff<Finished<TrellisLane, Quantized, QuantizeError>>>;
 
 impl Rig {
     /// Quantizes with claims of exactly the bytes the lane says it takes, and pumps the lane's completions until the
@@ -133,25 +132,20 @@ impl Rig {
 
     /// Quantizes with the claims given.
     pub fn quantize_with(&mut self, request: &Request, claims: Claims) -> Result<Quantized, QuantizeError> {
-        let slot: Slot = Arc::new(Mutex::new(None));
+        let slot: Slot = Handoff::new();
         let sink = Arc::clone(&slot);
         let lane = self.lane.take().expect("the lane is idle");
         let begun = lane.quantize(request, claims, move |finished| {
-            *sink.lock().unwrap() = Some(finished);
+            sink.send(finished);
         });
         if let Err(refused) = begun {
             let Refused { lane, error } = *refused;
             self.lane = Some(lane);
             return Err(error);
         }
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let finished = loop {
-            thread::yield_now();
-            if let Some(finished) = slot.lock().unwrap().take() {
-                break finished;
-            }
-            assert!(Instant::now() < deadline, "the chain did not finish in two minutes");
-        };
+        let finished = slot
+            .wait(Duration::from_secs(120))
+            .expect("the chain did not finish in two minutes");
         let Finished {
             mut lane,
             scratch,

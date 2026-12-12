@@ -18,9 +18,8 @@
 mod support;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule, CudaStream};
 use euhedral_gpu::{Gpu, StreamOptions};
@@ -35,7 +34,7 @@ use euhedral_inference_quantization::mtp::train::settings::Window;
 use euhedral_inference_quantization::mtp::train::window::{Addresses, Mode, plan};
 use euhedral_inference_quantization::mtp::{Config, Drafter, DrafterKernels, Shape};
 use euhedral_inference_quantization::{ChainPool, chain_pool};
-use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 use support::gaussians;
@@ -238,28 +237,21 @@ impl Rig {
         }
     }
 
-    /// Runs `start` and pumps the lattice until its `done` has run.
+    /// Runs `start` and waits for its `done` to have run.
     fn wait<T: Send + 'static>(
         &self,
         start: impl FnOnce(Box<dyn FnOnce(Finished<TrainLane, T>) + Send>),
     ) -> (TrainLane, T) {
-        let slot: Arc<Mutex<Option<Finished<TrainLane, T>>>> = Arc::new(Mutex::new(None));
+        let slot = Handoff::<Finished<TrainLane, T>>::new();
         let sink = Arc::clone(&slot);
-        start(Box::new(move |finished| *sink.lock().unwrap() = Some(finished)));
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            thread::yield_now();
-            if let Some(finished) = slot.lock().unwrap().take() {
-                let value = finished
-                    .result
-                    .unwrap_or_else(|error| panic!("the call failed: {error}"));
-                return (finished.lane, value);
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the call never finished: its retirement did not arrive"
-            );
-        }
+        start(Box::new(move |finished| sink.send(finished)));
+        let finished = slot
+            .wait(Duration::from_secs(60))
+            .expect("the call never finished: its retirement did not arrive");
+        let value = finished
+            .result
+            .unwrap_or_else(|error| panic!("the call failed: {error}"));
+        (finished.lane, value)
     }
 
     fn read(&self, lane: TrainLane, address: u64, bytes: usize) -> (TrainLane, Vec<u8>) {

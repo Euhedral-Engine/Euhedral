@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::iter::once;
 use std::mem::forget;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::Arc;
@@ -220,6 +221,22 @@ pub struct Calibration {
     inner: Arc<Inner>,
 }
 
+impl Calibration {
+    /// The forced close for the owner that closed the host first: the pass that still runs is stranded and its
+    /// caller told `Unfenced`, which lets go of the run that holds this calibration. Call it after the host's close.
+    pub fn strand(&self) {
+        self.inner.pipeline.strand();
+    }
+}
+
+impl Drop for Calibration {
+    /// With no pass running, frees the pipeline's state. A pass that runs keeps the calibration alive through its
+    /// continuation: [`strand`](Calibration::strand) ends it.
+    fn drop(&mut self) {
+        self.inner.pipeline.close();
+    }
+}
+
 impl Debug for Calibration {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter.debug_struct("Calibration").finish_non_exhaustive()
@@ -412,7 +429,6 @@ impl Calibration {
                 .map_err(|error| CalibrateError::failed("a pipeline lane", error))
         };
         let main = lane(0)?;
-        let slots = (1..=batch).map(lane).collect::<Result<Vec<_>, _>>()?;
         let after = AfterMarker::new(&host, &gpu, &shared.queues, batch + 1)
             .map_err(|error| CalibrateError::failed("the pipeline retirements", error))?;
         let staging = PinnedPool::new(&library, settings.staging_bytes);
@@ -433,9 +449,10 @@ impl Calibration {
             table: Arc::clone(&table),
             kernels: Arc::clone(&kernels),
             handles: pipeline_handles,
-            main: Arc::clone(&main),
-            slots,
-            after: Arc::clone(&after),
+            lanes: Arc::clone(&shared.pool),
+            gpu: Arc::clone(&gpu),
+            partitions: NonZeroUsize::new(batch + 1)
+                .ok_or_else(|| CalibrateError::Invalid("a pipeline of no partitions".to_owned()))?,
             host: Arc::clone(&host),
         })
         .map_err(|error| CalibrateError::failed("the pipeline", error))?;
