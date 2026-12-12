@@ -416,4 +416,5 @@ pub(crate) fn submit<R, E: ChainError, Q: Stream>(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/chain.rs"]
 mod tests;

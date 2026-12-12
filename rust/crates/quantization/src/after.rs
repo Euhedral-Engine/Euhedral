@@ -132,4 +132,5 @@ impl AfterMarker {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/after.rs"]
 mod tests;
