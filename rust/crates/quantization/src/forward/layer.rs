@@ -610,15 +610,9 @@ impl LayerForward {
     }
 
     /// Hands out the slots, one per sequence a batch holds: each is used by one sequence at a time, on any lane, with
-    /// [`sequence_in`](Self::sequence_in). [`put_slots`](Self::put_slots) takes them back (to
-    /// [`release`](Self::release) them).
+    /// [`sequence_in`](Self::sequence_in). The layer forward holds none afterwards.
     pub fn take_slots(&mut self) -> Vec<Slot> {
         mem::take(&mut self.slots)
-    }
-
-    /// Takes back the slots [`take_slots`](Self::take_slots) gave out.
-    pub fn put_slots(&mut self, slots: Vec<Slot>) {
-        self.slots = slots;
     }
 
     /// Frees the workspace and the slots in stream order on `lane`, every buffer even when one refuses (the first
