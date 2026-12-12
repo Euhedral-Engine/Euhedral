@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use euhedral_graph::{GateRef, Marker, Stage, StageCx, StageError, Submitted, Timeline};
 use euhedral_inference_cuda::{DevicePtr, HostWeightsArena, KernelOps, PinnedBuffer};
 
-use super::{Launch, Quantum, fatal, run_stage};
+use super::{DenseQuantum, Launch, fatal, run_stage};
 use crate::frames::{Kind, step};
 use crate::residency::disk::{Claimed, DiskError, DiskReader, DiskUse, FailHandle};
 use crate::tasks::Tasks;
@@ -70,7 +70,7 @@ impl fmt::Debug for WeightTransfer {
 }
 
 impl Launch for WeightTransfer {
-    fn launch(&self, _quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, _quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let source = self
             .source
             .as_ref()
@@ -365,7 +365,7 @@ impl fmt::Debug for DiskTransfer {
 }
 
 impl Launch for DiskTransfer {
-    fn launch(&self, _quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, _quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let window = self
             .tier
             .copies
@@ -427,19 +427,19 @@ impl DiskTransfer {
     }
 }
 
-impl Stage<Quantum> for DiskTransfer {
-    fn pass_gate(&self, quantum: &Quantum, gate: GateRef<'_>) -> bool {
+impl Stage<DenseQuantum> for DiskTransfer {
+    fn pass_gate(&self, quantum: &DenseQuantum, gate: GateRef<'_>) -> bool {
         self.claim(quantum.disk.as_deref(), gate)
     }
 
-    fn run(&self, quantum: &Quantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+    fn run(&self, quantum: &DenseQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         let ledger = self.admit(quantum.disk.as_ref())?;
         let submitted = run_stage(self, quantum, cx)?;
         self.queued(ledger, submitted.marker);
         Ok(submitted)
     }
 
-    fn abandoned(&self, quantum: &Quantum, home: Option<&(dyn Timeline + 'static)>) {
+    fn abandoned(&self, quantum: &DenseQuantum, home: Option<&(dyn Timeline + 'static)>) {
         for error in home.into_iter().flat_map(|home| {
             quantum
                 .unmarked

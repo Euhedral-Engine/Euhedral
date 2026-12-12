@@ -4,7 +4,7 @@
 use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
-use super::{Launch, Quantum, QuantumKind, eager, fatal, launch_u32};
+use super::{DenseQuantum, Launch, QuantumKind, eager, fatal, launch_u32};
 use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// `hidden = residual + delta` and `normalized = rms_norm(hidden) * (1 + weight)`, for the rows of the quantum.
@@ -37,7 +37,7 @@ impl ResidualRmsNorm {
 }
 
 impl Launch for ResidualRmsNorm {
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         kernels
             .residual_rms_norm_bf16(
                 quantum.slot(self.residual),
@@ -89,24 +89,24 @@ impl RmsNormUnitOffset {
 
 impl RmsNormUnitOffset {
     /// The rows this norm covers in `quantum`.
-    fn covered(&self, quantum: &Quantum) -> usize {
+    fn covered(&self, quantum: &DenseQuantum) -> usize {
         match self.rows {
             NormRows::All => quantum.rows,
             NormRows::Final => quantum.logits_rows,
         }
     }
 
-    fn seeds(&self, quantum: &Quantum) -> bool {
+    fn seeds(&self, quantum: &DenseQuantum) -> bool {
         self.rows == NormRows::Final && quantum.segments().iter().any(|segment| segment.seeds_draft)
     }
 }
 
 impl Launch for RmsNormUnitOffset {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         self.covered(quantum) == 0 && !self.seeds(quantum)
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         if self.idle(quantum) {
             return Ok(());
         }

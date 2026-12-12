@@ -7,7 +7,7 @@
 //! of a request's first chunk, uploads the input record and frees what the caches let go of, all in one marked
 //! submission whose marker orders the graph behind it. The graph's retirement is posted to the owner.
 //!
-//! The quantum is the dense [`Quantum`] over a degenerate [`ModelConfig`] (no layers: only its vocabulary is read),
+//! The quantum is the dense [`DenseQuantum`] over a degenerate [`ModelConfig`] (no layers: only its vocabulary is read),
 //! because the Flash stages take everything else from the carrier they are given: the workspace's input record, the
 //! chunk placement, the n-gram rows and the MoE block.
 //!
@@ -34,7 +34,7 @@ use super::step::{Buckets, FlashStep};
 use crate::generation::Address;
 use crate::runtime::Core;
 use crate::stages::sampling::{RowReadback, Selection};
-use crate::stages::{InputRecordRef, Outcome, Quantum, SequenceRefs, conclude};
+use crate::stages::{DenseQuantum, InputRecordRef, Outcome, SequenceRefs, conclude};
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::flash::buffers::FlashRegions;
 use euhedral_inference_model::flash::seq_state::{SequenceLayout, SequenceState};
@@ -267,7 +267,7 @@ impl DeviceStepper {
                     row_exact: false,
                     prompt: false,
                 };
-                let mut quantum = Quantum::new(
+                let mut quantum = DenseQuantum::new(
                     step.kind,
                     rows as usize,
                     InputRecordRef::new(u64::from(placement.start())),
@@ -321,7 +321,7 @@ fn sequence_device(core: &Core, config: &ModelConfig) -> Result<SequenceDevice, 
 }
 
 /// What a quantum's retirement tells the owner: the context after its rows, or why it did not complete.
-fn retired(quantum: &Quantum, outcome: &QuantumOutcome) -> Retired {
+fn retired(quantum: &DenseQuantum, outcome: &QuantumOutcome) -> Retired {
     let result = match conclude(outcome, false) {
         Outcome::Completed => quantum
             .ple_rows()

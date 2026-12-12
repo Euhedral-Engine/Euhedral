@@ -28,7 +28,7 @@ use crate::runtime::{Drains, GraphSeat};
 use super::FlashError;
 use super::plan::{DensePlan, NodeKind};
 use crate::quantum::{Dependency, Predecessor, Started, external_edges, no_slot_readers};
-use crate::stages::Quantum;
+use crate::stages::DenseQuantum;
 
 const OP: &str = "step";
 
@@ -153,7 +153,7 @@ pub fn sink_of(plan: &DensePlan) -> Result<StageId, FlashError> {
 /// What builds the RustEE stage of a node.
 pub trait NodeStages {
     /// The stage of the node `kind` in the plan of `bucket` rows.
-    fn stage(&self, bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<Quantum>>, FlashError>;
+    fn stage(&self, bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<DenseQuantum>>, FlashError>;
 }
 
 /// The stages of `plan`, one for each node in node order: the order of the graph's stage ids.
@@ -161,7 +161,7 @@ pub fn stages_of(
     plan: &DensePlan,
     bucket: u32,
     source: &dyn NodeStages,
-) -> Result<Vec<Arc<dyn Stage<Quantum>>>, FlashError> {
+) -> Result<Vec<Arc<dyn Stage<DenseQuantum>>>, FlashError> {
     plan.nodes()
         .iter()
         .map(|node| source.stage(bucket, node.kind))
@@ -180,7 +180,7 @@ pub enum StepError {
 /// The graph of one bucket and the stage that ends it.
 struct BucketGraph {
     bucket: u32,
-    graph: Arc<StageGraph<Quantum>>,
+    graph: Arc<StageGraph<DenseQuantum>>,
     sink: StageId,
 }
 
@@ -210,9 +210,9 @@ impl FlashStep {
         seat: &GraphSeat,
         home: LaneId,
         source: &dyn NodeStages,
-        retire: impl Fn(Quantum, QuantumOutcome) + Send + Sync + 'static,
+        retire: impl Fn(DenseQuantum, QuantumOutcome) + Send + Sync + 'static,
     ) -> Result<Self, StepError> {
-        let retire: Arc<dyn Fn(Quantum, QuantumOutcome) + Send + Sync> = Arc::new(retire);
+        let retire: Arc<dyn Fn(DenseQuantum, QuantumOutcome) + Send + Sync> = Arc::new(retire);
         let mut graphs = Vec::new();
         for bucket in buckets.sizes() {
             let plan = buckets.plan(config, bucket)?;
@@ -246,7 +246,7 @@ impl FlashStep {
 
     /// Starts `quantum`, whose input record the owner has prepared, on the graph of its bucket, behind `after` (the
     /// quantum before it on the workspace, until it retires).
-    pub fn start(&self, quantum: Quantum, after: &[&Started]) -> Result<Started, StepError> {
+    pub fn start(&self, quantum: DenseQuantum, after: &[&Started]) -> Result<Started, StepError> {
         let index = self.buckets.index_for(quantum.rows())?;
         let entry = self
             .graphs

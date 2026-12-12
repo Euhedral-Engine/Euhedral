@@ -85,7 +85,7 @@ pub use teacher_forced::LogitsSink;
 /// is refused at its start without a place, so a missing one is a fault, logged.
 fn complete(place: Option<Slot<Retirement>>, retired: Retired) {
     match place {
-        Some(place) => place.complete(Retirement::Quantum(Box::new(retired))),
+        Some(place) => place.complete(Retirement::DenseQuantum(Box::new(retired))),
         None => log::error!(
             "a {:?} quantum retired with no place in its sequence's order",
             retired.kind
@@ -424,7 +424,7 @@ impl Generation {
                 let batch = Arc::new(quantum);
                 let kept: Vec<_> = leases.into_iter().zip(guards).collect();
                 complete_each(places, kept, |segment, (lease, guard)| {
-                    Retirement::Quantum(Box::new(Retired::part(&batch, segment, lease, guard, &outcome)))
+                    Retirement::DenseQuantum(Box::new(Retired::part(&batch, segment, lease, guard, &outcome)))
                 });
             },
         )

@@ -1,11 +1,11 @@
 //! Quanta: their input records, their capture keys, and how they run (stage by stage, or as one graph body).
 //!
-//! The sequence's owner builds a [`Quantum`](crate::stages::Quantum) for each step, reserves its cache rows, uploads
-//! its input record ([`Quantum::prepare`]) and starts it on an [`Executor`], which picks the graph it runs:
+//! The sequence's owner builds a [`DenseQuantum`](crate::stages::DenseQuantum) for each step, reserves its cache rows, uploads
+//! its input record ([`DenseQuantum::prepare`]) and starts it on an [`Executor`], which picks the graph it runs:
 //!
 //! - **Stage by stage**: the view's stage graph, each stage on the lane the plan placed it on, ordered behind its
 //!   predecessors by markers. Prefill, a quantum whose reservation allocated pages, a quantum that cannot be keyed
-//!   (see [`Quantum::capture_key`]), and every quantum when `kernels.graphs.captures-per-view` is 0 run so.
+//!   (see [`DenseQuantum::capture_key`]), and every quantum when `kernels.graphs.captures-per-view` is 0 run so.
 //! - **One graph body**: a quantum with a capture key is one stage on its home lane that runs every launch of the view
 //!   in order as a body of the sequence's [`SharedGraphCache`], behind the input record's upload and the reservation
 //!   that backs its cache rows. The cache follows RustEE's model: the first sight of a key runs the body as direct
@@ -57,8 +57,8 @@ pub use input_record::{
 use crate::plan::{MAX_CAPTURED_ROWS, Plan, Variant, View};
 use crate::prefix::{Copier, CopyJob};
 use crate::residency::disk::DiskUse;
+use crate::stages::DenseQuantum;
 use crate::stages::DraftSeed;
-use crate::stages::Quantum;
 use crate::stages::attention::{KvSource, takes_decode_scratch};
 use crate::stages::sampling::SelectedRows;
 use crate::stages::transfer::{DiskLedger, DiskTier};
@@ -111,7 +111,7 @@ pub enum PrepareError {
     Cuda(#[from] CudaError),
 }
 
-impl Quantum {
+impl DenseQuantum {
     /// The view the quantum runs.
     pub fn view(&self) -> View {
         View::of(self.kind, self.rows, self.mode.prompt)
@@ -126,9 +126,9 @@ impl Quantum {
     /// Writes the quantum's input record (its token ids as 32-bit values, then its start position as a 64-bit value
     /// at the next 8-byte boundary) into pinned memory from `pool`, and queues its upload to the workspace's input
     /// slot through `kernels`. The pinned copy is held until the quantum is dropped. Record the marker of the submission
-    /// that carried it with [`Quantum::prepared_after`]: the quantum's first stage waits for it on the device. Rows that
+    /// that carried it with [`DenseQuantum::prepared_after`]: the quantum's first stage waits for it on the device. Rows that
     /// read their ids from the step's tokens (`reading_draft_tokens`) or from the selection of the quantum before them
-    /// ([`Quantum::token_from`]) need no ids; the record then carries zeros.
+    /// ([`DenseQuantum::token_from`]) need no ids; the record then carries zeros.
     ///
     /// The owner reserves the cache's rows (`KvCache::reserve`, which needs the cache) before it takes the views the
     /// quantum reads ([`SequenceState::refs`](crate::state::SequenceState::refs)); that reservation is not part of
@@ -157,7 +157,7 @@ impl Quantum {
         Ok(())
     }
 
-    /// The marker of the work that uploaded the input record ([`Quantum::prepare`]).
+    /// The marker of the work that uploaded the input record ([`DenseQuantum::prepare`]).
     pub fn prepared_after(&mut self, marker: Marker) {
         self.prepared = Some(marker);
     }
@@ -561,7 +561,7 @@ fn latest_per_lane(markers: impl IntoIterator<Item = Marker>, own: Option<LaneId
 
 /// The launches of a quantum's view as a graph body: each stage with work, in the order of the view.
 struct QuantumLaunches<'a> {
-    quantum: &'a Quantum,
+    quantum: &'a DenseQuantum,
     launches: &'a [Arc<dyn StageLaunch>],
     /// A test hook's fault, applied after the first launch that has work.
     #[cfg(feature = "test-oracles")]
@@ -616,8 +616,8 @@ struct Whole {
     faults: Arc<BodyFaults>,
 }
 
-impl Stage<Quantum> for Whole {
-    fn run(&self, quantum: &Quantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+impl Stage<DenseQuantum> for Whole {
+    fn run(&self, quantum: &DenseQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         let Some(capture) = &quantum.capture else {
             return Err(fatal("a graph body was started with a quantum that has no capture key"));
         };
@@ -739,7 +739,7 @@ fn whole_spec(home: usize) -> StageGraphSpec {
 /// quantum of the chain is ordered by.
 #[derive(Clone, Debug)]
 pub struct Started {
-    /// The quantum's own number ([`Quantum::id`]).
+    /// The quantum's own number ([`DenseQuantum::id`]).
     pub serial: u64,
     pub reference: QuantumRef,
     /// The stage where the quantum enters its graph.
@@ -813,7 +813,7 @@ pub fn external_edges(first_transfers: &[(usize, StageId)], after: &[Predecessor
 #[derive(Debug, Error)]
 pub enum StartError {
     #[error(transparent)]
-    Quantum(#[from] QuantumError),
+    DenseQuantum(#[from] QuantumError),
     #[error("the plan has no graph for {0:?}")]
     NoView(View),
     #[error("the workspace's owner is closed")]
@@ -893,7 +893,7 @@ impl Preparer {
         Self { lanes, pool, lane }
     }
 
-    fn prepare(&self, quantum: &mut Quantum) -> Result<(), StartError> {
+    fn prepare(&self, quantum: &mut DenseQuantum) -> Result<(), StartError> {
         let (_, marker) = self
             .lanes
             .submit_ops(&self.lane, false, |kernels| quantum.prepare(&self.pool, kernels))
@@ -911,10 +911,10 @@ pub struct Executor {
     /// The reading of the monotonic clock the home hash is seeded with is the time since this instant.
     origin: Instant,
     /// By variant, the stage-by-stage graph for each home lane.
-    eager: Vec<Vec<Arc<StageGraph<Quantum>>>>,
+    eager: Vec<Vec<Arc<StageGraph<DenseQuantum>>>>,
     /// By variant, the one-stage graph of a graph body for each home lane; none for a variant that is not captured, and
     /// none at all when captures are off.
-    whole: Vec<Vec<Arc<StageGraph<Quantum>>>>,
+    whole: Vec<Vec<Arc<StageGraph<DenseQuantum>>>>,
     /// The graphs the sequence's quanta recorded, by capture key.
     cache: Arc<SharedGraphCache<CudaGpu, u128>>,
     /// Whether quanta that can be keyed run as graph bodies.
@@ -948,9 +948,9 @@ impl Executor {
         stage_lanes: usize,
         gpu: Arc<CudaGpu>,
         captures_per_view: usize,
-        retire: impl Fn(Quantum, QuantumOutcome) + Send + Sync + 'static,
+        retire: impl Fn(DenseQuantum, QuantumOutcome) + Send + Sync + 'static,
     ) -> Result<Executor, GraphError> {
-        let retire: Arc<dyn Fn(Quantum, QuantumOutcome) + Send + Sync> = Arc::new(retire);
+        let retire: Arc<dyn Fn(DenseQuantum, QuantumOutcome) + Send + Sync> = Arc::new(retire);
         let stage_lanes = stage_lanes.max(1);
         let captured = |variant: Variant| captures_per_view > 0 && plan.capturable(variant.representative());
         let views = Variant::ALL
@@ -970,7 +970,7 @@ impl Executor {
                 whole.push(Vec::new());
                 continue;
             };
-            let stages: Vec<Arc<dyn Stage<Quantum>>> = units.to_vec();
+            let stages: Vec<Arc<dyn Stage<DenseQuantum>>> = units.to_vec();
             // One copy of the graph for each home lane: a quantum runs on the copy of its own home.
             let mut homed = Vec::with_capacity(stage_lanes);
             for home in 0..stage_lanes {
@@ -992,7 +992,7 @@ impl Executor {
             if captured(variant) {
                 let launches: Arc<[Arc<dyn StageLaunch>]> =
                     entries.iter().map(|entry| Arc::clone(&entry.launch)).collect();
-                let body: Arc<dyn Stage<Quantum>> = Arc::new(Whole {
+                let body: Arc<dyn Stage<DenseQuantum>> = Arc::new(Whole {
                     launches,
                     cache: Arc::clone(&cache),
                     gpu: Arc::clone(&gpu),
@@ -1063,7 +1063,7 @@ impl Executor {
     /// A member refused leaves nothing queued: the record is uploaded last.
     pub(crate) fn start_batch(
         &self,
-        members: Vec<(SequenceId, Quantum, Arc<AtomicBool>)>,
+        members: Vec<(SequenceId, DenseQuantum, Arc<AtomicBool>)>,
         kill: Arc<AtomicBool>,
         after: &[&Started],
     ) -> Result<Started, StartError> {
@@ -1085,7 +1085,7 @@ impl Executor {
             row_exact: true,
             prompt: false,
         };
-        let batch = Quantum::batch(parts, workspace, mode, config, lanes)?.with_input_record(record);
+        let batch = DenseQuantum::batch(parts, workspace, mode, config, lanes)?.with_input_record(record);
         // What the carriers made: a segment that lost its place would never conclude.
         if let Some(segment) = batch.unplaced() {
             return Err(StartError::NoPlace {
@@ -1096,7 +1096,7 @@ impl Executor {
         self.start(batch, kill, after)
     }
 
-    fn prepare(&self, quantum: &mut Quantum) -> Result<(), StartError> {
+    fn prepare(&self, quantum: &mut DenseQuantum) -> Result<(), StartError> {
         match (&self.preparer, quantum.is_prepared()) {
             (Some(preparer), false) => preparer.prepare(quantum),
             _ => Ok(()),
@@ -1176,7 +1176,7 @@ impl Executor {
     /// until this call returns, then drop them.
     pub fn start(
         &self,
-        mut quantum: Quantum,
+        mut quantum: DenseQuantum,
         kill: Arc<AtomicBool>,
         after: &[&Started],
     ) -> Result<Started, StartError> {

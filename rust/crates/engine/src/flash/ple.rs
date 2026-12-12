@@ -9,7 +9,7 @@
 //!   them, and adds the result into the residual streams.
 //!
 //! What the host stages share with the device stage travels in the quantum ([`PleRows`]), which they reach through
-//! [`Quantum::ple`]; no stage holds a lock or waits for another: the graph's edges order them.
+//! [`DenseQuantum::ple`]; no stage holds a lock or waits for another: the graph's edges order them.
 
 mod file_shard;
 mod ngram;
@@ -26,7 +26,7 @@ pub use self::ngram::{
     part_range,
 };
 use super::{FlashError, ops};
-use crate::stages::{Launch, Quantum, fatal};
+use crate::stages::{DenseQuantum, Launch, fatal};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes, StreamShape, bf16_bytes};
 use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
@@ -104,15 +104,15 @@ impl PleIdsStage {
 }
 
 /// The hand-over of `quantum`, or the failure of a quantum built without one.
-fn rows_of(quantum: &Quantum) -> Result<&Arc<PleRows>, StageError> {
+fn rows_of(quantum: &DenseQuantum) -> Result<&Arc<PleRows>, StageError> {
     quantum
         .ple
         .as_ref()
         .ok_or_else(|| fatal("the quantum carries no n-gram embedding rows"))
 }
 
-impl Stage<Quantum> for PleIdsStage {
-    fn run(&self, quantum: &Quantum, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+impl Stage<DenseQuantum> for PleIdsStage {
+    fn run(&self, quantum: &DenseQuantum, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         self.hash(rows_of(quantum)?, &quantum.tokens, quantum.rows)?;
         Ok(Submitted::done())
     }
@@ -136,13 +136,13 @@ impl PleGatherStage {
     }
 }
 
-impl Stage<Quantum> for PleGatherStage {
-    fn run(&self, _quantum: &Quantum, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+impl Stage<DenseQuantum> for PleGatherStage {
+    fn run(&self, _quantum: &DenseQuantum, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         // The part was read and published while the stage held its gate (`pass_gate`); nothing is left to do.
         Ok(Submitted::done())
     }
 
-    fn pass_gate(&self, quantum: &Quantum, gate: GateRef<'_>) -> bool {
+    fn pass_gate(&self, quantum: &DenseQuantum, gate: GateRef<'_>) -> bool {
         let rows = match rows_of(quantum) {
             Ok(rows) => Arc::clone(rows),
             Err(error) => {
@@ -534,11 +534,11 @@ fn shape_records(shape: &PleShape, regions: &FlashRegions, rows: u32) -> DeviceP
 }
 
 impl Launch for PleApply {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = quantum.rows_u32()?;
         let parts = self.parts(rows, rows_of(quantum)?)?;
         queue_all(&self.uploads(rows, &parts), kernels).map_err(fatal)?;

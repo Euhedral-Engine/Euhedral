@@ -1,4 +1,4 @@
-//! The stages of a quantum: one `Stage<Quantum>` per layer operation.
+//! The stages of a quantum: one `Stage<DenseQuantum>` per layer operation.
 //!
 //! A stage is built once with what does not change from quantum to quantum (its weights, the buffer slots it reads
 //! and writes, its layer). Its work is its [`Launch::launch`]: the kernel launches and copies of one quantum on the
@@ -7,7 +7,7 @@
 //! graph chose, orders itself behind the markers of its predecessors on other lanes, calls `launch`, and returns the
 //! marker of that work. It never waits.
 //!
-//! The geometry of the quantum (rows, start position, kind, the model's dimensions) comes from the [`Quantum`] it is
+//! The geometry of the quantum (rows, start position, kind, the model's dimensions) comes from the [`DenseQuantum`] it is
 //! given; the buffers come from the quantum's workspace. A stage mutates nothing the quantum does not own: the
 //! caches it reads are [`KvView`]s copied at admission, the GDN and scratch buffers are the sequence's shared
 //! device part, and the rows to replay are a value of the quantum.
@@ -64,7 +64,7 @@ pub use place_probe::{PlaceProbe, ProbePlace};
 pub(crate) use retired::{Kept, Retired, Retirement};
 use sampling::{RowReadback, Selection, SelectionLease};
 
-/// What a quantum is, which sets the routes of its stages (`Quantum.ExecutionKind`).
+/// What a quantum is, which sets the routes of its stages (`DenseQuantum.ExecutionKind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QuantumKind {
     /// Rows of the prompt, in chunks.
@@ -108,7 +108,7 @@ impl InputRecordRef {
     }
 }
 
-/// A source of the rows an MTP draft quantum normalizes beside its embedding rows (`Quantum.draftSeedAddress`).
+/// A source of the rows an MTP draft quantum normalizes beside its embedding rows (`DenseQuantum.draftSeedAddress`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftSeed {
     /// Hidden rows at this device address (the previous MTP row's hidden, for a recursive draft).
@@ -119,7 +119,7 @@ pub enum DraftSeed {
 }
 
 /// Where a draft quantum's selected token goes: the sequence's step tokens, so that the next quantum of the step
-/// reads it on the device (`Quantum.writingDraftToken`).
+/// reads it on the device (`DenseQuantum.writingDraftToken`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DraftTokenWrite {
     /// The slot of the step's tokens (1 and up; 0 is the step's current token).
@@ -235,7 +235,7 @@ pub struct Segment {
     pub(crate) index: usize,
     /// The sequence the segment's rows belong to, as its stages read it.
     pub(crate) refs: SequenceRefs,
-    /// The sequence's number, for a segment of a batch ([`Quantum::batch`]); a quantum of one sequence does not name it.
+    /// The sequence's number, for a segment of a batch ([`DenseQuantum::batch`]); a quantum of one sequence does not name it.
     pub(crate) sequence: Option<SequenceId>,
     /// The position of the segment's first row in its sequence.
     pub(crate) start_position: u64,
@@ -248,7 +248,7 @@ pub struct Segment {
     /// The lease on `selection` when it came from the sequence's pool: the words are the quantum's until it is
     /// dropped, after its owner read the keys.
     pub(crate) lease: Option<SelectionLease>,
-    /// The segment's place in its sequence's order of conclusion, completed when the quantum retires ([`Quantum::take_places`]).
+    /// The segment's place in its sequence's order of conclusion, completed when the quantum retires ([`DenseQuantum::take_places`]).
     pub(crate) place: Option<Slot<Retirement>>,
     /// The pinned readback the segment's logits row is copied to when the host selects (a sampling request): the
     /// segment then has no selection. The owner's lease on it is held apart from the quantum.
@@ -330,7 +330,7 @@ fn first_unplaced(held: impl IntoIterator<Item = bool>) -> Option<usize> {
     held.into_iter().position(|placed| !placed)
 }
 
-/// One sequence's share of a batch ([`Quantum::batch`]): the rows it verifies, with what its segment of the quantum
+/// One sequence's share of a batch ([`DenseQuantum::batch`]): the rows it verifies, with what its segment of the quantum
 /// reads and writes.
 #[derive(Debug)]
 pub struct Part {
@@ -386,7 +386,7 @@ impl Part {
         self
     }
 
-    /// The part's rows read their token ids from the step's tokens from `slot` on ([`Quantum::reading_draft_tokens`]).
+    /// The part's rows read their token ids from the step's tokens from `slot` on ([`DenseQuantum::reading_draft_tokens`]).
     pub fn reading_draft_tokens(mut self, slot: usize) -> Result<Self, QuantumError> {
         let end = slot + self.tokens.len();
         if end as u64 > DRAFT_TOKEN_SLOTS {
@@ -401,7 +401,7 @@ impl Part {
         Ok(self)
     }
 
-    /// The part's post-final-norm hidden rows also seed its sequence's drafting ([`Quantum::seeding_draft`]).
+    /// The part's post-final-norm hidden rows also seed its sequence's drafting ([`DenseQuantum::seeding_draft`]).
     pub fn seeding_draft(mut self) -> Result<Self, QuantumError> {
         let draft = self.refs.device().scratch.draft().ok_or(QuantumError::NoDraftBuffers {
             what: "seeding drafting",
@@ -418,7 +418,7 @@ impl Part {
     }
 
     /// The part commits `rows` of its rows, the prefix its owner knows it will accept, not all of them
-    /// ([`Quantum::committed_rows`]).
+    /// ([`DenseQuantum::committed_rows`]).
     pub fn committing(mut self, rows: usize) -> Result<Self, QuantumError> {
         if rows > self.tokens.len() {
             return Err(QuantumError::Invalid {
@@ -430,7 +430,7 @@ impl Part {
     }
 
     /// The part's request is cancelled once `flag` is set: its segment then concludes as cancelled and commits
-    /// nothing, and the other segments are not affected ([`Quantum::conclusion_for`]).
+    /// nothing, and the other segments are not affected ([`DenseQuantum::conclusion_for`]).
     pub fn cancelled_by(mut self, flag: Arc<AtomicBool>) -> Self {
         self.cancel = Some(flag);
         self
@@ -662,14 +662,14 @@ pub enum QuantumError {
 /// One quantum, as the stages see it. Its fields are `pub(crate)` and are set through constructors, so that the
 /// planning that builds quanta can add to them without breaking the stages.
 #[derive(Debug)]
-pub struct Quantum {
+pub struct DenseQuantum {
     /// The quantum's own number, from which its home lane is taken ([`crate::quantum::home`]).
     pub(crate) id: u64,
     pub(crate) kind: QuantumKind,
     pub(crate) rows: usize,
     /// The workspace the quantum's rows live in. Its view of `rows` rows was checked when the quantum was made.
     pub(crate) workspace: Arc<Workspace>,
-    /// The sequences' parts of the quantum, in row order: at least one, which only [`Quantum::new`] can build.
+    /// The sequences' parts of the quantum, in row order: at least one, which only [`DenseQuantum::new`] can build.
     segments: SmallVec<[Segment; 1]>,
     pub(crate) mode: SubmitMode,
     pub(crate) config: Arc<ModelConfig>,
@@ -688,14 +688,14 @@ pub struct Quantum {
     /// The input record the quantum's ids and start position are uploaded to (one of the workspace's records).
     pub(crate) record: usize,
     /// The selection of the quantum before it in a chain: the quantum's one row reads its token id from that
-    /// selection's keys on the device, behind the quantum that wrote them ([`Quantum::token_from`]).
+    /// selection's keys on the device, behind the quantum that wrote them ([`DenseQuantum::token_from`]).
     pub(crate) token_from: Option<Arc<Selection>>,
-    /// The token ids of the rows, the input record's first part ([`Quantum::with_tokens`]).
+    /// The token ids of the rows, the input record's first part ([`DenseQuantum::with_tokens`]).
     pub(crate) tokens: Vec<u32>,
     /// The pinned copy of the input record, held until the quantum is dropped: its upload reads it.
     pub(crate) staging: Option<PooledPinned>,
-    /// Whether the input record was queued for upload ([`Quantum::prepare`]); the marker of that work must then be
-    /// recorded with [`Quantum::prepared_after`] before the quantum starts.
+    /// Whether the input record was queued for upload ([`DenseQuantum::prepare`]); the marker of that work must then be
+    /// recorded with [`DenseQuantum::prepared_after`] before the quantum starts.
     pub(crate) uploaded: bool,
     /// The marker of the work that uploaded the input record: the quantum's first stage waits for it on the device.
     pub(crate) prepared: Option<Marker>,
@@ -705,18 +705,18 @@ pub struct Quantum {
     /// What the quantum owes the disk reader, set by the executor as the quantum starts when its view reads weights
     /// from disk.
     pub(crate) disk: Option<Arc<transfer::DiskLedger>>,
-    /// What the Flash-Next n-gram embedding's stages hand to one another for this quantum ([`Quantum::with_ple_rows`]).
+    /// What the Flash-Next n-gram embedding's stages hand to one another for this quantum ([`DenseQuantum::with_ple_rows`]).
     pub(crate) ple: Option<Arc<PleRows>>,
-    /// What the Flash-Next mixture-of-experts stages hand to one another for this quantum ([`Quantum::with_moe_block`]).
+    /// What the Flash-Next mixture-of-experts stages hand to one another for this quantum ([`DenseQuantum::with_moe_block`]).
     pub(crate) moe: Option<Arc<MoeBlock>>,
-    /// Where the quantum's rows lie in their sequence and the cache tables its cache layers read ([`Quantum::with_chunk_placement`]).
+    /// Where the quantum's rows lie in their sequence and the cache tables its cache layers read ([`DenseQuantum::with_chunk_placement`]).
     pub(crate) placement: Option<Arc<ChunkPlacement>>,
 }
 
 /// The next quantum's id.
 static NEXT_QUANTUM: AtomicU64 = AtomicU64::new(0);
 
-impl Quantum {
+impl DenseQuantum {
     /// The quantum's segments, in row order. Never empty.
     pub fn segments(&self) -> &[Segment] {
         &self.segments
@@ -749,7 +749,7 @@ impl Quantum {
 
     /// A quantum of `rows` rows of `kind` starting at `input`'s position, over `workspace` and `seq`, whose stages
     /// submit with `mode` on the lanes of `lanes`. It scores one row (decode, and the last row of a prefill); see
-    /// [`Quantum::with_logits_rows`]. A verification is row-exact and nothing else is: `mode`
+    /// [`DenseQuantum::with_logits_rows`]. A verification is row-exact and nothing else is: `mode`
     /// must say so. Refused when the workspace was sized for fewer rows.
     #[allow(
         clippy::too_many_arguments,
@@ -917,8 +917,8 @@ impl Quantum {
     }
 
     /// Whether `members` (a verification of one sequence each, with the sequence's number) can be one batch: what
-    /// [`Quantum::batch`] would refuse, found without consuming them, so that a refused pass runs its members alone.
-    pub(crate) fn check_batch(members: &[(&Quantum, SequenceId)]) -> Result<(), QuantumError> {
+    /// [`DenseQuantum::batch`] would refuse, found without consuming them, so that a refused pass runs its members alone.
+    pub(crate) fn check_batch(members: &[(&DenseQuantum, SequenceId)]) -> Result<(), QuantumError> {
         let Some((first, _)) = members.first() else {
             return Err(QuantumError::EmptyBatch);
         };
@@ -1037,7 +1037,7 @@ impl Quantum {
         self.with_place(probe.place())
     }
 
-    /// What the frame that ends the quantum takes out ([`Quantum::take_places`]), each place for the test to complete.
+    /// What the frame that ends the quantum takes out ([`DenseQuantum::take_places`]), each place for the test to complete.
     #[cfg(feature = "test-oracles")]
     pub fn take_probe_places(&mut self) -> Vec<ProbePlace> {
         self.take_places().into_iter().map(ProbePlace::new).collect()
@@ -1063,7 +1063,7 @@ impl Quantum {
             .collect()
     }
 
-    /// Whether the input record's upload was queued ([`Quantum::prepare`]).
+    /// Whether the input record's upload was queued ([`DenseQuantum::prepare`]).
     pub fn is_prepared(&self) -> bool {
         self.uploaded
     }
@@ -1174,7 +1174,7 @@ impl Quantum {
     }
 
     /// The selected token of a draft quantum goes to the step's tokens. The slot is 1 or more (slot 0 is the step's
-    /// current token) and below the slots the step's tokens hold (`Quantum.writingDraftToken`).
+    /// current token) and below the slots the step's tokens hold (`DenseQuantum.writingDraftToken`).
     pub fn with_draft_token_write(mut self, write: DraftTokenWrite) -> Result<Self, QuantumError> {
         self.require_draft("passes a drafted token on")?;
         if write.slot < 1 || write.slot as u64 >= DRAFT_TOKEN_SLOTS {
@@ -1187,7 +1187,7 @@ impl Quantum {
 
     /// The rows read their token ids from the step's tokens on the device, from `slot` (the tokens the quanta before
     /// this one wrote), not from the input record. The slots `slot..slot + rows` are those the step's tokens hold
-    /// (`Quantum.readingDraftTokens`).
+    /// (`DenseQuantum.readingDraftTokens`).
     pub fn reading_draft_tokens(mut self, slot: usize) -> Result<Self, QuantumError> {
         let end = slot + self.rows;
         if end as u64 > DRAFT_TOKEN_SLOTS {
@@ -1290,7 +1290,7 @@ impl Quantum {
     }
 
     /// The token ids of the quantum's rows, one per row, each in the vocabulary: the first part of its input record
-    /// ([`Quantum::prepare`] uploads them).
+    /// ([`DenseQuantum::prepare`] uploads them).
     pub fn with_tokens(mut self, tokens: Vec<u32>) -> Result<Self, QuantumError> {
         if tokens.len() != self.rows {
             return Err(QuantumError::TokenCount {
@@ -1436,7 +1436,7 @@ pub(crate) fn launch_u32(value: usize, what: &str) -> Result<u32, StageError> {
 pub trait Launch: Send + Sync {
     /// Whether the stage has nothing to queue for `quantum` (a norm of no logits rows, a selection that scores
     /// nothing). An idle stage queues nothing and leaves no marker, so its successors wait for nothing.
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         let _ = quantum;
         false
     }
@@ -1444,7 +1444,7 @@ pub trait Launch: Send + Sync {
     /// Markers, beyond those of its predecessors, that the stage's work must wait for on the device: the work that
     /// allocated the pages it reads (`KvView::ready`), when that ran on another lane. Waits are not part of a
     /// capture, so they are listed apart from [`Launch::launch`]; eager submission waits for them ([`run_eager`]).
-    fn waits(&self, quantum: &Quantum) -> Vec<Marker> {
+    fn waits(&self, quantum: &DenseQuantum) -> Vec<Marker> {
         let _ = quantum;
         Vec::new()
     }
@@ -1453,26 +1453,26 @@ pub trait Launch: Send + Sync {
     /// marker, no marker, no completion signal, no synchronization, no allocation, so the launches can be captured
     /// into a graph. It reads, and does not change, anything the quantum shares. A quantum for which the stage is
     /// [`Launch::idle`] queues nothing: calling `launch` on it is allowed (a capture does not ask) and does nothing.
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError>;
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError>;
 }
 
 /// [`Launch`] without its generics, for the stages a plan keeps as a list: what a graph capture calls, in order.
 pub trait StageLaunch: Send + Sync {
-    fn idle(&self, quantum: &Quantum) -> bool;
-    fn waits(&self, quantum: &Quantum) -> Vec<Marker>;
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError>;
+    fn idle(&self, quantum: &DenseQuantum) -> bool;
+    fn waits(&self, quantum: &DenseQuantum) -> Vec<Marker>;
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError>;
 }
 
 impl<L: Launch> StageLaunch for L {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         Launch::idle(self, quantum)
     }
 
-    fn waits(&self, quantum: &Quantum) -> Vec<Marker> {
+    fn waits(&self, quantum: &DenseQuantum) -> Vec<Marker> {
         Launch::waits(self, quantum)
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         Launch::launch(self, quantum, kernels)
     }
 }
@@ -1483,7 +1483,7 @@ impl<L: Launch> StageLaunch for L {
 ///
 /// A lane held by another submission answers [`StageError::Retry`], before anything was queued; every other failure
 /// is fatal to the quantum.
-pub fn run_eager<L: Launch>(stage: &L, quantum: &Quantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+pub fn run_eager<L: Launch>(stage: &L, quantum: &DenseQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
     run_stage(stage, quantum, cx)
 }
 
@@ -1494,7 +1494,7 @@ pub fn run_eager<L: Launch>(stage: &L, quantum: &Quantum, cx: &StageCx<'_>) -> R
 /// quantum queues nothing and leaves no marker: the markers of its predecessors pass through it.
 pub fn run_stage<L: StageLaunch + ?Sized>(
     stage: &L,
-    quantum: &Quantum,
+    quantum: &DenseQuantum,
     cx: &StageCx<'_>,
 ) -> Result<Submitted, StageError> {
     if stage.idle(quantum) {
@@ -1598,11 +1598,11 @@ impl Chain {
 }
 
 impl StageLaunch for Chain {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         self.launches.iter().all(|launch| launch.idle(quantum))
     }
 
-    fn waits(&self, quantum: &Quantum) -> Vec<Marker> {
+    fn waits(&self, quantum: &DenseQuantum) -> Vec<Marker> {
         let mut waits: Vec<Marker> = Vec::new();
         let busy = self.launches.iter().filter(|launch| !launch.idle(quantum));
         for marker in busy.flat_map(|launch| launch.waits(quantum)) {
@@ -1613,7 +1613,7 @@ impl StageLaunch for Chain {
         waits
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         // As a graph capture does, skip the stages with nothing to queue: a chain does not rely on each stage's own guard.
         for_each_busy(
             &self.launches,
@@ -1656,12 +1656,12 @@ impl fmt::Debug for Placed {
     }
 }
 
-impl Stage<Quantum> for Placed {
-    fn run(&self, quantum: &Quantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+impl Stage<DenseQuantum> for Placed {
+    fn run(&self, quantum: &DenseQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         run_stage(&*self.launch, quantum, cx)
     }
 
-    fn abandoned(&self, quantum: &Quantum, home: Option<&(dyn Timeline + 'static)>) {
+    fn abandoned(&self, quantum: &DenseQuantum, home: Option<&(dyn Timeline + 'static)>) {
         for error in home.into_iter().flat_map(|home| {
             quantum
                 .unmarked
@@ -1672,11 +1672,11 @@ impl Stage<Quantum> for Placed {
     }
 }
 
-/// Makes `$stage` a `Stage<Quantum>` that runs eagerly ([`run_eager`]).
+/// Makes `$stage` a `Stage<DenseQuantum>` that runs eagerly ([`run_eager`]).
 macro_rules! eager {
     ($($stage:ty),+ $(,)?) => {$(
-        impl Stage<Quantum> for $stage {
-            fn run(&self, quantum: &Quantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+        impl Stage<DenseQuantum> for $stage {
+            fn run(&self, quantum: &DenseQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
                 super::run_eager(self, quantum, cx)
             }
         }
@@ -1868,6 +1868,6 @@ mod tests {
     #[test]
     fn a_quantum_is_what_a_stage_graph_runs() {
         fn runs_in_a_graph<Q: Send + Sync + 'static>() {}
-        runs_in_a_graph::<Quantum>();
+        runs_in_a_graph::<DenseQuantum>();
     }
 }

@@ -2,7 +2,7 @@
 //! they queue through it.
 //!
 //! The stages are written against [`MoeHost`], so their contracts (which lease goes where, what a refusal leaves
-//! behind, what an idle stage does) are tested with a fake host that needs no device. [`Quantum`] is the host of the
+//! behind, what an idle stage does) are tested with a fake host that needs no device. [`DenseQuantum`] is the host of the
 //! real engine: it keeps the block's hand-over ([`MoeBlock`]) and queues the work as launches of a stage.
 
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use euhedral_inference_cuda::KernelOps;
 use super::block::{BlockPlan, MoeBlock};
 use super::layer::MoeLayer;
 use super::routing::{DescriptorLayout, Routing};
-use crate::stages::{Launch, Quantum, fatal, run_stage};
+use crate::stages::{DenseQuantum, Launch, fatal, run_stage};
 use euhedral_inference_model::flash::sequence::{Op, queue_all};
 
 /// The device work of a MoE stage that depends on the block's plan.
@@ -75,7 +75,7 @@ pub trait MoeHost: Send + Sync {
 }
 
 /// The block hand-over of `quantum`, or the failure of a quantum built without one.
-pub(super) fn block_of(quantum: &Quantum) -> Result<&Arc<MoeBlock>, StageError> {
+pub(super) fn block_of(quantum: &DenseQuantum) -> Result<&Arc<MoeBlock>, StageError> {
     quantum
         .moe_block()
         .ok_or_else(|| fatal("the quantum carries no mixture-of-experts block"))
@@ -89,11 +89,11 @@ struct Queued<'a> {
 }
 
 impl Launch for Queued<'_> {
-    fn waits(&self, _quantum: &Quantum) -> Vec<Marker> {
+    fn waits(&self, _quantum: &DenseQuantum) -> Vec<Marker> {
         self.waits.to_vec()
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let layout = self.layer.shape().layout();
         let descriptor = block_of(quantum)?.staging().descriptor();
         match self.work {
@@ -131,7 +131,7 @@ impl Launch for Queued<'_> {
     }
 }
 
-impl MoeHost for Quantum {
+impl MoeHost for DenseQuantum {
     fn block_plan(&self) -> Result<&Arc<BlockPlan>, StageError> {
         block_of(self).map(|block| block.plan())
     }

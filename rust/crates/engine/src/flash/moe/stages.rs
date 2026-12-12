@@ -12,11 +12,11 @@ use euhedral_inference_cuda::KernelOps;
 
 use super::host::{MoeHost, MoeWork, block_of};
 use super::layer::MoeLayer;
-use crate::stages::{Launch, Quantum, fatal};
+use crate::stages::{DenseQuantum, Launch, fatal};
 use euhedral_inference_model::flash::sequence::{Op, queue_all};
 
 /// The rows of `quantum`, within what `layer` routes.
-fn rows_of(quantum: &Quantum, layer: &MoeLayer) -> Result<u32, StageError> {
+fn rows_of(quantum: &DenseQuantum, layer: &MoeLayer) -> Result<u32, StageError> {
     check_rows(quantum.rows_u32()?, layer)
 }
 
@@ -45,11 +45,11 @@ impl MoeRoute {
 }
 
 impl Launch for MoeRoute {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
         quantum.check_staging(self.layer.shape().layout())?;
         let staging = block_of(quantum)?.staging();
@@ -93,11 +93,11 @@ impl MoeShared {
 }
 
 impl Launch for MoeShared {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
         let ops = self.layer.shared_ops(rows, kernels.exact_numerics()).map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
@@ -156,11 +156,11 @@ impl MoeFinish {
 }
 
 impl Launch for MoeFinish {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
         let pairs = block_of(quantum)?.plan().pairs();
         let ops = self.layer.finish_ops(rows, pairs).map_err(fatal)?;

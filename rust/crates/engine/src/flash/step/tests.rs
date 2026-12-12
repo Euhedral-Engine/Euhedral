@@ -114,8 +114,8 @@ fn every_layer_runs_its_block_then_its_experts_then_its_end_injection_before_the
 /// A stage that does nothing.
 struct Marked;
 
-impl Stage<Quantum> for Marked {
-    fn run(&self, _quantum: &Quantum, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+impl Stage<DenseQuantum> for Marked {
+    fn run(&self, _quantum: &DenseQuantum, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         Ok(Submitted::done())
     }
 }
@@ -125,7 +125,7 @@ impl Stage<Quantum> for Marked {
 struct Recording(RefCell<Vec<(u32, NodeKind)>>);
 
 impl NodeStages for Recording {
-    fn stage(&self, bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<Quantum>>, FlashError> {
+    fn stage(&self, bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<DenseQuantum>>, FlashError> {
         self.0.borrow_mut().push((bucket, kind));
         Ok(Arc::new(Marked))
     }
@@ -146,7 +146,7 @@ fn the_stages_of_a_plan_are_asked_for_in_node_order_with_the_bucket() {
 fn a_source_that_refuses_a_node_refuses_the_plan() {
     struct Refusing;
     impl NodeStages for Refusing {
-        fn stage(&self, _bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<Quantum>>, FlashError> {
+        fn stage(&self, _bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<DenseQuantum>>, FlashError> {
             Err(FlashError::refused(OP, format!("no stage for {kind:?}")))
         }
     }

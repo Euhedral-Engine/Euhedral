@@ -4,16 +4,16 @@
 //!
 //! [`ops`] holds the launches of the Flash-Next kernel table, one function per entry with the kernel's grid, block and
 //! argument order; [`hyper`], [`gdn`], [`embed`] and [`ple`] are the stages; [`plan`] lays them out as the nodes and edges of one
-//! layer. The stages run on the dense [`crate::stages::Quantum`] and its lanes: they read its rows and tokens and hold
+//! layer. The stages run on the dense [`crate::stages::DenseQuantum`] and its lanes: they read its rows and tokens and hold
 //! the device addresses of their own weights, scratch and state ([`buffers`]), which a session supplies.
 
-/// Makes `$stage` a `Stage<Quantum>` that runs eagerly, as the dense stages do.
+/// Makes `$stage` a `Stage<DenseQuantum>` that runs eagerly, as the dense stages do.
 macro_rules! eager {
     ($($stage:ty),+ $(,)?) => {$(
-        impl euhedral_graph::Stage<crate::stages::Quantum> for $stage {
+        impl euhedral_graph::Stage<crate::stages::DenseQuantum> for $stage {
             fn run(
                 &self,
-                quantum: &crate::stages::Quantum,
+                quantum: &crate::stages::DenseQuantum,
                 cx: &euhedral_graph::StageCx<'_>,
             ) -> Result<euhedral_graph::Submitted, euhedral_graph::StageError> {
                 crate::stages::run_eager(self, quantum, cx)

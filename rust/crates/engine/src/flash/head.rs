@@ -3,7 +3,7 @@
 //!
 //! The final mix of the last row is the head's norm: [`super::block::FinalMix`] writes it into
 //! [`FlashRegions::final_mixed`], and the head multiplies it by the output
-//! weights. The head runs only for a quantum that scores a row ([`Quantum::logits_rows`] above 0), so it runs
+//! weights. The head runs only for a quantum that scores a row ([`DenseQuantum::logits_rows`] above 0), so it runs
 //! only for the last chunk of a prompt.
 
 use euhedral_graph::StageError;
@@ -11,7 +11,7 @@ use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
 use super::{FlashError, ops};
 use crate::stages::sampling::KEY_BYTES;
-use crate::stages::{Launch, Quantum, fatal};
+use crate::stages::{DenseQuantum, Launch, fatal};
 use euhedral_inference_model::flash::buffers::FlashRegions;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
@@ -176,11 +176,11 @@ fn single_segment<T>(segments: &[T]) -> Result<&T, FlashError> {
 }
 
 impl Launch for HeadStage {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.logits_rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         if self.idle(quantum) {
             return Ok(());
         }

@@ -5,7 +5,7 @@ use euhedral_graph::StageError;
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
 use super::{FlashError, ops};
-use crate::stages::{Launch, Quantum, fatal};
+use crate::stages::{DenseQuantum, Launch, fatal};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{FlashRegions, ScratchSizes, StreamShape};
 use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
@@ -66,16 +66,16 @@ impl EmbedStreams {
 }
 
 impl Launch for EmbedStreams {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.rows == 0
     }
 
     /// The upload of the quantum's input record, which holds the ids.
-    fn waits(&self, quantum: &Quantum) -> Vec<euhedral_graph::Marker> {
+    fn waits(&self, quantum: &DenseQuantum) -> Vec<euhedral_graph::Marker> {
         quantum.prepared.into_iter().collect()
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = quantum.rows_u32()?;
         if rows > self.regions.capacity_rows() {
             return Err(fatal(format!(

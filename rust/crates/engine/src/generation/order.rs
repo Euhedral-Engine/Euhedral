@@ -49,7 +49,7 @@ use super::mailbox::{Mailbox, Spawn, Turn};
 use crate::pass_assembler::{PassAssembler, PassOffer, PassStatistics};
 use crate::prefix::CopyJob;
 use crate::quantum::{Executor, StartError, Started};
-use crate::stages::Quantum;
+use crate::stages::DenseQuantum;
 use euhedral_inference_model::state::SequenceId;
 use euhedral_inference_runtime::Handoff;
 
@@ -106,13 +106,13 @@ pub(crate) trait Launch: Send + Sync + 'static {
 
 /// What an [`Executor`] starts: a quantum, or one of the prefix cache's copy jobs.
 pub(crate) enum Job {
-    Quantum(Box<Quantum>),
+    DenseQuantum(Box<DenseQuantum>),
     Copy(CopyJob),
 }
 
-impl From<Quantum> for Job {
-    fn from(quantum: Quantum) -> Job {
-        Job::Quantum(Box::new(quantum))
+impl From<DenseQuantum> for Job {
+    fn from(quantum: DenseQuantum) -> Job {
+        Job::DenseQuantum(Box::new(quantum))
     }
 }
 
@@ -128,7 +128,7 @@ impl Launch for Executor {
 
     fn serial(job: &Job) -> u64 {
         match job {
-            Job::Quantum(quantum) => quantum.id(),
+            Job::DenseQuantum(quantum) => quantum.id(),
             Job::Copy(copy) => copy.serial(),
         }
     }
@@ -143,7 +143,7 @@ impl Launch for Executor {
 
     fn start(&self, job: Job, kill: Arc<AtomicBool>, after: &[&Started]) -> Result<Started, StartError> {
         match job {
-            Job::Quantum(quantum) => {
+            Job::DenseQuantum(quantum) => {
                 if let Some(segment) = quantum.unplaced() {
                     return Err(StartError::NoPlace {
                         serial: quantum.id(),
@@ -166,27 +166,27 @@ impl Launch for Executor {
 
     fn rows(job: &Job) -> usize {
         match job {
-            Job::Quantum(quantum) => quantum.rows(),
+            Job::DenseQuantum(quantum) => quantum.rows(),
             Job::Copy(_) => 0,
         }
     }
 
     fn class(job: &Job) -> u64 {
         match job {
-            Job::Quantum(quantum) => quantum.pass_class(),
+            Job::DenseQuantum(quantum) => quantum.pass_class(),
             Job::Copy(_) => 0,
         }
     }
 
     fn batchable(&self, members: &[(SequenceId, &Job)]) -> bool {
-        let quanta: Option<Vec<(&Quantum, SequenceId)>> = members
+        let quanta: Option<Vec<(&DenseQuantum, SequenceId)>> = members
             .iter()
             .map(|(sequence, job)| match job {
-                Job::Quantum(quantum) => Some((&**quantum, *sequence)),
+                Job::DenseQuantum(quantum) => Some((&**quantum, *sequence)),
                 Job::Copy(_) => None,
             })
             .collect();
-        quanta.is_some_and(|quanta| Quantum::check_batch(&quanta).is_ok())
+        quanta.is_some_and(|quanta| DenseQuantum::check_batch(&quanta).is_ok())
     }
 
     fn start_pass(
@@ -198,7 +198,7 @@ impl Launch for Executor {
         let mut quanta = Vec::with_capacity(members.len());
         for (sequence, job, cancel) in members {
             match job {
-                Job::Quantum(quantum) => quanta.push((sequence, *quantum, cancel)),
+                Job::DenseQuantum(quantum) => quanta.push((sequence, *quantum, cancel)),
                 Job::Copy(_) => return Err(StartError::Batch("a copy job is not part of a pass".to_string())),
             }
         }

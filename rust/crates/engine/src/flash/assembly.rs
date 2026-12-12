@@ -36,7 +36,7 @@ use super::ple::{NgramIds, NgramRows, PARTS, PleApply, PleGatherStage, PleIdsSta
 use super::qsa::{QsaBody, QsaShape, QsaWeights};
 use super::startup::PaddedDown;
 use super::step::{Buckets, NodeStages};
-use crate::stages::Quantum;
+use crate::stages::DenseQuantum;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{FlashRegions, ScratchSizes, StreamShape};
 use euhedral_inference_model::flash::seq_state::{LayerSizes, LayerState, SequenceLayout, SequenceSpec};
@@ -441,24 +441,23 @@ impl FlashStages {
 }
 
 impl NodeStages for FlashStages {
-    fn stage(&self, bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<Quantum>>, FlashError> {
+    fn stage(&self, bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<DenseQuantum>>, FlashError> {
         let missing = |what: &str, index: usize| FlashError::refused(OP, format!("no {what} {index}"));
         Ok(match kind {
-            NodeKind::Embed => Arc::clone(&self.embed) as Arc<dyn Stage<Quantum>>,
-            NodeKind::PleIds => Arc::clone(&self.ple_ids) as Arc<dyn Stage<Quantum>>,
+            NodeKind::Embed => Arc::clone(&self.embed) as Arc<dyn Stage<DenseQuantum>>,
+            NodeKind::PleIds => Arc::clone(&self.ple_ids) as Arc<dyn Stage<DenseQuantum>>,
             NodeKind::PleGather(part) => {
                 Arc::clone(self.gathers.get(part).ok_or_else(|| missing("gather part", part))?)
-                    as Arc<dyn Stage<Quantum>>
+                    as Arc<dyn Stage<DenseQuantum>>
             }
-            NodeKind::Ple => Arc::clone(&self.ple) as Arc<dyn Stage<Quantum>>,
-            NodeKind::Block(layer) => {
-                Arc::clone(self.blocks.get(layer).ok_or_else(|| missing("block", layer))?) as Arc<dyn Stage<Quantum>>
-            }
+            NodeKind::Ple => Arc::clone(&self.ple) as Arc<dyn Stage<DenseQuantum>>,
+            NodeKind::Block(layer) => Arc::clone(self.blocks.get(layer).ok_or_else(|| missing("block", layer))?)
+                as Arc<dyn Stage<DenseQuantum>>,
             NodeKind::End(layer) => {
-                Arc::clone(self.ends.get(layer).ok_or_else(|| missing("end", layer))?) as Arc<dyn Stage<Quantum>>
+                Arc::clone(self.ends.get(layer).ok_or_else(|| missing("end", layer))?) as Arc<dyn Stage<DenseQuantum>>
             }
-            NodeKind::FinalMix => Arc::clone(&self.final_mix) as Arc<dyn Stage<Quantum>>,
-            NodeKind::Head => Arc::clone(&self.head) as Arc<dyn Stage<Quantum>>,
+            NodeKind::FinalMix => Arc::clone(&self.final_mix) as Arc<dyn Stage<DenseQuantum>>,
+            NodeKind::Head => Arc::clone(&self.head) as Arc<dyn Stage<DenseQuantum>>,
             NodeKind::MoeRoute(layer) => Arc::new(MoeRoute::new(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoeShared(layer) => Arc::new(MoeShared::new(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoePlan(layer) => Arc::new(MoePlan::new(Arc::clone(self.moe(bucket, layer)?))),

@@ -15,7 +15,7 @@ use euhedral_inference_model::flash::chunk::ChunkAt;
 use super::FlashError;
 use super::hyper::{HyperScratch, HyperShape, HyperWeights};
 use crate::stages::attention::KvSource;
-use crate::stages::{Launch, Quantum, fatal};
+use crate::stages::{DenseQuantum, Launch, fatal};
 use euhedral_inference_model::flash::buffers::Expansion;
 use euhedral_inference_model::flash::buffers::{FlashRegions, ScratchSizes, StreamShape};
 use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
@@ -67,7 +67,7 @@ fn require_hyper(stage: &'static str, hyper: &HyperShape, regions: &FlashRegions
 }
 
 /// The rows of `quantum`, within the regions' capacity.
-fn rows_of(quantum: &Quantum, regions: &FlashRegions) -> Result<u32, StageError> {
+fn rows_of(quantum: &DenseQuantum, regions: &FlashRegions) -> Result<u32, StageError> {
     let rows = quantum.rows_u32()?;
     if rows > regions.capacity_rows() {
         return Err(fatal(format!(
@@ -171,11 +171,11 @@ impl BlockStage {
 }
 
 impl Launch for BlockStage {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.regions)?;
         let chunk = self.chunk_of(quantum)?;
         let ops = self.ops_at(rows, kernels.exact_numerics(), chunk).map_err(fatal)?;
@@ -188,7 +188,7 @@ impl BlockStage {
     /// the quantum's chunk placement, which a sequence's owner supplies with the position, the tail slot and the
     /// tables. Without one, a launch knows no tail slot: the stage runs only the first chunk of a sequence (slot 0) from
     /// the segment's view, and refuses a later one, because a stale tail would write wrong block keys.
-    fn chunk_of(&self, quantum: &Quantum) -> Result<ChunkAt, StageError> {
+    fn chunk_of(&self, quantum: &DenseQuantum) -> Result<ChunkAt, StageError> {
         let Some(layer) = self.kv_layer else {
             return Ok(ChunkAt::default());
         };
@@ -274,11 +274,11 @@ impl EndInject {
 }
 
 impl Launch for EndInject {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.regions)?;
         let op = self.op(rows).map_err(fatal)?;
         op.queue(kernels).map_err(fatal)
@@ -324,11 +324,11 @@ impl FinalMix {
 }
 
 impl Launch for FinalMix {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.regions)?;
         let ops = self.ops(rows, kernels.exact_numerics()).map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
