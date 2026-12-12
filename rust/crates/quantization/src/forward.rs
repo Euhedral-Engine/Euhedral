@@ -8,7 +8,7 @@
 //! - [`LaneContext`] is the lane's kernel operations, its cuBLAS handles and the kernels this module adds to the
 //!   engine's: the Hessian accumulation (upper blocks, then mirrored) and the row gather.
 //!
-//! - [`pipeline`] runs a layer over many sequences, a batch at a time, as frames on the lake: the head of a batch, one
+//! - [`pipeline`] runs a layer over many sequences, a batch at a time, as frames on the host runtime: the head of a batch, one
 //!   frame per sequence on its own lane, then the tail, with the next batch behind it and no host wait.
 //!
 //! Sequences start at position 0 with a fresh GDN state; attention keeps its keys and values in the engine's NVFP4
@@ -50,7 +50,7 @@ pub enum ForwardError {
     /// An argument or a model dimension the layer cannot run with.
     #[error("{0}")]
     Invalid(String),
-    /// A pass ended while the device may still be using the buffers it was given (the lake closed, or no fence
+    /// A pass ended while the device may still be using the buffers it was given (the host runtime closed, or no fence
     /// could be made): the caller must not free or reuse them, and leaks them.
     #[error("the device may still use the pass's buffers: {0}")]
     Unfenced(String),

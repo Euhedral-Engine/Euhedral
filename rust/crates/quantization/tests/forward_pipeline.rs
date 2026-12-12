@@ -123,7 +123,10 @@ impl Fake {
         let frames: Vec<_> = self.parked.lock().unwrap().drain(..).collect();
         let count = frames.len();
         for (_, frame) in frames {
-            assert!(world.host.spawn_unordered(frame).is_ok(), "the lake refused a retry");
+            assert!(
+                world.host.spawn_unordered(frame).is_ok(),
+                "the host runtime refused a retry"
+            );
         }
         count
     }
@@ -225,7 +228,7 @@ impl Stages for Fake {
 
 type Outcome = Handoff<Result<(), ForwardError>>;
 
-/// Waits until the lake has run everything offered to it so far, and everything those frames offered. The lake of a
+/// Waits until the host runtime has run everything offered to it so far, and everything those frames offered. The host runtime of a
 /// test has one sink, which takes frames in the order they were offered, so a probe offered now runs after them.
 fn drained(world: &World) {
     let ran = Handoff::new();
@@ -264,7 +267,7 @@ fn start(scheduler: &Scheduler<Fake>, sequences: u32, batch: u32) -> (Arc<Outcom
     (outcome, started)
 }
 
-/// What the device does when the last marker is reached: the frame the pass handed to `after` runs on the lake.
+/// What the device does when the last marker is reached: the frame the pass handed to `after` runs on the host runtime.
 fn reach(world: &World, scheduler: &Scheduler<Fake>) -> u64 {
     let (mark, frame) = scheduler
         .stages()
@@ -272,7 +275,7 @@ fn reach(world: &World, scheduler: &Scheduler<Fake>) -> u64 {
         .wait(LONGEST)
         .expect("the pass never asked to be ended behind a marker");
     if world.host.spawn_unordered(frame).is_err() {
-        panic!("the lake refused the ending frame");
+        panic!("the host runtime refused the ending frame");
     }
     mark
 }
@@ -484,7 +487,7 @@ fn the_tail_of_a_batch_waits_for_its_slowest_sequence() {
             "sequence 1 never ran or sequence 0 never parked"
         );
     }
-    // Sequence 1 arrived after its event: the lake runs what that offered (a tail, were one wrongly published) before
+    // Sequence 1 arrived after its event: the host runtime runs what that offered (a tail, were one wrongly published) before
     // anything offered from here, one probe for the arrival and one for the frame it offered.
     drained(&world);
     drained(&world);
@@ -550,7 +553,7 @@ fn a_fence_that_is_refused_keeps_the_marks_it_made() {
 }
 
 /// The caller's buffers are not handed back while the device may still use them: a pass whose frames were dropped
-/// (the lake closed), and a failed pass that could not be fenced, tell the caller so.
+/// (the host runtime closed), and a failed pass that could not be fenced, tell the caller so.
 #[test]
 fn a_pass_that_cannot_be_fenced_says_the_device_may_still_use_the_buffers() {
     let world = World::start();

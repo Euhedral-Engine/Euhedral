@@ -1104,8 +1104,8 @@ mod tests {
         Arc::new(host.unwrap())
     }
 
-    // Mutant caught: a run dropped inside a discard that offers the removal of its output to the lake (a push where a
-    // worker must not push), or that calls `done` more than once or without saying the file was left.
+    // Mutant caught: a run dropped inside a discard that offers the removal of its output to the host runtime's I/O
+    // engine (a push where a worker must not push), or that calls `done` more than once or without saying the file was left.
     #[test]
     fn a_dropped_run_offers_no_removal_and_says_its_output_was_left() {
         let host = started();
@@ -1115,7 +1115,7 @@ mod tests {
 
         let (sender, receiver) = mpsc::channel();
         let mut end = RunEnd {
-            io: AsyncIo::open().unwrap(),
+            io: Arc::clone(host.io()),
             part: None,
             cut: false,
             claim: None,
@@ -1126,7 +1126,7 @@ mod tests {
         end.arm(part.clone());
         drop(end);
 
-        // `done` was called inside the drop: the answer is already there, and nothing was offered to the lake that
+        // `done` was called inside the drop: the answer is already there, and nothing was offered to the host runtime that
         // could still remove the file.
         let result = receiver.try_recv().expect("the drop reports at once");
         assert!(

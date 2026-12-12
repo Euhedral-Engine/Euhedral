@@ -26,7 +26,7 @@ use euhedral_inference_quantization::calibrate::files::{
 };
 use euhedral_inference_quantization::calibrate::manifest::{Ledger, Manifest, inspect};
 use euhedral_inference_quantization::resume::{HEADER, Header, ResumeError, Then};
-use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 
@@ -327,8 +327,19 @@ impl World {
         receiver.recv_timeout(HANG).expect("the save never ended")
     }
 
+    /// Closes the host runtime gracefully and returns once the close has reached the lattice, so every frame
+    /// admitted before it, and whatever it counted, is done.
     fn finish(self) {
+        let closed = Handoff::new();
+        let sender = Arc::clone(&closed);
+        assert!(
+            self.host.on_complete(Box::new(move || sender.send(()))).is_ok(),
+            "the first registration is taken"
+        );
         self.host.close_gracefully();
+        closed
+            .wait(HANG)
+            .expect("the host runtime's close never reached the lattice");
     }
 }
 

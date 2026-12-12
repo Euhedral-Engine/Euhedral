@@ -1,8 +1,8 @@
 //! The run: up to `batch` prompts are answered at once, each as one hidden request of the engine, and an answer that
-//! ends is appended to the corpus from a host lake frame; the end of an answer or of a write starts the next prompt,
+//! ends is appended to the corpus from a host runtime frame; the end of an answer or of a write starts the next prompt,
 //! so nothing waits.
 //!
-//! The run is a source of its own work, driven by what the engine and the host lake tell it. The engine's sinks and
+//! The run is a source of its own work, driven by what the engine and the host runtime tell it. The engine's sinks and
 //! listeners (one pair per prompt, called on frames of the engine's lattice) and the write frames post a [`Record`]
 //! to the run's inbox and then [`drive`](Generation::drive) it: whoever finds the claim on the state free runs a turn
 //! of it, taking in every record posted so far; a thread that finds the claim held goes on, and the holder sees its
@@ -160,7 +160,7 @@ struct State {
     /// Answers that wait for the writer.
     ready: VecDeque<Sequence>,
     writing: bool,
-    /// The host lake takes frames only while a unit is admitted.
+    /// The host runtime takes frames only while a unit is admitted.
     unit: Option<UnitGuard>,
     failure: Option<GenerateError>,
     summary: Summary,
@@ -198,7 +198,7 @@ pub fn start(
         Ok(unit) => unit,
         Err(error) => {
             done.send(Err(GenerateError::Corpus(format!(
-                "the host lake would not take work: {error}"
+                "the host runtime would not take work: {error}"
             ))));
             return done;
         }

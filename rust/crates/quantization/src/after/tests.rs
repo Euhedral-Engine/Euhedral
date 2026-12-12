@@ -84,16 +84,30 @@ fn a_graceful_close_waits_for_parked_work() {
 }
 
 #[test]
-fn a_drained_host_refuses_the_work_and_never_calls_it() {
+fn a_drained_host_refuses_the_work_and_tells_it_once_that_it_never_ran() {
     let rig = rig();
     rig.host.close_gracefully();
     drained(&rig.host);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&calls);
-    assert!(!rig.after.after(rig.marker, move |_| {
+    let told = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&told);
+    assert!(!rig.after.after(rig.marker, move |ran| {
+        assert!(!ran);
         count.fetch_add(1, Ordering::SeqCst);
     }));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(told.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_pool_that_refuses_the_offer_tells_the_work_once_that_it_never_ran() {
+    let rig = rig();
+    rig.after.pool.complete();
+    let told = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&told);
+    assert!(!rig.after.after(rig.marker, move |ran| {
+        assert!(!ran);
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(told.load(Ordering::SeqCst), 1);
 }
 
 #[test]

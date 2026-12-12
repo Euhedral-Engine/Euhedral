@@ -2,7 +2,7 @@
 //!
 //! The engine hands each step's logits row to a [`LogitsSink`] on a worker, and the sink must not wait. [`RowSink`]
 //! copies the row, starts the read of the step's reference record with `AsyncIo::read_into` when the task has one, and
-//! returns. The read's completion is a frame that offers the step's work to the `host` lake, one frame per step with
+//! returns. The read's completion is a frame that offers the step's work to the `host` runtime, one frame per step with
 //! its own id hash, so the steps spread over the CPUs. Each frame stores its step's values in its own slots of the
 //! run's shared state. Nothing waits and nothing locks: the state is read-only to the frames except for the atomic
 //! slots, and the run ends when the last frame lets go of it. Its `Drop` hands the values (or the first fault) to the
@@ -85,7 +85,7 @@ struct Run {
     computed: Vec<AtomicBool>,
     fault: OnceLock<String>,
     done: Option<Arc<Handoff<RunValues>>>,
-    /// Held until the run ends: the host lake takes frames only while a unit is admitted.
+    /// Held until the run ends: the host runtime takes frames only while a unit is admitted.
     _unit: UnitGuard,
 }
 
@@ -207,7 +207,7 @@ impl RowSink {
     ) -> Result<(RowSink, EngineHandoff, ValuesHandoff), RowsError> {
         let unit = host
             .admit()
-            .map_err(|error| RowsError::Refused(format!("the host lake would not take work: {error}")))?;
+            .map_err(|error| RowsError::Refused(format!("the host runtime would not take work: {error}")))?;
         let fields = task.fields();
         let (finished, done) = (Handoff::new(), Handoff::new());
         let (engine, values) = (Arc::clone(&finished), Arc::clone(&done));
@@ -235,14 +235,14 @@ impl RowSink {
     }
 }
 
-/// Offers the computation of `input` to the host lake.
+/// Offers the computation of `input` to the host runtime.
 fn offer(run: Arc<Run>, input: RowInput) {
     let host = Arc::clone(&run.host);
     let step = input.step;
     let held = Arc::clone(&run);
     let work = frame(Kind::Computed, step, move || compute(&held, &input));
     if host.offer(work).is_err() {
-        run.fail(format!("the host lake refused the work of step {step}"));
+        run.fail(format!("the host runtime refused the work of step {step}"));
     }
 }
 

@@ -8,7 +8,7 @@
 //! The file is written in place as `OUT.partial`, of its final size, with an 8-byte count of the chunks that are
 //! complete after the last record ([`partial`]). A run that stops carries on after the last complete chunk when it
 //! starts again on the same tokens; finishing cuts the count off and renames the file to `OUT`. [`run`] drives the
-//! chunks on a [`Forcer`] (the engine) and writes the rows from frames of the `host` lake.
+//! chunks on a [`Forcer`] (the engine) and writes the rows from frames of the `host` runtime.
 
 pub mod partial;
 pub mod run;

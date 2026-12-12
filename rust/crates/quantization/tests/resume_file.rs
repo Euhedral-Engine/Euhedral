@@ -47,8 +47,19 @@ impl World {
         call(|then| ResumeFile::open(&self.io, path, then)).expect("the file opens")
     }
 
+    /// Closes the host runtime gracefully and returns once the close has reached the lattice, so every frame
+    /// admitted before it, and whatever it counted, is done.
     fn finish(self) {
+        let closed = Handoff::new();
+        let sender = Arc::clone(&closed);
+        assert!(
+            self.host.on_complete(Box::new(move || sender.send(()))).is_ok(),
+            "the first registration is taken"
+        );
         self.host.close_gracefully();
+        closed
+            .wait(HANG)
+            .expect("the host runtime's close never reached the lattice");
     }
 }
 
@@ -387,9 +398,9 @@ fn a_malformed_unicode_escape_is_an_error_naming_it() {
     ));
 }
 
-/// A call with nothing to wait for still ends on the host lake: its continuation does not run before the call returns.
+/// A call with nothing to wait for still ends on the host runtime: its continuation does not run before the call returns.
 #[test]
-fn a_settled_call_ends_on_the_host_lake_not_inline() {
+fn a_settled_call_ends_on_the_host_runtime_not_inline() {
     let directory = tempfile::tempdir().unwrap();
     let world = World::start();
     let file = world.open(&directory.path().join("resume.bin"));

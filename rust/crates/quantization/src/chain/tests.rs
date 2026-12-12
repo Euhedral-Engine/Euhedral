@@ -220,3 +220,19 @@ fn an_arm_that_is_refused_parks_the_state_until_a_later_retirement() {
         "the confirmed retirement released it"
     );
 }
+
+#[test]
+fn a_pool_that_refuses_the_retirement_ends_the_chain_with_the_failure_and_parks_its_state() {
+    let mut rig = rig();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    rig.pool.retire.complete();
+    let refused = rig.begin(Probe(Arc::clone(&dropped)));
+    assert!(matches!(rig.home(&refused), Err(Failure::Device)));
+    assert_eq!(
+        rig.stages.load(Ordering::SeqCst),
+        1,
+        "only the stage that submitted ran"
+    );
+    assert_eq!(rig.parts.as_mut().unwrap().unsettled().len(), 1, "the state is parked");
+    assert_eq!(dropped.load(Ordering::SeqCst), 0, "work may still use it");
+}

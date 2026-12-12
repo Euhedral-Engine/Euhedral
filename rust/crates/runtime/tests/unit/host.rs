@@ -791,3 +791,56 @@ fn a_spawn_once_every_admitted_frame_was_called_goes_to_the_dead_letters_while_t
     lattice.close().wait();
     drop(ours);
 }
+
+#[test]
+fn admissions_are_taken_while_open_and_released_when_dropped() {
+    let runtime = started();
+    let lattice = Arc::clone(runtime.lattice());
+    let first = runtime.admit().expect("an open runtime admits");
+    let second = runtime.admit().expect("an open runtime admits again");
+    drop((first, second));
+    // Nothing is outstanding: the graceful close does not wait.
+    let heard = completion_probe(&runtime, || true);
+    runtime.close_gracefully();
+    assert!(heard.wait(HANG).expect("the close never reached the lattice"));
+    drop(runtime);
+    lattice.close().wait();
+}
+
+#[test]
+fn a_graceful_close_waits_for_an_outstanding_admission_that_still_admits_until_it_is_released() {
+    let runtime = started();
+    let lattice = Arc::clone(runtime.lattice());
+    let released = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&released);
+    let heard = completion_probe(&runtime, move || seen.load(Ordering::SeqCst));
+    let held = runtime.admit().expect("an open runtime admits");
+    runtime.close_gracefully();
+    // Closing with the count above zero: the work held may still take on follow-ups.
+    drop(
+        runtime
+            .admit()
+            .expect("a closing runtime admits while one is outstanding"),
+    );
+    released.store(true, Ordering::SeqCst);
+    drop(held);
+    assert!(
+        heard.wait(HANG).expect("the close never reached the lattice"),
+        "the close reached the lattice before the admission was released"
+    );
+    assert!(runtime.admit().is_none(), "a drained runtime refuses");
+    drop(runtime);
+    lattice.close().wait();
+}
+
+#[test]
+fn a_runtime_closed_with_nothing_outstanding_refuses_admissions() {
+    let runtime = started();
+    let lattice = Arc::clone(runtime.lattice());
+    let heard = completion_probe(&runtime, || true);
+    runtime.close_gracefully();
+    assert!(heard.wait(HANG).expect("the close never reached the lattice"));
+    assert!(runtime.admit().is_none());
+    drop(runtime);
+    lattice.close().wait();
+}

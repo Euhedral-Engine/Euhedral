@@ -6,11 +6,11 @@
 //! - [`overlay`]: a directory that reads as a checkpoint with some tensors replaced.
 //! - [`objects`]: the quantized objects of a Qwen 3.8 checkpoint as row ranges of its BF16 tensors.
 //!
-//! Every operation that touches a file goes through `AsyncIo` (the writer's durability barrier and cleanup, which it
-//! has no call for yet, go through [`durable`](crate::durable) on a host lake) and reports through a [`Done`] callback. The callback is
-//! called once, from a frame of the lattice that drives the `AsyncIo`, and must not wait: it hands the result on (to a
-//! lake, a hand-off) and returns. A function that returns `Err` started nothing and never calls its callback. A step that the lake or the `AsyncIo`
-//! accepted and later discards unrun (they are closing) ends its call with [`CheckpointError::Closed`], so the
+//! Every operation that touches a file goes through `AsyncIo` (the writer's sync, truncate, unlink and durable rename
+//! included) and reports through a [`Done`] callback. The callback is called once, from a frame of the lattice that
+//! drives the `AsyncIo`, and must not wait: it hands the result on (to a host frame, a hand-off) and returns. A
+//! function that returns `Err` started nothing and never calls its callback. A step that the host runtime or the
+//! `AsyncIo` accepted and later discards unrun (they are closing) ends its call with [`CheckpointError::Closed`], so the
 //! callback is called once in every case.
 
 pub(crate) mod io;

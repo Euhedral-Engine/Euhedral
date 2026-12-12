@@ -1,5 +1,5 @@
 //! `package-tokenizer` on a real lattice, without a card: the files of a small byte-level tokenizer are read with
-//! `AsyncIo`, checked in a host-lake frame, and written after the content of a tiny artifact.
+//! `AsyncIo`, checked in a host-runtime frame, and written after the content of a tiny artifact.
 
 #![allow(
     clippy::unwrap_used,

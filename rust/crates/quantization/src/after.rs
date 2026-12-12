@@ -112,11 +112,13 @@ impl AfterMarker {
         })
     }
 
-    /// Runs `work` on a lattice worker once `marker` is reached: with `true` then, and with `false` when the pool
-    /// was completed first or does not know the marker's lane, so the work never ran. Returns false, with `work`
-    /// dropped uncalled, when the host takes no more work or the pool refused it at once.
+    /// Runs `work` on a lattice worker once `marker` is reached: with `true` then, and with `false` when it never
+    /// ran: the pool was completed first or does not know the marker's lane, the host takes no more work, or the pool
+    /// refused it at once. Called exactly once either way. Returns false when it was refused at once, after `work`
+    /// was called with `false`.
     pub fn after(&self, marker: Marker, work: impl FnOnce(bool) + Send + 'static) -> bool {
         let Some(admission) = self.host.admit() else {
+            work(false);
             return false;
         };
         let partition = usize::from(marker.lane.0) % self.pool.sources().len();

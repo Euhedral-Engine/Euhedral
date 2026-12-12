@@ -863,14 +863,36 @@ fn save_manifest(inner: &Arc<Inner>) -> impl FnOnce(Vec<u8>, Then<()>) + use<> {
 
 // ---- a layer ----
 
-/// Registers `work` to run on a lattice worker once `marker` is reached on the pipeline's lanes. Work the host
-/// runtime refuses is dropped.
-fn after(inner: &Arc<Inner>, marker: Marker, work: impl FnOnce() + Send + 'static) {
-    inner.after.after(marker, move |ran| {
+/// Registers `work` to run on a lattice worker once `marker` is reached on the pipeline's lanes. When the host runtime
+/// refuses the work, or lets it go unrun, the chain ends with the failure through `then`.
+fn after<T: Send + 'static>(inner: &Arc<Inner>, marker: Marker, then: &Once<T>, work: impl FnOnce() + Send + 'static) {
+    after_or_end(&inner.after, marker, then, work);
+}
+
+fn after_or_end<T: Send + 'static>(
+    after: &AfterMarker,
+    marker: Marker,
+    then: &Once<T>,
+    work: impl FnOnce() + Send + 'static,
+) {
+    let given_up = Arc::clone(then);
+    let refused = Arc::clone(then);
+    let parked = after.after(marker, move |ran| {
         if ran {
             work();
+        } else {
+            end(&given_up, Err(unrun()));
         }
     });
+    if !parked {
+        end(&refused, Err(unrun()));
+    }
+}
+
+fn unrun() -> CalibrateError {
+    CalibrateError::Failed(
+        "the host runtime took no more work: a layer's wait ended before the device reached it".into(),
+    )
 }
 
 /// The chain of one layer's calls for `target`, from its read to the end of its write pass; `then` gets its end. The
@@ -909,7 +931,8 @@ fn upload(inner: Arc<Inner>, target: Target, staged: StagedLayer, then: Once<()>
         }
         Ok((weights, marker)) => {
             let next = Arc::clone(&inner);
-            after(&inner, marker, move || {
+            let cell = Arc::clone(&then);
+            after(&inner, marker, &cell, move || {
                 drop(staged);
                 observe(next, target, weights, then);
             });
@@ -987,7 +1010,10 @@ fn complete(inner: Arc<Inner>, target: Target, weights: LayerWeights, set: Hessi
         Err(error) => return end(&then, Err(CalibrateError::failed("completing the Hessians", error))),
     };
     let next = Arc::clone(&inner);
-    after(&inner, marker, move || round(next, weights, set, decoded, order, then));
+    let cell = Arc::clone(&then);
+    after(&inner, marker, &cell, move || {
+        round(next, weights, set, decoded, order, then)
+    });
 }
 
 fn round(
@@ -1083,7 +1109,8 @@ fn swap(inner: Arc<Inner>, mut weights: LayerWeights, set: HessianSet<DeviceBuff
         ),
         Ok(((), marker)) => {
             let next = Arc::clone(&inner);
-            after(&inner, marker, move || write_pass(next, weights, then));
+            let cell = Arc::clone(&then);
+            after(&inner, marker, &cell, move || write_pass(next, weights, then));
         }
     }
 }
@@ -1120,7 +1147,10 @@ fn release(inner: Arc<Inner>, weights: LayerWeights, then: Once<()>) {
     });
     match submitted {
         Err(error) => end(&then, Err(CalibrateError::failed("freeing the layer", error))),
-        Ok(((), marker)) => after(&inner, marker, move || end(&then, Ok(()))),
+        Ok(((), marker)) => {
+            let cell = Arc::clone(&then);
+            after(&inner, marker, &cell, move || end(&then, Ok(())));
+        }
     }
 }
 
@@ -1128,6 +1158,13 @@ fn release(inner: Arc<Inner>, weights: LayerWeights, then: Once<()>) {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    use std::time::Duration;
+
+    use euhedral_gpu::fake::FakeGpu;
+    use euhedral_gpu::{StreamOptions, open_shared_lanes};
+    use euhedral_inference_settings::{ModelSettings, Settings};
+    use euhedral_io::AsyncIoOptions;
 
     use crate::recipe::Quantization;
 
@@ -1274,5 +1311,83 @@ mod tests {
             Err(CalibrateError::Invalid(text)) => assert!(text.contains("8191") && text.contains("8192"), "{text}"),
             other => panic!("not refused: {other:?}"),
         }
+    }
+
+    /// What a layer's wait needs: a marker the fake device has not reached, a pool behind it and the host.
+    struct Wait {
+        gpu: Arc<FakeGpu>,
+        host: Arc<HostRuntime>,
+        after: Arc<AfterMarker>,
+        marker: Marker,
+    }
+
+    fn wait() -> Wait {
+        let gpu = FakeGpu::new();
+        let lanes = open_shared_lanes(&gpu, &[("layer", StreamOptions::default())]).unwrap();
+        let host = Arc::new(
+            HostRuntime::start(
+                &Settings::with_model(ModelSettings::default()),
+                AsyncIoOptions::default(),
+                |frame, _| drop(frame),
+            )
+            .unwrap(),
+        );
+        let after = AfterMarker::new(&host, &gpu, &lanes.queues, 1).unwrap();
+        let lane = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));
+        let ((), marker) = lane.submit_marked(|_| Ok(())).unwrap();
+        Wait {
+            gpu,
+            host,
+            after,
+            marker,
+        }
+    }
+
+    /// A chain whose end is reported to the returned handoff.
+    fn chain() -> (Once<()>, Arc<Handoff<Result<(), CalibrateError>>>) {
+        let ended = Handoff::new();
+        let report = Arc::clone(&ended);
+        (single(Box::new(move |result| report.send(result))), ended)
+    }
+
+    const HANG: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_wait_the_closing_host_refuses_ends_the_chain_with_the_failure() {
+        let wait = wait();
+        wait.host.close_gracefully();
+        let drained = Handoff::new();
+        let tell = Arc::clone(&drained);
+        assert!(wait.host.on_complete(Box::new(move || tell.send(()))).is_ok());
+        drained.wait(HANG).expect("the host never drained");
+        let (then, ended) = chain();
+        after_or_end(&wait.after, wait.marker, &then, || panic!("the work ran"));
+        assert!(matches!(
+            ended.wait(HANG).expect("the chain never ended"),
+            Err(CalibrateError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn a_wait_dropped_before_the_device_reached_it_ends_the_chain_with_the_failure() {
+        let wait = wait();
+        let (then, ended) = chain();
+        after_or_end(&wait.after, wait.marker, &then, || panic!("the work ran"));
+        let Wait { after, .. } = wait;
+        drop(after);
+        assert!(matches!(
+            ended.wait(HANG).expect("the chain never ended"),
+            Err(CalibrateError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn a_wait_the_device_reached_runs_its_work_and_leaves_the_chain_to_it() {
+        let wait = wait();
+        let (then, ended) = chain();
+        let done = Arc::clone(&then);
+        after_or_end(&wait.after, wait.marker, &then, move || end(&done, Ok(())));
+        wait.gpu.run_until_idle();
+        assert!(matches!(ended.wait(HANG).expect("the chain never ended"), Ok(())));
     }
 }

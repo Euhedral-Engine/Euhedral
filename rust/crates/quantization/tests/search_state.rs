@@ -54,8 +54,19 @@ impl World {
         call(|then| SearchState::read(&self.io, path, then))
     }
 
+    /// Closes the host runtime gracefully and returns once the close has reached the lattice, so every frame
+    /// admitted before it, and whatever it counted, is done.
     fn finish(self) {
+        let closed = Handoff::new();
+        let sender = Arc::clone(&closed);
+        assert!(
+            self.host.on_complete(Box::new(move || sender.send(()))).is_ok(),
+            "the first registration is taken"
+        );
         self.host.close_gracefully();
+        closed
+            .wait(LONGEST)
+            .expect("the host runtime's close never reached the lattice");
     }
 }
 
