@@ -1,10 +1,9 @@
-//! Quanta that end before their stages do, on a GPU: a quantum that is killed or fails part-way must still retire.
+//! Quanta that end before their stages do, on a GPU: a quantum that is killed (its graph killed) or fails part-way must still retire.
 //! The tests are `#[ignore]`d and run locally in a memory-capped scope:
 //! `systemd-run --user --scope -p MemoryMax=16G cargo test -p euhedral-inference-engine --test device -- --ignored retire::`.
 //!
 //! The shapes are synthetic: stages that queue nothing but their markers, on lanes of their own, in graphs the test
-//! builds, and the plan's own graphs over weights with no memory behind them (a quantum that is killed never launches
-//! them). No artifact is loaded. The library comes from the `euhedral.cuda.library` property (`EUHEDRAL_TEST_CUDA_LIBRARY`
+//! builds. No artifact is loaded. The library comes from the `euhedral.cuda.library` property (`EUHEDRAL_TEST_CUDA_LIBRARY`
 //! in the environment, in `~/.config/euhedral/test.properties`, or `gradle.properties`); a test skips with a message when it is absent. Every wait for a quantum
 //! to retire has a deadline, so a quantum that never retires fails its test and does not hang the suite.
 
@@ -22,11 +21,10 @@
 use crate::common;
 use crate::typed;
 
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,16 +34,13 @@ use typed::Typed;
 use euhedral_gpu::cuda::CudaKernel;
 use euhedral_gpu::cuda::CudaModule;
 use euhedral_gpu::cuda::CudaQueue;
-use euhedral_gpu::{Args, CompileOptions, GraphStats, LaneEnqueue, Launch, Module};
+use euhedral_gpu::{Args, CompileOptions, LaneEnqueue, Launch, Module};
 use euhedral_graph::{
     EdgeKind, ExternalEdge, GraphRuntime, LaneId, Marker, QuantumOutcome, Stage, StageCx, StageError, StageGraph,
     StageGraphSpec, StageId, StageSpec, Submitted, Timeline,
 };
 use euhedral_inference_cuda::released::ReleasedBuffers;
-use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, KernelOps, LaneOps, PinnedPool, SubmitMode};
-use euhedral_inference_engine::plan::{Formats, Plan, WeightLookup};
-use euhedral_inference_engine::quantum::Executor;
-use euhedral_inference_engine::runtime::GraphSeat;
+use euhedral_inference_cuda::{CudaError, CudaLibrary, KernelOps, LaneOps, PinnedPool, SubmitMode};
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::SelectionPool;
 use euhedral_inference_engine::stages::{
@@ -53,18 +48,15 @@ use euhedral_inference_engine::stages::{
 };
 use euhedral_inference_engine::state::SequenceState;
 use euhedral_inference_model::config::{LayerKind, ModelConfig};
-use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
 use euhedral_inference_model::kernels::kernel_sources;
-use euhedral_inference_model::residency::planner::plan as residency_plan;
 use euhedral_inference_model::state::SequenceDevice;
 use euhedral_inference_model::state::attention::AttentionScratch;
 use euhedral_inference_model::state::gdn::GdnStates;
 use euhedral_inference_model::state::kv::{KvCache, KvRetained};
-use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef, object_key};
 use euhedral_inference_model::workspace::Workspace;
 use euhedral_inference_model::workspace_layout::WorkspaceRows;
 use euhedral_inference_runtime::HostRuntime;
-use euhedral_inference_settings::{KvFormat, ModelSettings, Settings, TrellisKernelSettings};
+use euhedral_inference_settings::{KvFormat, ModelSettings, Settings};
 
 /// How long a quantum may take to retire. The work is a few empty submissions; a quantum that has not retired by now
 /// never will.
@@ -143,7 +135,6 @@ struct World {
     library: Arc<CudaLibrary>,
     typed: Typed,
     table: LaneTable,
-    seat: GraphSeat,
     runtime: GraphRuntime,
     config: Arc<ModelConfig>,
     workspace: Arc<Workspace>,
@@ -160,7 +151,6 @@ impl World {
         let typed = Typed::plain(&library, lane_count, 1024);
         let table = typed.table.clone();
         let host = typed::host();
-        let seat = typed.seat(&host);
         let runtime = typed.runtime();
         let workspace = Arc::new(
             Workspace::allocate(
@@ -180,7 +170,6 @@ impl World {
             library,
             typed,
             table,
-            seat,
             runtime,
             config,
             workspace,
@@ -359,7 +348,7 @@ fn a_quantum_killed_after_its_first_stage_retires() {
     let _light = common::light();
     let Some(world) = World::open(3) else { return };
     let retirements = Retirements::new();
-    // The first stage submits its marker and sets the kill switch; the stages behind it never run.
+    // The first stage submits its marker and kills its graph; the stages behind it never run.
     let (graph, ran) = chain(
         &world,
         vec![link(0, Act::Kill), link(0, Act::Nothing), link(0, Act::Nothing)],
@@ -757,126 +746,4 @@ fn a_failed_submission_on_another_lane_retires_only_after_its_kernel_ended() {
         "the quantum retired after {elapsed:?}, while the kernel it queued runs for {SPIN_NS} ns"
     );
     world.close();
-}
-// The plan's graphs, with a captured quantum.
-
-struct Described(HashMap<(LayerIndex, Role), WeightRef>);
-
-impl WeightLookup for Described {
-    fn weight(&self, layer: LayerIndex, role: Role) -> Option<&WeightRef> {
-        self.0.get(&(layer, role))
-    }
-}
-
-/// The reduced model's plan over weights with no device memory behind them: its stages are never launched here.
-fn plan_without_weights(config: &Arc<ModelConfig>) -> Arc<Plan> {
-    let residency = residency_plan(
-        &common::config(),
-        &common::rco_table(),
-        &common::settings(8192),
-        15 << 30,
-    )
-    .unwrap();
-    let weights = Described(
-        residency
-            .device
-            .iter()
-            .filter_map(|placement| {
-                let key = object_key(&placement.name, LAYERS)?;
-                Some((
-                    key,
-                    WeightRef {
-                        name: placement.name.clone(),
-                        shape: placement.shape.clone(),
-                        dtype: placement.dtype,
-                        format: placement.format,
-                        layout: placement.layout,
-                        ptr: DevicePtr::NULL,
-                        bytes: placement.bytes,
-                        residence: Residence::Device,
-                        trellis: None,
-                    },
-                ))
-            })
-            .collect(),
-    );
-    let formats = Formats::new(
-        Arc::new(TrellisLinear::from_settings(
-            &TrellisKernelSettings::default(),
-            70,
-            2048,
-        )),
-        Arc::new(Nvfp4Linear::with_native_route(true, 70)),
-    );
-    Arc::new(Plan::build(config, &weights, &residency, &formats, None, None).unwrap())
-}
-
-/// A world with the plan's lanes and the owner's, an executor on it that captures, and a decode quantum at position 1,
-/// which has a capture key.
-struct Captured {
-    world: World,
-    executor: Executor,
-    sequence: SequenceState,
-    retirements: Arc<Retirements>,
-    quantum: Option<DenseQuantum>,
-}
-
-fn captured() -> Option<Captured> {
-    let config = reduced_config();
-    let plan = plan_without_weights(&config);
-    let width = plan.fan_out_width();
-    // The plan's lanes, then the owner's.
-    let world = World::open(width + 1)?;
-    let retirements = Retirements::new();
-    let sink = Arc::clone(&retirements);
-    let executor = Executor::new(
-        plan,
-        &world.seat,
-        width,
-        Arc::clone(&world.typed.gpu),
-        8,
-        move |quantum, outcome| {
-            sink.retire(&quantum, &outcome);
-        },
-    )
-    .unwrap();
-    let mut sequence = world.sequence(1024);
-    // The first reservation allocates and so has no key; the quantum behind it fits the reserved rows and has one.
-    drop(world.quantum(&mut sequence, 0));
-    sequence.kv.commit(1).unwrap();
-    let quantum = world.quantum(&mut sequence, 1);
-    assert!(quantum.capture_key().is_some(), "the quantum has a key");
-    Some(Captured {
-        world,
-        executor,
-        sequence,
-        retirements,
-        quantum: Some(quantum),
-    })
-}
-
-/// The plan has no weights here, so a captured quantum's body is never launched: only the paths that end before it.
-#[test]
-#[ignore = "needs a GPU and the native library"]
-fn a_captured_quantum_killed_before_its_launch_retires() {
-    // A capture fails when another thread of the process allocates or synchronizes meanwhile: nothing else runs.
-    let _card = common::card();
-    let Some(mut captured) = captured() else { return };
-    let quantum = captured.quantum.take().unwrap();
-    let started = captured
-        .executor
-        .start(quantum, Arc::new(AtomicBool::new(true)), &[])
-        .unwrap();
-    // The reference pins the quantum: it retires only once nothing depends on it.
-    drop(started);
-    captured
-        .retirements
-        .assert_outcome(1, KILLED, "a captured quantum killed before its launch");
-    assert_eq!(
-        captured.executor.graph_stats(),
-        GraphStats::default(),
-        "the killed quantum's body never reached the cache"
-    );
-    let _ = &captured.sequence;
-    captured.world.close();
 }

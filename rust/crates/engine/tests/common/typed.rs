@@ -37,7 +37,7 @@ pub fn host() -> Arc<HostRuntime> {
 pub struct Typed {
     pub gpu: Arc<CudaGpu>,
     pub table: LaneTable,
-    /// The lanes as queues, for the graph runtime and the completions.
+    /// The lanes as queues, for the graph runtime.
     pub queues: Arc<LanePool>,
     pub library: Arc<CudaLibrary>,
 }
