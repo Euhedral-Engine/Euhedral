@@ -1,4 +1,4 @@
-use euhedral_graph::testing::{FakeDevice, StageHarness};
+use euhedral_graph::testing::{FakeTimeline, StageHarness};
 
 use super::*;
 use crate::flash::moe::block::BlockPlan;
@@ -10,7 +10,7 @@ const WEIGHT: u16 = 0x3f80;
 /// The plan stage of the fixture layer, and a harness to run it in.
 fn rig() -> (MoePlan, StageHarness) {
     let layer = Arc::new(layer(Arc::new(Source::default()), true));
-    let (lanes, _) = FakeDevice::pool(&["lane"]);
+    let (lanes, _) = FakeTimeline::pool(&["lane"]);
     (MoePlan::new(layer), StageHarness::new(lanes))
 }
 

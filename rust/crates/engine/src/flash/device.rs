@@ -16,11 +16,9 @@
 
 use std::fmt::{self, Debug, Display, Formatter};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use euhedral_core::generics::FrameSink;
-use euhedral_graph::{DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, QuantumOutcome, RetryCounts};
+use euhedral_graph::{LaneId, QuantumOutcome};
 use euhedral_inference_cuda::{DeviceBuffer, SubmitMode};
 use euhedral_inference_settings::KvFormat;
 
@@ -34,7 +32,7 @@ use super::ple::PleRows;
 use super::startup::FlashModel;
 use super::step::{Buckets, FlashStep};
 use crate::generation::Address;
-use crate::runtime::{Core, Units};
+use crate::runtime::Core;
 use crate::stages::sampling::{RowReadback, Selection};
 use crate::stages::{InputRecordRef, Outcome, Quantum, SequenceRefs, conclude};
 use euhedral_inference_model::config::ModelConfig;
@@ -111,9 +109,6 @@ pub struct DeviceStepper {
     // Freed after the graphs and the state that address them.
     _logits: DeviceBuffer,
     _regions: DeviceBuffer,
-    /// The unit admitted on the lakes: they take frames only while one is, so the stages of a quantum run only
-    /// while the stepper lives.
-    _units: Units,
 }
 
 impl Debug for DeviceStepper {
@@ -127,7 +122,6 @@ impl DeviceStepper {
     /// quantum is posted to `address`. Returns the stepper and the limits its owner admits requests by.
     pub(crate) fn new(model: &FlashModel, address: &Arc<OwnerAddress>) -> Result<(Self, Limits), FlashError> {
         let core = Arc::clone(model.core());
-        let units = core.admit().map_err(refuse("the lakes"))?;
         let library = &core.library;
         let config = model.artifact.config();
         let max_tokens = u32::try_from(model.plan.max_context_tokens)
@@ -202,25 +196,13 @@ impl DeviceStepper {
         let selection = Arc::new(Selection::new(library, 1).map_err(refuse("the selection"))?);
         let readback = Arc::new(RowReadback::new(library, 1, vocabulary).map_err(refuse("the row readback"))?);
 
-        let runtime = GraphRuntime {
-            stages: Arc::clone(&core.stages) as Arc<dyn FrameSink>,
-            completions: Arc::clone(core.completions()),
-            lanes: Arc::clone(core.lanes()),
-            retries: Arc::new(RetryCounts::default()),
-            retry_backstop: DEFAULT_RETRY_BACKSTOP,
-        };
+        let seat = core.graph_seat();
         let retiring = Arc::clone(address);
-        let step = FlashStep::new(
-            config,
-            buckets,
-            &runtime,
-            LaneId(0),
-            &stages,
-            move |quantum, outcome| {
-                retiring.post(Message::Retired(retired(&quantum, &outcome)));
-            },
-        )
+        let step = FlashStep::new(config, buckets, &seat, LaneId(0), &stages, move |quantum, outcome| {
+            retiring.post(Message::Retired(retired(&quantum, &outcome)));
+        })
         .map_err(refuse("the step"))?;
+        core.teardown.hold_layers(step.layers());
         let limits = Limits {
             vocabulary,
             capacity: max_tokens,
@@ -242,7 +224,6 @@ impl DeviceStepper {
             flight: None,
             _logits: logits,
             _regions: regions_buffer,
-            _units: units,
         };
         Ok((stepper, limits))
     }
@@ -320,10 +301,7 @@ impl DeviceStepper {
         let mut quantum = quantum;
         quantum.prepared_after(marker);
         // Nothing depends on this quantum, and a held reference keeps it from retiring: let it go at once.
-        let _ = self
-            .step
-            .start(quantum, Arc::new(AtomicBool::new(false)), &[])
-            .map_err(|error| error.to_string())?;
+        let _ = self.step.start(quantum, &[]).map_err(|error| error.to_string())?;
         self.flight = Some(InFlight { _retained: retained });
         Ok(())
     }

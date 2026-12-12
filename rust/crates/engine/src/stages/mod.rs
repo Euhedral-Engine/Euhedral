@@ -38,11 +38,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use euhedral_gpu::{GpuError, Lane};
-use euhedral_graph::{
-    DeviceQueue, LaneId, LanePool, Marker, QuantumOutcome, Slot, Stage, StageCx, StageError, Submitted,
-};
+use euhedral_graph::{LanePool, Marker, QuantumOutcome, Slot, Stage, StageCx, StageError, Submitted, Timeline};
 use euhedral_inference_cuda::launch::ops::RusteeOps;
-use euhedral_inference_cuda::{AllocationId, DevicePtr, KernelOps, LaneOps, PooledPinned, SubmitMode};
+use euhedral_inference_cuda::{AllocationId, DevicePtr, KernelOps, PooledPinned, SubmitMode};
 use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
@@ -52,7 +50,7 @@ use crate::flash::ple::PleRows;
 use crate::quantum::Capture;
 use crate::state::FlightGuard;
 use attention::KvSource;
-pub use euhedral_inference_cuda::lanes::{LaneTable, SubmitError, Unmarked};
+pub use euhedral_inference_cuda::lanes::{LaneTable, SubmitError, Unmarked, UnmarkedError};
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::flash::chunk::ChunkPlacement;
 use euhedral_inference_model::residency::layout::DRAFT_TOKEN_SLOTS;
@@ -604,7 +602,7 @@ pub(crate) fn conclude(outcome: &QuantumOutcome, cancelled: bool) -> Outcome {
             Outcome::Failed("the quantum was killed before the segment's request was cancelled".to_string())
         }
         QuantumOutcome::Failed { stage, error } => Outcome::Failed(format!("stage {stage:?} failed: {error:?}")),
-        QuantumOutcome::DeviceFailed { cause } => Outcome::Failed(format!("the device work failed: {cause}")),
+        QuantumOutcome::TimelineFailed { cause } => Outcome::Failed(format!("the device work failed: {cause}")),
     }
 }
 
@@ -1663,11 +1661,12 @@ impl Stage<Quantum> for Placed {
         run_stage(&*self.launch, quantum, cx)
     }
 
-    fn abandoned(&self, quantum: &Quantum, home: &(dyn DeviceQueue + 'static)) {
-        for error in quantum
-            .unmarked
-            .await_on(home, |lane| quantum.lanes.get(lane).map(|queue| queue.id()))
-        {
+    fn abandoned(&self, quantum: &Quantum, home: Option<&(dyn Timeline + 'static)>) {
+        for error in home.into_iter().flat_map(|home| {
+            quantum
+                .unmarked
+                .await_on(home, |lane| quantum.lanes.get(lane).map(|queue| queue.id()))
+        }) {
             log::error!("{error}");
         }
     }
@@ -1684,6 +1683,13 @@ macro_rules! eager {
     )+};
 }
 pub(crate) use eager;
+
+/// Logs a marker the quantum's record could not keep: the retirement is then not ordered behind that work.
+fn log_unrecorded(recorded: Result<(), UnmarkedError>) {
+    if let Err(error) = recorded {
+        log::error!("{error}");
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1826,7 +1832,7 @@ mod tests {
             "a member that still wanted its rows"
         );
         assert_eq!(conclude(&killed, true), Outcome::Cancelled);
-        let failed = QuantumOutcome::DeviceFailed { cause: "lost".into() };
+        let failed = QuantumOutcome::TimelineFailed { cause: "lost".into() };
         for cancelled in [false, true] {
             assert!(matches!(conclude(&failed, cancelled), Outcome::Failed(why) if why.contains("lost")));
         }
@@ -1863,12 +1869,5 @@ mod tests {
     fn a_quantum_is_what_a_stage_graph_runs() {
         fn runs_in_a_graph<Q: Send + Sync + 'static>() {}
         runs_in_a_graph::<Quantum>();
-    }
-}
-
-/// Logs a marker the quantum's record could not keep: the retirement is then not ordered behind that work.
-fn log_unrecorded(recorded: Result<(), euhedral_inference_cuda::lanes::UnmarkedError>) {
-    if let Err(error) = recorded {
-        log::error!("{error}");
     }
 }

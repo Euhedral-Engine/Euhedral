@@ -6,8 +6,8 @@
 //! mailbox: it runs [`Owner::work`] (a turn) on the thread it is on if the claim is free, and the holder of the claim
 //! sees the message if it is not. No source polls the owner. A turn takes in what arrived, concludes the quanta that
 //! retired, admits the next ones and ends the request; the outcome is told to its caller after the claim is released.
-//! [`Generation::generate`](super::Generation::generate) claims the owner to start a request, and offers one frame to
-//! the `stages` lake for the first turn to run on a worker.
+//! [`Generation::generate`](super::Generation::generate) claims the owner to start a request, and offers one task to
+//! the engine's pool for the first turn to run on a worker.
 //!
 //! What arrives is a [`Message`] in the owner's inbox: a quantum or a copy that concluded (the sequence's order of
 //! conclusion, a [`Conclusion`], posts it, in admission order, when the retirement of the work completes its place),
@@ -48,7 +48,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::Frame;
 use euhedral_data_structures::queues::{Consumer, Single};
 use euhedral_gpu::Ran;
 use euhedral_graph::{Marker, QuantumOutcome};
@@ -67,13 +66,13 @@ use super::request::{
 };
 use super::sampled::{Answered, Guarded, LeasedRow, Prepared, Sampled, SampledRows, prepare_frame, sample_frame};
 use super::teacher_forced::LogitsSink;
-use crate::frames::{Kind, step};
+use crate::frames::{Kind, Task, step};
 use crate::prefix::{
     CopyJob, FIRST_COPY_SERIAL, Hit, NodeId, PrefixCacheHandle, PromptCheckpoints, RestoreError, Restored,
     SequenceAddresses, Submit,
 };
 use crate::quantum::{Executor, StartError};
-use crate::runtime::{Core, Units};
+use crate::runtime::Core;
 use crate::stages::attention::KvSource;
 use crate::stages::sampling::{RowReadbackLease, Selection};
 use crate::stages::{
@@ -567,7 +566,6 @@ pub(super) struct Run {
     pub(super) began: Instant,
     /// Rows the context holds.
     pub(super) capacity: u64,
-    _units: Units,
     /// The request's dealings with the prefix cache; `None` for a request that does not use it.
     pub(super) checkpoints: Option<PromptCheckpoints>,
     /// The kill flag of the first chunk when a restore precedes it: the restore's, which a failed copy sets.
@@ -899,16 +897,15 @@ impl Owner {
         self.shared.executor.set_captures(false);
     }
 
-    /// Starts a greedy request, a sampled one, or one that speculates with the artifact's draft layer. `units` is what the engine's
-    /// admission answered. A refused request gives its listener back.
+    /// Starts a greedy request, a sampled one, or one that speculates with the artifact's draft layer. A refused request gives its
+    /// listener back.
     pub(crate) fn begin(
         &mut self,
-        units: Result<Units, AdmissionError>,
         request: GenerationRequest,
         cancel: CancelHandle,
         lease: Lease,
     ) -> Result<(), Rejected> {
-        self.begin_with(units, request, cancel, lease, None)
+        self.begin_with(request, cancel, lease, None)
     }
 
     /// Starts a request, which hands the hidden state of every row it runs to `hidden` when there is a sink. Such a
@@ -916,7 +913,6 @@ impl Owner {
     /// does not use the prefix cache, whose restored rows would have no hidden state to hand out.
     pub(crate) fn begin_with(
         &mut self,
-        units: Result<Units, AdmissionError>,
         request: GenerationRequest,
         cancel: CancelHandle,
         lease: Lease,
@@ -931,10 +927,6 @@ impl Owner {
             constraint,
             listener,
         } = request;
-        let units = match units {
-            Ok(units) => units,
-            Err(error) => return Err(Rejected::new(error, Audience::Greedy(listener))),
-        };
         if let Some(error) = hidden_refusal(hidden.is_some(), &speculation, self.shared.drafts.is_some()) {
             return Err(Rejected::new(error, Audience::Greedy(listener)));
         }
@@ -988,7 +980,7 @@ impl Owner {
                 },
             }
         };
-        self.start_run(units, lease, mode, prompt, max_tokens as usize, stop_tokens, cancel)?;
+        self.start_run(lease, mode, prompt, max_tokens as usize, stop_tokens, cancel)?;
         if let Some(run) = self.run.as_mut() {
             run.hidden = hidden.map(Hidden::new);
         }
@@ -1025,17 +1017,12 @@ impl Owner {
     /// Starts a teacher-forced run. A refused run gives its sink back.
     pub(crate) fn begin_forced(
         &mut self,
-        units: Result<Units, AdmissionError>,
         prefix: Vec<u32>,
         forced: Vec<u32>,
         step_rows: usize,
         sink: Box<dyn LogitsSink>,
         lease: Lease,
     ) -> Result<(), Rejected> {
-        let units = match units {
-            Ok(units) => units,
-            Err(error) => return Err(Rejected::new(error, Audience::Forced(sink))),
-        };
         if let Some(error) = self.forced_rows_refusal(step_rows, sink.as_ref()) {
             return Err(Rejected::new(error, Audience::Forced(sink)));
         }
@@ -1062,7 +1049,6 @@ impl Owner {
             return Err(Rejected::new(AdmissionError::EmptyPrompt, Audience::Forced(sink)));
         }
         self.start_run(
-            units,
             lease,
             Mode::Forced {
                 forced,
@@ -1085,7 +1071,6 @@ impl Owner {
     #[allow(clippy::too_many_arguments, reason = "what a request carries into its run")]
     fn start_run(
         &mut self,
-        units: Units,
         lease: Lease,
         mode: Mode,
         prompt: Vec<u32>,
@@ -1146,7 +1131,6 @@ impl Owner {
             panics: 0,
             began: Instant::now(),
             capacity,
-            _units: units,
             checkpoints: None,
             first_kill: None,
             offered: false,
@@ -1625,7 +1609,7 @@ impl Owner {
         let frame = prepare_frame(self.id.0, step, constraint, move |prepared| {
             address.post(Message::Prepared(prepared))
         });
-        self.shared.core.completions().at(Instant::now(), frame);
+        self.shared.core.tasks.offer(frame);
     }
 
     /// Takes in the preparation of the constraint's next mask. A row that retired meanwhile is selected from now; a
@@ -1721,7 +1705,7 @@ impl Owner {
             _retained: retained,
         });
         let address = Arc::clone(&self.shared.address);
-        core.completions().after_marker(
+        core.tasks.after(
             marker,
             step(Kind::Reaped, self.id.0, move || address.post(Message::Reaped)),
         );
@@ -1790,7 +1774,7 @@ impl Owner {
                     }
                 }
                 // The device failed under the quantum, at no stage of its own: the same failure as a stage's.
-                QuantumOutcome::DeviceFailed { cause } => {
+                QuantumOutcome::TimelineFailed { cause } => {
                     if live {
                         self.fail(format!("the device failed under a {:?} quantum: {cause}", flying.kind));
                     }
@@ -1996,7 +1980,7 @@ impl Owner {
                 LeasedRow::new(Arc::clone(&lease), row),
                 move |sampled| address.post(Message::Sampled(sampled)),
             );
-            shared.core.completions().at(Instant::now(), frame);
+            shared.core.tasks.offer(frame);
         }
     }
 
@@ -2059,7 +2043,7 @@ impl Owner {
         }
         let address = Arc::clone(&self.shared.address);
         let frame = step_frame(self.id.0, move || address.post(Message::HiddenCopied(Box::new(rows))));
-        core.completions().after_marker(marker, frame);
+        core.tasks.after(marker, frame);
         Ok(())
     }
 
@@ -2091,7 +2075,7 @@ impl Owner {
         };
         let address = Arc::clone(&self.shared.address);
         let frame = delivery_frame(self.id.0, address, sink, rows);
-        self.shared.core.completions().at(Instant::now(), frame);
+        self.shared.core.tasks.offer(frame);
     }
 
     /// Admits quanta while the request has steps and room for them.
@@ -2560,7 +2544,7 @@ fn next_rows(step: Step) -> usize {
 }
 
 /// A frame that runs `work` once, in the control kind.
-fn step_frame(chain: usize, work: impl FnOnce() + Send + 'static) -> Box<dyn Frame> {
+fn step_frame(chain: usize, work: impl FnOnce() + Send + 'static) -> Task {
     step(Kind::Logits, chain, work)
 }
 
@@ -2755,7 +2739,7 @@ mod routing_tests {
 
     #[test]
     fn the_frames_of_two_sequences_are_never_on_one_chain() {
-        let hash = |frame: Box<dyn Frame>| frame.header().id_hash();
+        let hash = |frame: Task| frame.header().id_hash();
         for kind in [Kind::Reaped, Kind::Logits] {
             assert_ne!(hash(step(kind, 0, || {})), hash(step(kind, 1, || {})), "{kind:?}");
         }

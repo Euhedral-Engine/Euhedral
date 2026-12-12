@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use euhedral_graph::{DeviceQueue, Marker, StageCx, StageError, Submitted};
+use euhedral_graph::{Marker, StageCx, StageError, Submitted, Timeline};
 
 use super::source::{Arrival, Arrived, ExpertSource, HeldExpert};
 use crate::residency::experts::ExpertId;
@@ -316,7 +316,7 @@ impl MoeHost for Host {
         self.words[word].store(value, Ordering::Relaxed);
     }
 
-    fn await_unmarked(&self, _home: &dyn DeviceQueue) {
+    fn await_unmarked(&self, _home: &dyn Timeline) {
         self.log.push("await unmarked".to_owned());
     }
 

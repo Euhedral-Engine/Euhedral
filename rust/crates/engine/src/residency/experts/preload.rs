@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::arena::HostArena;
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::sync::ClaimCell;
 
 use super::layout::{ExpertError, ExpertId};
@@ -99,9 +101,7 @@ fn advance(fill: &Arc<Fill>) {
     match started {
         Ok(Started::Reading) => {}
         // Every part had ended: the frame finishes the load, which continues this chain in its `done`.
-        Ok(Started::Frame(mut frame)) => {
-            let _ = frame.execute();
-        }
+        Ok(Started::Frame(frame)) => DefaultExecutor::new().run(frame.into_box()),
         Err(error) => {
             let _ = fill.failure.set(error);
             end_chain(fill);

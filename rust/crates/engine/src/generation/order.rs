@@ -13,7 +13,7 @@
 //! drives. With the claim free (always, with one active sequence) the start runs inline in the same turn; otherwise it
 //! is a deferred operation, which whoever next takes the claim runs, after the operations posted before it. Nothing
 //! waits. Admissions of one sequence are posted by one owner, serially, so they start in post order. No frame of this
-//! path is ordered in the lake: the frames that drive the mailbox are unordered (random routing hash), and the order
+//! path is ordered in the pool: the frames that drive the mailbox are unordered (random routing hash), and the order
 //! that matters is carried by the mailbox's operations queue and the owners' inboxes, which keep each poster's order.
 //! A hash shared by two sequences' frames would let one sequence's stalled head hold the other back.
 //!
@@ -159,7 +159,7 @@ impl Launch for Executor {
                         segment: 0,
                     });
                 }
-                self.start_copy(copy, kill, after)
+                self.start_copy(copy, after)
             }
         }
     }

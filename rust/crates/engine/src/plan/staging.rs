@@ -240,7 +240,6 @@ mod tests {
     use super::*;
     use crate::plan::buffers::Access;
     use crate::residency::disk::{DiskReader, ReadDone, ReadPort, ReadSpec};
-    use euhedral_graph::Completions;
     use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
     use euhedral_inference_model::config::{LayerKind, ModelConfig};
     use euhedral_inference_model::residency::offload::WindowGeometry;
@@ -598,7 +597,7 @@ mod tests {
     fn tier(slots: usize, slot_bytes: u64) -> Arc<DiskTier> {
         let geometry = WindowGeometry { slots, slot_bytes };
         let reader = DiskReader::new(Arc::new(NoPort), geometry, Box::new(|_| false));
-        DiskTier::detached(reader, geometry, Completions::without_lanes())
+        DiskTier::detached(reader, geometry)
     }
 
     fn disk_nodes(tier: &Arc<DiskTier>, ring_slots: usize) -> Result<Vec<Node>, PlanBuildError> {

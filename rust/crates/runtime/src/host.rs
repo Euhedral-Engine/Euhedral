@@ -256,6 +256,11 @@ impl HostRuntime {
         &self.closing.layers().io
     }
 
+    /// The dead letters: send a frame a layer above this one refused, so that it ends where the runtime's own refusals do.
+    pub fn dead_letters(&self) -> &DeadLetterHandle {
+        &self.dead_letters
+    }
+
     /// Offers `work` to the host pool as an unordered frame: a worker calls it with `true`, or it is called with `false`
     /// when the frame is ended without running (see [`OnceFrame`]). It is called exactly once either way.
     ///

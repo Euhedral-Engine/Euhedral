@@ -2,30 +2,27 @@
 //! pinned host arena the jobs address, and the addresses of a sequence's state they copy to and from.
 //!
 //! A job is one stage on one transfer lane: the whole job is one marked submission, whose copies are cut to at most the
-//! piece size, and the job ends (and tells the cache) when the lane reaches that marker. The graph's stage is *ordered*
-//! on the sequence's own hash ([`Kind::Copy`] of the sequence), so the stage frames and the completions of one
-//! sequence's jobs run in the order they were admitted, and the jobs of two sequences never share a chain.
+//! piece size, and the job ends (and tells the cache) when the lane reaches that marker. A sequence has a graph of its
+//! own, and each job starts behind the sink of the one before it.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use euhedral_graph::{
-    EdgeKind, ExternalEdge, GraphError, GraphRuntime, LaneId, Marker, QuantumOutcome, Stage, StageCx, StageError,
-    StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
+    EdgeKind, ExternalEdge, GraphError, LaneId, Marker, QuantumOutcome, Stage, StageCx, StageError, StageGraph,
+    StageGraphSpec, StageId, StageSpec, Submitted,
 };
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, KernelOps, PinnedBuffer};
 use euhedral_inference_settings::KvFormat;
 use euhedral_memory::Claim;
 
-use crate::frames::{Kind, id_hash};
 use crate::prefix::copy::{CopyJob, Direction, Ended, HostArena, Resolve};
 use crate::prefix::layout::Buffer;
 use crate::quantum::{StartError, Started, no_slot_readers};
+use crate::runtime::{Drains, GraphSeat};
 use crate::stages::attention::KvSource;
 use crate::stages::{LaneTable, Retirement, SequenceRefs, Unmarked, fatal, submit_on};
 use euhedral_inference_model::config::{LayerKind, ModelConfig};
-use euhedral_inference_model::state::SequenceId;
 
 /// The first number a copy job takes. A quantum's number counts up from 1, so the jobs' numbers, which count up from
 /// here, never meet a quantum's, and neither meets the "no gate" value ([`u64::MAX`]).
@@ -239,51 +236,61 @@ pub struct Copier {
 }
 
 impl Copier {
-    /// The copier of `sequence`, whose jobs run on transfer lane `lane` of `lanes`; `ended` is told the number of each job
+    /// The copier of one sequence, whose jobs run on transfer lane `lane` of `lanes`; `ended` is told the number of each job
     /// once it has ended and been reported.
     pub fn new(
-        runtime: &GraphRuntime,
+        seat: &GraphSeat,
         lanes: LaneTable,
         lane: LaneId,
-        sequence: SequenceId,
         ended: Box<dyn Fn(u64) + Send + Sync>,
     ) -> Result<Copier, GraphError> {
         let mut spec = StageGraphSpec::new();
         spec.stage(StageSpec {
             name: "prefix-copy",
-            ordered: Some(id_hash(Kind::Copy, sequence.0)),
             lanes: vec![lane],
         });
         let unmarked = Unmarked::new(lanes.len());
         let stage: Arc<dyn Stage<CopyJob>> = Arc::new(CopyStage { lanes, unmarked });
-        let graph = StageGraph::new(spec, vec![stage], runtime.clone(), move |mut job: CopyJob, outcome| {
-            let (serial, last) = (job.serial(), job.is_last());
-            job.finish(match outcome {
-                QuantumOutcome::Completed => Ended::Done,
-                QuantumOutcome::Failed { error, .. } => Ended::Failed(format!("the copy failed: {error:?}")),
-                QuantumOutcome::DeviceFailed { cause } => Ended::Failed(format!("the device failed: {cause}")),
-                QuantumOutcome::Killed => Ended::Cancelled,
-            });
-            // Whatever waited for the job's end (see the order) starts now, and the job concludes in its sequence's order.
-            if last {
-                ended(serial);
-                if let Some(place) = job.take_place() {
-                    place.complete(Retirement::Copy);
+        let graph = StageGraph::new(
+            spec,
+            vec![stage],
+            seat.runtime.clone(),
+            &seat.lattice,
+            seat.partitions,
+            move |mut job: CopyJob, outcome| {
+                let (serial, last) = (job.serial(), job.is_last());
+                job.finish(match outcome {
+                    QuantumOutcome::Completed => Ended::Done,
+                    QuantumOutcome::Failed { error, .. } => Ended::Failed(format!("the copy failed: {error:?}")),
+                    QuantumOutcome::TimelineFailed { cause } => Ended::Failed(format!("the device failed: {cause}")),
+                    QuantumOutcome::Killed => Ended::Cancelled,
+                });
+                // Whatever waited for the job's end (see the order) starts now, and the job concludes in its sequence's order.
+                if last {
+                    ended(serial);
+                    if let Some(place) = job.take_place() {
+                        place.complete(Retirement::Copy);
+                    }
                 }
-            }
-        })?;
+            },
+        )?;
         Ok(Copier { graph })
+    }
+
+    /// The copy graph, to be drained by the teardown.
+    pub(crate) fn layer(&self) -> Arc<dyn Drains> {
+        Arc::clone(&self.graph) as Arc<dyn Drains>
     }
 
     /// Starts `job` behind each of `after`: its first group's stage waits on the device for their sinks. The job runs
     /// in groups of at most the piece size, a frame each, each behind the one before; the last, which reports, is the
     /// one returned.
-    pub fn start(&self, job: CopyJob, kill: Arc<AtomicBool>, after: &[&Started]) -> Result<Started, StartError> {
+    pub fn start(&self, job: CopyJob, after: &[&Started]) -> Result<Started, StartError> {
         let mut last: Option<Started> = None;
         for group in job.split() {
             let started = match &last {
-                Some(previous) => self.start_group(group, Arc::clone(&kill), &[previous]),
-                None => self.start_group(group, Arc::clone(&kill), after),
+                Some(previous) => self.start_group(group, &[previous])?,
+                None => self.start_group(group, after)?,
             };
             last = Some(started);
         }
@@ -291,7 +298,7 @@ impl Copier {
         last.ok_or(StartError::Closed)
     }
 
-    fn start_group(&self, group: CopyJob, kill: Arc<AtomicBool>, after: &[&Started]) -> Started {
+    fn start_group(&self, group: CopyJob, after: &[&Started]) -> Result<Started, StartError> {
         let serial = group.serial();
         let external = after.iter().map(|previous| ExternalEdge {
             from: previous.reference.clone(),
@@ -299,14 +306,14 @@ impl Copier {
             to_stage: StageId(0),
             kind: EdgeKind::Submission,
         });
-        let reference = self.graph.start(group, kill, external);
-        Started {
+        let reference = self.graph.start(group, external, None)?;
+        Ok(Started {
             serial,
             reference,
             root: StageId(0),
             sink: StageId(0),
             slot_readers: no_slot_readers(),
-        }
+        })
     }
 }
 

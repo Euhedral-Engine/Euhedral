@@ -1,8 +1,7 @@
 //! The startup, as a chain of frames.
 //!
 //! Each step is a frame that owns the [`Startup`] and what the steps before it made, does one thing, and offers the
-//! next frame to a lake: the control lake for the steps that only follow one another, the host lake for parsing and
-//! planning, the stages lake for work that touches the device. Reads go through `AsyncIo` and device work through a
+//! next task to the engine's pool. Reads go through `AsyncIo` and device work through a
 //! transfer lane; a step that has to wait for either registers a continuation and returns. Nothing waits.
 //!
 //! The steps, in order:
@@ -24,8 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use euhedral_core::frames::Frame;
-use euhedral_graph::Lake;
+use euhedral_core::frames::FrameBox;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PooledPinned};
 use euhedral_inference_edrl::{
     ArtifactGuard, ComposedTable, GuardError, HEADER_BYTES, Header, Metadata, ReadPlan, Region, TensorTable,
@@ -43,7 +41,7 @@ use crate::plan::Plan;
 use crate::residency::disk::{ArtifactFile, DiskReader, DiskWindow, FilePort};
 use crate::residency::loader::{self, LoadOutcome, Ring};
 use crate::residency::weights::Weights;
-use crate::runtime::{Core, EngineRuntime, ReadyHandoff, StartupReport, Units, free_arrival};
+use crate::runtime::{Core, EngineRuntime, ReadyHandoff, StartupReport, free_arrival};
 use crate::runtime::{resolve_sequences, resolved_settings, sized_settings};
 use crate::stages::transfer::DiskTier;
 use crate::state::SequenceState;
@@ -57,7 +55,6 @@ use euhedral_inference_model::residency::accounting::PlanReservation;
 use euhedral_inference_model::residency::budget::DiskReadPiece;
 use euhedral_inference_model::residency::budget::{self, HostBudget};
 use euhedral_inference_model::residency::consumers::Consumer;
-use euhedral_inference_model::residency::footprint;
 use euhedral_inference_model::residency::offload::{self, Offload, WindowGeometry};
 use euhedral_inference_model::residency::placement::{Placement, Tier};
 use euhedral_inference_model::residency::planner::{LocationBytes, PlanInputs, ResidencyPlan, TierSummary, plan_with};
@@ -79,112 +76,36 @@ pub(crate) fn transfer_lanes(settings: &Settings, max_lanes: usize, compute: usi
 }
 
 /// The pinned buffers the pool keeps for reuse, and the budget of the upload's staging ring: `memory.pinned-buffer-pool`
-/// when stated, else 1/256 of the machine's memory, at least 64 MiB (`CudaGpuMemory.defaultPinnedPoolBytes`, the
-/// default `docs/OPERATIONS.md` documents).
-pub(crate) fn pinned_pool_bytes(settings: &Settings, machine: &Machine) -> u64 {
+/// when stated, else 1/256 of the machine's memory `total`, at least 64 MiB (`CudaGpuMemory.defaultPinnedPoolBytes`,
+/// the default `docs/OPERATIONS.md` documents).
+pub(crate) fn pinned_pool_bytes(settings: &Settings, total: Option<u64>) -> u64 {
     settings
         .memory
         .pinned_buffer_pool
         .value()
-        .map_or_else(|| budget::default_pinned_pool_bytes(machine.total), |size| size.bytes())
+        .map_or_else(|| budget::default_pinned_pool_bytes(total), |size| size.bytes())
 }
 
-/// What the machine reports of its memory, read once before the lattice exists.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Machine {
-    /// What it can spare now (`MemAvailable`, or the least cgroup headroom when that is less).
-    pub(crate) available: Option<u64>,
-    /// What it has (`MemTotal`).
-    pub(crate) total: Option<u64>,
-}
-
-/// Refuses a stated `memory.host-limit` or `memory.host-weights-limit` larger than what the machine can spare
-/// (`Machine::available`, when known), with an error that names the setting and both values.
-pub(crate) fn check_host_limits(settings: &Settings, machine: &Machine) -> Result<(), String> {
-    let memory = &settings.memory;
-    for (setting, limit) in [
-        ("memory.host-limit", memory.host_limit.value()),
-        ("memory.host-weights-limit", memory.host_weights_limit.value()),
-    ] {
-        if let Some(limit) = limit {
-            budget::refuse_beyond_available(setting, limit.bytes(), machine.available)?;
-        }
-    }
-    Ok(())
-}
-
-/// The pinned host memory the load may use: `memory.host-weights-limit`, else the host budget (`memory.host-limit`
-/// as stated, else what the machine can spare less `memory.host-margin`). `None` when the machine does not report what
-/// it can spare and neither limit is set: nothing may spill to the host then. The runtime reserve is 0: the margin
-/// covers it. Read once, on the calling thread, before the lattice exists.
-pub(crate) fn host_pinned_bytes(settings: &Settings, machine: &Machine) -> Option<u64> {
-    if let Some(limit) = settings.memory.host_weights_limit.value() {
-        return Some(limit.bytes());
-    }
-    let stated = settings.memory.host_limit.value().map(|size| size.bytes());
-    HostBudget::of(stated, machine.available, settings.memory.host_margin, 0).pinned_bytes()
-}
-
-/// Reads the machine's memory: what it can spare now (`MemAvailable`, or the least headroom of the process's cgroup and its
-/// ancestors when that is less; headroom counts the cgroup's reclaimable page cache as free) and what it has.
-#[cfg(target_os = "linux")]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "no-wait, blocking I/O: a few small reads of /proc and /sys/fs/cgroup, once, on the calling thread before the lattice exists; they hold no device and never wait on one"
-)]
-pub(crate) fn read_machine() -> Machine {
-    use std::fs;
-    use std::path::Path;
-
-    let meminfo = fs::read_to_string("/proc/meminfo").ok();
-    let total = meminfo.as_deref().and_then(budget::mem_total);
-    let meminfo = meminfo.as_deref().and_then(budget::mem_available);
-    let root = Path::new("/sys/fs/cgroup");
-    let own = fs::read_to_string("/proc/self/cgroup").ok();
-    let mut least: Option<u64> = None;
-    if let Some(path) = own.as_deref().and_then(budget::cgroup_path) {
-        let mut group = root.join(path.trim_start_matches('/'));
-        while group.starts_with(root) {
-            let stat_path = group.join("memory.stat");
-            let headroom = fs::read_to_string(group.join("memory.max"))
-                .ok()
-                .zip(fs::read_to_string(group.join("memory.current")).ok())
-                .and_then(|(max, current)| {
-                    // Limited groups only: an unlimited one needs no stat and no warning.
-                    let limited = max.trim() != "max" && !max.trim().is_empty();
-                    let stat = limited.then(|| fs::read_to_string(&stat_path)).and_then(|read| {
-                        read.map_err(|error| {
-                            log::warn!(
-                                "{} could not be read ({error}): the page cache counts as used memory",
-                                stat_path.display()
-                            );
-                        })
-                        .ok()
-                    });
-                    budget::cgroup_headroom(&max, &current, stat.as_deref())
-                });
-            least = match (least, headroom) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if group == root || !group.pop() {
-                break;
-            }
-        }
-    }
-    Machine {
-        available: budget::available_bytes(meminfo, least),
-        total,
+/// Refuses a stated `memory.host-weights-limit` larger than what the machine can spare, naming both values. The
+/// stated `memory.host-limit` is refused by [`HostBudget::probe`].
+pub(crate) fn check_host_weights_limit(settings: &Settings) -> Result<(), PlanError> {
+    match settings.memory.host_weights_limit.value() {
+        Some(limit) => budget::refuse_host_weights_limit(limit.bytes()),
+        None => Ok(()),
     }
 }
 
-/// Other platforms report no figure, which the budget reads as unknown: nothing spills to the host unless a limit is set.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn read_machine() -> Machine {
-    Machine::default()
+/// The pinned host memory the load may use: `memory.host-weights-limit`, else `budget`'s (`memory.host-limit` as
+/// stated, else what the machine can spare less `memory.host-margin`). `None` when the machine does not report what it
+/// can spare and neither limit is set: nothing may spill to the host then.
+pub(crate) fn host_pinned_bytes(settings: &Settings, budget: &HostBudget) -> Option<u64> {
+    match settings.memory.host_weights_limit.value() {
+        Some(limit) => Some(limit.bytes()),
+        None => budget.pinned_bytes(),
+    }
 }
 
-/// The startup in flight: the shared parts, the hand-off to send, and the units that keep the lakes open.
+/// The startup in flight: the shared parts, the hand-off to send, and what it needs to go on.
 struct Startup {
     core: Arc<Core>,
     ready: Option<ReadyHandoff>,
@@ -195,7 +116,6 @@ struct Startup {
     free_at_plan: u64,
     /// The objects taken from other artifacts; empty for a model loaded from its artifact alone.
     composite: Composite,
-    _units: Units,
 }
 
 impl Startup {
@@ -227,17 +147,17 @@ impl Startup {
         }
     }
 
-    /// Offers `work` as the next frame of the startup to the lake `pick` chooses. A refused frame is dropped, which
-    /// ends the startup (see the `Drop`).
-    fn then(self, pick: fn(&Core) -> &Arc<Lake>, work: impl FnOnce(Startup) + Send + 'static) {
+    /// Offers `work` as the next frame of the startup. A refused frame is dropped, which ends the startup (see the
+    /// `Drop`).
+    fn then(self, work: impl FnOnce(Startup) + Send + 'static) {
         let core = Arc::clone(&self.core);
-        let _ = pick(&core).offer(step(Kind::Startup, 0, move || work(self)));
+        core.tasks.run(Kind::Startup, 0, move || work(self));
     }
 }
 
 impl Drop for Startup {
     fn drop(&mut self) {
-        // A frame dropped before it ran (a closed lake, a lattice that is shutting down) must not leave the main
+        // A frame dropped before it ran (a closed pool, a lattice that is shutting down) must not leave the main
         // thread waiting on the hand-off.
         if let Some(ready) = self.ready.take() {
             ready.send(Err(EngineError::Runtime(
@@ -247,36 +167,16 @@ impl Drop for Startup {
     }
 }
 
-pub(crate) fn control(core: &Core) -> &Arc<Lake> {
-    &core.control
-}
-
-pub(crate) fn host(core: &Core) -> &Arc<Lake> {
-    &core.host
-}
-
-/// The lake of the startup's device work. Its waiting calls (the allocators and frees of the device, pinned
-/// allocations, the kernel compiler) are startup's and shutdown's alone, each under a scoped allow, and run in the
-/// frames of this lake, one at a time, before any request exists.
-pub(crate) fn device(core: &Core) -> &Arc<Lake> {
-    &core.stages
-}
-
 /// Begins the startup: the rest runs as frames.
 pub(crate) fn run(core: Arc<Core>, ready: ReadyHandoff, composite: Composite) {
-    let units = match core.admit() {
-        Ok(units) => units,
-        Err(error) => return ready.send(Err(error)),
-    };
     let startup = Startup {
         core,
         ready: Some(ready),
         reservation: None,
         free_at_plan: 0,
         composite,
-        _units: units,
     };
-    startup.then(control, open);
+    startup.then(open);
 }
 
 /// What the plan holds outside the device memory besides the pinned host arena: the device ring staged weights are
@@ -323,7 +223,7 @@ pub(crate) fn read_region(
 ) {
     let length = (range.end - range.start) as usize;
     let path = path.to_path_buf();
-    let done = Box::new(move |done: IoDone| -> Box<dyn Frame> {
+    let done = Box::new(move |done: IoDone| -> FrameBox {
         step(Kind::Startup, 0, move || {
             let failed = |error: io::Error| EngineError::io(format!("reading the {what} of {}", path.display()), error);
             then(match done.result {
@@ -339,6 +239,7 @@ pub(crate) fn read_region(
                 Err(error) => Err(failed(error)),
             });
         })
+        .into_box()
     });
     let buf = IoBuf {
         bytes: vec![0; length],
@@ -367,7 +268,7 @@ fn open(startup: Startup) {
 /// Opens the next source of the composite, or goes on to parse when each is open.
 fn sources(startup: Startup, base: Indexed, mut opened: Vec<Indexed>) {
     let Some(replacement) = startup.composite.replacements.get(opened.len()) else {
-        return startup.then(host, move |startup| parse(startup, base, opened));
+        return startup.then(move |startup| parse(startup, base, opened));
     };
     let path = replacement.source.clone();
     open_index(startup, path, false, move |startup, part| {
@@ -386,7 +287,7 @@ fn open_index(
 ) {
     let core = Arc::clone(&startup.core);
     let named = path.clone();
-    let then = Box::new(move |opened: io::Result<OwnedFile>| -> Box<dyn Frame> {
+    let then = Box::new(move |opened: io::Result<OwnedFile>| -> FrameBox {
         step(Kind::Startup, 0, move || match opened {
             Ok(file) => indexed(startup, path, file, with_metadata, next),
             Err(error) => {
@@ -394,6 +295,7 @@ fn open_index(
                 startup.fail(EngineError::io(what, error));
             }
         })
+        .into_box()
     });
     let _ = core.io.open_path(&named, OpenSpec::default(), then);
 }
@@ -638,7 +540,7 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
         speculation,
     };
     if objects.is_empty() && drafter.is_none() {
-        return startup.then(host, move |startup| plan(startup, artifact, HashMap::new()));
+        return startup.then(move |startup| plan(startup, artifact, HashMap::new()));
     }
     let core = Arc::clone(&startup.core);
     let names: Vec<(String, u64, u64)> = objects
@@ -656,7 +558,7 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
             }
             Ok(ends)
         });
-        startup.then(host, move |startup| match checked {
+        startup.then(move |startup| match checked {
             Ok(ends) => plan(startup, artifact, ends),
             Err(error) => startup.fail(error),
         });
@@ -668,7 +570,7 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
     for (part, (range, file)) in reads_of.enumerate() {
         let length = (range.end - range.start) as usize;
         let arrival = Arrival::new(&reads, part);
-        let then = Box::new(move |done: IoDone| -> Box<dyn Frame> {
+        let then = Box::new(move |done: IoDone| -> FrameBox {
             step(Kind::Segments, part, move || {
                 arrival.arrive(done.result.map(|read| {
                     let mut bytes = done.buf.bytes;
@@ -676,6 +578,7 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
                     bytes
                 }));
             })
+            .into_box()
         });
         let buf = IoBuf {
             bytes: vec![0; length],
@@ -801,7 +704,7 @@ fn plan(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u32]>>)
         Ok(first)
     });
     match first {
-        Ok(first) => startup.then(device, move |startup| open_lanes(startup, artifact, ends, first)),
+        Ok(first) => startup.then(move |startup| open_lanes(startup, artifact, ends, first)),
         Err(error) => startup.fail(error),
     }
 }
@@ -818,7 +721,7 @@ pub(crate) fn device_inputs(core: &Core) -> Result<PlanInputs, EngineError> {
     })
 }
 
-/// Step 3b, in a frame of the device lake: opens the lanes with rings for the first count, whose events take device
+/// Step 3b, in a task of the engine's pool: opens the lanes with rings for the first count, whose events take device
 /// memory, then reads the free memory again, which is the figure the plan is made from, and resolves the prefill chunk
 /// and an automatic count again ([`lane_sizing`]).
 fn open_lanes(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u32]>>, first: usize) {
@@ -830,9 +733,9 @@ fn open_lanes(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u
         Ok((inputs, sizing, settings))
     });
     match sized {
-        Ok((inputs, sizing, settings)) => startup.then(host, move |startup| {
-            plan_residency(startup, artifact, ends, inputs, sizing.sequences, &settings)
-        }),
+        Ok((inputs, sizing, settings)) => {
+            startup.then(move |startup| plan_residency(startup, artifact, ends, inputs, sizing.sequences, &settings))
+        }
         Err(error) => startup.fail(error),
     }
 }
@@ -872,7 +775,7 @@ fn plan_residency(
     match planned {
         Ok((plan, reservation)) => {
             startup.reservation = Some(reservation);
-            startup.then(device, move |startup| allocate(startup, artifact, plan, ends))
+            startup.then(move |startup| allocate(startup, artifact, plan, ends))
         }
         Err(error) => startup.fail(error),
     }
@@ -965,8 +868,7 @@ fn allocate(mut startup: Startup, artifact: Artifact, plan: ResidencyPlan, ends:
         workspace.hold(reserve_claim);
         let (sequences, marker) = core.lane_table().submit_ops(core.transfer_lane(0), false, |kernels| {
             // The first sequence's state and the MTP layer's cache at the longest context, which its pages grow to.
-            let first = footprint::first_sequence_bytes(&plan, &artifact.config)
-                + footprint::mtp_cache_bytes_of(&plan, &artifact.config);
+            let first = plan.first_sequence_bytes(&artifact.config) + plan.mtp_cache_bytes_of(&artifact.config);
             let mut sequences = Vec::with_capacity(plan.sequences);
             for index in 0..plan.sequences {
                 let mut claims = vec![reservation.claim(Consumer::Cache, plan.kv_device_bytes)?];
@@ -1022,7 +924,7 @@ fn allocate(mut startup: Startup, artifact: Artifact, plan: ResidencyPlan, ends:
                     sequences,
                 )
             });
-            core.completions().after_marker(marker, frame);
+            core.tasks.after(marker, frame);
         }
         Err(error) => startup.fail(error),
     }
@@ -1048,7 +950,7 @@ fn disk_tier(
     let port = FilePort::new(Arc::clone(&core.io), Arc::new(file), window, piece);
     let reader = DiskReader::new(Arc::new(port), geometry, Generation::spawner(core));
     core.teardown.hold_disk(reader.clone());
-    let tier = DiskTier::new(reader, buffer, geometry, Arc::clone(core.completions()));
+    let tier = DiskTier::new(reader, buffer, geometry, Arc::clone(&core.tasks));
     Ok((tier, claim))
 }
 
@@ -1091,7 +993,7 @@ fn load(
     };
     let done = move |outcome: LoadOutcome| {
         // The last frame of the load lets go: the next step is a frame of its own.
-        startup.then(host, move |startup| {
+        startup.then(move |startup| {
             assemble(
                 startup,
                 artifact,
@@ -1131,9 +1033,9 @@ fn assemble(
     let LoadOutcome { arena, host, result } = outcome;
     let stats = match result {
         Ok(stats) => stats,
-        // Freeing the arena waits for the device: it is a frame of the stages lake.
+        // Freeing the arena waits for the device: it is a task of the engine's pool.
         Err(error) => {
-            return startup.then(device, move |startup| {
+            return startup.then(move |startup| {
                 drop((arena, host, staging));
                 drop((workspace, sequences, claims));
                 startup.fail(error);
@@ -1145,7 +1047,7 @@ fn assemble(
     let weights = match tensors(&plan, &arena, host.as_ref(), &ends, layers) {
         Ok(weights) => weights,
         Err(error) => {
-            return startup.then(device, move |startup| {
+            return startup.then(move |startup| {
                 drop((arena, host, staging));
                 drop((workspace, sequences, claims));
                 startup.fail(error);
@@ -1183,7 +1085,7 @@ fn assemble(
     let begun = core.started;
     // The pool keeps what the load staged, up to `memory.pinned-buffer-pool` when that is stated; trimming frees
     // pinned memory, which waits for the device, so it is a frame of its own, after the load.
-    startup.then(device, move |startup| {
+    startup.then(move |startup| {
         trim_pool(&startup.core);
         // The draft head's token ids come back to the host once, in this frame (the pool may allocate here): a drafted
         // token is a row of the head, and the verifier's tokens are the model's.
@@ -1197,8 +1099,8 @@ fn assemble(
         let (warmed, marker) = warmup::run(&startup.core, &artifact.config, &weights, &workspace);
         let core = Arc::clone(&startup.core);
         let free_at_plan = startup.free_at_plan;
-        let (completions, stages) = (Arc::clone(core.completions()), Arc::clone(&core.stages));
         // The report and the latch wait for the lane to reach the warm-up's last launch: a completion, not a wait.
+        let tasks = Arc::clone(&core.tasks);
         let ready = step(Kind::Startup, 0, move || {
             let in_use = core
                 .library
@@ -1261,9 +1163,11 @@ fn assemble(
             }
         });
         match marker {
-            Some(marker) => completions.after_marker(marker, ready),
+            Some(marker) => {
+                tasks.after(marker, ready);
+            }
             None => {
-                let _ = stages.offer(ready);
+                tasks.offer(ready);
             }
         }
     });
@@ -1324,19 +1228,18 @@ impl Finish {
                     EngineRuntime::assemble(core, plan, config, weights, workspace, generations, reservation, report);
                 startup.succeed(runtime);
             }
-            // The plan is refused: what is on the device is freed in a frame of the stages lake, which may wait.
+            // The plan is refused: what is on the device is freed in a task of the engine's pool, which may wait.
             Err(refused) => {
                 let (error, sequences) = *refused;
-                let stages = Arc::clone(&core.stages);
-                let _ = stages.offer(step(Kind::Startup, 0, move || {
+                core.tasks.run(Kind::Startup, 0, move || {
                     drop((weights, workspace, sequences));
                     startup.fail(error);
-                }));
+                });
             }
         }
     }
 
-    /// Ends the startup with `error`, freeing what is on the device in a frame of the stages lake, which may wait.
+    /// Ends the startup with `error`, freeing what is on the device in a task of the engine's pool, which may wait.
     fn fail(self, error: EngineError) {
         let Finish {
             startup,
@@ -1345,11 +1248,11 @@ impl Finish {
             sequences,
             ..
         } = self;
-        let stages = Arc::clone(&startup.core.stages);
-        let _ = stages.offer(step(Kind::Startup, 0, move || {
+        let core = Arc::clone(&startup.core);
+        core.tasks.run(Kind::Startup, 0, move || {
             drop((weights, workspace, sequences));
             startup.fail(error);
-        }));
+        });
     }
 }
 
@@ -1384,7 +1287,7 @@ impl DraftIds {
                         .collect();
                     finish.run(Some(ids));
                 });
-                core.completions().after_marker(marker, frame);
+                core.tasks.after(marker, frame);
             }
             Err(error) => {
                 // The copy may have been queued before the call failed: the lane may still write the buffer, so it is
@@ -1675,69 +1578,6 @@ mod tests {
         assert!(
             refuse_offload(&bare).is_err(),
             "a window without a ring has nowhere to copy to"
-        );
-    }
-
-    #[test]
-    fn host_pinned_bytes_reads_the_limits_and_the_margin_and_is_unknown_without_a_figure() {
-        use euhedral_inference_settings::{Auto, ByteSize, ModelSettings};
-        const GIB: u64 = 1 << 30;
-        let mut settings = Settings::with_model(ModelSettings::default());
-        let unknown = Machine::default();
-        assert_eq!(host_pinned_bytes(&settings, &unknown), None);
-        settings.memory.host_limit = Auto::Value(ByteSize::gib(3));
-        assert_eq!(host_pinned_bytes(&settings, &unknown), Some(3 * GIB));
-        settings.memory.host_limit = Auto::Auto;
-        settings.memory.host_weights_limit = Auto::Value(ByteSize::gib(5));
-        assert_eq!(
-            host_pinned_bytes(&settings, &unknown),
-            Some(5 * GIB),
-            "no figure needed"
-        );
-        settings.memory.host_limit = Auto::Value(ByteSize::gib(3));
-        let machine = Machine {
-            available: Some(100 * GIB),
-            total: None,
-        };
-        assert_eq!(
-            host_pinned_bytes(&settings, &machine),
-            Some(5 * GIB),
-            "the weights limit wins"
-        );
-        settings.memory.host_weights_limit = Auto::Auto;
-        settings.memory.host_limit = Auto::Auto;
-        assert_eq!(host_pinned_bytes(&settings, &machine), Some(90 * GIB));
-        settings.memory.host_margin = Auto::Value(ByteSize::gib(1));
-        assert_eq!(
-            host_pinned_bytes(&settings, &machine),
-            Some(99 * GIB),
-            "the margin is passed through"
-        );
-    }
-
-    #[test]
-    fn a_stated_host_limit_above_the_machine_headroom_is_refused_for_either_setting() {
-        use euhedral_inference_settings::{Auto, ByteSize, ModelSettings};
-        const GIB: u64 = 1 << 30;
-        let machine = Machine {
-            available: Some(16 * GIB),
-            total: None,
-        };
-        let mut settings = Settings::with_model(ModelSettings::default());
-        assert_eq!(check_host_limits(&settings, &machine), Ok(()));
-        settings.memory.host_limit = Auto::Value(ByteSize::gib(16));
-        assert_eq!(check_host_limits(&settings, &machine), Ok(()));
-        settings.memory.host_limit = Auto::Value(ByteSize::gib(17));
-        let error = check_host_limits(&settings, &machine).expect_err("refused");
-        assert!(error.contains("memory.host-limit"), "{error}");
-        settings.memory.host_limit = Auto::Auto;
-        settings.memory.host_weights_limit = Auto::Value(ByteSize::gib(24));
-        let error = check_host_limits(&settings, &machine).expect_err("refused");
-        assert!(error.contains("memory.host-weights-limit"), "{error}");
-        assert_eq!(
-            check_host_limits(&settings, &Machine::default()),
-            Ok(()),
-            "no headroom known"
         );
     }
 

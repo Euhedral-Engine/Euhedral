@@ -13,7 +13,7 @@
 //! frames read the record; its end posts [`Message::Read`]; the owner offers the copy's frame, which a worker submits on
 //! the copy lane and answers with [`Message::Submitted`] (the lease, which carries the copy's marker, is told then);
 //! the marker's retirement runs a frame that posts [`Message::Retired`], which frees the staging slot and ends the load.
-//! The load holds one unit of the lake from its start to its retirement, so closing waits for it.
+//! A close waits for every load: it ends when the last load's copy has retired.
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
@@ -23,9 +23,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
-use euhedral_core::generics::KeySlot;
 use euhedral_data_structures::queues::{Consumer, Single};
+use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::Marker;
 use euhedral_memory::{SlotArena, SlotLease};
 
@@ -35,7 +34,7 @@ use super::lease::{ExpertLease, Home};
 use super::shard::{Claimed, Reserved, Shard};
 use super::source::Inbox;
 use super::stats::{CacheStats, Cause};
-use crate::frames::{Kind, id_hash, step};
+use crate::frames::{Kind, Task, settled_step, step};
 use crate::residency::experts::{
     ExpertError, ExpertId, ExpertLayout, ExpertStore, HostArena, LoadEnd, RamTierShard, ReadOutcome, Started,
     StoreLoad, TierDirective, TierSettle, shard_of,
@@ -56,40 +55,50 @@ pub enum Outcome {
 /// Told once with a request's outcome, on a worker, once the owner's claim is free. It must not wait.
 pub type Listener = Box<dyn FnOnce(Outcome) + Send>;
 
+/// The cell a listener waits in.
+pub(crate) type Slot = ClaimCell<Option<Listener>>;
+
+/// Takes the listener out of `slot`, or `None` when it was taken (or is being taken by another claimer, who tells it).
+fn take_listener(slot: &Slot) -> Option<Listener> {
+    let mut claim = slot.try_claim()?;
+    claim.take()
+}
+
 /// A request's listener, which is told exactly once. A reply dropped untold (the record that held it panicked) posts
 /// itself to the owner, whose next turn tells the listener that the request was abandoned: on a worker, with the claim
 /// free, and not in the drop (which may run inside the claim or while a panic unwinds). Only when the owner is gone, and
 /// nothing could tell it, is the listener told in the drop.
 ///
-/// The listener sits in a [`KeySlot`], shared with whoever posted the request: whoever takes it first (one swap) tells it,
-/// so the owner and a poster that finds the source complete after posting never both tell it, and neither can miss it.
+/// The listener sits in a [`ClaimCell`], shared with whoever posted the request: whoever claims it first takes it (every
+/// successful claim takes before it lets go) and tells it, so the owner and a poster that finds the source complete after
+/// posting never both tell it, and neither can miss it: a claim that fails finds a claimer that is taking it.
 pub(crate) struct Reply {
-    listener: Arc<KeySlot<Listener>>,
+    listener: Arc<Slot>,
     inbox: Weak<Inbox>,
 }
 
 impl Reply {
     pub(super) fn new(listener: Listener, inbox: Weak<Inbox>) -> Reply {
         Reply {
-            listener: Arc::new(KeySlot::with_key(Box::new(listener))),
+            listener: Arc::new(ClaimCell::new(Some(listener))),
             inbox,
         }
     }
 
     /// The listener's slot, for a poster that must tell it itself.
-    pub(super) fn slot(&self) -> Arc<KeySlot<Listener>> {
+    pub(super) fn slot(&self) -> Arc<Slot> {
         Arc::clone(&self.listener)
     }
 
     /// Tells the listener in `slot` that the cache is closed, if nobody has told it.
-    pub(super) fn refuse(slot: &KeySlot<Listener>) {
-        if let Some(listener) = slot.take() {
+    pub(super) fn refuse(slot: &Slot) {
+        if let Some(listener) = take_listener(slot) {
             listener(Outcome::Failed(CacheError::Closed));
         }
     }
 
     fn tell(self, outcome: Outcome) {
-        if let Some(listener) = self.listener.take() {
+        if let Some(listener) = take_listener(&self.listener) {
             listener(outcome);
         }
     }
@@ -102,7 +111,7 @@ impl Reply {
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        let Some(listener) = self.listener.take() else {
+        let Some(listener) = take_listener(&self.listener) else {
             return;
         };
         let reply = Reply::new(listener, Weak::new());
@@ -212,8 +221,6 @@ struct Load {
     cancel: Arc<AtomicBool>,
     /// The frame that submits the copy was offered: from then on a record of the copy's retirement is to come.
     copy_offered: bool,
-    /// The lake unit the load holds until its copy retires.
-    _unit: Box<dyn Send>,
 }
 
 /// A request that could not start, and what it waits for.
@@ -560,13 +567,6 @@ impl Owner {
             let error = self.failure(id, "no staging slot was free after one was counted free");
             return self.give_up(request, slot, generation, None, Outcome::Failed(error));
         };
-        let unit = match self.frames.admit() {
-            Ok(unit) => unit,
-            Err(why) => {
-                let error = self.failure(id, why);
-                return self.give_up(request, slot, generation, None, Outcome::Failed(error));
-            }
-        };
         let directive = match self.plan(id, request.key, request.scan) {
             Ok(directive) => directive,
             Err(error) => {
@@ -607,28 +607,17 @@ impl Owner {
                 staging,
                 cancel,
                 copy_offered: false,
-                _unit: unit,
             },
         );
         self.reads += 1;
         if let Started::Frame(frame) = started {
-            // A hand-off that panics drops the frame, which carried the load's end: as one that refuses, the load can only
-            // be ended here. The panic is not swallowed: it poisons the owner.
-            let handed = catch_unwind(AssertUnwindSafe(|| self.frames.offer(frame)));
-            let why = match handed {
-                Ok(Ok(())) => return,
-                Ok(Err(_)) => None,
-                Err(panic) => Some(panic_text(&*panic)),
-            };
+            // A refused frame carried the load's end, which is dropped unrun: the load can only be ended here.
+            if self.frames.offer(frame) {
+                return;
+            }
             self.reads -= 1;
             self.changed(Cause::Reads);
-            let outcome = match why {
-                Some(why) => {
-                    self.poison(&why);
-                    self.ended_by(id)
-                }
-                None => Outcome::Failed(self.failure(id, "the lake took no frame")),
-            };
+            let outcome = Outcome::Failed(self.failure(id, "the engine's pool took no frame"));
             self.end_load(id, directive.settle_unstarted(), outcome);
         }
     }
@@ -749,8 +738,8 @@ impl Owner {
             },
             job,
         );
-        if self.frames.offer(frame).is_err() {
-            let failure = self.failure(id, "the lake took no frame");
+        if !self.frames.offer(frame) {
+            let failure = self.failure(id, "the engine's pool took no frame");
             self.end_load(id, None, Outcome::Failed(failure));
         } else if let Some(load) = self.loads.get_mut(&id) {
             load.copy_offered = true;
@@ -824,7 +813,7 @@ impl Owner {
             Ok(false) => {}
             Err(error) => log::error!("{error}"),
         }
-        // The staging slot goes back to the free list as the load drops, and the lake unit with it.
+        // The staging slot goes back to the free list as the load drops.
         drop(load);
         self.changed(Cause::Staging);
     }
@@ -953,13 +942,7 @@ struct Copy {
 
 /// The frame that submits `job` on the copy lane and tells the owner. A lane with no room hands the job to a frame
 /// that runs once there is; nothing waits. It only posts: every outcome is applied by the owner's turn.
-fn copy_frame(
-    copier: Arc<dyn CopyLane>,
-    frames: Arc<dyn Frames>,
-    owner: Arc<Inbox>,
-    copy: Copy,
-    job: CopyJob,
-) -> Box<dyn Frame> {
+fn copy_frame(copier: Arc<dyn CopyLane>, frames: Arc<dyn Frames>, owner: Arc<Inbox>, copy: Copy, job: CopyJob) -> Task {
     let Copy { id, chain, .. } = copy;
     step(Kind::ExpertSubmit, chain, move || match copier.submit(&job) {
         Ok(marker) => {
@@ -969,13 +952,7 @@ fn copy_frame(
             // The staging bytes were read by the copy once it has retired.
             frames.after_marker(
                 marker,
-                Posts::frame(
-                    chain,
-                    owner,
-                    Some(job),
-                    Message::Retired { id },
-                    Message::Retired { id },
-                ),
+                posts(chain, owner, job, Message::Retired { id }, Message::Retired { id }),
             );
         }
         Err(SubmitFailure::Busy) => {
@@ -1005,56 +982,15 @@ fn copy_frame(
     })
 }
 
-/// The frame that runs behind a copy's marker: it lets go of the copy's job and posts what the retirement means. A frame
-/// the lake drops without having run (it was discarded as the lattice closed) posts `unrun` instead, so that the load
-/// still ends and a close completes: for a retirement the same record (the lake is going, and nothing will read the
-/// slot), for a quarantine the slot's loss (nothing said the copy ran, so the slot is never written again).
-struct Posts {
-    header: FrameHeader,
-    owner: Arc<Inbox>,
-    job: Option<CopyJob>,
-    run: Option<Message>,
-    unrun: Option<Message>,
-}
-
-impl Posts {
-    fn frame(chain: usize, owner: Arc<Inbox>, job: Option<CopyJob>, run: Message, unrun: Message) -> Box<dyn Frame> {
-        Box::new(Posts {
-            header: FrameHeader::new(id_hash(Kind::ExpertRetire, chain)),
-            owner,
-            job,
-            run: Some(run),
-            unrun: Some(unrun),
-        })
-    }
-}
-
-impl Frame for Posts {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
-        self.unrun = None;
-        self.job = None;
-        if let Some(message) = self.run.take() {
-            self.owner.post(message);
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Posts {
-    fn drop(&mut self) {
-        if let Some(message) = self.unrun.take() {
-            self.job = None;
-            self.owner.post(message);
-        }
-    }
+/// The task that runs behind a copy's marker: it lets go of the copy's job and posts what the retirement means. A task
+/// the pool ends without having run (it was refused or let go of as the pool ended) posts `unrun` instead, so that the
+/// load still ends and a close completes: for a retirement the same record (the pool is going, and nothing will read
+/// the slot), for a quarantine the slot's loss (nothing said the copy ran, so the slot is never written again).
+fn posts(chain: usize, owner: Arc<Inbox>, job: CopyJob, run: Message, unrun: Message) -> Task {
+    settled_step(Kind::ExpertRetire, chain, move |ran| {
+        drop(job);
+        owner.post(if ran { run } else { unrun });
+    })
 }
 
 /// A copy that may be queued with no marker of its own, waiting for one behind it.
@@ -1087,10 +1023,10 @@ impl Quarantine {
                 let Copy { chain, staging, .. } = copy;
                 frames.after_marker(
                     marker,
-                    Posts::frame(
+                    posts(
                         chain,
                         owner,
-                        Some(job),
+                        job,
                         Message::Unquarantined { staging },
                         Message::Lost { staging },
                     ),

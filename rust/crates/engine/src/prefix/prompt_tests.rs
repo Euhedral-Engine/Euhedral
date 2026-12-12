@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use super::cache_tests::{CHUNK, Device, FORMAT, Rig, answer, same_speculative_state, same_state};
 use super::fixtures::tokens;
-use super::{Ended, Hit, NodeId, POSITION_GRANULE, PromptCheckpoints, Resolve, RestoreError, Restored, Speculation};
+use super::{Ended, Hit, NodeId, PromptCheckpoints, Resolve, RestoreError, Restored, Speculation};
+use euhedral_inference_model::config::POSITION_GRANULE;
 use euhedral_inference_model::state::SequenceId;
 
 const ROWS: u64 = 8192;

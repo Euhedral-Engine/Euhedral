@@ -14,10 +14,8 @@ use std::ops::{Deref, DerefMut};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
-use euhedral_core::frames::Frame;
-
 use super::constraint::{ConstraintError, TokenConstraint};
-use crate::frames::{Kind, step};
+use crate::frames::{Kind, Task, step};
 use crate::stages::sampling::RowReadbackLease;
 use euhedral_inference_model::sampling::{TokenFilter, TokenSampler};
 
@@ -345,7 +343,7 @@ pub(crate) fn sample_frame<R: Row + 'static>(
     constraint: Option<Guarded>,
     row: R,
     post: impl FnOnce(Sampled) + Send + 'static,
-) -> Box<dyn Frame> {
+) -> Task {
     let sample = Sample {
         step: step_number,
         position,
@@ -409,7 +407,7 @@ pub(crate) fn prepare_frame(
     step_number: u64,
     constraint: Guarded,
     post: impl FnOnce(Prepared) + Send + 'static,
-) -> Box<dyn Frame> {
+) -> Task {
     let prepare = Prepare {
         step: step_number,
         constraint: Some(constraint),
@@ -422,6 +420,9 @@ pub(crate) fn prepare_frame(
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    use euhedral_core::generics::AbstractExecutor;
+    use euhedral_core::impls::DefaultExecutor;
 
     use super::*;
     use crate::generation::ConstraintError;
@@ -489,16 +490,16 @@ mod tests {
         Box::new(TokenSampler::new(config, vocabulary).unwrap())
     }
 
-    fn run(frame: &mut Box<dyn Frame>) {
-        frame.execute().unwrap();
+    fn run(frame: Task) {
+        DefaultExecutor::new().run(frame.into_box());
     }
 
     #[test]
     fn a_frame_selects_the_row_and_hands_the_sampler_back() {
         let answers = Answers::default();
         let row = Bytes(bf16(&[0.5, 3.0, -1.0, 2.0]));
-        let mut frame = sample_frame(0, 4, 9, sampler(4, 1), None, row, answers.poster());
-        run(&mut frame);
+        let frame = sample_frame(0, 4, 9, sampler(4, 1), None, row, answers.poster());
+        run(frame);
         let sampled = answers.only();
         assert_eq!(sampled.step, 4);
         let (token, sampler) = sampled.result.as_ref().unwrap();
@@ -509,8 +510,8 @@ mod tests {
     #[test]
     fn a_row_of_the_wrong_width_is_an_error() {
         let answers = Answers::default();
-        let mut frame = sample_frame(0, 0, 0, sampler(4, 1), None, Bytes(bf16(&[1.0, 2.0])), answers.poster());
-        run(&mut frame);
+        let frame = sample_frame(0, 0, 0, sampler(4, 1), None, Bytes(bf16(&[1.0, 2.0])), answers.poster());
+        run(frame);
         let sampled = answers.only();
         assert!(sampled.result.is_err());
     }
@@ -528,8 +529,8 @@ mod tests {
     #[test]
     fn a_selection_that_panics_answers_with_an_error() {
         let answers = Answers::default();
-        let mut frame = sample_frame(0, 1, 0, sampler(4, 1), None, Panics, answers.poster());
-        run(&mut frame);
+        let frame = sample_frame(0, 1, 0, sampler(4, 1), None, Panics, answers.poster());
+        run(frame);
         let sampled = answers.only();
         assert_eq!(
             sampled.result.as_ref().err().map(String::as_str),
@@ -676,7 +677,7 @@ mod tests {
         // Two rows of one readback; the lease is held by the frames only.
         let shared = Arc::new(Bytes2(vec![bf16(&[0.0, 9.0, 1.0, 2.0]), bf16(&[9.0, 0.0, 1.0, 2.0])]));
         let answers = Answers::default();
-        let mut first = sample_frame(
+        let first = sample_frame(
             0,
             0,
             5,
@@ -685,7 +686,7 @@ mod tests {
             Indexed(Arc::clone(&shared), 0),
             answers.poster(),
         );
-        let mut second = sample_frame(
+        let second = sample_frame(
             0,
             1,
             6,
@@ -696,13 +697,13 @@ mod tests {
         );
         assert_eq!(Arc::strong_count(&shared), 3);
         // The second frame runs first.
-        run(&mut second);
+        run(second);
         assert_eq!(
             Arc::strong_count(&shared),
             2,
             "a frame lets go of its share before it answers"
         );
-        run(&mut first);
+        run(first);
         assert_eq!(Arc::strong_count(&shared), 1);
         assert_eq!(answers.count.load(Ordering::SeqCst), 2);
     }
@@ -790,7 +791,7 @@ mod tests {
         let (fake, watch) = Fake::new(&[3], Fault::None);
         let answers = Answers::default();
         let row = Bytes(bf16(&[0.5, 3.0, -1.0, 2.0]));
-        let mut frame = sample_frame(
+        let frame = sample_frame(
             0,
             0,
             4,
@@ -799,7 +800,7 @@ mod tests {
             row,
             answers.poster(),
         );
-        run(&mut frame);
+        run(frame);
         let sampled = answers.only();
         assert_eq!(sampled.result.as_ref().unwrap().0, 3);
         assert!(sampled.constraint.is_some(), "the constraint comes back");
@@ -813,7 +814,7 @@ mod tests {
         let mut sampler = greedy_sampler(4);
         for step in 0..3u64 {
             let answers = Answers::default();
-            let mut frame = sample_frame(
+            let frame = sample_frame(
                 0,
                 step,
                 step,
@@ -822,7 +823,7 @@ mod tests {
                 Bytes(bf16(&[9.0, 8.0, -5.0, 7.0])),
                 answers.poster(),
             );
-            run(&mut frame);
+            run(frame);
             let sampled = answers.only();
             let (token, back) = sampled.result.unwrap();
             assert_eq!(token, 2, "the only allowed token, however low its logit");
@@ -836,7 +837,7 @@ mod tests {
     fn a_constraint_with_nothing_allowed_ends_the_selection_with_an_error() {
         let answers = Answers::default();
         let (fake, watch) = Fake::new(&[], Fault::None);
-        let mut frame = sample_frame(
+        let frame = sample_frame(
             0,
             0,
             0,
@@ -845,7 +846,7 @@ mod tests {
             Bytes(bf16(&[1.0, 2.0, 3.0, 4.0])),
             answers.poster(),
         );
-        run(&mut frame);
+        run(frame);
         let sampled = answers.only();
         assert!(sampled.result.is_err());
         assert!(sampled.constraint.is_none());
@@ -856,7 +857,7 @@ mod tests {
     fn a_constraint_that_refuses_the_token_ends_the_selection_once_with_an_error() {
         let answers = Answers::default();
         let (fake, _) = Fake::new(&[1], Fault::RefusesTokens);
-        let mut frame = sample_frame(
+        let frame = sample_frame(
             0,
             0,
             0,
@@ -865,7 +866,7 @@ mod tests {
             Bytes(bf16(&[1.0, 2.0, 3.0, 4.0])),
             answers.poster(),
         );
-        run(&mut frame);
+        run(frame);
         let sampled = answers.only();
         let why = sampled.result.err().unwrap();
         assert!(why.contains("refused"), "{why}");
@@ -877,7 +878,7 @@ mod tests {
         for fault in [Fault::PanicsOnAllows, Fault::PanicsOnAccept] {
             let answers = Answers::default();
             let (fake, _) = Fake::new(&[1], fault);
-            let mut frame = sample_frame(
+            let frame = sample_frame(
                 0,
                 0,
                 0,
@@ -888,7 +889,7 @@ mod tests {
             );
             // The frame runs to its end on this thread: a panic that escaped would fail the test here, one that
             // swallowed the answer would fail the count.
-            run(&mut frame);
+            run(frame);
             let sampled = answers.only();
             assert!(sampled.result.is_err());
             assert!(sampled.constraint.is_none());
@@ -950,8 +951,8 @@ mod tests {
     fn a_preparation_frame_prepares_once_and_hands_the_constraint_back() {
         let (fake, watch) = Fake::new(&[1], Fault::None);
         let posts = Prepares::default();
-        let mut frame = prepare_frame(0, 7, Guarded::new(Box::new(fake)), posts.poster());
-        run(&mut frame);
+        let frame = prepare_frame(0, 7, Guarded::new(Box::new(fake)), posts.poster());
+        run(frame);
         let answer = posts.only();
         assert_eq!(answer.step, 7);
         assert!(answer.result.is_ok());
@@ -963,8 +964,8 @@ mod tests {
         for fault in [Fault::ErrorsOnPrepare, Fault::PanicsOnPrepare] {
             let (fake, _) = Fake::new(&[1], fault);
             let posts = Prepares::default();
-            let mut frame = prepare_frame(0, 1, Guarded::new(Box::new(fake)), posts.poster());
-            run(&mut frame);
+            let frame = prepare_frame(0, 1, Guarded::new(Box::new(fake)), posts.poster());
+            run(frame);
             assert!(posts.only().result.is_err());
         }
         let (fake, watch) = Fake::new(&[1], Fault::None);

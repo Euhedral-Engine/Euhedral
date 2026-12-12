@@ -93,8 +93,8 @@ impl Retired {
         let concluded = match batch.conclusion_for(segment, outcome) {
             Ok(Outcome::Completed) => QuantumOutcome::Completed,
             Ok(Outcome::Cancelled) => QuantumOutcome::Killed,
-            Ok(Outcome::Failed(cause)) => QuantumOutcome::DeviceFailed { cause },
-            Err(error) => QuantumOutcome::DeviceFailed {
+            Ok(Outcome::Failed(cause)) => QuantumOutcome::TimelineFailed { cause },
+            Err(error) => QuantumOutcome::TimelineFailed {
                 cause: error.to_string(),
             },
         };

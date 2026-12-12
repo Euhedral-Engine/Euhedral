@@ -185,7 +185,7 @@ fn each_bucket_names_the_last_stage_of_its_own_graph_as_the_sink_a_started_quant
         .collect();
     for (bucket, sink) in buckets.sizes().iter().zip(&sinks) {
         let nodes = buckets.plan(&config, *bucket).unwrap().nodes().len();
-        assert_eq!(*sink, StageId((nodes - 1) as u16), "bucket {bucket}");
+        assert_eq!(*sink, StageId(nodes - 1), "bucket {bucket}");
     }
     assert_ne!(
         sinks[0], sinks[1],
@@ -197,7 +197,7 @@ fn each_bucket_names_the_last_stage_of_its_own_graph_as_the_sink_a_started_quant
 #[test]
 fn the_sink_is_the_last_node() {
     let plan = DensePlan::with_moe(&tiny_config(), 2).unwrap();
-    assert_eq!(sink_of(&plan).unwrap(), StageId((plan.nodes().len() - 1) as u16));
+    assert_eq!(sink_of(&plan).unwrap(), StageId(plan.nodes().len() - 1));
 }
 
 /// Whether `from` reaches `to` over the submission and completion edges of `plan`.

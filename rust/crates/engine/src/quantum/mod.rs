@@ -37,14 +37,16 @@ use std::time::Instant;
 use euhedral_gpu::cuda::{CudaGpu, CudaKernel, CudaQueue};
 use euhedral_gpu::{Enqueue, GraphHold, GraphStats, Ran, SharedGraphCache};
 use euhedral_graph::{
-    EdgeKind, ExternalEdge, GraphError, GraphRuntime, LaneId, Marker, QuantumOutcome, QuantumRef, Stage, StageCx,
-    StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
+    EdgeKind, ExternalEdge, GraphError, LaneId, Marker, QuantumOutcome, QuantumRef, Stage, StageCx, StageError,
+    StageGraph, StageGraphSpec, StageId, StageSpec, StartError as StageStartError, Submitted,
 };
 use euhedral_inference_cuda::launch::attention::CacheFormat;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::{AllocationId, CudaError, KernelOps, PinnedPool, SubmitMode};
 use euhedral_inference_settings::KvFormat;
 use thiserror::Error;
+
+use crate::runtime::{Drains, GraphSeat};
 
 pub use capture_key::{CaptureKey, keyed_split_geometry, split_geometry};
 pub use input_record::{
@@ -417,8 +419,6 @@ mod disk_reads_tests {
     use std::io;
     use std::sync::Mutex;
 
-    use euhedral_graph::Completions;
-
     use super::*;
     use crate::residency::disk::{DiskReader, ReadDone, ReadPort, ReadSpec};
     use euhedral_inference_model::residency::offload::WindowGeometry;
@@ -462,7 +462,7 @@ mod disk_reads_tests {
                 true
             }),
         );
-        (DiskTier::detached(reader, geometry, Completions::without_lanes()), port)
+        (DiskTier::detached(reader, geometry), port)
     }
 
     fn use_at(file_offset: u64) -> DiskUse {
@@ -730,7 +730,6 @@ fn whole_spec(home: usize) -> StageGraphSpec {
     let mut spec = StageGraphSpec::new();
     spec.stage(StageSpec {
         name: "graph",
-        ordered: None,
         lanes: vec![LaneId(home as u16)],
     });
     spec
@@ -819,6 +818,8 @@ pub enum StartError {
     NoView(View),
     #[error("the workspace's owner is closed")]
     Closed,
+    #[error("the stage graph refused the quantum: {0}")]
+    Graph(GraphError),
     #[error("starting the quantum panicked")]
     Panicked,
     #[error("the engine has no prefix cache to run a copy job")]
@@ -833,6 +834,16 @@ pub enum StartError {
     Disk(String),
     #[error("segment {segment} of quantum {serial} has no place in its sequence's order of conclusion")]
     NoPlace { serial: u64, segment: usize },
+}
+
+impl<Q> From<StageStartError<Q>> for StartError {
+    /// A graph that takes no more quanta is a closed workspace; the refused quantum is dropped.
+    fn from(refused: StageStartError<Q>) -> Self {
+        match refused.error {
+            GraphError::Closed => StartError::Closed,
+            other => StartError::Graph(other),
+        }
+    }
 }
 
 /// The tier a quantum's reads were registered with, and the ledger of what they owe it.
@@ -927,13 +938,13 @@ impl fmt::Debug for Executor {
 }
 
 impl Executor {
-    /// The graphs of every view of `plan`, run on `runtime` (whose lane pool has `stage_lanes`, at least the plan's
+    /// The graphs of every view of `plan`, run on `seat` (whose lane pool has `stage_lanes`, at least the plan's
     /// [`Plan::lane_width`], stage lanes first, then lanes the owner uses). The sequence keeps `captures_per_view`
     /// graphs for each view that is captured, recorded on `gpu`; with 0, no quantum is captured. `retire` receives
     /// each quantum, with its outcome, once its device work has completed.
     pub fn new(
         plan: Arc<Plan>,
-        runtime: &GraphRuntime,
+        seat: &GraphSeat,
         stage_lanes: usize,
         gpu: Arc<CudaGpu>,
         captures_per_view: usize,
@@ -970,7 +981,9 @@ impl Executor {
                 homed.push(StageGraph::new(
                     spec?,
                     stages.clone(),
-                    runtime.clone(),
+                    seat.runtime.clone(),
+                    &seat.lattice,
+                    seat.partitions,
                     move |quantum, outcome| again(quantum, outcome),
                 )?);
             }
@@ -991,7 +1004,9 @@ impl Executor {
                     bodies.push(StageGraph::new(
                         whole_spec(home),
                         vec![Arc::clone(&body)],
-                        runtime.clone(),
+                        seat.runtime.clone(),
+                        &seat.lattice,
+                        seat.partitions,
                         move |quantum, outcome| {
                             #[cfg(feature = "test-oracles")]
                             if let Some(probe) = quantum.capture.as_ref().and_then(|capture| capture.probe.get()) {
@@ -1025,6 +1040,14 @@ impl Executor {
             #[cfg(feature = "test-oracles")]
             faults,
         })
+    }
+
+    /// Every stage graph of the executor, to be drained by the teardown.
+    pub(crate) fn layers(&self) -> Vec<Arc<dyn Drains>> {
+        let graphs = self.eager.iter().chain(&self.whole).flatten();
+        let mut layers: Vec<Arc<dyn Drains>> = graphs.map(|graph| Arc::clone(graph) as Arc<dyn Drains>).collect();
+        layers.extend(self.copier.iter().map(Copier::layer));
+        layers
     }
 
     /// The executor that also uploads the input record of the quanta it is given unprepared.
@@ -1087,14 +1110,9 @@ impl Executor {
     }
 
     /// Starts the copy job `job` behind each of `after`; refused when the executor has no copier.
-    pub(crate) fn start_copy(
-        &self,
-        job: CopyJob,
-        kill: Arc<AtomicBool>,
-        after: &[&Started],
-    ) -> Result<Started, StartError> {
+    pub(crate) fn start_copy(&self, job: CopyJob, after: &[&Started]) -> Result<Started, StartError> {
         match &self.copier {
-            Some(copier) => copier.start(job, kill, after),
+            Some(copier) => copier.start(job, after),
             None => Err(StartError::NoCopier),
         }
     }
@@ -1191,7 +1209,7 @@ impl Executor {
                 quantum.capture = Some(Capture::new(key.digest()));
                 (graph, StageId(0))
             }
-            None => (eager, StageId((stages - 1) as u16)),
+            None => (eager, StageId(stages - 1)),
         };
         // A captured body is one stage; a staged view is never captured, so its first transfers exist only in the
         // stage-by-stage graph.
@@ -1212,7 +1230,7 @@ impl Executor {
                 to_stage: edge.to_stage,
                 kind: EdgeKind::Submission,
             });
-        let reference = graph.start(quantum, kill, external);
+        let reference = graph.start(quantum, external, None)?;
         Ok(Started {
             serial,
             reference,

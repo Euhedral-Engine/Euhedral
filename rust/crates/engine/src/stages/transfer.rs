@@ -5,12 +5,13 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use euhedral_graph::{Completions, DeviceQueue, GateRef, Marker, Stage, StageCx, StageError, Submitted};
+use euhedral_graph::{GateRef, Marker, Stage, StageCx, StageError, Submitted, Timeline};
 use euhedral_inference_cuda::{DevicePtr, HostWeightsArena, KernelOps, PinnedBuffer};
 
 use super::{Launch, Quantum, fatal, run_stage};
 use crate::frames::{Kind, step};
 use crate::residency::disk::{Claimed, DiskError, DiskReader, DiskUse, FailHandle};
+use crate::tasks::Tasks;
 use euhedral_inference_model::residency::offload::WindowGeometry;
 use euhedral_inference_runtime::Handoff;
 
@@ -210,12 +211,18 @@ impl DiskLedger {
 /// a copy's completion is told.
 pub struct DiskTier {
     reader: DiskReader,
-    /// The pinned memory the copies read; `None` for a tier that only registers (host tests).
-    window: Option<Arc<PinnedBuffer>>,
+    /// The pinned memory the copies read and where their completions are told; `None` for a tier that only registers
+    /// (host tests).
+    copies: Option<Copies>,
     geometry: WindowGeometry,
-    completions: Arc<Completions>,
     /// The next ticket: taken as a quantum registers, so tickets grow with the order quanta start in.
     next: AtomicU64,
+}
+
+/// What a tier's copies need: the window they read and the tasks that give a slot back.
+struct Copies {
+    window: Arc<PinnedBuffer>,
+    tasks: Arc<Tasks>,
 }
 
 impl fmt::Debug for DiskTier {
@@ -228,29 +235,27 @@ impl fmt::Debug for DiskTier {
 }
 
 impl DiskTier {
-    /// The tier over `reader`, whose reads land in `window`; a copy's completion is told through `completions`.
+    /// The tier over `reader`, whose reads land in `window`; a copy's completion is told through `tasks`.
     pub fn new(
         reader: DiskReader,
         window: Arc<PinnedBuffer>,
         geometry: WindowGeometry,
-        completions: Arc<Completions>,
+        tasks: Arc<Tasks>,
     ) -> Arc<DiskTier> {
         Arc::new(DiskTier {
             reader,
-            window: Some(window),
+            copies: Some(Copies { window, tasks }),
             geometry,
-            completions,
             next: AtomicU64::new(0),
         })
     }
 
     /// A tier with no window behind it: plans and quanta register their reads, and no copy can run.
-    pub fn detached(reader: DiskReader, geometry: WindowGeometry, completions: Arc<Completions>) -> Arc<DiskTier> {
+    pub fn detached(reader: DiskReader, geometry: WindowGeometry) -> Arc<DiskTier> {
         Arc::new(DiskTier {
             reader,
-            window: None,
+            copies: None,
             geometry,
-            completions,
             next: AtomicU64::new(0),
         })
     }
@@ -292,8 +297,11 @@ impl DiskTier {
 
     /// `slot` of the ledger goes back once the copy that `marker` ends is done.
     fn free_after(self: &Arc<Self>, marker: Marker, window_slot: usize, ledger: &Arc<DiskLedger>, use_index: usize) {
+        let Some(copies) = &self.copies else {
+            return;
+        };
         let (tier, ledger) = (Arc::clone(self), Arc::clone(ledger));
-        self.completions.after_marker(
+        copies.tasks.after(
             marker,
             step(Kind::DiskCopy, window_slot, move || {
                 ledger.freed(use_index, &tier.reader);
@@ -360,8 +368,9 @@ impl Launch for DiskTransfer {
     fn launch(&self, _quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let window = self
             .tier
-            .window
+            .copies
             .as_ref()
+            .map(|copies| &copies.window)
             .ok_or_else(|| fatal(format!("{} has no disk window to be copied from", self.name)))?;
         let offset = usize::try_from(self.window_offset).map_err(fatal)?;
         let bytes = usize::try_from(self.bytes).map_err(fatal)?;
@@ -430,11 +439,12 @@ impl Stage<Quantum> for DiskTransfer {
         Ok(submitted)
     }
 
-    fn abandoned(&self, quantum: &Quantum, home: &(dyn DeviceQueue + 'static)) {
-        for error in quantum
-            .unmarked
-            .await_on(home, |lane| quantum.lanes.get(lane).map(|queue| queue.id()))
-        {
+    fn abandoned(&self, quantum: &Quantum, home: Option<&(dyn Timeline + 'static)>) {
+        for error in home.into_iter().flat_map(|home| {
+            quantum
+                .unmarked
+                .await_on(home, |lane| quantum.lanes.get(lane).map(|queue| queue.id()))
+        }) {
             log::error!("{error}");
         }
         self.ended(quantum.disk.as_deref());
@@ -450,7 +460,7 @@ mod tests {
     use std::io;
     use std::sync::Mutex;
 
-    use euhedral_graph::testing::{FakeDevice, GateEvent, StageHarness};
+    use euhedral_graph::testing::{FakeTimeline, GateEvent, StageHarness};
 
     use super::*;
     use crate::residency::disk::{ReadDone, ReadPort, ReadSpec};
@@ -565,7 +575,7 @@ mod tests {
                     true
                 }),
             );
-            let tier = DiskTier::detached(reader, geometry, Completions::without_lanes());
+            let tier = DiskTier::detached(reader, geometry);
             // Two quanta of different sequences read the same window slot: the one that started first is read first,
             // and the other waits behind its copy.
             let a = tier.register(&[use_at(0, first)], &kill).unwrap();
@@ -662,10 +672,10 @@ mod tests {
                     true
                 }),
             );
-            let (lanes, _) = FakeDevice::pool(&["lane"]);
+            let (lanes, _) = FakeTimeline::pool(&["lane"]);
             Copying {
                 reads,
-                tier: DiskTier::detached(reader, geometry, Completions::without_lanes()),
+                tier: DiskTier::detached(reader, geometry),
                 harness: StageHarness::new(lanes),
                 kill: Arc::new(AtomicBool::new(false)),
             }

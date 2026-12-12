@@ -21,7 +21,7 @@
 //! costs one extra turn, never a lost one.
 //!
 //! **Bounded work.** A frame runs at most [`TURNS_PER_DRIVE`] turns; if messages still wait it hands the rest to a
-//! worker through the mailbox's [`Spawn`] (a frame offered to the `stages` lake), so no frame carries unbounded work and
+//! worker through the mailbox's [`Spawn`] (a task offered to the engine's pool), so no frame carries unbounded work and
 //! a producer that keeps posting cannot hold one worker. The same hand-off serves a thread that is not a worker. A
 //! hand-off no worker takes (the engine is shutting down) is run on the thread that made it, so no message waits for
 //! a worker that will not come.

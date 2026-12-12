@@ -745,7 +745,7 @@ impl VariantPlan {
         if u16::try_from(count).is_err() {
             return Err(PlanBuildError::TooManyUnits { count });
         }
-        let unit = |node: usize| StageId(u16::try_from(unit_of[node]).unwrap_or(u16::MAX));
+        let unit = |node: usize| StageId(unit_of[node]);
         let mut readers: Vec<Option<StageId>> = vec![None; self.slots];
         let mut first: Vec<(usize, StageId)> = Vec::new();
         for (index, node) in self.nodes.iter().enumerate() {
@@ -805,14 +805,13 @@ impl VariantPlan {
                 };
                 spec.stage(StageSpec {
                     name: names[stage],
-                    ordered: None,
                     lanes: vec![lane],
                 })
             })
             .collect();
         for (stage, producers) in edges.iter().enumerate() {
             for &producer in producers {
-                spec.edge(ids[producer], ids[stage], EdgeKind::Submission);
+                spec.edge(ids[producer], ids[stage], EdgeKind::Submission)?;
             }
         }
         spec.validate()?;
