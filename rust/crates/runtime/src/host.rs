@@ -6,7 +6,7 @@ use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::Instant;
 
 use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
 use euhedral_core::frames::FrameBox;
@@ -123,10 +123,10 @@ impl Layers for Parts {
         }
     }
 
-    /// Waits on the lattice's own shutdown thread with no bound of its own: the bound is the system owner's, who
-    /// forces.
-    fn lattice_close_gracefully(&self) {
-        self.lattice.close_gracefully(Duration::MAX);
+    /// The lattice's shutdown waits for its queued frames until `deadline`, the owner's, then closes hard.
+    fn lattice_close_gracefully(&self, deadline: Instant) {
+        self.lattice
+            .close_gracefully(deadline.saturating_duration_since(Instant::now()));
     }
 
     fn lattice_close(&self) {
@@ -293,10 +293,12 @@ impl HostRuntime {
     /// Starts the graceful close: the pool ends once every frame it admitted was called, then the I/O once nothing is
     /// in flight, then the dead letters once none is queued, then the lattice closes once its workers have run every
     /// frame queued in them. A frame waiting on a gate that never opens keeps it waiting: [`close`](Self::close)
-    /// forces. A frame an I/O completion spawns once every frame the pool admitted was called goes to the dead letters. Returns at once;
-    /// idempotent; a no-op after [`close`](Self::close). Thread safe.
-    pub fn close_gracefully(&self) {
-        self.closing.close_gracefully();
+    /// forces. A frame an I/O completion spawns once every frame the pool admitted was called goes to the dead letters.
+    /// The lattice, once the layers above it ended, waits for the frames queued in it until `deadline`, the owner's:
+    /// then it closes as [`close`](Self::close) does, and a worker still inside a frame finishes that call on its own.
+    /// Returns at once; idempotent; a no-op after [`close`](Self::close). Thread safe.
+    pub fn close_gracefully(&self, deadline: Instant) {
+        self.closing.close_gracefully(deadline);
     }
 
     /// Forces the close: closes the lattice at once, freeing the frames queued in it unrun, then ends the pool, the

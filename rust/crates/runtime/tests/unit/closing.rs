@@ -14,6 +14,7 @@ use std::sync::Mutex;
 
 use std::sync::atomic::AtomicU8;
 use std::sync::{OnceLock, Weak};
+use std::time::Duration;
 
 use super::*;
 
@@ -43,6 +44,8 @@ struct Fake {
     hooks: [CompletionHook; 3],
     racer: Option<Step>,
     closing: OnceLock<Weak<Closing<Fake>>>,
+    /// The deadline the lattice's graceful close was given.
+    deadline: OnceLock<Instant>,
 }
 
 impl Fake {
@@ -80,7 +83,8 @@ impl Layers for Fake {
         self.hooks[layer as usize].register(callback)
     }
 
-    fn lattice_close_gracefully(&self) {
+    fn lattice_close_gracefully(&self, deadline: Instant) {
+        self.deadline.set(deadline).ok();
         self.record(LatticeGraceful);
     }
 
@@ -124,8 +128,9 @@ fn fired(fires: &AtomicU8) -> u8 {
 fn a_graceful_close_ends_each_layer_top_down_on_the_report_above_then_closes_the_lattice_gracefully() {
     let (closing, fires) = closing();
     let layers = closing.layers();
+    let deadline = Instant::now() + Duration::from_secs(5);
 
-    closing.close_gracefully();
+    closing.close_gracefully(deadline);
     assert_eq!(layers.steps(), [Graceful(Pool)], "the pool is asked first, alone");
 
     layers.report(Pool);
@@ -154,7 +159,12 @@ fn a_graceful_close_ends_each_layer_top_down_on_the_report_above_then_closes_the
         "the completion fired once the lattice's close started"
     );
 
-    closing.close_gracefully();
+    assert_eq!(
+        layers.deadline.get(),
+        Some(&deadline),
+        "the lattice's graceful close got the owner's deadline"
+    );
+    closing.close_gracefully(Instant::now());
     assert_eq!(layers.steps().len(), 4, "a second graceful close takes no step");
 }
 
@@ -163,7 +173,7 @@ fn reports_before_their_step_wait_for_the_layer_above_then_the_chain_runs_throug
     let (closing, fires) = closing();
     let layers = closing.layers();
 
-    closing.close_gracefully();
+    closing.close_gracefully(Instant::now());
     layers.report(DeadLetters);
     layers.report(Io);
     assert_eq!(
@@ -193,7 +203,7 @@ fn a_forced_close_alone_closes_the_lattice_first_then_ends_each_layer() {
     assert_eq!(fired(&fires), 1, "the completion fired before the force returned");
 
     closing.force();
-    closing.close_gracefully();
+    closing.close_gracefully(Instant::now());
     assert_eq!(
         closing.layers().steps().len(),
         4,
@@ -206,7 +216,7 @@ fn a_forced_close_after_some_graceful_reports_closes_the_lattice_at_once_and_tak
     for reported in 0..=LAYERS.len() {
         let (closing, fires) = closing();
         let layers = closing.layers();
-        closing.close_gracefully();
+        closing.close_gracefully(Instant::now());
         for &layer in &LAYERS[..reported] {
             layers.report(layer);
         }
@@ -230,7 +240,7 @@ fn a_forced_close_inside_each_graceful_step_takes_every_step_once_and_fires_once
     for racer in [Graceful(Pool), Graceful(Io), Graceful(DeadLetters), LatticeGraceful] {
         let (closing, fires) = racing_at(Some(racer));
         let layers = closing.layers();
-        closing.close_gracefully();
+        closing.close_gracefully(Instant::now());
         for layer in LAYERS {
             layers.report(layer);
         }

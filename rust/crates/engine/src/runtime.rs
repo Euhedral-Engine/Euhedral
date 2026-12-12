@@ -470,7 +470,7 @@ pub(crate) trait Drains: Send + Sync {
     /// hands it back when one is registered already.
     fn when_drained(&self, callback: Callback) -> Result<(), Callback>;
     /// Ends this layer now, as a forced close does once the lattice below is closed: what it holds unrun is dropped
-    /// (a graph kills its quanta, which retire and release what they hold). Idempotent; returns at once.
+    /// (a graph strands its quanta, which release what they hold, though none retires). Idempotent; returns at once.
     fn force(&self);
 }
 
@@ -498,25 +498,19 @@ impl<Q: Send + Sync + 'static> Drains for StageGraph<Q> {
     }
 
     fn force(&self) {
-        self.kill_all_and_complete();
+        self.complete();
     }
 }
 
-/// A layer of the teardown with the handoff that is told when it ended.
-type Layer = (Arc<dyn Drains>, Arc<Handoff<()>>);
-
 /// Drains `layers` one after another, each once the one before it has ended, then runs `end`. Never waits: each step
-/// runs on the thread that ended the one before. Each layer's handoff is told when that layer ended.
-fn drain_in_order(mut layers: VecDeque<Layer>, end: Callback) {
-    let Some((layer, ended)) = layers.pop_front() else {
+/// runs on the thread that ended the one before.
+fn drain_in_order(mut layers: VecDeque<Arc<dyn Drains>>, end: Callback) {
+    let Some(layer) = layers.pop_front() else {
         end();
         return;
     };
     layer.drain();
-    let next: Callback = Box::new(move || {
-        ended.send(());
-        drain_in_order(layers, end);
-    });
+    let next: Callback = Box::new(move || drain_in_order(layers, end));
     if let Err(next) = layer.when_drained(next) {
         log::error!("a layer of the engine was asked twice to report its end: the close goes on without its report");
         next();
@@ -530,7 +524,7 @@ fn drain_in_order(mut layers: VecDeque<Layer>, end: Callback) {
 /// [`hold_layers`](Teardown::hold_layers) in the order they were, then the engine's task pool, then the host runtime
 /// (its I/O, its dead letters and the lattice), each once the one above it reported it is empty. The owner waits up to
 /// the cancel bound for the lattice's close to start, and forces the close from the bottom up when it does not: the
-/// lattice, then each layer (a graph kills its quanta), then the task pool.
+/// lattice, then each layer drops what it holds (a graph drops its quanta), then the task pool.
 pub struct Teardown {
     host: Arc<HostRuntime>,
     tasks: Arc<Tasks>,
@@ -628,32 +622,24 @@ impl Teardown {
         self.registered.drain_all(|layer| held.push(layer));
         // The task pool is the last layer above the host runtime.
         held.push(Arc::clone(&self.tasks) as Arc<dyn Drains>);
-        let ends: Vec<Arc<Handoff<()>>> = held.iter().map(|_| Handoff::new()).collect();
-        let layers: VecDeque<_> = held.iter().cloned().zip(ends.iter().cloned()).collect();
+        let layers: VecDeque<_> = held.iter().cloned().collect();
         let host = Arc::clone(&self.host);
-        drain_in_order(layers, Box::new(move || host.close_gracefully()));
+        // The lattice's wait for its queued frames ends with the cancel bound, counted from here.
+        let deadline = Instant::now() + self.cancel_bound;
+        drain_in_order(layers, Box::new(move || host.close_gracefully(deadline)));
         if reached.wait(self.cancel_bound).is_err() {
             log::error!(
                 "the engine's layers did not end within {:?}: the close is forced",
                 self.cancel_bound
             );
-            // A graph's quanta retire in frames of the lattice, so the graphs are killed while it still runs and the
-            // close waits, on their ends, for what they held to be let go. Then the task pool is ended, and the lattice
-            // is closed under whatever has not ended.
+            // Bottom up: the lattice first, then each layer drops what it holds, the graphs in the reverse of the
+            // order they were registered, the task pool last.
+            self.host.close();
             let above = held.len() - 1;
             for layer in held[..above].iter().rev() {
                 layer.force();
             }
-            for ended in &ends[..above] {
-                if ended.wait(self.cancel_bound).is_err() {
-                    log::error!(
-                        "a layer of the engine did not end within {:?} of being forced",
-                        self.cancel_bound
-                    );
-                }
-            }
             self.tasks.complete();
-            self.host.close();
         }
         self.host.lattice().close_gracefully(Duration::ZERO).wait();
     }
@@ -1462,10 +1448,8 @@ mod tests {
 
     const HANG: Duration = Duration::from_secs(60);
     use euhedral_core::ingest::DeadLetterReason;
-    use std::time::Instant;
-
     use euhedral_graph::testing::{FakeTimeline, StepClock};
-    use euhedral_graph::{QuantumOutcome, Stage, StageCx, StageError, StageGraphSpec, StageSpec, Submitted};
+    use euhedral_graph::{Stage, StageCx, StageError, StageGraphSpec, StageSpec, Submitted};
     use euhedral_inference_settings::{Auto, ModelSettings};
 
     use super::*;
@@ -1751,36 +1735,44 @@ mod tests {
         thread.join().expect("the closer ended");
     }
 
-    /// A stage that waits for a time the stepped clock never reaches, and lets go of the lease of its quantum when the
-    /// quantum is abandoned.
+    /// What a quantum holds: tells `released` when it is dropped.
+    struct Lease {
+        released: Arc<Handoff<()>>,
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.released.send(());
+        }
+    }
+
+    /// A stage that waits for a time the stepped clock never reaches.
     struct Waits {
         until: Instant,
     }
 
-    impl Stage<u64> for Waits {
-        fn run(&self, _quantum: &u64, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+    impl Stage<Lease> for Waits {
+        fn run(&self, _quantum: &Lease, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
             Err(StageError::RetryAt(self.until))
         }
     }
 
-    /// A graph on `host`'s lattice, whose one quantum waits for ever; `ended` is told how the quantum ended.
-    fn waiting_graph(
+    /// A graph of one `stage` on `host`'s lattice.
+    fn graph_of<Q: Send + Sync + 'static>(
         host: &HostRuntime,
         clock: &Arc<StepClock>,
-        ended: &Arc<Handoff<QuantumOutcome>>,
-    ) -> Arc<StageGraph<u64>> {
+        stage: Arc<dyn Stage<Q>>,
+    ) -> Arc<StageGraph<Q>> {
         let (lanes, _timelines) = FakeTimeline::pool_stepped(&["lane"], clock);
         let graph_clock = Clock::stepped(Arc::clone(clock));
-        let until = graph_clock.now() + Duration::from_secs(3600);
         let mut spec = StageGraphSpec::new();
         spec.stage(StageSpec {
             name: "waits",
             lanes: Vec::new(),
         });
-        let told = Arc::clone(ended);
         StageGraph::new(
             spec,
-            vec![Arc::new(Waits { until }) as Arc<dyn Stage<u64>>],
+            vec![stage],
             GraphRuntime {
                 lanes,
                 clock: graph_clock,
@@ -1789,26 +1781,86 @@ mod tests {
             },
             host.lattice(),
             NonZeroUsize::MIN,
-            move |_quantum, outcome| told.send(outcome),
+            |quantum, _outcome| drop(quantum),
         )
         .expect("the graph is built")
     }
 
+    /// A graph whose one quantum waits for ever.
+    fn waiting_graph(host: &HostRuntime, clock: &Arc<StepClock>) -> Arc<StageGraph<Lease>> {
+        let until = Clock::stepped(Arc::clone(clock)).now() + Duration::from_secs(3600);
+        graph_of(host, clock, Arc::new(Waits { until }))
+    }
+
+    /// A stage that holds the worker it runs on until the test lets it go.
+    struct Blocks {
+        inside: Arc<Handoff<()>>,
+        release: Arc<Handoff<()>>,
+    }
+
+    impl Stage<()> for Blocks {
+        fn run(&self, _quantum: &(), _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+            self.inside.send(());
+            // The gate the close never opens: the test opens it once the close has returned.
+            self.release.wait(HANG).ok();
+            Ok(Submitted::default())
+        }
+    }
+
     #[test]
-    fn a_forced_close_kills_the_graph_whose_quantum_waits_for_ever_and_the_quantum_retires() {
+    fn a_forced_close_releases_what_the_quantum_of_a_graph_that_waits_for_ever_holds() {
         let (host, tasks, clock, _timeline) = host_and_tasks(|frame, _reason| drop(frame));
-        let ended = Handoff::<QuantumOutcome>::new();
-        let graph = waiting_graph(&host, &clock, &ended);
-        drop(graph.start(7, [], None).expect("the quantum starts"));
+        let released = Handoff::<()>::new();
+        let graph = waiting_graph(&host, &clock);
+        drop(
+            graph
+                .start(
+                    Lease {
+                        released: Arc::clone(&released),
+                    },
+                    [],
+                    None,
+                )
+                .expect("the quantum starts"),
+        );
         let teardown = Teardown::with_cancel_bound(host, tasks, Duration::from_millis(10));
         teardown.hold_layers(vec![Arc::clone(&graph) as Arc<dyn Drains>]);
         // The graph holds a quantum that never ends, so the graceful close never reaches the lattice: it is forced.
         teardown.close();
-        assert_eq!(
-            ended.wait(HANG).ok(),
-            Some(QuantumOutcome::Killed),
+        assert!(
+            released.wait(HANG).is_ok(),
             "the forced close left the quantum alive, holding what it held"
         );
+    }
+
+    #[test]
+    fn a_close_with_a_worker_stuck_in_a_frame_of_no_layer_returns_when_the_cancel_bound_ends_the_lattices_wait() {
+        let (host, tasks, clock, _timeline) = host_and_tasks(|frame, _reason| drop(frame));
+        let (inside, release) = (Handoff::<()>::new(), Handoff::<()>::new());
+        let graph = graph_of(
+            &host,
+            &clock,
+            Arc::new(Blocks {
+                inside: Arc::clone(&inside),
+                release: Arc::clone(&release),
+            }),
+        );
+        drop(graph.start((), [], None).expect("the quantum starts"));
+        assert!(inside.wait(HANG).is_ok(), "the stage never started");
+        // The graph is no layer of the teardown, so every layer ends and the graceful close reaches the lattice, which
+        // cannot drain behind the stuck worker: only the bound ends its wait.
+        let teardown = Teardown::with_cancel_bound(host, tasks, Duration::from_millis(10));
+        let closed = Handoff::<()>::new();
+        let signal = Arc::clone(&closed);
+        let closer = Arc::clone(&teardown);
+        let thread = thread::spawn(move || {
+            closer.close();
+            signal.send(());
+        });
+        let returned = closed.wait(HANG).is_ok();
+        release.send(());
+        thread.join().expect("the closer ended");
+        assert!(returned, "the close never returned while a worker was stuck in a frame");
     }
 
     #[test]
