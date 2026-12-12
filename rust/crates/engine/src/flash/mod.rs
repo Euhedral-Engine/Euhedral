@@ -37,7 +37,6 @@ pub mod moe;
 pub mod plan;
 pub mod ple;
 pub mod qsa;
-pub mod seq_state;
 pub mod serve;
 pub mod start;
 pub mod startup;

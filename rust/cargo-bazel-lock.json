@@ -1,5 +1,5 @@
 {
-  "checksum": "fc9341ca2949aeac548cd563d3c72fbe40483749ea8c96c0107f6cbc4780992e",
+  "checksum": "f30abc089638f6e77b8b5226d00a51ef27d7629d5909f48077d651b7cc0fc963",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -3077,12 +3077,20 @@
         ],
         "deps": [
           {
+            "id": "euhedral-graph 0.1.0",
+            "target": "euhedral_graph"
+          },
+          {
             "id": "euhedral-io 0.1.0",
             "target": "euhedral_io"
           },
           {
             "id": "euhedral-memory 0.1.0",
             "target": "euhedral_memory"
+          },
+          {
+            "id": "log 0.4.34",
+            "target": "log"
           },
           {
             "id": "smallvec 1.16.4",

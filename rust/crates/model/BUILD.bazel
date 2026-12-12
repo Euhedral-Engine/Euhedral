@@ -26,8 +26,10 @@ rust_library(
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/settings:euhedral_inference_settings",
+        "@euhedral_crates//:log",
         "@euhedral_crates//:smallvec",
         "@euhedral_crates//:thiserror",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
         "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
@@ -68,4 +70,216 @@ rust_doc_test(
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/test-support:test_support",
     ],
+)
+
+rust_test(
+    name = "accounting_test",
+    compile_data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = ["test-oracles"],
+    crate_name = "accounting",
+    crate_root = "tests/accounting.rs",
+    data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    deps = [
+        ":euhedral_inference_model",
+        "//rust/crates/cuda:euhedral_inference_cuda",
+        "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/settings:euhedral_inference_settings",
+        "//rust/crates/test-support:test_support",
+        "@euhedral_crates//:log",
+        "@euhedral_crates//:smallvec",
+        "@euhedral_crates//:thiserror",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
+        "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "rust/crates/model",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/accounting.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "offload_test",
+    compile_data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = ["test-oracles"],
+    crate_name = "offload",
+    crate_root = "tests/offload.rs",
+    data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    deps = [
+        ":euhedral_inference_model",
+        "//rust/crates/cuda:euhedral_inference_cuda",
+        "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/settings:euhedral_inference_settings",
+        "//rust/crates/test-support:test_support",
+        "@euhedral_crates//:log",
+        "@euhedral_crates//:smallvec",
+        "@euhedral_crates//:thiserror",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
+        "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "rust/crates/model",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/offload.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "offload_grid_test",
+    compile_data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = ["test-oracles"],
+    crate_name = "offload_grid",
+    crate_root = "tests/offload_grid.rs",
+    data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    deps = [
+        ":euhedral_inference_model",
+        "//rust/crates/cuda:euhedral_inference_cuda",
+        "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/settings:euhedral_inference_settings",
+        "//rust/crates/test-support:test_support",
+        "@euhedral_crates//:log",
+        "@euhedral_crates//:smallvec",
+        "@euhedral_crates//:thiserror",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
+        "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "rust/crates/model",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/offload_grid.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "planner_test",
+    compile_data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = ["test-oracles"],
+    crate_name = "planner",
+    crate_root = "tests/planner.rs",
+    data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    deps = [
+        ":euhedral_inference_model",
+        "//rust/crates/cuda:euhedral_inference_cuda",
+        "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/settings:euhedral_inference_settings",
+        "//rust/crates/test-support:test_support",
+        "@euhedral_crates//:log",
+        "@euhedral_crates//:smallvec",
+        "@euhedral_crates//:thiserror",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
+        "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "rust/crates/model",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/planner.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
 )

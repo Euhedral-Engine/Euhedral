@@ -668,12 +668,14 @@ dependencies = [
 name = "euhedral-inference-model"
 version = "0.1.0"
 dependencies = [
+ "euhedral-graph",
  "euhedral-inference-cuda",
  "euhedral-inference-edrl",
  "euhedral-inference-model",
  "euhedral-inference-settings",
  "euhedral-io",
  "euhedral-memory",
+ "log",
  "smallvec",
  "test-support",
  "thiserror",

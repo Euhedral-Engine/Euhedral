@@ -7,6 +7,7 @@
 
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::GdnConfig;
+use euhedral_inference_model::flash::gdn_state::FlashGdnState;
 
 use super::block::{BlockBody, BlockCall};
 use super::buffers::{Carver, bf16_bytes, f32_bytes};
@@ -164,24 +165,17 @@ pub struct GdnWeights {
     pub out: Nvfp4Weight,
 }
 
-/// A sequence's GDN state: the last `taps - 1` qkv rows and the recurrent matrices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GdnState {
-    pub conv_history: DevicePtr,
-    pub recurrent: DevicePtr,
-}
-
 /// The GDN block as the body of a layer.
 #[derive(Clone, Debug)]
 pub struct GdnBody {
     shape: GdnShape,
     weights: GdnWeights,
-    state: GdnState,
+    state: FlashGdnState,
     device: Nvfp4Device,
 }
 
 impl GdnBody {
-    pub fn new(shape: GdnShape, weights: GdnWeights, state: GdnState, device: Nvfp4Device) -> Self {
+    pub fn new(shape: GdnShape, weights: GdnWeights, state: FlashGdnState, device: Nvfp4Device) -> Self {
         Self {
             shape,
             weights,

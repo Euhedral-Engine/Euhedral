@@ -13,7 +13,6 @@
 //! between chunks.
 
 pub use euhedral_inference_cuda::launch::qsa_ops as ops;
-pub mod state;
 
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::{AttentionConfig, QsaConfig};

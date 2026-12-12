@@ -17,7 +17,6 @@ mod startup;
 pub mod state;
 pub mod summary;
 mod warmup;
-pub mod workspace;
 
 pub use composite::{Composite, Replacement};
 pub use runtime::{EngineRuntime, ReadyHandoff, RuntimeOwner, StartupReport, Teardown};

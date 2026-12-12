@@ -12,7 +12,9 @@ test-oracles = []
 
 [dependencies]
 euhedral-io.workspace = true
+euhedral-graph.workspace = true
 euhedral-memory.workspace = true
+log.workspace = true
 euhedral-inference-cuda = { path = "../cuda" }
 euhedral-inference-edrl = { path = "../edrl" }
 euhedral-inference-settings = { path = "../settings" }
