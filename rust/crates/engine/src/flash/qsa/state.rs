@@ -31,15 +31,6 @@ pub fn max_blocks(tokens: u32) -> u32 {
     (tokens / BLOCK_TOKENS).max(1)
 }
 
-/// The bytes a layer's indexer keeps of a sequence of `tokens` positions with blocks of `ratio` tokens and keys of
-/// `key_bytes` bytes: one key per complete block, and the two raw tails of up to `ratio - 1` keys. The one formula
-/// the residency plan and [`QsaState`] share.
-pub fn indexer_layer_bytes(tokens: u64, ratio: u64, key_bytes: u64) -> Option<u64> {
-    let blocks = (tokens / ratio).max(1);
-    let tails = 2 * (ratio - 1);
-    blocks.checked_add(tails)?.checked_mul(key_bytes)
-}
-
 /// The addresses of a layer's indexer buffers, which its body reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QsaBuffers {

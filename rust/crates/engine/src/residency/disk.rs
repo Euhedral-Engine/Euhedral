@@ -482,39 +482,6 @@ pub struct FilePort {
     options: ReadOptions,
 }
 
-/// The most bytes one piece of a read of the artifact moves (`memory.disk-read-piece`): from one block to what the ring
-/// allows, a whole number of blocks, so that a direct read's every piece is aligned. A value of this type is valid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DiskReadPiece(usize);
-
-impl DiskReadPiece {
-    /// The piece the setting `asked` names; `auto` is the most the ring allows, which reads each slot whole.
-    /// Refuses a size that is not a whole number of blocks, or above the ring's limit, naming the value and the limit.
-    pub fn from_setting(asked: Auto<ByteSize>) -> Result<DiskReadPiece, String> {
-        let Some(asked) = asked.into_value() else {
-            return Ok(DiskReadPiece(MAX_PIECE));
-        };
-        let bytes = asked.bytes();
-        let block = HOST_ALIGNMENT;
-        if bytes == 0 || bytes > MAX_PIECE as u64 || !bytes.is_multiple_of(block) {
-            return Err(format!(
-                "memory.disk-read-piece is {bytes} bytes: it must be a multiple of {block} bytes, from {block} to {MAX_PIECE}"
-            ));
-        }
-        Ok(DiskReadPiece(bytes as usize))
-    }
-
-    /// The bytes of one piece.
-    pub fn bytes(self) -> usize {
-        self.0
-    }
-
-    /// The options of a read in pieces of this size.
-    pub(crate) fn options(self) -> ReadOptions {
-        ReadOptions::with_piece(self.0)
-    }
-}
-
 impl FilePort {
     pub fn new(io: Arc<AsyncIo>, file: Arc<ArtifactFile>, window: DiskWindow, piece: DiskReadPiece) -> FilePort {
         FilePort {

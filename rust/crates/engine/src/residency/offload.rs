@@ -49,12 +49,6 @@ pub const FAMILIES: [&str; 8] = [
 /// selection for the same inputs.
 pub const SELECTION_STEP: u64 = 64 << 20;
 
-/// Host objects start on this many bytes of the host arena, and a disk read is whole blocks of this many bytes.
-///
-/// This is not a setting: it is the block a direct read of the artifact file must be aligned to, a property of the
-/// file system interface and not a resource.
-pub const HOST_ALIGNMENT: u64 = 4096;
-
 /// The most rows of one verification that an NVFP4 matrix computes on the tensor-core decode kernels: 8 rows in 4
 /// groups. Beyond it the row-exact verification runs the scalar reference, which sweeps the weights once per row, so
 /// a head read over the bus would be swept once per row.

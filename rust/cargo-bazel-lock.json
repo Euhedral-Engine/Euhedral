@@ -1,5 +1,5 @@
 {
-  "checksum": "4b248e27802aa423db4534e6a9d5f13cf5af0b4e975420fa2ecd17ee1299799c",
+  "checksum": "fc9341ca2949aeac548cd563d3c72fbe40483749ea8c96c0107f6cbc4780992e",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -3070,6 +3070,44 @@
       ],
       "version": "0.1.0"
     },
+    "euhedral-inference-model 0.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "test-oracles"
+        ],
+        "deps": [
+          {
+            "id": "euhedral-io 0.1.0",
+            "target": "euhedral_io"
+          },
+          {
+            "id": "euhedral-memory 0.1.0",
+            "target": "euhedral_memory"
+          },
+          {
+            "id": "smallvec 1.16.4",
+            "target": "smallvec"
+          },
+          {
+            "id": "thiserror 2.0.21",
+            "target": "thiserror"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "euhedral_inference_model",
+      "name": "euhedral-inference-model",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "euhedral_inference_model",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
     "euhedral-inference-quantization 0.1.0": {
       "common_attrs": {
         "crate_features": [
@@ -3333,6 +3371,10 @@
           {
             "id": "serde_json 1.0.154",
             "target": "serde_json"
+          },
+          {
+            "id": "sha2 0.10.9",
+            "target": "sha2"
           },
           {
             "id": "thiserror 2.0.21",
@@ -10974,6 +11016,7 @@
     "euhedral-inference-engine 0.1.0": "rust/crates/engine",
     "euhedral-inference-host-gemv 0.1.0": "rust/crates/host-gemv",
     "euhedral-inference-hub-deps 0.1.0": "rust/crates/hub-deps",
+    "euhedral-inference-model 0.1.0": "rust/crates/model",
     "euhedral-inference-quantization 0.1.0": "rust/crates/quantization",
     "euhedral-inference-quantize 0.1.0": "rust/crates/quantize",
     "euhedral-inference-runtime 0.1.0": "rust/crates/runtime",

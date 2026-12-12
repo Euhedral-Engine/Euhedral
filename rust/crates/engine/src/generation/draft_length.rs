@@ -9,9 +9,6 @@ use thiserror::Error;
 /// Most tokens a step drafts.
 pub const MAX_DRAFTS: usize = 16;
 
-/// Most drafts one verification checks.
-pub const MAX_VERIFIED: usize = 7;
-
 /// A draft length that breaks the rules of [`DraftLength::new`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DraftLengthError {

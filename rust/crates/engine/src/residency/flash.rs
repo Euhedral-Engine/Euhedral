@@ -28,9 +28,7 @@
 //! memory planner admits and the staging geometry.
 
 pub mod selection;
-pub mod state;
-
-use euhedral_inference_edrl::{ComponentGroup, ExpertBank, FlashTensor};
+pub use euhedral_inference_edrl::{ComponentGroup, ExpertBank, FlashTensor};
 use euhedral_inference_settings::MemorySettings;
 
 use crate::error::PlanError;
@@ -40,14 +38,10 @@ use crate::residency::budget::{BudgetSource, HostBudget};
 use crate::residency::offload::{HOST_ALIGNMENT, SELECTION_STEP, StagingGeometry};
 use crate::residency::planner::{ARENA_ALIGNMENT, DEFAULT_STAGING_SLOTS};
 use selection::{Movable, Selection, offload_rank, read_in_place, select};
-pub use state::{PREFILL_CHUNK_TOKENS, SequenceState};
 
 /// What `memory.runtime-reserve: auto` means for a Flash-Next plan: the CUDA context, kernel modules and graph pools
 /// that exist beside the model (about 0.9 GiB measured on the dense model's engine). An explicit `memory.runtime-reserve` replaces it; `memory.gpu-reserve` is kept free on top.
 pub const DEFAULT_RUNTIME_RESERVE_BYTES: u64 = 1024 << 20;
-
-/// The largest prefill chunk the plan makes room for.
-pub const LARGEST_PREFILL_CHUNK_TOKENS: u64 = 4096;
 
 /// The share of the expert cache's memory that a larger prefill chunk may take: a chunk of many tokens reads most of
 /// the experts of every layer once however many tokens it holds, so its cost is amortized over its tokens, and the

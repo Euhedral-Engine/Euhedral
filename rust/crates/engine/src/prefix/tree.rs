@@ -12,9 +12,6 @@ use euhedral_memory::{SlotArena, SlotLease};
 
 use crate::residency::footprint::PAGE_TOKENS;
 
-/// Every node position is a multiple of this: the number of tokens in a KV page.
-pub const POSITION_GRANULE: u32 = PAGE_TOKENS as u32;
-
 /// The kind of speculative decoding state a node holds beside the base state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Speculation {
