@@ -17,5 +17,5 @@ mod once;
 pub use config::{fragment_config, lattice_config};
 pub use file::raw_file;
 pub use handoff::{Handoff, TimedOut};
-pub use host::{HostRuntime, ShutdownError, StartError};
+pub use host::{HostRuntime, StartError};
 pub use once::OnceFrame;

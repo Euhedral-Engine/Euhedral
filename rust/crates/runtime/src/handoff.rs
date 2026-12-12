@@ -156,14 +156,6 @@ impl<T> Handoff<T> {
     }
 }
 
-/// Waits for `ready` to hold for at most `deadline`, checking at the pauses of [`Handoff::wait`]; returns whether it
-/// held. `ready` is checked once even when `deadline` is zero.
-///
-/// For threads outside the lattice only: a debug build panics when a hot scope is open on the calling thread.
-pub(crate) fn wait_until(deadline: Duration, mut ready: impl FnMut() -> bool) -> bool {
-    poll_paced(deadline, || ready().then_some(())).is_some()
-}
-
 #[allow(
     clippy::disallowed_methods,
     reason = "outside the lattice: the caller's own thread waits, never a worker"
