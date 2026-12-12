@@ -39,7 +39,7 @@ use std::io::{Write, stderr};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::FrameBox;
@@ -159,6 +159,10 @@ fn serve_report(host: IpAddr, port: u16, error: &io::Error) -> String {
         &format!("Correct what the message names. {SETTINGS_HELP}"),
     )
 }
+
+/// The least time the transport has to kill the connections of a forced stop and report it: a healthy transport takes
+/// milliseconds, so a short `server.shutdown-timeout` does not cut the kill short.
+const KILL_WINDOW: Duration = Duration::from_secs(10);
 
 /// The limits of the server the settings state. `server.shutdown-timeout` is not among them: it is the owner's.
 pub fn limits(settings: &Settings) -> Limits {
@@ -313,10 +317,12 @@ pub fn serve(
             log::warn!("the requests in flight did not end within {timeout:?}: closing by force");
             let (killed, connections) = channel();
             server.stop_now(report(killed));
-            // The connections are killed before anything below closes; the generations are the backend's to end. The
-            // kill gets one more window of the same length: what does not report in it is left to the close below.
-            if connections.recv_timeout(timeout).is_err() {
-                log::warn!("the transport did not report that its connections were killed within {timeout:?}");
+            // The connections are killed, and the requests in flight interrupted, before anything below closes. The
+            // kill has a window of its own, at least `KILL_WINDOW`, whatever the timeout was: what does not report in
+            // it is left to the close below.
+            let window = timeout.max(KILL_WINDOW);
+            if connections.recv_timeout(window).is_err() {
+                log::warn!("the transport did not report that its connections were killed within {window:?}");
             }
             server.release();
             stop_backend(shutdown, Close::Forced);

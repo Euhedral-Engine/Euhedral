@@ -95,7 +95,11 @@ pub fn idle_connection(addr: SocketAddr) -> TcpStream {
         match stream.read(&mut chunk) {
             Ok(0) => panic!("the server closed the connection before it answered"),
             Ok(count) => head.extend_from_slice(&chunk[..count]),
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
             Err(error) => panic!("reading: {error}"),
         }
     }
@@ -111,7 +115,11 @@ pub fn closed_by_server(mut stream: TcpStream) -> bool {
         match stream.read(&mut chunk) {
             Ok(0) => return true,
             Ok(_) => {}
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
             Err(_) => return true,
         }
     }
