@@ -1,7 +1,7 @@
 use super::*;
-use crate::flash::buffers::StreamShape;
 use crate::flash::moe::testing::{self, Source, at, regions, shape, weights};
-use crate::flash::sequence::lines;
+use euhedral_inference_model::flash::buffers::StreamShape;
+use euhedral_inference_model::flash::sequence::lines;
 
 fn layer(padded: bool) -> MoeLayer {
     testing::layer(Arc::new(Source::default()), padded)

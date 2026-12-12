@@ -1,8 +1,9 @@
 //! The close of a pool over an I/O over dead letters over a lattice: gracefully from the top down, forced from the
 //! bottom up.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use euhedral_data_structures::sync::{Callback, CompletionHook};
 
@@ -28,8 +29,9 @@ pub(crate) trait Layers: Send + Sync + 'static {
     fn complete(&self, layer: Layer);
     /// Runs `callback` once `layer` has ended; hands it back when the layer's one slot is taken.
     fn on_complete(&self, layer: Layer, callback: Callback) -> Result<(), Callback>;
-    /// Starts the lattice's close once its workers have run every frame queued in them, and returns at once.
-    fn lattice_close_gracefully(&self);
+    /// Starts the lattice's close once its workers have run every frame queued in them, or at `deadline` if they have
+    /// not by then, and returns at once.
+    fn lattice_close_gracefully(&self, deadline: Instant);
     /// Starts the lattice's close at once, freeing the frames queued in it unrun, and returns at once. It ends the wait
     /// of a [`lattice_close_gracefully`](Self::lattice_close_gracefully) under way.
     fn lattice_close(&self);
@@ -64,6 +66,8 @@ pub(crate) struct Closing<L: Layers> {
     /// The bits above; each is set once.
     steps: AtomicU16,
     completion: CompletionHook,
+    /// The time by which the lattice's graceful wait ends, set by the graceful close.
+    deadline: OnceLock<Instant>,
 }
 
 impl<L: Layers> Closing<L> {
@@ -75,6 +79,7 @@ impl<L: Layers> Closing<L> {
             layers,
             steps: AtomicU16::new(0),
             completion: CompletionHook::new(),
+            deadline: OnceLock::new(),
         });
         for layer in LAYERS {
             let reported = Arc::clone(&closing);
@@ -91,12 +96,14 @@ impl<L: Layers> Closing<L> {
         &self.layers
     }
 
-    /// Starts the graceful close. Returns at once; idempotent, a no-op after [`force`](Self::force). Thread safe.
-    pub(crate) fn close_gracefully(&self) {
+    /// Starts the graceful close, whose lattice step waits for the frames queued in the lattice until `deadline` and
+    /// no longer. Returns at once; idempotent, a no-op after [`force`](Self::force). Thread safe.
+    pub(crate) fn close_gracefully(&self, deadline: Instant) {
         let before = self.steps.fetch_or(asked(Layer::Pool), Ordering::AcqRel);
         if before & (asked(Layer::Pool) | FORCED) != 0 {
             return;
         }
+        self.deadline.set(deadline).ok();
         self.layers.complete_gracefully(Layer::Pool);
         self.advance();
     }
@@ -154,7 +161,8 @@ impl<L: Layers> Closing<L> {
         let last = asked(Layer::DeadLetters) | ended(Layer::DeadLetters);
         let steps = self.steps.load(Ordering::Acquire);
         if steps & FORCED == 0 && steps & last == last && self.mark(LATTICE) {
-            self.layers.lattice_close_gracefully();
+            let deadline = self.deadline.get().copied().unwrap_or_else(Instant::now);
+            self.layers.lattice_close_gracefully(deadline);
             self.completion.fire();
         }
     }

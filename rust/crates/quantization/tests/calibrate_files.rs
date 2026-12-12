@@ -17,7 +17,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::DummyFrame;
 use euhedral_inference_quantization::calibrate::CalibrateError;
@@ -336,7 +336,7 @@ impl World {
             self.host.on_complete(Box::new(move || sender.send(()))).is_ok(),
             "the first registration is taken"
         );
-        self.host.close_gracefully();
+        self.host.close_gracefully(Instant::now() + HANG);
         closed
             .wait(HANG)
             .expect("the host runtime's close never reached the lattice");

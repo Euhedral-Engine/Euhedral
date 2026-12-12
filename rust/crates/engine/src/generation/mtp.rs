@@ -39,10 +39,10 @@ use super::prefix_plan::{DraftKind, Resume, catch_up_captures};
 use super::request::{FinishReason, Verification};
 use super::sampled::SampledRows;
 use super::source::{Admission, Flying, Mode, OVERLAP_MAX_START_POSITION, Owner, Role, Run, Step};
-use crate::model::{LayerKind, ModelConfig};
 use crate::prefix::SequenceAddresses;
 use crate::stages::attention::KvSource;
 use crate::stages::{DraftSeed, DraftTokenWrite, QuantumKind};
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
 
 /// The state of a speculative request beyond a greedy one's.
 #[derive(Debug)]

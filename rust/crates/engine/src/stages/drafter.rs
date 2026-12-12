@@ -21,12 +21,13 @@ use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
 use super::linear::{mode_of, scratch_of, scratch_region_of};
 use super::sampling::KEY_BYTES;
 use super::{Launch, Quantum, eager, fatal, launch_u32};
-use crate::formats::{LinearFormat, LinearMode, ScratchRegion};
-use crate::model::dflash2::{Dflash2Config, SELECTOR_TOP_K};
-use crate::model::{DrafterRole, LayerIndex, Residence, WeightRef};
 use crate::plan::PlanBuildError;
-use crate::state::attention::{DRAFT_TOKEN_SLOTS, DrafterBuffers};
-use crate::workspace::BufferSlot;
+use euhedral_inference_model::dflash2::{Dflash2Config, SELECTOR_TOP_K};
+use euhedral_inference_model::formats::{LinearFormat, LinearMode, ScratchRegion};
+use euhedral_inference_model::residency::layout::DRAFT_TOKEN_SLOTS;
+use euhedral_inference_model::state::attention::DrafterBuffers;
+use euhedral_inference_model::weights::{DrafterRole, LayerIndex, Residence, WeightRef};
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// Bytes the regions of a slot start on.
 const ALIGNMENT: u64 = 256;
@@ -853,7 +854,7 @@ mod tests {
     use euhedral_inference_cuda::DevicePtr;
 
     use super::*;
-    use crate::formats::Nvfp4Linear;
+    use euhedral_inference_model::formats::Nvfp4Linear;
 
     fn weight(name: &str, shape: &[u64], format: WeightFormat, layout: WeightLayout) -> WeightRef {
         WeightRef {

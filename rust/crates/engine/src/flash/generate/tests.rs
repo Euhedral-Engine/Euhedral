@@ -10,7 +10,7 @@ use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 
 use super::*;
 use crate::generation::ConstraintError;
-use crate::sampling::SamplingConfig;
+use euhedral_inference_model::sampling::SamplingConfig;
 
 const VOCABULARY: usize = 8;
 

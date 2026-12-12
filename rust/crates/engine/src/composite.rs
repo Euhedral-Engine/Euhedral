@@ -9,10 +9,13 @@ use euhedral_inference_edrl::{
     ComposedTable, TableReplacement, TensorEntry, TensorTable, WeightFormat, compose_tables,
 };
 
-use crate::error::{EngineError, PlanError};
-use crate::generation::MAX_VERIFIED;
-use crate::model::{Speculation, is_companion, trellis_logical};
-use crate::residency::planner::{Placement, Tier};
+use crate::error::EngineError;
+use euhedral_inference_model::config::MAX_VERIFIED;
+use euhedral_inference_model::config::Speculation;
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::placement::{Placement, Tier};
+use euhedral_inference_model::weights::is_companion;
+use euhedral_inference_model::weights::trellis_logical;
 
 /// The objects the choosable projections are named under.
 const CHOOSABLE_PREFIX: &str = "text/layers/";
@@ -169,7 +172,7 @@ mod tests {
     use euhedral_inference_edrl::{TensorDataType, WeightLayout};
 
     use super::*;
-    use crate::residency::planner::PlacementSource;
+    use euhedral_inference_model::residency::placement::PlacementSource;
 
     const OBJECT: &str = "text/layers/0/mlp/down";
     const OTHER: &str = "text/layers/1/mlp/down";

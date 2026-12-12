@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use euhedral_graph::{DeviceQueue, Marker, StageCx, StageError, Submitted};
+use euhedral_graph::{Marker, StageCx, StageError, Submitted, Timeline};
 
 use super::source::{Arrival, Arrived, ExpertSource, HeldExpert};
 use crate::residency::experts::ExpertId;
@@ -130,9 +130,9 @@ use euhedral_inference_cuda::DevicePtr;
 use super::layer::{MoeLayer, MoeShape, MoeWeights};
 use super::ops::ExpertGeometry;
 use super::routing::DescriptorLayout;
-use crate::flash::Weight;
-use crate::flash::buffers::{FlashRegions, StreamShape};
-use crate::flash::linear::{Nvfp4Device, Nvfp4Weight};
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{FlashRegions, StreamShape};
+use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
 
 pub(crate) fn at(address: u64) -> DevicePtr {
     // SAFETY: the tests never dereference it.
@@ -316,7 +316,7 @@ impl MoeHost for Host {
         self.words[word].store(value, Ordering::Relaxed);
     }
 
-    fn await_unmarked(&self, _home: &dyn DeviceQueue) {
+    fn await_unmarked(&self, _home: &dyn Timeline) {
         self.log.push("await unmarked".to_owned());
     }
 

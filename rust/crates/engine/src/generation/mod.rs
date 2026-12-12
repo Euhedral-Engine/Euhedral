@@ -28,42 +28,44 @@ use std::fmt::{self, Formatter};
 use std::sync::Arc;
 #[cfg(feature = "test-oracles")]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "test-oracles")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use euhedral_core::generics::FrameSink;
 use euhedral_data_structures::queues::MpscQueue;
-use euhedral_graph::{DEFAULT_RETRY_BACKSTOP, GraphRuntime, RetryCounts, Slot};
+use euhedral_graph::Slot;
 use euhedral_inference_cuda::{CudaLibrary, DevicePtr};
 use euhedral_inference_edrl::WeightFormat;
 use euhedral_memory::Claim;
 
 use crate::error::EngineError;
-use crate::formats::{Nvfp4Linear, Q3Linear, TrellisLinear};
-use crate::frames::{Kind, step};
-use crate::model::Speculation as ArtifactSpeculation;
-use crate::model::{LayerIndex, ModelConfig, Role, Weights};
 use crate::pass_assembler::PassStatistics;
 use crate::plan::views::BLOCK_ROWS;
 use crate::plan::{Formats, Plan, StageKind, StagingRing, View};
-use crate::prefix::{
-    CacheSpec, Copier, POSITION_GRANULE, PrefixCacheHandle, PrefixCacheStats, open_prefix_cache_claimed,
-};
+use crate::prefix::{CacheSpec, Copier, PrefixCacheHandle, PrefixCacheStats, open_prefix_cache_claimed};
 #[cfg(feature = "test-oracles")]
 use crate::quantum::body_fault::{BodyFault, Defect, HoldEvent, RunSnapshot, Sighting};
 use crate::quantum::{Executor, Preparer};
-use crate::residency::offload::StagingGeometry;
-use crate::residency::planner::ResidencyPlan;
-use crate::runtime::{Core, STAGE_RING_QUANTA, Units};
+use crate::residency::weights::Weights;
+use crate::runtime::{Core, STAGE_RING_QUANTA};
 use crate::stages::{Retired, Retirement};
-use crate::state::{SequenceId, SequenceState};
-use crate::workspace::Workspace;
-use crate::workspace::{input_records, input_records_for};
+use crate::state::SequenceState;
 pub use acceptance::{Accepted, accept, accept_tokens};
 pub use constraint::{ConstraintError, ReasoningConstraint, TokenConstraint};
-pub use draft_length::{DraftLength, DraftLengthError, MAX_DRAFTS, MAX_VERIFIED};
+pub use draft_length::{DraftLength, DraftLengthError, MAX_DRAFTS};
 #[cfg(feature = "test-oracles")]
 use euhedral_gpu::GraphStats;
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::config::POSITION_GRANULE;
+use euhedral_inference_model::config::Speculation as ArtifactSpeculation;
+use euhedral_inference_model::formats::{Nvfp4Linear, Q3Linear, TrellisLinear};
+use euhedral_inference_model::residency::offload::StagingGeometry;
+use euhedral_inference_model::residency::planner::ResidencyPlan;
+use euhedral_inference_model::state::SequenceId;
+use euhedral_inference_model::weights::{LayerIndex, Role};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::{input_records, input_records_for};
 pub use hidden::HiddenSink;
 pub use listener::GenerationListener;
 pub(crate) use mailbox::OPERATION_BOUND;
@@ -105,11 +107,6 @@ fn complete_each<T: Send + 'static, K>(
             None => log::error!("segment {segment} of a pass retired with no place in its sequence's order"),
         }
     }
-}
-
-/// The engine's admission of a request, as the answer `Owner::begin` takes.
-fn admit(core: &Core) -> Result<Units, AdmissionError> {
-    core.admit().map_err(|error| AdmissionError::Engine(error.to_string()))
 }
 
 /// Why a request is refused once the owner is closed.
@@ -332,15 +329,10 @@ impl Generation {
 
     /// A frame that drives an owner's mailbox from a thread that must not run its turn, or after a frame's turns are
     /// used: unordered (a random routing hash), so that it may run on any worker, and so that no two owners' frames
-    /// share a chain in the lake.
+    /// share a chain.
     pub(crate) fn spawner(core: &Arc<Core>) -> Spawn {
-        let stages = Arc::clone(&core.stages);
-        let seeds = AtomicU64::new(0);
-        Box::new(move |work| {
-            let mut frame = step(Kind::Owner, 0, work);
-            frame.header_mut().randomize_hash(seeds.fetch_add(1, Ordering::Relaxed));
-            stages.offer(frame).is_ok()
-        })
+        let tasks = Arc::clone(&core.tasks);
+        Box::new(move |work| tasks.unordered(work))
     }
 
     /// The stage graphs of the model's plan, whose quanta retire into the owner's mailbox.
@@ -409,17 +401,11 @@ impl Generation {
             )));
         }
         check_marker_rings(&plan, sequences, core.stage_ring()).map_err(EngineError::Runtime)?;
-        let runtime = GraphRuntime {
-            stages: Arc::clone(&core.stages) as Arc<dyn FrameSink>,
-            completions: Arc::clone(core.completions()),
-            lanes: Arc::clone(core.lanes()),
-            retries: Arc::new(RetryCounts::default()),
-            retry_backstop: DEFAULT_RETRY_BACKSTOP,
-        };
+        let seat = core.graph_seat();
         let passes = Arc::clone(order);
         let executor = Executor::new(
             Arc::new(plan),
-            &runtime,
+            &seat,
             core.compute_lanes(),
             Arc::clone(&core.gpu),
             core.settings.kernels.graphs.captures_per_view as usize,
@@ -449,6 +435,7 @@ impl Generation {
             Arc::clone(core.owner_lane()),
         ));
         let Some((sequence, order)) = copies else {
+            core.teardown.hold_layers(executor.layers());
             return Ok(executor);
         };
         // The sequence's own transfer lane (sequences share them when there are fewer lanes than sequences), so that
@@ -456,16 +443,17 @@ impl Generation {
         let lane = core.transfer_lane_id(sequence.0 % core.copy_lanes(residency.offload.staging.is_some()));
         // The workspace's order is told when a copy job ends, so that what waits behind it may start.
         let ended = Box::new(move |serial| order.retired(sequence, serial));
-        let copier = Copier::new(&runtime, core.lane_table().clone(), lane, sequence, ended)
+        let copier = Copier::new(&seat, core.lane_table().clone(), lane, ended)
             .map_err(|error| EngineError::Runtime(format!("the prefix cache's copy graph: {error:?}")))?;
-        Ok(executor.with_copier(copier))
+        let executor = executor.with_copier(copier);
+        core.teardown.hold_layers(executor.layers());
+        Ok(executor)
     }
 
     /// Starts `request` on this sequence, which `lease` holds until the request ends.
     fn generate(&self, request: GenerationRequest, cancel: CancelHandle, lease: Lease) -> Result<(), AdmissionError> {
-        let core = Arc::clone(&self.shared.core);
         self.start(move |owner| match owner {
-            Some(owner) => owner.begin(admit(&core), request, cancel, lease),
+            Some(owner) => owner.begin(request, cancel, lease),
             None => Err(closed(Audience::Greedy(request.listener))),
         })
     }
@@ -478,9 +466,8 @@ impl Generation {
         cancel: CancelHandle,
         lease: Lease,
     ) -> Result<(), AdmissionError> {
-        let core = Arc::clone(&self.shared.core);
         self.start(move |owner| match owner {
-            Some(owner) => owner.begin_with(admit(&core), request, cancel, lease, Some(sink)),
+            Some(owner) => owner.begin_with(request, cancel, lease, Some(sink)),
             None => Err(closed(Audience::Greedy(request.listener))),
         })
     }
@@ -494,9 +481,8 @@ impl Generation {
         sink: Box<dyn LogitsSink>,
         lease: Lease,
     ) -> Result<(), AdmissionError> {
-        let core = Arc::clone(&self.shared.core);
         self.start(move |owner| match owner {
-            Some(owner) => owner.begin_forced(admit(&core), prefix, forced, rows, sink, lease),
+            Some(owner) => owner.begin_forced(prefix, forced, rows, sink, lease),
             None => Err(closed(Audience::Forced(sink))),
         })
     }

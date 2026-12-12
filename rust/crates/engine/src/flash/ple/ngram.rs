@@ -7,6 +7,8 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_inference_edrl::NgramLayout;
 use euhedral_io::Continuation;
@@ -212,9 +214,8 @@ impl ShardBytes for MemoryShard {
         };
         // `end` fits the shard, whose length fits `usize`.
         let bytes = self.0[offset as usize..end as usize].to_vec();
-        then(Ok(bytes))
-            .execute()
-            .map_err(|error| format!("the frame that continued the read failed: {error:?}"))
+        DefaultExecutor::new().run(then(Ok(bytes)));
+        Ok(())
     }
 }
 
@@ -385,6 +386,7 @@ impl NgramRows {
                     }
                     ended.tick();
                 })
+                .into_box()
             });
             if let Err(why) = self.shards[shard].start(at, self.row_bytes as usize, then) {
                 // Nothing started: the continuation is gone, unrun.

@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 
 use euhedral_inference_edrl::{ExpertBank, ExpertRecord};
 
-use crate::residency::offload::HOST_ALIGNMENT;
+use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
 
 /// Which expert: its bank (a layer's routed experts) and its place in the bank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

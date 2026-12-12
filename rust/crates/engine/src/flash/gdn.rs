@@ -9,12 +9,13 @@ use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::GdnConfig;
 use euhedral_inference_model::flash::gdn_state::FlashGdnState;
 
+use super::FlashError;
 use super::block::{BlockBody, BlockCall};
-use super::buffers::{Carver, bf16_bytes, f32_bytes};
-use super::linear::{Nvfp4Device, Nvfp4Weight};
 use super::ops;
-use super::sequence::{Op, OpList};
-use super::{FlashError, Weight};
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{Carver, bf16_bytes, f32_bytes};
+use euhedral_inference_model::flash::sequence::{Op, OpList};
+use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
 
 /// The kernel's key and value head width.
 const HEAD_DIM: u32 = 128;

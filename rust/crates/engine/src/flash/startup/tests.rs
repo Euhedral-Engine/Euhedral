@@ -52,8 +52,8 @@ use euhedral_inference_edrl::{
     ComponentGroup, ExpertBank, ExpertProjection, ExpertRecord, TensorDataType, WeightFormat, WeightLayout,
 };
 
-use crate::residency::accounting::MemoryAccount;
-use crate::residency::flash::{DeviceBytes, ExpertCacheGeometry, ExpertStagingGeometry, HostBytes};
+use euhedral_inference_model::residency::accounting::MemoryAccount;
+use euhedral_inference_model::residency::flash::{DeviceBytes, ExpertCacheGeometry, ExpertStagingGeometry, HostBytes};
 
 const RECORD: u64 = 4096;
 

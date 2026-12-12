@@ -22,15 +22,15 @@ use std::iter::once;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use euhedral_core::frames::Frame;
 use euhedral_data_structures::sync::ClaimCell;
-use euhedral_io::{AsyncIo, Continuation, IoDoneOwned, ReadOptions};
+use euhedral_io::{AsyncIo, Continuation, IoDoneOwned, ReadOptions, Refused};
 
 use super::arena::{SlotWrite, WritePart};
 use super::layout::{ExpertError, ExpertId, ExpertLayout};
-use crate::frames::{Kind, step};
-use crate::residency::disk::{ArtifactFile, DiskReadPiece, refuses_alignment};
-use crate::residency::offload::HOST_ALIGNMENT;
+use crate::frames::{Kind, Task, step};
+use crate::residency::disk::{ArtifactFile, refuses_alignment};
+use euhedral_inference_model::residency::budget::DiskReadPiece;
+use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
 use euhedral_inference_runtime::raw_file;
 
 /// Where a part's read goes: the artifact and the ring that reads it. A fake stands in for it in tests.
@@ -81,6 +81,7 @@ impl PartPort for FilePartPort {
         };
         self.io
             .read_into_with(raw_file_of(&self.file, direct), offset, memory, options, then)
+            .map_err(Refused::into_error)
     }
 
     fn has_direct(&self) -> bool {
@@ -127,7 +128,7 @@ pub enum Started {
     /// The parts are out: `done` is called from the frame of the last to end.
     Reading,
     /// Every part had ended already: the frame to emit finishes the load.
-    Frame(Box<dyn Frame>),
+    Frame(Task),
 }
 
 /// Reads records of the artifact into slots.
@@ -383,6 +384,7 @@ fn submit(shared: &Arc<Shared>, job: PartJob) {
                 done,
             );
         })
+        .into_box()
     });
     if let Err(error) = shared.port.start(offset, direct, memory, then) {
         // Nothing started: the memory and the frame are gone, unrun.

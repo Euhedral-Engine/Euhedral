@@ -54,12 +54,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Single};
 use euhedral_graph::{Gate, StageError};
 use euhedral_inference_cuda::{PinnedBuffer, PinnedRange};
-use euhedral_inference_settings::{Auto, ByteSize};
-use euhedral_io::{AsyncIo, IoDoneOwned, IoMemory, MAX_PIECE, OwnedFile, ReadOptions};
+use euhedral_io::{AsyncIo, IoDoneOwned, IoMemory, OwnedFile, ReadOptions, Refused};
 
 use crate::frames::{Kind, step};
 use crate::generation::{Address, Mailbox, Spawn, Turn};
-use crate::residency::offload::{HOST_ALIGNMENT, WindowGeometry};
+use euhedral_inference_model::residency::budget::{DiskReadPiece, HOST_ALIGNMENT};
+use euhedral_inference_model::residency::offload::WindowGeometry;
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_runtime::raw_file;
 
@@ -517,9 +517,11 @@ impl ReadPort for FilePort {
                 drop((buf, file));
                 done(result);
             })
+            .into_box()
         });
         self.io
             .read_into_with(raw_file(handle), spec.offset, memory, self.options, then)
+            .map_err(Refused::into_error)
     }
 
     fn has_direct(&self) -> bool {

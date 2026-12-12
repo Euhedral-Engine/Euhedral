@@ -13,12 +13,12 @@ use euhedral_inference_cuda::{DevicePtr, KernelOps};
 use euhedral_inference_model::flash::chunk::ChunkAt;
 
 use super::FlashError;
-use super::buffers::{FlashRegions, ScratchSizes, StreamShape};
 use super::hyper::{HyperScratch, HyperShape, HyperWeights};
-use super::linear::Expansion;
-use super::sequence::{Op, OpList, queue_all};
 use crate::stages::attention::KvSource;
 use crate::stages::{Launch, Quantum, fatal};
+use euhedral_inference_model::flash::buffers::Expansion;
+use euhedral_inference_model::flash::buffers::{FlashRegions, ScratchSizes, StreamShape};
+use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
 
 /// What a block is called with.
 #[derive(Clone, Copy, Debug)]

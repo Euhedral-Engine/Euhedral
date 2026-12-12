@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
     reason = "the gate below blocks one worker on a lock the test opens"
 )]
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::{ControlPlaneLattice, UtilizationListener, UtilizationSource};
 use euhedral_core::frames::FrameBox;
@@ -33,6 +33,11 @@ const FOLLOW_UPS: usize = 16;
 
 /// The frames a test offers one at a time to a partition, each a chance for its worker to find it empty.
 const EMPTY_VISITS: usize = 16;
+
+/// A deadline no test reaches.
+fn far() -> Instant {
+    Instant::now() + HANG
+}
 
 fn settings() -> Settings {
     Settings::with_model(ModelSettings::default())
@@ -236,6 +241,30 @@ fn spawn_reporting(runtime: &HostRuntime) -> Arc<Handoff<bool>> {
 }
 
 #[test]
+fn a_frame_sent_to_the_runtimes_dead_letters_reaches_the_handler_it_was_started_with() {
+    let heard = Handoff::<DeadLetterReason>::new();
+    let told = Arc::clone(&heard);
+    let runtime = HostRuntime::start(&settings(), AsyncIoOptions::default(), move |frame, reason| {
+        drop(frame);
+        told.send(reason);
+    })
+    .expect("the runtime starts with default settings");
+    let frame = OnceFrame::unordered(0, |_ran| {}).into_box();
+    assert!(
+        runtime
+            .dead_letters()
+            .try_send(frame, DeadLetterReason::SourceCompleted)
+            .is_ok(),
+        "the open dead letters refused a frame"
+    );
+    assert!(
+        matches!(heard.wait(HANG), Ok(DeadLetterReason::SourceCompleted)),
+        "the handler never heard the frame sent to the dead letters"
+    );
+    runtime.close();
+}
+
+#[test]
 fn a_spawned_frame_runs_on_a_worker() {
     let runtime = started();
     let lattice = Arc::clone(runtime.lattice());
@@ -250,7 +279,7 @@ fn a_graceful_close_of_an_idle_runtime_reaches_the_lattice() {
     let runtime = started();
     let lattice = Arc::clone(runtime.lattice());
     let heard = completion_probe(&runtime, || true);
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     assert!(
         heard
             .wait(HANG)
@@ -273,7 +302,7 @@ fn a_graceful_close_runs_the_frame_queued_in_the_pool_before_the_lattice_close_s
     let probe = Arc::clone(&behind);
     let heard = completion_probe(&runtime, move || probe.is_set());
 
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     assert!(!heard.is_set(), "nothing completes while the pool holds a frame");
 
     drop(release);
@@ -317,7 +346,7 @@ fn a_frame_running_during_a_graceful_close_spawns_a_follow_up_that_runs_before_t
     let probe = Arc::clone(&follow_up);
     let heard = completion_probe(&runtime, move || probe.is_set());
 
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     drop(release);
     assert!(
         heard
@@ -357,7 +386,7 @@ fn an_owner_sharing_the_runtime_forces_a_graceful_close_that_cannot_finish() {
     block_worker(&runtime, &gate);
     let heard = completion_probe(&runtime, || true);
     let holder = Arc::clone(&runtime);
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     assert!(!heard.is_set(), "the graceful close waits for the blocked frame");
 
     runtime.close();
@@ -439,7 +468,7 @@ fn close_gracefully_inside_a_frame_returns_and_the_close_finishes_after_the_fram
     let runtime = one_worker();
     let lattice = Arc::clone(runtime.lattice());
     let heard = completion_probe(&runtime, || true);
-    end_inside_a_frame(runtime, |runtime| runtime.close_gracefully());
+    end_inside_a_frame(runtime, |runtime| runtime.close_gracefully(far()));
     assert!(
         heard
             .wait(HANG)
@@ -483,7 +512,7 @@ fn dropping_a_runtime_closing_gracefully_leaves_the_graceful_close_to_finish() {
     let behind = spawn_reporting(&runtime);
     let probe = Arc::clone(&behind);
     let heard = completion_probe(&runtime, move || probe.is_set());
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
 
     drop(runtime);
     assert!(!behind.is_set(), "the drop did not drop the queued frame");
@@ -505,7 +534,7 @@ fn a_spawn_after_the_graceful_close_finished_comes_back_to_the_caller() {
     let runtime = started();
     let lattice = Arc::clone(runtime.lattice());
     let heard = completion_probe(&runtime, || true);
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     heard
         .wait(HANG)
         .expect("the graceful close of an idle runtime never reached the lattice");
@@ -574,7 +603,7 @@ fn a_continuation_an_io_completion_spawns_after_the_pool_ended_reaches_the_dead_
     );
     assert!(submitted.is_ok(), "an open I/O takes a receive");
 
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     pool_ended.wait(HANG).expect("the idle pool never ended");
     theirs.write_all(b"x").expect("the write that completes the receive");
 
@@ -692,7 +721,7 @@ fn a_graceful_close_on_two_workers_waits_for_a_running_frame_and_takes_its_follo
         .wait(HANG)
         .expect("no partition ran a frame while the first frame ran: the other worker never visited its partition");
 
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     // Frames offered to the free partition one at a time, each once the last ran, give its worker visits that find
     // the partition empty during the close: a pool that ends its partition there refuses the next frame.
     for _ in 0..EMPTY_VISITS {
@@ -780,7 +809,7 @@ fn a_spawn_once_every_admitted_frame_was_called_goes_to_the_dead_letters_while_t
 
     // No admitted frame is live, so the close drains the count at once, while the pool's partitions, which no worker
     // visits, still take offers.
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     let report = spawn_reporting(&runtime);
     drop(release);
     assert!(
@@ -801,7 +830,7 @@ fn admissions_are_taken_while_open_and_released_when_dropped() {
     drop((first, second));
     // Nothing is outstanding: the graceful close does not wait.
     let heard = completion_probe(&runtime, || true);
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     assert!(heard.wait(HANG).expect("the close never reached the lattice"));
     drop(runtime);
     lattice.close().wait();
@@ -815,7 +844,7 @@ fn a_graceful_close_waits_for_an_outstanding_admission_that_still_admits_until_i
     let seen = Arc::clone(&released);
     let heard = completion_probe(&runtime, move || seen.load(Ordering::SeqCst));
     let held = runtime.admit().expect("an open runtime admits");
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     // Closing with the count above zero: the work held may still take on follow-ups.
     drop(
         runtime
@@ -838,7 +867,7 @@ fn a_runtime_closed_with_nothing_outstanding_refuses_admissions() {
     let runtime = started();
     let lattice = Arc::clone(runtime.lattice());
     let heard = completion_probe(&runtime, || true);
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     assert!(heard.wait(HANG).expect("the close never reached the lattice"));
     assert!(runtime.admit().is_none());
     drop(runtime);

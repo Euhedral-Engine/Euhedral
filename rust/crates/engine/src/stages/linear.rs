@@ -7,9 +7,9 @@ use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::KernelOps;
 
 use super::{Launch, Quantum, eager, fatal, launch_u32};
-use crate::formats::{LinearFormat, LinearMode, ScratchRegion};
-use crate::model::WeightRef;
-use crate::workspace::BufferSlot;
+use euhedral_inference_model::formats::{LinearFormat, LinearMode, ScratchRegion};
+use euhedral_inference_model::weights::WeightRef;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// Which rows a linear covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

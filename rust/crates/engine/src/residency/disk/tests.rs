@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
-use euhedral_graph::testing::{FakeDevice, GateEvent, StageHarness};
+use euhedral_graph::testing::{FakeTimeline, GateEvent, StageHarness};
 use euhedral_graph::{GateRef, Stage, StageCx, StageError, Submitted};
-use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ModelSettings, Settings};
 
 use super::*;
 use euhedral_inference_runtime::lattice_config;
@@ -174,7 +174,7 @@ impl Rig {
 
     fn over(port: Arc<FakePort>, window: Arc<DiskWindow>, slots: usize) -> Rig {
         let reader = DiskReader::new(Arc::clone(&port) as Arc<dyn ReadPort>, geometry(slots), inline());
-        let (lanes, _) = FakeDevice::pool(&["lane"]);
+        let (lanes, _) = FakeTimeline::pool(&["lane"]);
         Rig {
             stage: Copy(reader.clone()),
             reader,

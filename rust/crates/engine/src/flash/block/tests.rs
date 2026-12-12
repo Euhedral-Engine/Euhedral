@@ -1,8 +1,8 @@
 use super::*;
-use crate::flash::Weight;
-use crate::flash::buffers::{ScratchSizes, StreamShape};
 use crate::flash::hyper::HyperShape;
-use crate::flash::sequence::{Op, lines};
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{ScratchSizes, StreamShape};
+use euhedral_inference_model::flash::sequence::{Op, lines};
 
 fn at(address: u64) -> DevicePtr {
     // SAFETY: the tests never dereference it.

@@ -17,13 +17,12 @@ use euhedral_graph::Stage;
 use euhedral_inference_cuda::{DevicePtr, PinnedPool};
 use euhedral_inference_edrl::{ExpertBank, FlashConfig, FlashLayerType};
 
+use super::FlashError;
 use super::block::{BlockBody, BlockStage, EndInject, FinalMix};
-use super::buffers::{FlashRegions, ScratchSizes, StreamShape};
 use super::embed::EmbedStreams;
 use super::gdn::{GdnBody, GdnShape, GdnWeights};
 use super::head::HeadStage;
 use super::hyper::{HyperShape, HyperWeights};
-use super::linear::{Nvfp4Device, Nvfp4Weight};
 use super::load::{FixedWeights, layer_prefix};
 use super::moe::expert::MoeExpert;
 use super::moe::fetch::MoeFetch;
@@ -35,11 +34,13 @@ use super::moe::stages::{MoeFinish, MoePlan, MoeRoute, MoeShared};
 use super::plan::NodeKind;
 use super::ple::{NgramIds, NgramRows, PARTS, PleApply, PleGatherStage, PleIdsStage, PleShape, PleWeights};
 use super::qsa::{QsaBody, QsaShape, QsaWeights};
-use super::seq_state::{LayerSizes, LayerState, SequenceLayout, SequenceSpec};
 use super::startup::PaddedDown;
 use super::step::{Buckets, NodeStages};
-use super::{FlashError, Weight};
 use crate::stages::Quantum;
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{FlashRegions, ScratchSizes, StreamShape};
+use euhedral_inference_model::flash::seq_state::{LayerSizes, LayerState, SequenceLayout, SequenceSpec};
+use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
 
 const OP: &str = "flash stages";
 

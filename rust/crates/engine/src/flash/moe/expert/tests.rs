@@ -4,14 +4,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use euhedral_graph::testing::{FakeDevice, StageHarness};
+use euhedral_graph::testing::{FakeTimeline, StageHarness};
 use euhedral_graph::{LaneId, Marker};
 
 use super::*;
 use crate::flash::moe::testing::{Host, Lease, Log, Source, layer, planned};
 
 fn marker(value: u64) -> Marker {
-    let (_, devices) = FakeDevice::pool(&["lane"]);
+    let (_, devices) = FakeTimeline::pool(&["lane"]);
     let mut marker = devices[0].submit(Duration::ZERO, &[]);
     marker.value = value;
     marker
@@ -64,8 +64,11 @@ fn the_submission_sees_the_lease_it_must_wait_for() {
 /// The expert stage of slot `index`, and a harness to run it in.
 fn rig(index: u32) -> (MoeExpert, StageHarness) {
     let layer = Arc::new(layer(Arc::new(Source::default()), true));
-    let (lanes, _) = FakeDevice::pool(&["lane"]);
-    (MoeExpert::new(layer, index), StageHarness::new(lanes))
+    let (lanes, _) = FakeTimeline::pool(&["lane"]);
+    let harness = StageHarness::new(lanes)
+        .on_lane(LaneId(0))
+        .expect("the pool has lane 0");
+    (MoeExpert::new(layer, index), harness)
 }
 
 /// Experts 1, 3 and 6 are named, by three rows.
@@ -152,7 +155,9 @@ fn a_quantum_abandoned_after_a_partly_queued_expert_keeps_the_lease_until_it_ret
         Err(StageError::Fatal(_))
     ));
     assert!(host.log.lines().iter().all(|line| line != "await unmarked"));
-    harness.abandoned(&stage as &dyn Stage<Host>, &host, LaneId(0));
+    harness
+        .abandoned(&stage as &dyn Stage<Host>, &host, LaneId(0))
+        .expect("the stage is abandoned");
     assert_eq!(
         host.log.lines().last().map(String::as_str),
         Some("await unmarked"),
@@ -182,7 +187,9 @@ fn a_retried_expert_keeps_its_lease_for_the_next_run_and_gives_it_up_when_abando
         "the retry finds its lease"
     );
     plan.hold(0, Lease::boxed(0xb000, None, &log));
-    harness.abandoned(&stage as &dyn Stage<Host>, &host, LaneId(0));
+    harness
+        .abandoned(&stage as &dyn Stage<Host>, &host, LaneId(0))
+        .expect("the stage is abandoned");
     assert_eq!(log.lines().last().map(String::as_str), Some("close 0xb000"));
     assert!(!plan.is_held(0));
 }
@@ -193,7 +200,9 @@ fn a_stage_that_never_ran_releases_what_it_was_given_when_abandoned_and_when_ret
     let (host, log) = (Host::new(block()), Log::default());
     let plan = host.plan.clone().unwrap();
     plan.hold(0, Lease::boxed(0xa000, None, &log));
-    harness.abandoned(&stage as &dyn Stage<Host>, &host, LaneId(0));
+    harness
+        .abandoned(&stage as &dyn Stage<Host>, &host, LaneId(0))
+        .expect("the stage is abandoned");
     assert_eq!(log.lines(), ["close 0xa000"]);
     plan.hold(0, Lease::boxed(0xb000, None, &log));
     <MoeExpert as Stage<Host>>::retired(&stage, &host, true);

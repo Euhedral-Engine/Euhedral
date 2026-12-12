@@ -9,11 +9,12 @@
 use euhedral_graph::StageError;
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
-use super::buffers::FlashRegions;
-use super::sequence::{Op, OpList, queue_all};
-use super::{FlashError, Weight, ops};
+use super::{FlashError, ops};
 use crate::stages::sampling::KEY_BYTES;
 use crate::stages::{Launch, Quantum, fatal};
+use euhedral_inference_model::flash::buffers::FlashRegions;
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
 
 const OP: &str = "head";
 const BF16: u64 = 2;

@@ -2,6 +2,7 @@
 //! sequence state.
 
 pub mod composite;
+mod context;
 pub mod error;
 pub mod flash;
 mod frames;
@@ -16,6 +17,7 @@ pub mod stages;
 mod startup;
 pub mod state;
 pub mod summary;
+mod tasks;
 mod warmup;
 
 pub use composite::{Composite, Replacement};

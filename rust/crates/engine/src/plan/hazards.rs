@@ -6,7 +6,7 @@
 //! writes, so the stages of one region take it one after another. An edge that the dependencies already imply
 //! transitively is not added.
 
-use super::buffers::{Access, ring_storage, scratch_storage, slot_storage, storage_count};
+use crate::plan::buffers::{Access, ring_storage, scratch_storage, slot_storage, storage_count};
 
 /// A set of node indices.
 #[derive(Clone, Debug)]
@@ -118,7 +118,9 @@ pub(crate) fn with_hazards(access: &[Access], deps: &[Vec<usize>], regions: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::BufferSlot::{self, FfnDelta, HiddenState, InputNormalized, MixerDelta, TokenIds};
+    use euhedral_inference_model::workspace_layout::BufferSlot::{
+        self, FfnDelta, HiddenState, InputNormalized, MixerDelta, TokenIds,
+    };
 
     fn access(reads: &[BufferSlot], writes: &[BufferSlot]) -> Access {
         Access {

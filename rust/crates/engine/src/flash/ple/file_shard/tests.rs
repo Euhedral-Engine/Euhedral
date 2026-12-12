@@ -2,7 +2,8 @@ use std::io::{self, Write};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use euhedral_core::generics::LatticeSource as _;
+use euhedral_core::generics::{AbstractExecutor, LatticeSource as _};
+use euhedral_core::impls::DefaultExecutor;
 
 use euhedral_io::{Continuation, OpenSpec};
 use tempfile::{NamedTempFile, TempPath};
@@ -20,11 +21,7 @@ fn pump<T: Clone>(io: &AsyncIo, ended: &OnceLock<T>, what: &str) -> T {
     while ended.get().is_none() {
         assert!(Instant::now() < deadline, "{what} never ended");
         io.reap();
-        io.pull(
-            &mut |mut frame| frame.execute().expect("the frame runs"),
-            &mut |_| false,
-            u64::MAX,
-        );
+        io.pull(&mut |frame| DefaultExecutor::new().run(frame), &mut |_| false, u64::MAX);
     }
     ended.get().cloned().unwrap()
 }
@@ -40,7 +37,7 @@ fn file(io: &AsyncIo) -> (TempPath, Arc<OwnedFile>) {
     let told = Arc::clone(&opened);
     let then: Continuation<io::Result<OwnedFile>> = Box::new(move |result| {
         let _ = told.set(result.map(Arc::new).map_err(|error| error.to_string()));
-        step(Kind::NgramRead, 0, || {})
+        step(Kind::NgramRead, 0, || {}).into_box()
     });
     io.open_path(&path, OpenSpec::default(), then)
         .expect("the open is submitted");
@@ -54,7 +51,7 @@ fn read(io: &AsyncIo, shard: &FileShard, offset: u64, len: usize) -> Result<Vec<
     let told = Arc::clone(&ended);
     let then: RowRead = Box::new(move |result| {
         let _ = told.set(result);
-        step(Kind::NgramRead, 0, || {})
+        step(Kind::NgramRead, 0, || {}).into_box()
     });
     shard.start(offset, len, then)?;
     pump(io, &ended, &format!("the read of {len} bytes at {offset}"))
@@ -75,16 +72,16 @@ fn a_read_past_the_shard_or_of_no_bytes_is_refused_though_the_file_goes_on() {
     let io = io();
     let (_dir, file) = file(&io);
     let shard = FileShard::over(Arc::clone(&io), file, 50, 100).unwrap();
-    let past = shard.start(97, 4, Box::new(|_| step(Kind::NgramRead, 0, || {})));
+    let past = shard.start(97, 4, Box::new(|_| step(Kind::NgramRead, 0, || {}).into_box()));
     assert!(past.is_err());
     assert!(
         shard
-            .start(u64::MAX, 4, Box::new(|_| step(Kind::NgramRead, 0, || {})))
+            .start(u64::MAX, 4, Box::new(|_| step(Kind::NgramRead, 0, || {}).into_box()))
             .is_err()
     );
     assert!(
         shard
-            .start(0, 0, Box::new(|_| step(Kind::NgramRead, 0, || {})))
+            .start(0, 0, Box::new(|_| step(Kind::NgramRead, 0, || {}).into_box()))
             .is_err()
     );
 }

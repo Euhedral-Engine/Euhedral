@@ -2,8 +2,8 @@ use euhedral_inference_edrl::FlashConfig;
 use euhedral_inference_edrl::tiny_flash::tiny_config;
 
 use super::*;
-use crate::flash::buffers::ALIGNMENT;
 use crate::flash::startup::PaddedDown;
+use euhedral_inference_model::flash::buffers::ALIGNMENT;
 
 /// The tiny configuration with the heads the gated delta rule's kernel serves.
 fn tiny() -> FlashConfig {

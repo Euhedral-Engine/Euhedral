@@ -24,11 +24,12 @@ use euhedral_inference_settings::KvFormat;
 use euhedral_memory::SlotLease;
 use thiserror::Error;
 
-use crate::model::dflash2::{Dflash2Config, MAX_WINDOW};
-use crate::model::{LayerKind, ModelConfig};
-use crate::prefix::tree::{POSITION_GRANULE, PrefixNode, Speculation};
-use crate::residency::footprint::page_bytes;
-use crate::state::attention::DrafterBuffers;
+use crate::prefix::tree::{PrefixNode, Speculation};
+use euhedral_inference_model::config::POSITION_GRANULE;
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::dflash2::{Dflash2Config, MAX_WINDOW};
+use euhedral_inference_model::residency::footprint::page_bytes;
+use euhedral_inference_model::state::attention::DrafterBuffers;
 
 const PAGE: u32 = POSITION_GRANULE;
 

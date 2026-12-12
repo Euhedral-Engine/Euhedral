@@ -25,7 +25,7 @@ use crate::flash::startup::start;
 use crate::generation::{
     CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
-use crate::sampling::SamplingConfig;
+use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
 
 /// The longest the proof run waits for the load.

@@ -1159,7 +1159,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use euhedral_gpu::fake::FakeGpu;
     use euhedral_gpu::{StreamOptions, open_shared_lanes};
@@ -1355,7 +1355,7 @@ mod tests {
     #[test]
     fn a_wait_the_closing_host_refuses_ends_the_chain_with_the_failure() {
         let wait = wait();
-        wait.host.close_gracefully();
+        wait.host.close_gracefully(Instant::now() + HANG);
         let drained = Handoff::new();
         let tell = Arc::clone(&drained);
         assert!(wait.host.on_complete(Box::new(move || tell.send(()))).is_ok());

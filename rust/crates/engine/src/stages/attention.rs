@@ -11,9 +11,9 @@ use euhedral_inference_cuda::{DevicePtr, KernelOps};
 use euhedral_inference_settings::KvFormat;
 
 use super::{Launch, Quantum, QuantumKind, Segment, eager, fatal, launch_u32};
-use crate::residency::footprint::DRAFT_TWIN_ROWS;
-use crate::state::KvView;
-use crate::workspace::BufferSlot;
+use euhedral_inference_model::residency::layout::DRAFT_TWIN_ROWS;
+use euhedral_inference_model::state::kv::KvView;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// Which of a sequence's caches a layer reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

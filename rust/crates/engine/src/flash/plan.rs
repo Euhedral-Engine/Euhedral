@@ -229,7 +229,6 @@ impl DensePlan {
             .map(|node| {
                 spec.stage(StageSpec {
                     name: node.kind.name(),
-                    ordered: None,
                     lanes: match node.kind {
                         kind if kind.host() => vec![],
                         NodeKind::MoeExpert(..) if !expert_lanes.is_empty() => expert_lanes.to_vec(),
@@ -240,10 +239,10 @@ impl DensePlan {
             .collect();
         for (index, node) in self.nodes.iter().enumerate() {
             for &before in &node.after {
-                spec.edge(ids[before], ids[index], EdgeKind::Submission);
+                spec.edge(ids[before], ids[index], EdgeKind::Submission)?;
             }
             for &before in &node.completed {
-                spec.edge(ids[before], ids[index], EdgeKind::Completion);
+                spec.edge(ids[before], ids[index], EdgeKind::Completion)?;
             }
         }
         spec.validate()?;

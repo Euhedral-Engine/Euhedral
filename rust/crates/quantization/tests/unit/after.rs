@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_gpu::fake::FakeGpu;
 use euhedral_gpu::{Lane, StreamOptions, open_shared_lanes};
@@ -76,7 +76,7 @@ fn a_graceful_close_waits_for_parked_work() {
     let reply = Handoff::new();
     let tell = Arc::clone(&reply);
     assert!(rig.after.after(rig.marker, move |ran| tell.send(ran)));
-    rig.host.close_gracefully();
+    rig.host.close_gracefully(Instant::now() + HANG);
     assert!(rig.host.admit().is_some(), "parked work does not count for the close");
     rig.gpu.run_until_idle();
     assert!(reply.wait(HANG).expect("the work never ran"));
@@ -86,7 +86,7 @@ fn a_graceful_close_waits_for_parked_work() {
 #[test]
 fn a_drained_host_refuses_the_work_and_tells_it_once_that_it_never_ran() {
     let rig = rig();
-    rig.host.close_gracefully();
+    rig.host.close_gracefully(Instant::now() + HANG);
     drained(&rig.host);
     let told = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&told);
@@ -116,7 +116,7 @@ fn work_still_parked_when_the_pool_is_dropped_is_told_it_never_ran_and_frees_the
     let reply = Handoff::new();
     let tell = Arc::clone(&reply);
     assert!(rig.after.after(rig.marker, move |ran| tell.send(ran)));
-    rig.host.close_gracefully();
+    rig.host.close_gracefully(Instant::now() + HANG);
     let Rig { host, after, .. } = rig;
     drop(after);
     assert!(!reply.wait(HANG).expect("the work was never told"));

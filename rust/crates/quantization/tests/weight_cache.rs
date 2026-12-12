@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_inference_quantization::weight_cache::{Backend, HostFrames, Key, LoadError, WeightCache};
 use euhedral_inference_runtime::HostRuntime;
@@ -85,5 +85,5 @@ fn engines_asking_through_the_host_runtime_share_one_load() {
     assert_eq!(cache.size(), 0);
     assert_eq!(cache.resident_bytes(), 0);
 
-    host.close_gracefully();
+    host.close_gracefully(Instant::now() + DEADLINE);
 }

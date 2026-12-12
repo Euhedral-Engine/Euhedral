@@ -4,11 +4,12 @@
 use euhedral_graph::StageError;
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
-use super::buffers::{FlashRegions, ScratchSizes, StreamShape};
-use super::sequence::{Op, OpList, queue_all};
-use super::{FlashError, Weight, ops};
+use super::{FlashError, ops};
 use crate::stages::{Launch, Quantum, fatal};
-use crate::workspace::BufferSlot;
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{FlashRegions, ScratchSizes, StreamShape};
+use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// The embedding lookup and the stream repeat of one quantum.
 #[derive(Clone, Debug)]

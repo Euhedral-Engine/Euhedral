@@ -2,11 +2,11 @@
 //! loaded from the host expert store, and nothing waits on a lock.
 //!
 //! - `cache`: the public face, [`ExpertCache`]: it posts requests to the owner and closes.
-//! - `source`: the owner as a source of the lattice, and the inbox every record is posted to.
+//! - `source`: the owner as a pool of the lattice, and the inbox every record is posted to.
 //! - `owner`: the bookkeeping that applies the records: loads, waiting requests, staging and the tier.
 //! - `shard`: the bookkeeping of the device slots (S3-FIFO over slots that leases pin).
 //! - `lease`: the right to use one slot.
-//! - `host`: the interfaces to the lake and the copy lane; `lanes` is the engine's implementation of them.
+//! - `host`: the interfaces to the engine's pool and the copy lane; `lanes` is the engine's implementation of them.
 //! - [`stats`]: the counters the engine's metrics read.
 
 mod cache;
@@ -37,7 +37,7 @@ pub enum CacheError {
     Keys { keys: usize, limit: usize },
     #[error("the cache has {slots} device slots: it needs at least one and at most {limit}")]
     Slots { slots: usize, limit: usize },
-    #[error("the lattice took no source for the cache: {why}")]
+    #[error("the lattice took no pool for the cache: {why}")]
     Attach { why: String },
     #[error("the expert cache is closed")]
     Closed,

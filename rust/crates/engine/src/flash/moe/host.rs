@@ -8,14 +8,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use euhedral_graph::{DeviceQueue, Marker, StageCx, StageError, Submitted};
+use euhedral_graph::{Marker, StageCx, StageError, Submitted, Timeline};
 use euhedral_inference_cuda::KernelOps;
 
 use super::block::{BlockPlan, MoeBlock};
 use super::layer::MoeLayer;
 use super::routing::{DescriptorLayout, Routing};
-use crate::flash::sequence::{Op, queue_all};
 use crate::stages::{Launch, Quantum, fatal, run_stage};
+use euhedral_inference_model::flash::sequence::{Op, queue_all};
 
 /// The device work of a MoE stage that depends on the block's plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +61,7 @@ pub trait MoeHost: Send + Sync {
     fn put_word(&self, word: usize, value: u32);
 
     /// Orders `home`, the lane the quantum retires on, behind the work that failed after it was queued on any lane.
-    fn await_unmarked(&self, home: &dyn DeviceQueue);
+    fn await_unmarked(&self, home: &dyn Timeline);
 
     /// Queues `work` of `layer` behind the markers `waits`. `Err(Retry)` means that nothing was queued: the expert stage
     /// keeps the lease in its slot for the retry, and any other error that work may have been queued.
@@ -182,9 +182,13 @@ impl MoeHost for Quantum {
         }
     }
 
-    fn await_unmarked(&self, home: &dyn DeviceQueue) {
-        self.unmarked
-            .await_on(home, |lane| self.lanes.get(lane).map(|queue| queue.id()));
+    fn await_unmarked(&self, home: &dyn Timeline) {
+        for error in self
+            .unmarked
+            .await_on(home, |lane| self.lanes.get(lane).map(|queue| queue.id()))
+        {
+            log::error!("{error}");
+        }
     }
 
     fn queue(

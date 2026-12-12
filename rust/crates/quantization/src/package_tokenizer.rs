@@ -1135,7 +1135,7 @@ mod tests {
             "{result:?}"
         );
         assert!(receiver.try_recv().is_err(), "the run reports once");
-        host.close_gracefully();
+        host.close_gracefully(Instant::now() + Duration::from_secs(60));
         assert!(part.exists(), "the drop removed the output");
     }
 
@@ -1194,7 +1194,7 @@ mod tests {
             assert!(matches!(&result, Err(PackageError::PartLeft { .. })), "{result:?}");
             assert!(reports.try_recv().is_err(), "the run reports once");
         }
-        host.close_gracefully();
+        host.close_gracefully(Instant::now() + Duration::from_secs(60));
         io.complete();
         assert!(part.exists(), "a discard removed the output");
     }
@@ -1258,7 +1258,7 @@ mod tests {
         assert!(matches!(&result, Err(PackageError::Io { .. })), "{result:?}");
         assert!(receiver.try_recv().is_err(), "the run reported twice");
         assert!(!part.exists(), "the output was left");
-        host.close_gracefully();
+        host.close_gracefully(Instant::now() + Duration::from_secs(60));
     }
 
     // Mutant caught: a refused step that drops its continuation (the step is never told, and reports `Lost`) instead
@@ -1304,6 +1304,6 @@ mod tests {
             matches!(&result, Err(PackageError::Cut(cause)) if matches!(**cause, PackageError::Lost)),
             "{result:?}"
         );
-        host.close_gracefully();
+        host.close_gracefully(Instant::now() + Duration::from_secs(60));
     }
 }

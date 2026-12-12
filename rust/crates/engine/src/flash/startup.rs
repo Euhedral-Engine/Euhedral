@@ -1,4 +1,4 @@
-//! The startup of a Flash-Next engine, as a chain of frames over the runtime's lakes.
+//! The startup of a Flash-Next engine, as a chain of frames over the runtime's task pool.
 //!
 //! The dense startup ([`crate::startup`]) is one chain too; this one differs where the model does. The steps, in order:
 //! 1. open the artifact and read its header and footer, then its metadata, tables and tokenizer;
@@ -22,8 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::Frame;
-use euhedral_graph::Lake;
+use euhedral_core::frames::FrameBox;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PooledPinned};
 use euhedral_inference_edrl::{
     DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig, FlashHeader, ModelFamily, ReadPlan,
@@ -33,27 +32,31 @@ use euhedral_inference_settings::Settings;
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
+use super::FlashError;
 use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_launches, padding};
 use super::ple::{FileShard, NgramRows, ShardBytes};
-use super::sequence::Op;
 use super::start::{check_settings, family_of};
-use super::{FlashError, Weight};
 use crate::error::EngineError;
 use crate::frames::{Kind, step};
-use crate::model::flash_config::FlashModelConfig;
-use crate::residency::accounting::{Consumer, PlanReservation};
-use crate::residency::budget::{BudgetSource, HostBudget};
-use crate::residency::disk::DiskReadPiece;
 use crate::residency::expert_cache::{
     CacheConfig, CacheError, CopyLane, DeviceSlots, ExpertCache, Frames, RuntimeLanes,
 };
 use crate::residency::experts::{
     ExpertError, ExpertLayout, ExpertStore, FilePartPort, FileRecordSource, HostArena, PartPort, RamTier,
 };
-use crate::residency::flash::{ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash};
 use crate::residency::loader::{self, LoadOutcome, Ring};
-use crate::runtime::{Core, RuntimeOwner, Units, build};
-use crate::startup::{self, control, device, host as host_lake, read_region};
+use crate::runtime::{Core, RuntimeOwner, build};
+use crate::startup::{self, read_region};
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::sequence::Op;
+use euhedral_inference_model::flash_config::FlashModelConfig;
+use euhedral_inference_model::residency::accounting::PlanReservation;
+use euhedral_inference_model::residency::budget::DiskReadPiece;
+use euhedral_inference_model::residency::budget::{BudgetSource, HostBudget};
+use euhedral_inference_model::residency::consumers::Consumer;
+use euhedral_inference_model::residency::flash::{
+    ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash,
+};
 use euhedral_inference_runtime::Handoff;
 
 /// What a Flash-Next start delivers: the model on the device, or why it did not start.
@@ -137,7 +140,7 @@ impl FlashModel {
         self.held.cache.clone()
     }
 
-    /// The engine's runtime: its library, pinned pool, lanes and lakes.
+    /// The engine's runtime: its library, pinned pool, lanes and task pool.
     pub(crate) fn core(&self) -> &Arc<Core> {
         &self.core
     }
@@ -147,7 +150,7 @@ impl FlashModel {
         self.held.expert_memory.ptr()
     }
 
-    /// Stops the engine: closes the lakes and the lattice with `owner`, then frees the device memory. Call it from the
+    /// Stops the engine: closes the task pool and the lattice with `owner`, then frees the device memory. Call it from the
     /// thread that started the engine, once no frame is running. `engine_ended` is [`FlashEngine::close`]'s answer: when
     /// it is `false` a graph may still read the weights, the expert cache and the pool, so nothing is freed and the
     /// model is forgotten (its device memory stays allocated until the process exits, and the bytes are logged). Else
@@ -309,12 +312,11 @@ pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration
     }
 }
 
-/// The start in flight: the shared parts, the hand-off to send, and the units that keep the lakes open.
+/// The start in flight: the shared parts and the hand-off to send.
 struct Boot {
     core: Arc<Core>,
     ready: Option<FlashReady>,
     reservation: Option<PlanReservation>,
-    _units: Units,
 }
 
 impl Boot {
@@ -324,10 +326,10 @@ impl Boot {
         }
     }
 
-    /// Offers `work` as the next frame to the lake `pick` chooses. A refused frame is dropped, which ends the start.
-    fn then(self, pick: fn(&Core) -> &Arc<Lake>, work: impl FnOnce(Boot) + Send + 'static) {
+    /// Offers `work` as the next frame of the start. A refused frame is dropped, which ends the start.
+    fn then(self, work: impl FnOnce(Boot) + Send + 'static) {
         let core = Arc::clone(&self.core);
-        let _ = pick(&core).offer(step(Kind::Startup, 0, move || work(self)));
+        core.tasks.run(Kind::Startup, 0, move || work(self));
     }
 
     fn reservation(&mut self) -> Result<&mut PlanReservation, EngineError> {
@@ -349,17 +351,12 @@ impl Drop for Boot {
 }
 
 fn begin(core: Arc<Core>, ready: FlashReady) {
-    let units = match core.admit() {
-        Ok(units) => units,
-        Err(error) => return ready.send(Err(error)),
-    };
     let boot = Boot {
         core,
         ready: Some(ready),
         reservation: None,
-        _units: units,
     };
-    boot.then(control, open);
+    boot.then(open);
 }
 
 /// Reads each of `ranges` of `file` in turn, then calls `then` with the bytes of all of them.
@@ -398,7 +395,7 @@ fn open(boot: Boot) {
     let core = Arc::clone(&boot.core);
     let path = core.settings.model.artifact.clone();
     let named = path.clone();
-    let then = Box::new(move |opened: io::Result<OwnedFile>| -> Box<dyn Frame> {
+    let then = Box::new(move |opened: io::Result<OwnedFile>| -> FrameBox {
         step(Kind::Startup, 0, move || match opened {
             Ok(file) => index(boot, path, file),
             Err(error) => {
@@ -406,6 +403,7 @@ fn open(boot: Boot) {
                 boot.fail(EngineError::io(what, error));
             }
         })
+        .into_box()
     });
     let _ = core.io.open_path(&named, OpenSpec::default(), then);
 }
@@ -494,7 +492,7 @@ fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Ve
                 artifact: Arc::new(artifact),
             });
             match opened {
-                Ok(opened) => boot.then(device, move |boot| lanes(boot, opened)),
+                Ok(opened) => boot.then(move |boot| lanes(boot, opened)),
                 Err(error) => boot.fail(error),
             }
         }
@@ -565,7 +563,7 @@ struct Planned {
     piece: DiskReadPiece,
 }
 
-/// Step 3a, in a frame of the device lake: refuses what the start cannot serve, opens the lanes (their rings take device
+/// Step 3a, in a task of the engine's pool: refuses what the start cannot serve, opens the lanes (their rings take device
 /// memory), then reads the device's free memory, which is the figure the plan is made from.
 fn lanes(boot: Boot, opened: Opened) {
     let core = Arc::clone(&boot.core);
@@ -575,7 +573,7 @@ fn lanes(boot: Boot, opened: Opened) {
         Ok(startup::device_inputs(&core)?.device_free)
     })();
     match free {
-        Ok(free) => boot.then(host_lake, move |boot| plan(boot, opened, free)),
+        Ok(free) => boot.then(move |boot| plan(boot, opened, free)),
         Err(error) => boot.fail(error),
     }
 }
@@ -626,7 +624,7 @@ fn plan(mut boot: Boot, opened: Opened, device_free: u64) {
                 experts,
                 piece,
             };
-            boot.then(device, move |boot| allocate(boot, planned));
+            boot.then(move |boot| allocate(boot, planned));
         }
         Err(error) => boot.fail(error),
     }
@@ -859,7 +857,7 @@ fn load(boot: Boot, planned: Planned, memory: Memory) {
     let chains = ring.depth;
     let done = move |outcome: LoadOutcome| {
         // The last frame of the load lets go: the next step is a frame of its own.
-        boot.then(host_lake, move |boot| {
+        boot.then(move |boot| {
             let kept = Kept {
                 expert_memory,
                 staging,
@@ -886,8 +884,8 @@ struct Kept {
 fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
     let LoadOutcome { arena, host, result } = outcome;
     if let Err(error) = result {
-        // Freeing the arena waits for the device: it is a frame of the stages lake.
-        return boot.then(device, move |boot| {
+        // Freeing the arena waits for the device: it is a task of the engine's pool.
+        return boot.then(move |boot| {
             drop((arena, host, kept));
             boot.fail(error);
         });
@@ -915,9 +913,9 @@ fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
                 staging_claim: kept.staging_claim,
                 pool: kept.pool,
             };
-            boot.then(device, move |boot| pad(boot, planned, weights, held, rest));
+            boot.then(move |boot| pad(boot, planned, weights, held, rest));
         }
-        Err(error) => boot.then(device, move |boot| {
+        Err(error) => boot.then(move |boot| {
             drop((arena, host, kept));
             boot.fail(error);
         }),
@@ -966,13 +964,11 @@ fn pad(mut boot: Boot, planned: Planned, weights: FixedWeights, mut held: Held, 
         Ok((padded_down, None)) => build_cache(boot, planned, weights, padded_down, held, rest),
         Ok((padded_down, Some((region, marker)))) => {
             held.pad = Some(region);
-            // The frame may run on any lake: the cache is built, and memory freed on failure, in the device lake's.
+            // The frame may run on any worker: the cache is built, and memory freed on failure, in the engine's pool.
             let frame = step(Kind::Startup, 0, move || {
-                boot.then(device, move |boot| {
-                    build_cache(boot, planned, weights, padded_down, held, rest)
-                });
+                boot.then(move |boot| build_cache(boot, planned, weights, padded_down, held, rest));
             });
-            core.completions().after_marker(marker, frame);
+            core.tasks.after(marker, frame);
         }
         Err(error) => {
             drop(held);
@@ -992,7 +988,7 @@ fn build_cache(boot: Boot, planned: Planned, weights: FixedWeights, padded_down:
         }
     };
     let (file, path) = (Arc::clone(&planned.opened.file), core.settings.model.artifact.clone());
-    // A failed read ends the start with what was taken let go; the scales then go on in the device lake's frame.
+    // A failed read ends the start with what was taken let go; the scales then go on in a task of the engine's pool.
     let scales: Reads = Box::new(move |read| {
         let scales = read.and_then(|read| {
             read.iter()
@@ -1001,9 +997,7 @@ fn build_cache(boot: Boot, planned: Planned, weights: FixedWeights, padded_down:
                 .map_err(|_| EngineError::Runtime("an n-gram scale read came back short".to_string()))
         });
         match scales {
-            Ok(scales) => boot.then(device, move |boot| {
-                build_tables(boot, planned, weights, padded_down, held, rest, scales)
-            }),
+            Ok(scales) => boot.then(move |boot| build_tables(boot, planned, weights, padded_down, held, rest, scales)),
             Err(error) => {
                 drop(held);
                 boot.fail(error);
@@ -1090,7 +1084,7 @@ fn build_tables(
                 reservation,
             };
             if let Some(ready) = boot.ready.take() {
-                // A start abandoned by now has no taker: the model is released here, on the lake's worker.
+                // A start abandoned by now has no taker: the model is released here, on the pool's worker.
                 ready.deliver(Ok(model), release_abandoned);
             }
         }

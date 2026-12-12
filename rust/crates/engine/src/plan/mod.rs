@@ -23,17 +23,18 @@ use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
 use thiserror::Error;
 
-use crate::model::Speculation;
-use crate::model::dflash2::Dflash2Config;
-use crate::model::{LayerIndex, LayerKind, ModelConfig, Residence, Role, WeightRef};
 use crate::quantum::home::lane_for;
 use crate::residency::disk::DiskUse;
-use crate::residency::planner::ResidencyPlan;
 use crate::stages::transfer::DiskTier;
 use crate::stages::{Chain, Placed, Quantum};
 use buffers::Access;
 pub use builder::{Entry, Formats, StageKind, WeightLookup};
 use builder::{Make, Node, base_nodes, block_nodes, context_nodes, mtp_nodes};
+use euhedral_inference_model::config::Speculation;
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::dflash2::Dflash2Config;
+use euhedral_inference_model::residency::planner::ResidencyPlan;
+use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef};
 pub use staging::StagingRing;
 pub(crate) use views::Variant;
 pub use views::{DECODE_MAX_ROWS, MAX_CAPTURED_ROWS, View};
@@ -744,7 +745,7 @@ impl VariantPlan {
         if u16::try_from(count).is_err() {
             return Err(PlanBuildError::TooManyUnits { count });
         }
-        let unit = |node: usize| StageId(u16::try_from(unit_of[node]).unwrap_or(u16::MAX));
+        let unit = |node: usize| StageId(unit_of[node]);
         let mut readers: Vec<Option<StageId>> = vec![None; self.slots];
         let mut first: Vec<(usize, StageId)> = Vec::new();
         for (index, node) in self.nodes.iter().enumerate() {
@@ -804,14 +805,13 @@ impl VariantPlan {
                 };
                 spec.stage(StageSpec {
                     name: names[stage],
-                    ordered: None,
                     lanes: vec![lane],
                 })
             })
             .collect();
         for (stage, producers) in edges.iter().enumerate() {
             for &producer in producers {
-                spec.edge(ids[producer], ids[stage], EdgeKind::Submission);
+                spec.edge(ids[producer], ids[stage], EdgeKind::Submission)?;
             }
         }
         spec.validate()?;

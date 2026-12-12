@@ -8,21 +8,20 @@ use std::sync::{Arc, OnceLock};
 use euhedral_memory::Claim;
 use thiserror::Error;
 
-use euhedral_inference_cuda::{AllocationId, CudaError, CudaLibrary, KernelOps, PinnedPool};
+use euhedral_inference_cuda::{CudaError, CudaLibrary, KernelOps, PinnedPool};
 
 use crate::error::EngineError;
-use crate::model::{ModelConfig, Speculation};
-use crate::residency::footprint::{DRAFT_TWIN_ROWS, MINIMUM_VERIFY_ROWS};
-use crate::residency::planner::ResidencyPlan;
 use crate::stages::SequenceRefs;
 use crate::stages::attention::KvSource;
 use crate::stages::sampling::{RowReadbackPool, SelectionPool};
 use euhedral_inference_cuda::released::ReleasedBuffers;
+use euhedral_inference_model::config::{ModelConfig, Speculation};
+use euhedral_inference_model::residency::layout::{DRAFT_TWIN_ROWS, MINIMUM_VERIFY_ROWS};
+use euhedral_inference_model::residency::planner::ResidencyPlan;
+use euhedral_inference_model::state::SequenceDevice;
 use euhedral_inference_model::state::attention::{AttentionScratch, DrafterBuffers};
 use euhedral_inference_model::state::gdn::GdnStates;
 use euhedral_inference_model::state::kv::KvCache;
-use euhedral_inference_model::state::kv::KvView;
-use euhedral_inference_model::state::{SequenceDevice, SequenceId};
 
 /// A quantum's cache was not reserved exactly once since the quantum before it.
 #[derive(Debug, Error, PartialEq, Eq)]

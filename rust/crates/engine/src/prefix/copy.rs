@@ -25,7 +25,7 @@ use crate::generation::Address;
 use crate::prefix::Buffer;
 use crate::prefix::cache::{Message, PrefixCache};
 use crate::stages::Retirement;
-use crate::state::SequenceId;
+use euhedral_inference_model::state::SequenceId;
 
 /// Which way a job copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

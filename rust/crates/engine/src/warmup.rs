@@ -2,10 +2,10 @@
 //! its source and a module load, which can take a second) happens at startup and not inside a request.
 //!
 //! The launches are real ones over the engine's own buffers and weights, one row each, with zeroed inputs. They run
-//! in one frame of the stages lake, on the first transfer lane, which is idle by then. The compile happens inside
+//! in one task of the engine's pool, on the first transfer lane, which is idle by then. The compile happens inside
 //! the launch call, in the C library, and has no asynchronous form: it blocks the worker that launches, once, at
 //! startup. Nothing waits for the launches to run: the startup continues when the lane reaches the last launch's
-//! marker (`Completions::after_marker`). A launch that fails does not stop the startup: the
+//! marker (`Tasks::after`). A launch that fails does not stop the startup: the
 //! module is listed in the report as not warmed, and compiles on its first real use.
 //!
 //! The modules of the elementwise, norm, sampling, embedding and NVFP4 sources are warmed here. The trellis,
@@ -16,10 +16,13 @@ use euhedral_graph::Marker;
 use euhedral_inference_cuda::{CudaError, KernelOps};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 
-use crate::formats::TokenEmbedding;
-use crate::model::{LayerIndex, ModelConfig, NormKind, Role, WeightRef, Weights};
+use crate::residency::weights::Weights;
 use crate::runtime::Core;
-use crate::workspace::{BufferSlot, Workspace};
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::formats::TokenEmbedding;
+use euhedral_inference_model::weights::{LayerIndex, NormKind, Role, WeightRef};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// Which modules were warmed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

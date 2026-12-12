@@ -21,12 +21,14 @@ use self::ops::{
     Attention, BLOCK_TOKENS, HeadNormRope, INDEX_HEADS, INDEX_WIDTH, PARTIAL_FLOATS, POSITION_LIMIT, Scores,
     completed_blocks,
 };
-use self::state::{QsaBuffers, QsaState, max_blocks};
-use super::block::{BlockBody, BlockCall, ChunkAt};
-use super::buffers::{ALIGNMENT, Carver, bf16_bytes};
-use super::linear::{Nvfp4Device, Nvfp4Weight};
-use super::sequence::{Op, OpList};
-use super::{FlashError, Weight};
+use super::FlashError;
+use super::block::{BlockBody, BlockCall};
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{ALIGNMENT, Carver, bf16_bytes};
+use euhedral_inference_model::flash::chunk::ChunkAt;
+use euhedral_inference_model::flash::qsa_state::{QsaBuffers, QsaState, max_blocks};
+use euhedral_inference_model::flash::sequence::{Op, OpList};
+use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
 
 const OP: &str = "qsa layer";
 /// The key and value head width, and the values RoPE rotates.

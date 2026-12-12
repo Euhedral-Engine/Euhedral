@@ -4,6 +4,9 @@
 )]
 use std::sync::Mutex;
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
+
 use super::*;
 
 fn ids(eos: i32) -> NgramIds {
@@ -209,7 +212,7 @@ impl Deferred {
             Some(why) => Err(why.to_owned()),
             None => Ok(self.bytes[offset as usize..offset as usize + len].to_vec()),
         };
-        then(result).execute().unwrap();
+        DefaultExecutor::new().run(then(result));
     }
 }
 

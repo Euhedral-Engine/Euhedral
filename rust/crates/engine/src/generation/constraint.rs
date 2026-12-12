@@ -8,7 +8,7 @@ use std::fmt::{self, Formatter};
 
 use thiserror::Error;
 
-use crate::sampling::TokenFilter;
+use euhedral_inference_model::sampling::TokenFilter;
 
 /// Why a constraint could not prepare a step or commit a token.
 #[derive(Debug, Error, PartialEq, Eq)]

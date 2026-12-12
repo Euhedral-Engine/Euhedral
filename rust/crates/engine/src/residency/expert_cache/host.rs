@@ -1,26 +1,22 @@
-//! What the cache needs of the engine around it, as two small interfaces: the frames' home (the lake and the device
-//! completions) and the copy lane. The engine's implementations are in `lanes`; tests replace both.
+//! What the cache needs of the engine around it, as two small interfaces: the frames' home (the engine's pool) and the copy lane. The engine's implementations are in `lanes`; tests replace both.
 
 use std::fmt::{self, Formatter};
 
-use euhedral_core::frames::Frame;
 use euhedral_graph::Marker;
 use euhedral_memory::{Claim, OwnerId, TierPool};
 use std::sync::Arc;
 
 use super::CacheError;
+use crate::frames::Task;
 use crate::residency::experts::SlotRead;
 
-/// Where the cache's frames go, and what holds the lake open while a load is out.
+/// Where the cache's frames go.
 pub trait Frames: Send + Sync {
-    /// Publishes `frame` to the lake's sinks; hands it back when the lake takes none (no unit admitted, or completed).
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>>;
+    /// Publishes `task` to the engine's pool; `false` when the pool took none (it ended), and `task` ended unrun.
+    fn offer(&self, task: Task) -> bool;
 
-    /// Publishes `frame` once the work `marker` names has completed on its lane. Never waits.
-    fn after_marker(&self, marker: Marker, frame: Box<dyn Frame>);
-
-    /// Admits one unit to the lake: the lake does not close while the guard is held. Refuses once the lake is closed.
-    fn admit(&self) -> Result<Box<dyn Send>, String>;
+    /// Publishes `task` once the work `marker` names has completed on its lane. Never waits.
+    fn after_marker(&self, marker: Marker, task: Task);
 }
 
 /// One copy of a record from a staging slot to a device slot.
@@ -70,8 +66,8 @@ pub trait CopyLane: Send + Sync {
     /// lane has no room for a marker.
     fn mark(&self) -> Result<Marker, SubmitFailure>;
 
-    /// Runs `frame` once the lane has room again (a copy was refused as `Busy`). Never waits.
-    fn when_room(&self, frame: Box<dyn Frame>);
+    /// Runs `task` once the lane has room again (a copy was refused as `Busy`). Never waits.
+    fn when_room(&self, task: Task);
 }
 
 /// The device slots: the whole of a tier pool's slots, leased once. The pool is the memory planner's, so the budget is

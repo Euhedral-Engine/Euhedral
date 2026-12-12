@@ -3,19 +3,18 @@
 //! The rows are the ones the draft layer reads to seed its catch-up: the engine's sequence already writes them for a
 //! request that drafts, and a hidden request asks for the same write on every prompt chunk and decode row. After a
 //! quantum retires its rows (and its logits row, when it has one) are copied to pinned memory on the owner's lane; once
-//! the lane has reached the copy a frame of the lake calls the sink, and the next quantum, which would overwrite the
+//! the lane has reached the copy a task of the engine's pool calls the sink, and the next quantum, which would overwrite the
 //! rows, is admitted after the copy. The tokens are selected by the host as for a sampled request and reported to the
 //! request's listener as usual.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use euhedral_core::frames::Frame;
 use euhedral_inference_cuda::PooledPinned;
 
 use super::mailbox::Address;
 use super::source::{Message, Owner};
-use crate::frames::{Kind, step};
+use crate::frames::{Kind, Task, step};
 
 /// The most quanta whose rows wait in pinned memory for the sink: past it the request admits no quantum until the sink
 /// has taken some, so a slow sink holds back the request instead of piling up pinned memory.
@@ -119,7 +118,7 @@ pub(super) fn delivery_frame(
     address: Arc<Address<Owner>>,
     sink: Box<dyn HiddenSink>,
     rows: HiddenRows,
-) -> Box<dyn Frame> {
+) -> Task {
     let mut delivery = Delivery {
         sink: Some(sink),
         address,

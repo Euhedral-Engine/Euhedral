@@ -26,15 +26,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Single};
+use euhedral_inference_model::config::POSITION_GRANULE;
 use euhedral_inference_settings::KvFormat;
 use euhedral_memory::SlotArena;
 
 use crate::generation::{Address, Mailbox, Spawn, Turn};
 use crate::prefix::copy::{CopyJob, Direction, Ended, HostArena, Link, Piece, Resolve, cut};
-use crate::prefix::{
-    CheckpointLayout, Match, NodeId, POSITION_GRANULE, PrefixTree, ReserveError, SlotCopy, Speculation,
-};
-use crate::state::SequenceId;
+use crate::prefix::{CheckpointLayout, Match, NodeId, PrefixTree, ReserveError, SlotCopy, Speculation};
+use euhedral_inference_model::state::SequenceId;
 use euhedral_inference_runtime::Handoff;
 
 /// Slots in a chunk of the cache's inbox.

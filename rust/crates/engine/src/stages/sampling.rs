@@ -16,8 +16,8 @@ use euhedral_inference_cuda::{AllocationId, CudaError, CudaLibrary, DeviceBuffer
 
 use super::{Launch, Quantum, eager, fatal, launch_u32};
 
-use crate::state::attention::DRAFT_TOKEN_SLOTS;
-use crate::workspace::BufferSlot;
+use euhedral_inference_model::residency::layout::DRAFT_TOKEN_SLOTS;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// Bytes of one key.
 pub(crate) const KEY_BYTES: usize = 8;

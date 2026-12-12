@@ -13,7 +13,6 @@ use euhedral_inference_settings::{
 };
 
 use crate::error::EngineError;
-use crate::residency::budget::HostBudget;
 
 /// The sequences a Flash-Next engine holds: one, its state being a single sequence's. `batching.max-sequences` 0
 /// (automatic) gives 1; 1 is accepted; a larger value is refused with the value (never clamped).
@@ -127,19 +126,9 @@ pub fn family_of(head: &[u8; DETECT_BYTES]) -> Result<ModelFamily, EngineError> 
     })
 }
 
-/// The host budget a plan is made against: `memory.host-limit` as stated, else what the machine can spare
-/// (`available`, `None` when it does not report it) less `memory.host-margin`. The margin covers the runtime's own
-/// use, so no reserve is taken.
-pub fn host_budget(memory: &MemorySettings, available: Option<u64>) -> HostBudget {
-    let stated = memory.host_limit.value().map(|size| size.bytes());
-    HostBudget::of(stated, available, memory.host_margin, 0)
-}
-
 #[cfg(test)]
 mod tests {
-    use euhedral_inference_settings::{ByteSize, ModelSettings, SingleTermMask};
-
-    use crate::residency::budget::BudgetSource;
+    use euhedral_inference_settings::{ModelSettings, SingleTermMask};
 
     use super::*;
 
@@ -237,16 +226,5 @@ mod tests {
         settings.context.kv_cache_format = Auto::Value(KvFormat::Fp8);
         let cache = check_settings(&settings).expect_err("fp8 cache").to_string();
         assert!(cache.contains("kv-cache-format") && cache.contains("NVFP4"), "{cache}");
-    }
-
-    #[test]
-    fn a_stated_host_limit_is_the_budget_whatever_the_machine_spares() {
-        let mut settings = Settings::with_model(ModelSettings::default());
-        settings.memory.host_limit = Auto::Value(ByteSize::gib(24));
-        let budget = host_budget(&settings.memory, Some(8 << 30));
-        assert_eq!(budget.source, BudgetSource::Explicit);
-        assert_eq!(budget.resident_bytes, 24 << 30);
-        settings.memory.host_limit = Auto::Auto;
-        assert_eq!(host_budget(&settings.memory, None).source, BudgetSource::Unknown);
     }
 }

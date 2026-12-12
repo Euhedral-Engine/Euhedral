@@ -42,7 +42,6 @@ pub mod start;
 pub mod startup;
 pub mod step;
 
-use euhedral_inference_cuda::DevicePtr;
 pub use euhedral_inference_cuda::flash_error::FlashError;
 pub use euhedral_inference_cuda::launch::flash_kernels as kernels;
 pub use euhedral_inference_cuda::launch::flash_ops as ops;

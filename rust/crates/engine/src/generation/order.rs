@@ -13,7 +13,7 @@
 //! drives. With the claim free (always, with one active sequence) the start runs inline in the same turn; otherwise it
 //! is a deferred operation, which whoever next takes the claim runs, after the operations posted before it. Nothing
 //! waits. Admissions of one sequence are posted by one owner, serially, so they start in post order. No frame of this
-//! path is ordered in the lake: the frames that drive the mailbox are unordered (random routing hash), and the order
+//! path is ordered in the pool: the frames that drive the mailbox are unordered (random routing hash), and the order
 //! that matters is carried by the mailbox's operations queue and the owners' inboxes, which keep each poster's order.
 //! A hash shared by two sequences' frames would let one sequence's stalled head hold the other back.
 //!
@@ -50,7 +50,7 @@ use crate::pass_assembler::{PassAssembler, PassOffer, PassStatistics};
 use crate::prefix::CopyJob;
 use crate::quantum::{Executor, StartError, Started};
 use crate::stages::Quantum;
-use crate::state::SequenceId;
+use euhedral_inference_model::state::SequenceId;
 use euhedral_inference_runtime::Handoff;
 
 /// What stands for "no quantum is gated on".
@@ -94,8 +94,8 @@ pub(crate) trait Launch: Send + Sync + 'static {
     fn batchable(&self, members: &[(SequenceId, &Self::Job)]) -> bool;
 
     /// Starts `members` (a sequence, the job it offered and the flag its request is cancelled by, each) as one job
-    /// behind each of `after`. `kill` stops the whole job: the pass sets it once every member is cancelled, never for
-    /// one.
+    /// behind each of `after`. `kill` cancels the whole job's reads of the disk window that have not begun: the pass sets it once every member is
+    /// cancelled, never for one. A started job runs to its end and is discarded.
     fn start_pass(
         &self,
         members: Vec<(SequenceId, Self::Job, Arc<AtomicBool>)>,
@@ -159,7 +159,7 @@ impl Launch for Executor {
                         segment: 0,
                     });
                 }
-                self.start_copy(copy, kill, after)
+                self.start_copy(copy, after)
             }
         }
     }

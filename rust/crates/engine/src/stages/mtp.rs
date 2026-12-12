@@ -6,7 +6,7 @@ use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
 use super::{DraftSeed, Launch, Quantum, eager, fatal, launch_u32};
-use crate::workspace::BufferSlot;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// Where the stem's two halves land in a packed row, in bytes: the embedding half first, then the hidden half.
 fn half_offsets(hidden_bytes: u64) -> [u64; 2] {

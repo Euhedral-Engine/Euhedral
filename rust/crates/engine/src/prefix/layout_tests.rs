@@ -5,8 +5,8 @@ use euhedral_inference_settings::KvFormat;
 
 use super::fixtures::{arena, compact, config, drafter, tokens};
 use super::{Buffer, CheckpointLayout, LayoutError, NodeId, PrefixTree, SlotCopy, Speculation};
-use crate::model::{LayerKind, ModelConfig};
-use crate::residency::footprint::page_bytes;
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::residency::footprint::page_bytes;
 
 const FORMAT: KvFormat = KvFormat::Nvfp4;
 
