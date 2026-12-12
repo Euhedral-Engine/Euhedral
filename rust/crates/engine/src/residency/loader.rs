@@ -38,10 +38,12 @@ use euhedral_io::{IoDoneOwned, OwnedFile};
 
 use crate::error::EngineError;
 use crate::frames::{Kind, step};
-use crate::residency::p2e2::{P2e2Geometry, P2e2Validation};
-use crate::residency::planner::{Placement, PlacementSource, ResidencyPlan, Tier, nvfp4};
 use crate::runtime::Core;
 use crate::stages::SubmitError;
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
+use euhedral_inference_model::residency::p2e2::{P2e2Geometry, P2e2Validation};
+use euhedral_inference_model::residency::placement::{Placement, PlacementSource, Tier};
+use euhedral_inference_model::residency::planner::ResidencyPlan;
 use euhedral_inference_runtime::raw_file;
 
 /// What a piece's bytes must satisfy before they are copied.

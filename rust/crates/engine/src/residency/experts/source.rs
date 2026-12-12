@@ -29,8 +29,9 @@ use euhedral_io::{AsyncIo, Continuation, IoDoneOwned, ReadOptions};
 use super::arena::{SlotWrite, WritePart};
 use super::layout::{ExpertError, ExpertId, ExpertLayout};
 use crate::frames::{Kind, step};
-use crate::residency::disk::{ArtifactFile, DiskReadPiece, refuses_alignment};
-use crate::residency::offload::HOST_ALIGNMENT;
+use crate::residency::disk::{ArtifactFile, refuses_alignment};
+use euhedral_inference_model::residency::budget::DiskReadPiece;
+use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
 use euhedral_inference_runtime::raw_file;
 
 /// Where a part's read goes: the artifact and the ring that reads it. A fake stands in for it in tests.

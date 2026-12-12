@@ -16,10 +16,13 @@ use euhedral_graph::Marker;
 use euhedral_inference_cuda::{CudaError, KernelOps};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 
-use crate::formats::TokenEmbedding;
-use crate::model::{LayerIndex, ModelConfig, NormKind, Role, WeightRef, Weights};
+use crate::residency::weights::Weights;
 use crate::runtime::Core;
-use crate::workspace::{BufferSlot, Workspace};
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::formats::TokenEmbedding;
+use euhedral_inference_model::weights::{LayerIndex, NormKind, Role, WeightRef};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// Which modules were warmed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use euhedral_memory::{SlotArena, SlotLease};
 
-use crate::residency::footprint::PAGE_TOKENS;
+use euhedral_inference_model::config::POSITION_GRANULE;
 
 /// The kind of speculative decoding state a node holds beside the base state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

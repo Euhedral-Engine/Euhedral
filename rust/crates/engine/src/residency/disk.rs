@@ -59,7 +59,8 @@ use euhedral_io::{AsyncIo, IoDoneOwned, IoMemory, MAX_PIECE, OwnedFile, ReadOpti
 
 use crate::frames::{Kind, step};
 use crate::generation::{Address, Mailbox, Spawn, Turn};
-use crate::residency::offload::{HOST_ALIGNMENT, WindowGeometry};
+use euhedral_inference_model::residency::budget::{DiskReadPiece, HOST_ALIGNMENT};
+use euhedral_inference_model::residency::offload::WindowGeometry;
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_runtime::raw_file;
 

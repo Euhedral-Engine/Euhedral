@@ -39,31 +39,33 @@ use euhedral_inference_edrl::WeightFormat;
 use euhedral_memory::Claim;
 
 use crate::error::EngineError;
-use crate::formats::{Nvfp4Linear, Q3Linear, TrellisLinear};
 use crate::frames::{Kind, step};
-use crate::model::Speculation as ArtifactSpeculation;
-use crate::model::{LayerIndex, ModelConfig, Role, Weights};
 use crate::pass_assembler::PassStatistics;
 use crate::plan::views::BLOCK_ROWS;
 use crate::plan::{Formats, Plan, StageKind, StagingRing, View};
-use crate::prefix::{
-    CacheSpec, Copier, POSITION_GRANULE, PrefixCacheHandle, PrefixCacheStats, open_prefix_cache_claimed,
-};
+use crate::prefix::{CacheSpec, Copier, PrefixCacheHandle, PrefixCacheStats, open_prefix_cache_claimed};
 #[cfg(feature = "test-oracles")]
 use crate::quantum::body_fault::{BodyFault, Defect, HoldEvent, RunSnapshot, Sighting};
 use crate::quantum::{Executor, Preparer};
-use crate::residency::offload::StagingGeometry;
-use crate::residency::planner::ResidencyPlan;
+use crate::residency::weights::Weights;
 use crate::runtime::{Core, STAGE_RING_QUANTA, Units};
 use crate::stages::{Retired, Retirement};
-use crate::state::{SequenceId, SequenceState};
-use crate::workspace::Workspace;
-use crate::workspace::{input_records, input_records_for};
+use crate::state::SequenceState;
 pub use acceptance::{Accepted, accept, accept_tokens};
 pub use constraint::{ConstraintError, ReasoningConstraint, TokenConstraint};
-pub use draft_length::{DraftLength, DraftLengthError, MAX_DRAFTS, MAX_VERIFIED};
+pub use draft_length::{DraftLength, DraftLengthError, MAX_DRAFTS};
 #[cfg(feature = "test-oracles")]
 use euhedral_gpu::GraphStats;
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::config::Speculation as ArtifactSpeculation;
+use euhedral_inference_model::config::{MAX_VERIFIED, POSITION_GRANULE};
+use euhedral_inference_model::formats::{Nvfp4Linear, Q3Linear, TrellisLinear};
+use euhedral_inference_model::residency::offload::StagingGeometry;
+use euhedral_inference_model::residency::planner::ResidencyPlan;
+use euhedral_inference_model::state::SequenceId;
+use euhedral_inference_model::weights::{LayerIndex, Role};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::{input_records, input_records_for};
 pub use hidden::HiddenSink;
 pub use listener::GenerationListener;
 pub(crate) use mailbox::OPERATION_BOUND;

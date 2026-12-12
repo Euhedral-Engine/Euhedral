@@ -12,8 +12,8 @@ use euhedral_inference_cuda::KernelOps;
 
 use super::host::{MoeHost, MoeWork, block_of};
 use super::layer::MoeLayer;
-use crate::flash::sequence::{Op, queue_all};
 use crate::stages::{Launch, Quantum, fatal};
+use euhedral_inference_model::flash::sequence::{Op, queue_all};
 
 /// The rows of `quantum`, within what `layer` routes.
 fn rows_of(quantum: &Quantum, layer: &MoeLayer) -> Result<u32, StageError> {

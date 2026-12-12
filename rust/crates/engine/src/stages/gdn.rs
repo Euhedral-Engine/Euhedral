@@ -13,8 +13,8 @@ use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::{ChunkControl, ConvolutionRecord, CudaError, DevicePtr, KernelOps, RecurrenceRecord};
 
 use super::{Launch, Quantum, QuantumKind, Segment, eager, fatal, launch_u32};
-use crate::state::gdn::{GdnSpeculative, GdnState};
-use crate::workspace::BufferSlot;
+use euhedral_inference_model::state::gdn::{GdnSpeculative, GdnState};
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// The GDN state of `layer`.
 fn layer_state(segment: &Segment, layer: usize) -> Result<&GdnState, StageError> {

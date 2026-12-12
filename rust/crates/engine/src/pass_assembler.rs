@@ -22,7 +22,7 @@ use std::collections::{HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 
-pub use crate::state::SequenceId;
+pub use euhedral_inference_model::state::SequenceId;
 
 /// What the passes did, as numbers: each pass counts once, however many sequences it holds. A pass is one quantum, so
 /// `passes` is the count of quanta, `segments` the sequences' parts they held and `batched` the quanta that held more

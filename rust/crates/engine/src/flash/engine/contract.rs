@@ -16,7 +16,7 @@ use euhedral_data_structures::queues::MpscQueue;
 use super::*;
 use crate::flash::generate::Step;
 use crate::generation::{GenerationListener, GenerationOutcome, QuantumEvent, Speculation};
-use crate::sampling::SamplingConfig;
+use euhedral_inference_model::sampling::SamplingConfig;
 
 /// A stepper that refuses to start, or starts and never retires, and records that it was dropped.
 struct Fake {

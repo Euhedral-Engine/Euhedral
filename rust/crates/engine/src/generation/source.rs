@@ -68,22 +68,23 @@ use super::request::{
 use super::sampled::{Answered, Guarded, LeasedRow, Prepared, Sampled, SampledRows, prepare_frame, sample_frame};
 use super::teacher_forced::LogitsSink;
 use crate::frames::{Kind, step};
-use crate::model::ModelConfig;
 use crate::prefix::{
     CopyJob, FIRST_COPY_SERIAL, Hit, NodeId, PrefixCacheHandle, PromptCheckpoints, RestoreError, Restored,
     SequenceAddresses, Submit,
 };
 use crate::quantum::{Executor, StartError};
 use crate::runtime::{Core, Units};
-use crate::sampling::{SamplingConfig, SamplingError, TokenSampler};
 use crate::stages::attention::KvSource;
 use crate::stages::sampling::{RowReadbackLease, Selection};
 use crate::stages::{
     InputRecordRef, Kept, Quantum, QuantumError, QuantumKind, Retired, Retirement, SequenceRefs, SubmitError,
 };
-use crate::state::kv::KvRetained;
-use crate::state::{Flight, SequenceId, SequenceState};
-use crate::workspace::Workspace;
+use crate::state::{Flight, SequenceState};
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::sampling::{SamplingConfig, SamplingError, TokenSampler};
+use euhedral_inference_model::state::SequenceId;
+use euhedral_inference_model::state::kv::KvRetained;
+use euhedral_inference_model::workspace::Workspace;
 use euhedral_inference_runtime::Handoff;
 
 /// Decode quanta that start below this position overlap their launches with the quantum before them.

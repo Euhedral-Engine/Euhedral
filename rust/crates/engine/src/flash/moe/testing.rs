@@ -130,9 +130,9 @@ use euhedral_inference_cuda::DevicePtr;
 use super::layer::{MoeLayer, MoeShape, MoeWeights};
 use super::ops::ExpertGeometry;
 use super::routing::DescriptorLayout;
-use crate::flash::Weight;
-use crate::flash::buffers::{FlashRegions, StreamShape};
-use crate::flash::linear::{Nvfp4Device, Nvfp4Weight};
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{FlashRegions, StreamShape};
+use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
 
 pub(crate) fn at(address: u64) -> DevicePtr {
     // SAFETY: the tests never dereference it.

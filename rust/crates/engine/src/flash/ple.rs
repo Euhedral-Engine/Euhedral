@@ -25,11 +25,12 @@ pub use self::ngram::{
     GatherDone, MemoryShard, NgramIds, NgramRows, PARTS, PartSlots, PublishError, RowRead, ShardBytes, part_count,
     part_range,
 };
-use super::buffers::{Carver, FlashRegions, ScratchSizes, StreamShape, bf16_bytes};
-use super::linear::{Nvfp4Device, Nvfp4Weight};
-use super::sequence::{Op, OpList, queue_all};
-use super::{FlashError, Weight, ops};
+use super::{FlashError, ops};
 use crate::stages::{Launch, Quantum, fatal};
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes, StreamShape, bf16_bytes};
+use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
+use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
 use euhedral_inference_runtime::Handoff;
 
 /// The ids of a quantum's rows and the context after them.

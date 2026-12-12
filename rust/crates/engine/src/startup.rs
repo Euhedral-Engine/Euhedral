@@ -36,29 +36,37 @@ use euhedral_io::{IoBuf, IoDone, OpenSpec, OwnedFile};
 use euhedral_memory::Claim;
 
 use crate::composite::{Composite, compose, composed_depth, refuse_depth_for_dflash2, refuse_replaced_on_disk};
-use crate::error::{EngineError, PlanError};
-use crate::formats::nvfp4::check_single_term;
+use crate::error::EngineError;
 use crate::frames::{Kind, step};
 use crate::generation::{Generation, Generations};
-use crate::model::dflash2::{CONFIG_OBJECT, Dflash2Config};
-use crate::model::{
-    ArtifactProfile, LayerIndex, MTP_ATTENTION_PACK, ModelConfig, Residence, Role, Speculation, TrellisParts,
-    WeightRef, Weights, companion_name, trellis_logical, validate_base_inventory, validate_inventory,
-};
 use crate::plan::Plan;
-use crate::residency::accounting::{Consumer, PlanReservation};
-use crate::residency::budget::{self, HostBudget};
-use crate::residency::disk::{ArtifactFile, DiskReadPiece, DiskReader, DiskWindow, FilePort};
-use crate::residency::footprint;
+use crate::residency::disk::{ArtifactFile, DiskReader, DiskWindow, FilePort};
 use crate::residency::loader::{self, LoadOutcome, Ring};
-use crate::residency::offload::{self, Offload, WindowGeometry};
-use crate::residency::planner::{LocationBytes, Placement, PlanInputs, ResidencyPlan, Tier, TierSummary, plan_with};
+use crate::residency::weights::Weights;
 use crate::runtime::{Core, EngineRuntime, ReadyHandoff, StartupReport, Units, free_arrival};
 use crate::runtime::{resolve_sequences, resolved_settings, sized_settings};
 use crate::stages::transfer::DiskTier;
 use crate::state::SequenceState;
 use crate::warmup;
-use crate::workspace::{Workspace, input_records_for};
+use euhedral_inference_model::config::{ArtifactProfile, ModelConfig, Speculation};
+use euhedral_inference_model::dflash2::{CONFIG_OBJECT, Dflash2Config};
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::formats::nvfp4::check_single_term;
+use euhedral_inference_model::inventory::{validate_base_inventory, validate_inventory};
+use euhedral_inference_model::residency::accounting::PlanReservation;
+use euhedral_inference_model::residency::budget::DiskReadPiece;
+use euhedral_inference_model::residency::budget::{self, HostBudget};
+use euhedral_inference_model::residency::consumers::Consumer;
+use euhedral_inference_model::residency::footprint;
+use euhedral_inference_model::residency::offload::{self, Offload, WindowGeometry};
+use euhedral_inference_model::residency::placement::{Placement, Tier};
+use euhedral_inference_model::residency::planner::{LocationBytes, PlanInputs, ResidencyPlan, TierSummary, plan_with};
+use euhedral_inference_model::weights::trellis_logical;
+use euhedral_inference_model::weights::{
+    LayerIndex, MTP_ATTENTION_PACK, Residence, Role, TrellisParts, WeightRef, companion_name,
+};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::input_records_for;
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_runtime::raw_file;
 
@@ -1538,7 +1546,7 @@ mod tests {
     use euhedral_inference_settings::ModelSettings;
 
     use super::*;
-    use crate::residency::offload::{StagingGeometry, WindowGeometry};
+    use euhedral_inference_model::residency::offload::{StagingGeometry, WindowGeometry};
 
     /// A held file, and the same name after another file was renamed over it.
     #[cfg(unix)]

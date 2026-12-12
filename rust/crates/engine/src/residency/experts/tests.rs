@@ -26,7 +26,8 @@ use euhedral_inference_edrl::{
 use euhedral_io::{AsyncIo, AsyncIoOptions, Continuation, IoDoneOwned};
 
 use super::*;
-use crate::residency::disk::{ArtifactFile, DiskReadPiece};
+use crate::residency::disk::ArtifactFile;
+use euhedral_inference_model::residency::budget::DiskReadPiece;
 use euhedral_inference_settings::Auto;
 
 const PAGE: u64 = 4096;
@@ -285,7 +286,7 @@ impl Probe {
 }
 
 use super::source::Done;
-use crate::residency::offload::HOST_ALIGNMENT;
+use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
 
 fn source(rig: &Rig, port: &Arc<FakePort>, split: usize) -> FileRecordSource {
     FileRecordSource::new(rig.layout(), Arc::clone(port) as Arc<dyn PartPort>, split).expect("a source")

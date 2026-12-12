@@ -18,8 +18,8 @@ use euhedral_core::frames::Frame;
 
 use super::constraint::{ConstraintError, TokenConstraint};
 use crate::frames::{Kind, step};
-use crate::sampling::{TokenFilter, TokenSampler};
 use crate::stages::sampling::RowReadbackLease;
+use euhedral_inference_model::sampling::{TokenFilter, TokenSampler};
 
 /// The logits row a [`Sample`] frame selects from.
 pub(crate) trait Row: Send {
@@ -425,7 +425,7 @@ mod tests {
 
     use super::*;
     use crate::generation::ConstraintError;
-    use crate::sampling::SamplingConfig;
+    use euhedral_inference_model::sampling::SamplingConfig;
     use euhedral_inference_runtime::Handoff;
 
     /// What the frames under test posted: the first answer and how many came.

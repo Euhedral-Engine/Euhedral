@@ -61,10 +61,10 @@ use crate::stages::attention::{KvSource, takes_decode_scratch};
 use crate::stages::sampling::SelectedRows;
 use crate::stages::transfer::{DiskLedger, DiskTier};
 use crate::stages::{LaneTable, QuantumError, QuantumKind, StageLaunch, fatal};
-use crate::state::SequenceId;
-use crate::workspace::BufferSlot;
 #[cfg(feature = "test-oracles")]
 use body_fault::{BodyFault, BodyFaults, Defect, HoldEvent, Planned, RunSnapshot, Sighting};
+use euhedral_inference_model::state::SequenceId;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 use whole::{Launches, Site, run_held};
 
 /// What a quantum that runs as a graph body carries: its key, what the run holds for the device, and how it ran.
@@ -421,7 +421,7 @@ mod disk_reads_tests {
 
     use super::*;
     use crate::residency::disk::{DiskReader, ReadDone, ReadPort, ReadSpec};
-    use crate::residency::offload::WindowGeometry;
+    use euhedral_inference_model::residency::offload::WindowGeometry;
 
     /// A port that records the offsets of the reads started and ends them when told.
     #[derive(Default)]

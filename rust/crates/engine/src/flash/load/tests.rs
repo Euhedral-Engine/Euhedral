@@ -4,12 +4,12 @@ use std::slice::from_ref;
 use euhedral_inference_edrl::WeightFormat;
 
 use super::*;
-use crate::residency::flash::{
+use crate::residency::loader::{Check, Target};
+use euhedral_inference_model::residency::flash::{
     BankPlacement, DeviceBytes, ExpertCacheGeometry, ExpertStagingGeometry, ExpertStoreMode, FlashMode, HostBytes,
     NgramMode, ObjectPlacement,
 };
-use crate::residency::loader::{Check, Target};
-use crate::residency::planner::nvfp4;
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
 
 fn tensor(name: &str, group: ComponentGroup, offset: u64, bytes: u64) -> FlashTensor {
     FlashTensor {

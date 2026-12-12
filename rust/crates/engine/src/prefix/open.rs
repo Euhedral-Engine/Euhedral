@@ -7,12 +7,12 @@ use euhedral_inference_settings::{KvFormat, PrefixCacheSettings};
 use euhedral_memory::{Claim, LocationKind, LocationSpec, OwnerSpec, Planner, Priority, Scope, SlotArena};
 
 use crate::generation::Spawn;
-use crate::model::ModelConfig;
-use crate::model::dflash2::Dflash2Config;
 use crate::prefix::cache::{CacheParts, PrefixCacheHandle};
 use crate::prefix::copier::{FIRST_COPY_SERIAL, PinnedArena};
 use crate::prefix::layout::CheckpointLayout;
 use crate::prefix::tree::Speculation;
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::dflash2::Dflash2Config;
 
 /// What the cache is opened with.
 #[derive(Debug)]

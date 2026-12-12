@@ -26,26 +26,27 @@ use euhedral_inference_settings::KvFormat;
 
 use super::FlashError;
 use super::assembly::{Blueprint, Ingredients, ngram_ids, sequence_spec};
-use super::buffers::FlashRegions;
 use super::generate::{FlashOwner, Limits, Message, Retired, Score, Step, Stepper};
-use super::linear::Nvfp4Device;
 use super::moe::block::{MoeBlock, MoeStaging};
 use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
 use super::ple::PleRows;
-use super::seq_state::{SequenceLayout, SequenceState};
 use super::startup::FlashModel;
 use super::step::{Buckets, FlashStep};
 use crate::generation::Address;
-use crate::model::ModelConfig;
 use crate::runtime::{Core, Units};
 use crate::stages::sampling::{RowReadback, Selection};
 use crate::stages::{InputRecordRef, Outcome, Quantum, SequenceRefs, conclude};
-use crate::state::SequenceDevice;
-use crate::state::attention::AttentionScratch;
-use crate::state::gdn::GdnStates;
-use crate::state::kv::{KvCache, KvRetained};
-use crate::workspace::{Workspace, WorkspaceRows};
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::flash::buffers::FlashRegions;
+use euhedral_inference_model::flash::seq_state::{SequenceLayout, SequenceState};
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
+use euhedral_inference_model::state::SequenceDevice;
+use euhedral_inference_model::state::attention::AttentionScratch;
+use euhedral_inference_model::state::gdn::GdnStates;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::WorkspaceRows;
 
 const OP: &str = "flash device";
 

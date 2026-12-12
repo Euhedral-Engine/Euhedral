@@ -3,7 +3,8 @@
 
 use euhedral_inference_settings::Settings;
 
-use crate::residency::planner::{ResidencyPlan, Tier};
+use euhedral_inference_model::residency::placement::Tier;
+use euhedral_inference_model::residency::planner::ResidencyPlan;
 
 const MIB: u64 = 1 << 20;
 

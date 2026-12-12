@@ -11,7 +11,7 @@ use euhedral_inference_cuda::{DevicePtr, HostWeightsArena, KernelOps, PinnedBuff
 use super::{Launch, Quantum, fatal, run_stage};
 use crate::frames::{Kind, step};
 use crate::residency::disk::{Claimed, DiskError, DiskReader, DiskUse, FailHandle};
-use crate::residency::offload::WindowGeometry;
+use euhedral_inference_model::residency::offload::WindowGeometry;
 use euhedral_inference_runtime::Handoff;
 
 /// Copies one weight from the pinned host arena into a staging slot.
@@ -454,7 +454,7 @@ mod tests {
 
     use super::*;
     use crate::residency::disk::{ReadDone, ReadPort, ReadSpec};
-    use crate::residency::offload::WindowGeometry;
+    use euhedral_inference_model::residency::offload::WindowGeometry;
 
     /// What a ledger told the reader, in order.
     #[derive(Default)]

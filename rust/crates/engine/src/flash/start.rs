@@ -13,7 +13,7 @@ use euhedral_inference_settings::{
 };
 
 use crate::error::EngineError;
-use crate::residency::budget::HostBudget;
+use euhedral_inference_model::residency::budget::HostBudget;
 
 /// The sequences a Flash-Next engine holds: one, its state being a single sequence's. `batching.max-sequences` 0
 /// (automatic) gives 1; 1 is accepted; a larger value is refused with the value (never clamped).
@@ -139,7 +139,7 @@ pub fn host_budget(memory: &MemorySettings, available: Option<u64>) -> HostBudge
 mod tests {
     use euhedral_inference_settings::{ByteSize, ModelSettings, SingleTermMask};
 
-    use crate::residency::budget::BudgetSource;
+    use euhedral_inference_model::residency::budget::BudgetSource;
 
     use super::*;
 

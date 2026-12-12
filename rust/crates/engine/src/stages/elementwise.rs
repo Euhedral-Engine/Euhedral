@@ -5,7 +5,7 @@ use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::KernelOps;
 
 use super::{Launch, Quantum, eager, fatal, launch_u32};
-use crate::workspace::BufferSlot;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// `output = residual + delta`, rounded to BF16, for the quantum's rows.
 #[derive(Clone, Debug)]

@@ -1,6 +1,6 @@
 use super::*;
-use crate::flash::linear::Expansion;
-use crate::flash::sequence::lines;
+use euhedral_inference_model::flash::buffers::Expansion;
+use euhedral_inference_model::flash::sequence::lines;
 
 fn at(address: u64) -> DevicePtr {
     // SAFETY: the tests never dereference it.

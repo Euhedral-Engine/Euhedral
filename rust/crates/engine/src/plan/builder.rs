@@ -15,11 +15,10 @@ use euhedral_inference_cuda::{DevicePtr, HostWeightsArena};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 
 use super::PlanBuildError;
-use super::buffers::Access;
 use super::views::Variant;
-use crate::formats::{Bf16Linear, LinearFormat, TokenEmbedding};
-use crate::model::{LayerIndex, LayerKind, ModelConfig, MtpRole, NormKind, Role, WeightRef, Weights};
+use crate::plan::buffers::Access;
 use crate::residency::disk::DiskUse;
+use crate::residency::weights::Weights;
 use crate::stages::attention::{AttentionCausal, KvAppend, KvSource, QkNormRope};
 use crate::stages::drafter::{DrafterBody, DrafterContext, DrafterSelect, DrafterTap, DrafterWeights};
 use crate::stages::elementwise::{ResidualAdd, Swiglu};
@@ -31,7 +30,10 @@ use crate::stages::norm::{NormRows, ResidualRmsNorm, RmsNormUnitOffset};
 use crate::stages::sampling::{Argmax, CopyRows, SelectedRows, SelectedToken};
 use crate::stages::transfer::{DiskTier, DiskTransfer, WeightTransfer};
 use crate::stages::{Launch, Quantum, StageLaunch};
-use crate::workspace::BufferSlot::{
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::formats::{Bf16Linear, LinearFormat, TokenEmbedding};
+use euhedral_inference_model::weights::{LayerIndex, MtpRole, NormKind, Role, WeightRef};
+use euhedral_inference_model::workspace_layout::BufferSlot::{
     self, AttentionContext, AttentionQkNormalized, FfnDelta, FinalHiddenState, FinalNormalized, GateUp, GdnAlpha,
     GdnBeta, GdnChunkControl, GdnConvolved, GdnNormalized, GdnRecurrent, HiddenState, InputNormalized, Logits,
     MixerDelta, MixerHidden, MtpNormed, MtpPacked, PostMixerNormalized, QkProjected, Swiglu as SwigluSlot,

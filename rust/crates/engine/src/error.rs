@@ -1,12 +1,13 @@
 //! The errors of the engine: what stopped a startup, and why a plan was refused.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use euhedral_inference_cuda::CudaError;
 use euhedral_inference_edrl::{EdrlError, GuardError};
 use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::accounting::AccountError;
 use thiserror::Error;
 
 /// Why the engine did not start, or stopped.
@@ -15,6 +16,10 @@ pub enum EngineError {
     /// The model or its artifact was refused before anything was allocated on the device.
     #[error(transparent)]
     Plan(#[from] PlanError),
+
+    /// The device memory account refused a reservation or a release.
+    #[error(transparent)]
+    Account(#[from] AccountError),
 
     /// The artifact's bytes are malformed.
     #[error("artifact {path}: {source}")]

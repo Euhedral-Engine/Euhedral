@@ -16,7 +16,7 @@ use euhedral_inference_cuda::PinnedBuffer;
 use euhedral_io::IoMemory;
 
 use super::layout::ExpertError;
-use crate::residency::offload::HOST_ALIGNMENT;
+use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
 
 /// The lease state of a slot while a writer holds it; a positive state counts the readers.
 const WRITING: i32 = -1;

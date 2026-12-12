@@ -50,7 +50,7 @@ use crate::pass_assembler::{PassAssembler, PassOffer, PassStatistics};
 use crate::prefix::CopyJob;
 use crate::quantum::{Executor, StartError, Started};
 use crate::stages::Quantum;
-use crate::state::SequenceId;
+use euhedral_inference_model::state::SequenceId;
 use euhedral_inference_runtime::Handoff;
 
 /// What stands for "no quantum is gated on".

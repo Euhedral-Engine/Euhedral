@@ -27,34 +27,37 @@ use euhedral_inference_settings::{Auto, BatchingSettings, Settings};
 use euhedral_io::AsyncIo;
 
 use crate::composite::Composite;
-use crate::error::{EngineError, PlanError};
+use crate::error::EngineError;
 use crate::flash::start::{family_name, host_budget};
 use crate::generation::{AdmissionError, CancelHandle, GenerationRequest, Generations, HiddenSink, LogitsSink};
 use crate::generation::{GREEDY_DEPTH, OPERATION_BOUND};
-use crate::kernels::kernel_sources;
-use crate::model::{ArtifactProfile, ModelConfig, Speculation, Weights};
 use crate::pass_assembler::PassStatistics;
 use crate::plan::Plan;
 use crate::prefix::PrefixCacheStats;
 #[cfg(feature = "test-oracles")]
 use crate::quantum::body_fault::{BodyFault, Defect, HoldEvent, RunSnapshot, Sighting};
-use crate::residency::accounting::{Consumer, MemoryAccount, PlanReservation};
-use crate::residency::budget::HostBudget;
 use crate::residency::disk::DiskReader;
-use crate::residency::planner::{
-    LocationBytes, PlanInputs, ResidencyPlan, TierSummary, forced_rows_of, pass_rows_limit, resolve_prefill_chunk,
-    sequences_for, with_prefill_chunk,
-};
+use crate::residency::weights::Weights;
 use crate::startup;
 use crate::state::SequenceState;
-use crate::state::released::ReleasedBuffers;
 use crate::summary;
 use crate::warmup::Warmed;
-use crate::workspace::Workspace;
 #[cfg(feature = "test-oracles")]
 use euhedral_gpu::GraphStats;
 use euhedral_inference_cuda::lanes::{LaneTable, open_device, open_lane_set};
+use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_edrl::{ArtifactGuard, GuardError};
+use euhedral_inference_model::config::{ArtifactProfile, ModelConfig, Speculation};
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::kernels::kernel_sources;
+use euhedral_inference_model::residency::accounting::{MemoryAccount, PlanReservation};
+use euhedral_inference_model::residency::budget::HostBudget;
+use euhedral_inference_model::residency::consumers::Consumer;
+use euhedral_inference_model::residency::planner::{
+    LocationBytes, PlanInputs, ResidencyPlan, TierSummary, forced_rows_of, pass_rows_limit, resolve_prefill_chunk,
+    sequences_for, with_prefill_chunk,
+};
+use euhedral_inference_model::workspace::Workspace;
 use euhedral_inference_runtime::{Handoff, lattice_config};
 
 /// The markers a transfer lane's ring holds: a chain has two copies in flight, and the next waits for the completion of
@@ -1355,8 +1358,8 @@ mod tests {
     use super::*;
     use crate::composite::Replacement;
     use crate::residency::disk::{DiskUse, ReadDone, ReadPort, ReadSpec};
-    use crate::residency::offload::WindowGeometry;
     use euhedral_inference_edrl::WriteClaim;
+    use euhedral_inference_model::residency::offload::WindowGeometry;
 
     fn composite_of(sources: &[&Path]) -> Composite {
         Composite {

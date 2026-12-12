@@ -47,16 +47,19 @@ use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
 use crate::error::EngineError;
-use crate::flash::block::ChunkPlacement;
 use crate::flash::moe::block::MoeBlock;
 use crate::flash::ple::PleRows;
-use crate::model::ModelConfig;
 use crate::quantum::Capture;
-use crate::state::attention::DRAFT_TOKEN_SLOTS;
-use crate::state::{FlightGuard, KvView, SequenceDevice, SequenceId};
-use crate::workspace::{BufferSlot, Workspace, WorkspaceError, input_record_bytes};
+use crate::state::FlightGuard;
 use attention::KvSource;
 pub use euhedral_inference_cuda::lanes::{LaneTable, SubmitError, Unmarked};
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::flash::chunk::ChunkPlacement;
+use euhedral_inference_model::residency::layout::DRAFT_TOKEN_SLOTS;
+use euhedral_inference_model::state::kv::KvView;
+use euhedral_inference_model::state::{SequenceDevice, SequenceId};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceError, input_record_bytes};
 use euhedral_inference_settings::KvFormat;
 #[cfg(feature = "test-oracles")]
 pub use place_probe::{PlaceProbe, ProbePlace};

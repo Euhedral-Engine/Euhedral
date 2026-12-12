@@ -11,13 +11,13 @@ use thiserror::Error;
 use euhedral_inference_cuda::{AllocationId, CudaError, CudaLibrary, KernelOps, PinnedPool};
 
 use crate::error::EngineError;
-use crate::model::{ModelConfig, Speculation};
-use crate::residency::footprint::{DRAFT_TWIN_ROWS, MINIMUM_VERIFY_ROWS};
-use crate::residency::planner::ResidencyPlan;
 use crate::stages::SequenceRefs;
 use crate::stages::attention::KvSource;
 use crate::stages::sampling::{RowReadbackPool, SelectionPool};
 use euhedral_inference_cuda::released::ReleasedBuffers;
+use euhedral_inference_model::config::{ModelConfig, Speculation};
+use euhedral_inference_model::residency::layout::{DRAFT_TWIN_ROWS, MINIMUM_VERIFY_ROWS};
+use euhedral_inference_model::residency::planner::ResidencyPlan;
 use euhedral_inference_model::state::attention::{AttentionScratch, DrafterBuffers};
 use euhedral_inference_model::state::gdn::GdnStates;
 use euhedral_inference_model::state::kv::KvCache;

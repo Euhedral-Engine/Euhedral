@@ -33,27 +33,31 @@ use euhedral_inference_settings::Settings;
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
+use super::FlashError;
 use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_launches, padding};
 use super::ple::{FileShard, NgramRows, ShardBytes};
-use super::sequence::Op;
 use super::start::{check_settings, family_of};
-use super::{FlashError, Weight};
 use crate::error::EngineError;
 use crate::frames::{Kind, step};
-use crate::model::flash_config::FlashModelConfig;
-use crate::residency::accounting::{Consumer, PlanReservation};
-use crate::residency::budget::{BudgetSource, HostBudget};
-use crate::residency::disk::DiskReadPiece;
 use crate::residency::expert_cache::{
     CacheConfig, CacheError, CopyLane, DeviceSlots, ExpertCache, Frames, RuntimeLanes,
 };
 use crate::residency::experts::{
     ExpertError, ExpertLayout, ExpertStore, FilePartPort, FileRecordSource, HostArena, PartPort, RamTier,
 };
-use crate::residency::flash::{ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash};
 use crate::residency::loader::{self, LoadOutcome, Ring};
 use crate::runtime::{Core, RuntimeOwner, Units, build};
 use crate::startup::{self, control, device, host as host_lake, read_region};
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::sequence::Op;
+use euhedral_inference_model::flash_config::FlashModelConfig;
+use euhedral_inference_model::residency::accounting::PlanReservation;
+use euhedral_inference_model::residency::budget::DiskReadPiece;
+use euhedral_inference_model::residency::budget::{BudgetSource, HostBudget};
+use euhedral_inference_model::residency::consumers::Consumer;
+use euhedral_inference_model::residency::flash::{
+    ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash,
+};
 use euhedral_inference_runtime::Handoff;
 
 /// What a Flash-Next start delivers: the model on the device, or why it did not start.

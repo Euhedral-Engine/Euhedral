@@ -20,9 +20,9 @@ use euhedral_inference_cuda::{DevicePtr, HostWeightsArena};
 
 use super::PlanBuildError;
 use super::builder::{Make, Node};
-use crate::model::{Residence, WeightRef};
 use crate::residency::disk::DiskUse;
 use crate::stages::transfer::DiskTier;
+use euhedral_inference_model::weights::{Residence, WeightRef};
 
 /// The device slots every staged weight is copied into before it is read: `slots` slots of `slot_bytes` bytes each,
 /// one after the other from `base`. A slot starts on an address the weights' formats may read from (the ring's
@@ -235,15 +235,16 @@ mod tests {
     use std::collections::HashMap;
     use std::io;
 
-    use super::super::buffers::Access;
     use super::super::builder::{WeightLookup, base_nodes};
     use super::super::hazards::with_hazards;
     use super::*;
-    use crate::model::{LayerIndex, LayerKind, ModelConfig, Residence, Role, object_key};
+    use crate::plan::buffers::Access;
     use crate::residency::disk::{DiskReader, ReadDone, ReadPort, ReadSpec};
-    use crate::residency::offload::WindowGeometry;
     use euhedral_graph::Completions;
     use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
+    use euhedral_inference_model::config::{LayerKind, ModelConfig};
+    use euhedral_inference_model::residency::offload::WindowGeometry;
+    use euhedral_inference_model::weights::{LayerIndex, Residence, Role, object_key};
 
     const LAYERS: usize = 8;
     const BYTES: u64 = 1000;

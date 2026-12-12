@@ -12,12 +12,13 @@ use smallvec::smallvec;
 use super::ops::{self, ExpertGeometry, ExpertItems, ROUTER_MAX_EXPERTS, ROUTER_MAX_TOP_K};
 use super::routing::DescriptorLayout;
 use super::source::ExpertSource;
-use crate::flash::buffers::{Carver, FlashRegions, ScratchSizes};
-use crate::flash::linear::{Nvfp4Device, Nvfp4Weight};
+use crate::flash::FlashError;
 use crate::flash::ops::linear_bf16;
-use crate::flash::sequence::{Op, OpList};
-use crate::flash::{FlashError, Weight};
 use euhedral_inference_cuda::shapes::Launch;
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes};
+use euhedral_inference_model::flash::sequence::{Op, OpList};
+use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
 
 /// The rows from which the shared expert's down projection reads the activations padded to a multiple of 256 values:
 /// fewer rows take the unpadded weight.

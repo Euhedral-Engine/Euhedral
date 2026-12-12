@@ -19,7 +19,7 @@ use super::{
 };
 use crate::generation::Spawn;
 use crate::stages::Retirement;
-use crate::state::SequenceId;
+use euhedral_inference_model::state::SequenceId;
 use euhedral_inference_runtime::Handoff;
 
 pub(super) const FORMAT: KvFormat = KvFormat::Nvfp4;

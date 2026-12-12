@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{Hit, NodeId, PrefixCacheHandle, Resolve, RestoreError, Speculation, Submit};
-use crate::state::SequenceId;
+use euhedral_inference_model::state::SequenceId;
 
 /// Where the request is in the lookup and the restore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

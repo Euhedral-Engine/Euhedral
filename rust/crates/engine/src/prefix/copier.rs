@@ -19,13 +19,13 @@ use euhedral_inference_settings::KvFormat;
 use euhedral_memory::Claim;
 
 use crate::frames::{Kind, id_hash};
-use crate::model::{LayerKind, ModelConfig};
 use crate::prefix::copy::{CopyJob, Direction, Ended, HostArena, Resolve};
 use crate::prefix::layout::Buffer;
 use crate::quantum::{StartError, Started, no_slot_readers};
 use crate::stages::attention::KvSource;
 use crate::stages::{LaneTable, Retirement, SequenceRefs, Unmarked, fatal, submit_on};
-use crate::state::SequenceId;
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::state::SequenceId;
 
 /// The first number a copy job takes. A quantum's number counts up from 1, so the jobs' numbers, which count up from
 /// here, never meet a quantum's, and neither meets the "no gate" value ([`u64::MAX`]).

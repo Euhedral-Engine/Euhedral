@@ -5,10 +5,10 @@ use euhedral_graph::{Marker, Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
 use super::{Launch, Quantum, Segment, eager, fatal};
-use crate::formats::TokenEmbedding;
-use crate::model::WeightRef;
-use crate::state::attention::DRAFT_TOKEN_SLOTS;
-use crate::workspace::BufferSlot;
+use euhedral_inference_model::formats::TokenEmbedding;
+use euhedral_inference_model::residency::layout::DRAFT_TOKEN_SLOTS;
+use euhedral_inference_model::weights::WeightRef;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// Looks up the quantum's token ids in the Q3 or NVFP4 embedding table into `output`.
 ///
