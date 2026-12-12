@@ -466,7 +466,7 @@ checksum = "d817e038c30374a4bcb22f94d0a8a0e216958d4c3dcde369b1439fec4bdda6e6"
 [[package]]
 name = "euhedral-core"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=f05351fcf558add077744fc8038d4dbdcffa6e96#f05351fcf558add077744fc8038d4dbdcffa6e96"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=86b778ae1f876e74f3dce013136d451457a44178#86b778ae1f876e74f3dce013136d451457a44178"
 dependencies = [
  "euhedral-data-structures",
  "euhedral-hardware-utils",
@@ -477,7 +477,7 @@ dependencies = [
 [[package]]
 name = "euhedral-data-structures"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=f05351fcf558add077744fc8038d4dbdcffa6e96#f05351fcf558add077744fc8038d4dbdcffa6e96"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=86b778ae1f876e74f3dce013136d451457a44178#86b778ae1f876e74f3dce013136d451457a44178"
 dependencies = [
  "euhedral-hashing",
  "loom",
@@ -486,7 +486,7 @@ dependencies = [
 [[package]]
 name = "euhedral-gpu"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=f05351fcf558add077744fc8038d4dbdcffa6e96#f05351fcf558add077744fc8038d4dbdcffa6e96"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=86b778ae1f876e74f3dce013136d451457a44178#86b778ae1f876e74f3dce013136d451457a44178"
 dependencies = [
  "euhedral-core",
  "euhedral-data-structures",
@@ -500,7 +500,7 @@ dependencies = [
 [[package]]
 name = "euhedral-graph"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=f05351fcf558add077744fc8038d4dbdcffa6e96#f05351fcf558add077744fc8038d4dbdcffa6e96"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=86b778ae1f876e74f3dce013136d451457a44178#86b778ae1f876e74f3dce013136d451457a44178"
 dependencies = [
  "euhedral-core",
  "euhedral-data-structures",
@@ -512,7 +512,7 @@ dependencies = [
 [[package]]
 name = "euhedral-hardware-utils"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=f05351fcf558add077744fc8038d4dbdcffa6e96#f05351fcf558add077744fc8038d4dbdcffa6e96"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=86b778ae1f876e74f3dce013136d451457a44178#86b778ae1f876e74f3dce013136d451457a44178"
 dependencies = [
  "euhedral-data-structures",
  "libc",
@@ -523,7 +523,7 @@ dependencies = [
 [[package]]
 name = "euhedral-hashing"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=f05351fcf558add077744fc8038d4dbdcffa6e96#f05351fcf558add077744fc8038d4dbdcffa6e96"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=86b778ae1f876e74f3dce013136d451457a44178#86b778ae1f876e74f3dce013136d451457a44178"
 
 [[package]]
 name = "euhedral-inference-api-protocol"
@@ -746,7 +746,7 @@ dependencies = [
 [[package]]
 name = "euhedral-io"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=f05351fcf558add077744fc8038d4dbdcffa6e96#f05351fcf558add077744fc8038d4dbdcffa6e96"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=86b778ae1f876e74f3dce013136d451457a44178#86b778ae1f876e74f3dce013136d451457a44178"
 dependencies = [
  "bytes",
  "euhedral-core",
@@ -761,7 +761,7 @@ dependencies = [
 [[package]]
 name = "euhedral-memory"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=f05351fcf558add077744fc8038d4dbdcffa6e96#f05351fcf558add077744fc8038d4dbdcffa6e96"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=86b778ae1f876e74f3dce013136d451457a44178#86b778ae1f876e74f3dce013136d451457a44178"
 dependencies = [
  "euhedral-core",
  "euhedral-data-structures",
@@ -775,7 +775,7 @@ dependencies = [
 [[package]]
 name = "euhedral-net"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=f05351fcf558add077744fc8038d4dbdcffa6e96#f05351fcf558add077744fc8038d4dbdcffa6e96"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=86b778ae1f876e74f3dce013136d451457a44178#86b778ae1f876e74f3dce013136d451457a44178"
 dependencies = [
  "bytes",
  "euhedral-core",

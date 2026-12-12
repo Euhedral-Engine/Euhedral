@@ -1,5 +1,5 @@
 {
-  "checksum": "138f4f33ac264a461d24ed5545735086cd01a896b887ecfc67d25ec9639f7175",
+  "checksum": "d5dabbd9b11130f680bdccf818527e2fbfc1f6f7a4a017ebb81b85b84f6b1788",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -2366,7 +2366,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "f05351fcf558add077744fc8038d4dbdcffa6e96"
+            "Rev": "86b778ae1f876e74f3dce013136d451457a44178"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-core"
@@ -2411,7 +2411,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "f05351fcf558add077744fc8038d4dbdcffa6e96"
+            "Rev": "86b778ae1f876e74f3dce013136d451457a44178"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-data-structures"
@@ -2480,7 +2480,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "f05351fcf558add077744fc8038d4dbdcffa6e96"
+            "Rev": "86b778ae1f876e74f3dce013136d451457a44178"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-gpu"
@@ -2540,7 +2540,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "f05351fcf558add077744fc8038d4dbdcffa6e96"
+            "Rev": "86b778ae1f876e74f3dce013136d451457a44178"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-graph"
@@ -2595,7 +2595,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "f05351fcf558add077744fc8038d4dbdcffa6e96"
+            "Rev": "86b778ae1f876e74f3dce013136d451457a44178"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-hardware-utils"
@@ -2624,7 +2624,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "f05351fcf558add077744fc8038d4dbdcffa6e96"
+            "Rev": "86b778ae1f876e74f3dce013136d451457a44178"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-hashing"
@@ -3380,7 +3380,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "f05351fcf558add077744fc8038d4dbdcffa6e96"
+            "Rev": "86b778ae1f876e74f3dce013136d451457a44178"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-io"
@@ -3446,7 +3446,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "f05351fcf558add077744fc8038d4dbdcffa6e96"
+            "Rev": "86b778ae1f876e74f3dce013136d451457a44178"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-memory"
@@ -3504,7 +3504,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "f05351fcf558add077744fc8038d4dbdcffa6e96"
+            "Rev": "86b778ae1f876e74f3dce013136d451457a44178"
           },
           "remote": "https://github.com/Euhedral-Engine/RustEE.git",
           "strip_prefix": "euhedral-net"
