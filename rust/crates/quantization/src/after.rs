@@ -4,11 +4,11 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Arc;
 use std::time::Instant;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Frame, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::impls::FrameFactory;
 use euhedral_gpu::Gpu;
 use euhedral_graph::{Clock, Deferrable, LanePool, Marker, Wait, WorkPool, WorkPoolError, WorkPoolSpec};
+use euhedral_inference_runtime::{Admission, HostRuntime};
 
 use crate::chain::health_check;
 
@@ -20,6 +20,8 @@ type Work = Box<dyn FnOnce(bool) + Send>;
 pub struct Held {
     marker: Marker,
     work: Work,
+    /// Counts the work in the host until it ran or was given up.
+    admission: Admission,
 }
 
 /// The frame that holds the work in the pool's heap.
@@ -30,8 +32,9 @@ struct Waiting {
 
 impl Frame for Waiting {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some(held) = self.held.take() {
-            (held.work)(true);
+        if let Some(Held { work, admission, .. }) = self.held.take() {
+            work(true);
+            drop(admission);
         }
         Ok(())
     }
@@ -54,8 +57,9 @@ impl Deferrable for Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        if let Some(held) = self.held.take() {
-            (held.work)(false);
+        if let Some(Held { work, admission, .. }) = self.held.take() {
+            work(false);
+            drop(admission);
         }
     }
 }
@@ -63,6 +67,7 @@ impl Drop for Waiting {
 /// Runs work behind markers of one set of lanes. Thread safe.
 pub struct AfterMarker {
     pool: WorkPool<Held, Waiting>,
+    host: Arc<HostRuntime>,
 }
 
 impl Debug for AfterMarker {
@@ -72,10 +77,11 @@ impl Debug for AfterMarker {
 }
 
 impl AfterMarker {
-    /// A pool over `lanes`, added to `lattice`, whose readiness check is the lanes' health check over `gpu`. Every
-    /// marker given to [`after`](Self::after) is one of `lanes`.
+    /// A pool over `lanes`, added to the lattice of `host`, whose readiness check is the lanes' health check over
+    /// `gpu`. Every marker given to [`after`](Self::after) is one of `lanes`. Work parked in it holds an admission of
+    /// `host`, so the host's graceful close waits for it.
     pub fn new<G: Gpu>(
-        lattice: &ControlPlaneLattice,
+        host: &Arc<HostRuntime>,
         gpu: &Arc<G>,
         lanes: &Arc<LanePool>,
         partitions: usize,
@@ -98,18 +104,30 @@ impl AfterMarker {
         })
         .with_frame_capacity(0)
         .with_readiness(health_check(gpu, lanes));
-        WorkPool::attached(lattice, spec).map(|pool| Arc::new(AfterMarker { pool }))
+        WorkPool::attached(host.lattice(), spec).map(|pool| {
+            Arc::new(AfterMarker {
+                pool,
+                host: Arc::clone(host),
+            })
+        })
     }
 
     /// Runs `work` on a lattice worker once `marker` is reached: with `true` then, and with `false` when the pool
-    /// was completed first or does not know the marker's lane, so the work never ran. Returns false when the pool
-    /// refused the work at once.
+    /// was completed first or does not know the marker's lane, so the work never ran. Returns false, with `work`
+    /// dropped uncalled, when the host takes no more work or the pool refused it at once.
     pub fn after(&self, marker: Marker, work: impl FnOnce(bool) + Send + 'static) -> bool {
+        let Some(admission) = self.host.admit() else {
+            return false;
+        };
         let partition = usize::from(marker.lane.0) % self.pool.sources().len();
         let frame = self.pool.take_frame(Held {
             marker,
             work: Box::new(work),
+            admission,
         });
         self.pool.offer(partition, frame).is_ok()
     }
 }
+
+#[cfg(test)]
+mod tests;

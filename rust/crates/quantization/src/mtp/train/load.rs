@@ -159,7 +159,7 @@ fn read(host: &Host<'_>, file: &Arc<OwnedFile>, offset: u64, len: u64, context: 
     call(|reply| {
         let reply_to = Arc::clone(&reply);
         read_exact(
-            host.io,
+            host.io(),
             Arc::clone(file),
             offset,
             len,
@@ -180,7 +180,7 @@ fn open_corpus(
     if options.settings.limit > 0 {
         entries.truncate(options.settings.limit);
     }
-    let file = |name: &str| call(|reply| read_file(host.io, &options.corpus.join(name), done(&reply)));
+    let file = |name: &str| call(|reply| read_file(host.io(), &options.corpus.join(name), done(&reply)));
     let (token_bytes, label_bytes) = (file("tokens.bin")?, file("labels.bin")?);
     let path = options.corpus.join("hidden.bin");
     #[allow(
@@ -191,7 +191,7 @@ fn open_corpus(
     let hidden_rows = hidden_bytes / (2 * u64::from(width));
     let hidden = call(|reply| {
         open_read(
-            host.io,
+            host.io(),
             &path,
             Next::new(move |opened| reply.send(opened.map(Arc::new).map_err(RunError::from))),
         )
@@ -270,7 +270,7 @@ fn read_artifact(
     width: u32,
     vocabulary: u64,
 ) -> Result<(PackedHead, Artifact), RunError> {
-    let artifact = call(|reply| ArtifactFile::open(host.io, &options.artifact, false, done(&reply)))?;
+    let artifact = call(|reply| ArtifactFile::open(host.io(), &options.artifact, false, done(&reply)))?;
     let entry = |name: &str| {
         artifact
             .table()
@@ -444,7 +444,7 @@ fn config_of(settings: &Settings, objects: &ModelConfig) -> Result<Config, RunEr
 
 /// Opens the saved state to read it; none when there is no file.
 fn open_state(host: &Host<'_>, path: &Path) -> Result<Option<ResumeFile>, RunError> {
-    match call(|reply| ResumeFile::open_read_only(host.io, path, then(&reply))) {
+    match call(|reply| ResumeFile::open_read_only(host.io(), path, then(&reply))) {
         Ok(file) => Ok(Some(file)),
         Err(RunError::Resume(ResumeError::Io(error))) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -512,7 +512,9 @@ pub fn load(options: &Options, host: &Host<'_>, log: &Log) -> Result<Ready<Train
     // The libraries first: a wrong path is refused before the corpus and the artifact are read.
     let library = CudaLibrary::load(&options.library)?;
     let math = MathLibraries::load(&options.math)?;
-    let store = Arc::new(call(|reply| Safetensors::open(host.io, &options.model, done(&reply)))?);
+    let store = Arc::new(call(|reply| {
+        Safetensors::open(host.io(), &options.model, done(&reply))
+    })?);
     let objects = call(|reply| Qwen38Objects::open(Arc::clone(&store), &options.model, done(&reply)))?;
     let config = config_of(&settings, &objects.config)?;
     config.validate()?;
@@ -579,7 +581,7 @@ pub fn load(options: &Options, host: &Host<'_>, log: &Log) -> Result<Ready<Train
     let stream = streams
         .pop()
         .ok_or_else(|| RunError::Broken("the device opened no lane".to_owned()))?;
-    let chains = chain_pool(host.lattice, &gpu, &pool, 1).map_err(|error| RunError::Input(error.to_string()))?;
+    let chains = chain_pool(host.runtime, &gpu, &pool, 1).map_err(|error| RunError::Input(error.to_string()))?;
     let handles = math.lane_handles().map_err(|failed| {
         if let Some(leftover) = failed.leftover {
             let _ = leftover.close();

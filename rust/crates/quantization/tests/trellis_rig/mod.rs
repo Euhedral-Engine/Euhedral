@@ -35,7 +35,7 @@ pub struct Rig {
     pub library: Arc<CudaLibrary>,
     pub chains: Arc<ChainPool>,
     /// The host runtime whose workers deliver the lane's retirements.
-    _host: HostRuntime,
+    _host: Arc<HostRuntime>,
     /// The pool the lane's pinned staging comes from.
     pub pinned: Arc<PinnedPool>,
     lane: Option<TrellisLane>,
@@ -69,13 +69,15 @@ pub fn rig(settings: TrellisSettings) -> Rig {
         .open_lanes(&["trellis"], StreamOptions::default())
         .expect("a lane opens");
     let mut stream = streams.remove(0);
-    let host = HostRuntime::start(
-        &Settings::with_model(ModelSettings::default()),
-        AsyncIoOptions::default(),
-        |frame, _| drop(frame),
-    )
-    .expect("the host runtime starts");
-    let chains = chain_pool(host.lattice(), &gpu, &pool, 1).expect("the chain pool attaches");
+    let host = Arc::new(
+        HostRuntime::start(
+            &Settings::with_model(ModelSettings::default()),
+            AsyncIoOptions::default(),
+            |frame, _| drop(frame),
+        )
+        .expect("the host runtime starts"),
+    );
+    let chains = chain_pool(&host, &gpu, &pool, 1).expect("the chain pool attaches");
     let mut handles = None;
     Stream::submit(&mut stream, |_| {
         handles = Some(math.lane_handles());

@@ -105,7 +105,7 @@ struct Rig {
     train: Arc<Compiled<CudaModule>>,
     drafter: Arc<Compiled<CudaModule>>,
     chains: Arc<ChainPool>,
-    _host: HostRuntime,
+    _host: Arc<HostRuntime>,
     streams: Vec<CudaStream>,
 }
 
@@ -322,13 +322,15 @@ fn rig() -> Rig {
     let (pool, streams) = gpu
         .open_lanes(&["lane", "direct"], StreamOptions::default())
         .expect("two lanes open");
-    let host = HostRuntime::start(
-        &Settings::with_model(ModelSettings::default()),
-        AsyncIoOptions::default(),
-        |frame, _| drop(frame),
-    )
-    .expect("the host runtime starts");
-    let chains = chain_pool(host.lattice(), &gpu, &pool, 1).expect("the chain pool attaches");
+    let host = Arc::new(
+        HostRuntime::start(
+            &Settings::with_model(ModelSettings::default()),
+            AsyncIoOptions::default(),
+            |frame, _| drop(frame),
+        )
+        .expect("the host runtime starts"),
+    );
+    let chains = chain_pool(&host, &gpu, &pool, 1).expect("the chain pool attaches");
     Rig {
         gpu,
         pool,

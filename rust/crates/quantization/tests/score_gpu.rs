@@ -191,13 +191,15 @@ fn rows_match_the_host_arithmetic_and_a_reused_lane_leaves_nothing_behind() {
     let (pool, mut streams) = gpu
         .open_lanes(&["score"], StreamOptions::default())
         .expect("a lane opens");
-    let host = HostRuntime::start(
-        &Settings::with_model(ModelSettings::default()),
-        AsyncIoOptions::default(),
-        |frame, _| drop(frame),
-    )
-    .expect("the host runtime starts");
-    let chains = chain_pool(host.lattice(), &gpu, &pool, 1).expect("the chain pool attaches");
+    let host = Arc::new(
+        HostRuntime::start(
+            &Settings::with_model(ModelSettings::default()),
+            AsyncIoOptions::default(),
+            |frame, _| drop(frame),
+        )
+        .expect("the host runtime starts"),
+    );
+    let chains = chain_pool(&host, &gpu, &pool, 1).expect("the chain pool attaches");
     let geometry = Geometry {
         vocabulary: VOCABULARY,
         record_bytes: 2 * (2 * VOCABULARY.div_ceil(2) + 4),

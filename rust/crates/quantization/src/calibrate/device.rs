@@ -413,7 +413,7 @@ impl Calibration {
         };
         let main = lane(0)?;
         let slots = (1..=batch).map(lane).collect::<Result<Vec<_>, _>>()?;
-        let after = AfterMarker::new(host.lattice(), &gpu, &shared.queues, batch + 1)
+        let after = AfterMarker::new(&host, &gpu, &shared.queues, batch + 1)
             .map_err(|error| CalibrateError::failed("the pipeline retirements", error))?;
         let staging = PinnedPool::new(&library, settings.staging_bytes);
         let home = Marker::new(Timeline::id(&*main), Lane::lane(&*main), 0);
@@ -462,7 +462,7 @@ impl Calibration {
         let (pool, streams) = gpu
             .open_lanes(&lane_refs, StreamOptions::default())
             .map_err(|error| CalibrateError::failed("the GPTQ lanes", error))?;
-        let chains = chain_pool(host.lattice(), &gpu, &pool, gptq_lanes)
+        let chains = chain_pool(&host, &gpu, &pool, gptq_lanes)
             .map_err(|error| CalibrateError::failed("the GPTQ retirements", error))?;
         let lane_pinned = PinnedPool::new(&library, lane_pinned_bytes);
         let gptq_settings = GptqSettings {

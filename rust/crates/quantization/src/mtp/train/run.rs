@@ -202,7 +202,7 @@ pub fn start<L: Lane>(ready: Ready<L>, options: &Options, host: &Host<'_>, log: 
         best_pieces,
     } = ready;
     let run = Box::new(Run {
-        io: Arc::clone(host.io),
+        io: Arc::clone(host.io()),
         data,
         settings: options.settings,
         width,

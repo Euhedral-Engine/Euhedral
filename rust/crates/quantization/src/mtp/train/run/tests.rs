@@ -264,10 +264,7 @@ fn options(out: &Path, stop_after_saves: u32, fail_in_save: u32) -> Options {
 
 /// Runs the run to its end and gives what the thread that started it gets back.
 fn run(world: &World, ready: Ready<Fake>, options: &Options) -> Ended<Fake> {
-    let host = Host {
-        io: &world.io,
-        lattice: world.host.lattice(),
-    };
+    let host = Host { runtime: &world.host };
     let (wait, reply) = pair();
     start(ready, options, &host, Arc::new(|_| {}), reply);
     wait.follow(HANG).expect("the run never ended")

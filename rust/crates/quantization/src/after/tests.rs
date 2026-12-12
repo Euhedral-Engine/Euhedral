@@ -1,0 +1,110 @@
+//! The marker pool's contract on the fake device: work runs after its marker and not before, and it counts in the
+//! host while it is parked.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use euhedral_gpu::fake::FakeGpu;
+use euhedral_gpu::{Lane, StreamOptions, open_shared_lanes};
+use euhedral_graph::{LaneId, Marker};
+use euhedral_inference_runtime::{Handoff, HostRuntime};
+use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_io::AsyncIoOptions;
+
+use super::AfterMarker;
+
+const HANG: Duration = Duration::from_secs(60);
+
+struct Rig {
+    gpu: Arc<FakeGpu>,
+    host: Arc<HostRuntime>,
+    after: Arc<AfterMarker>,
+    marker: Marker,
+}
+
+/// A marker the device has not reached, and a pool behind it.
+fn rig() -> Rig {
+    let gpu = FakeGpu::new();
+    let lanes = open_shared_lanes(&gpu, &[("after", StreamOptions::default())]).unwrap();
+    let host = Arc::new(
+        HostRuntime::start(
+            &Settings::with_model(ModelSettings::default()),
+            AsyncIoOptions::default(),
+            |frame, _| drop(frame),
+        )
+        .unwrap(),
+    );
+    let after = AfterMarker::new(&host, &gpu, &lanes.queues, 1).unwrap();
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));
+    let ((), marker) = lane.submit_marked(|_| Ok(())).unwrap();
+    Rig {
+        gpu,
+        host,
+        after,
+        marker,
+    }
+}
+
+/// Waits until the host's close has run to the lattice, which it does once every layer above it is empty.
+fn drained(host: &HostRuntime) {
+    let reached = Handoff::new();
+    let tell = Arc::clone(&reached);
+    assert!(host.on_complete(Box::new(move || tell.send(()))).is_ok());
+    reached.wait(HANG).expect("the host never drained");
+}
+
+#[test]
+fn work_runs_once_the_marker_is_reached_and_not_before() {
+    let rig = rig();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let reply = Handoff::new();
+    let (count, tell) = (Arc::clone(&ran), Arc::clone(&reply));
+    assert!(rig.after.after(rig.marker, move |ran| {
+        count.fetch_add(1, Ordering::SeqCst);
+        tell.send(ran);
+    }));
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the device has not reached the marker");
+    rig.gpu.run_until_idle();
+    assert!(reply.wait(HANG).expect("the work never ran"));
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_graceful_close_waits_for_parked_work() {
+    let rig = rig();
+    let reply = Handoff::new();
+    let tell = Arc::clone(&reply);
+    assert!(rig.after.after(rig.marker, move |ran| tell.send(ran)));
+    rig.host.close_gracefully();
+    assert!(rig.host.admit().is_some(), "parked work does not count for the close");
+    rig.gpu.run_until_idle();
+    assert!(reply.wait(HANG).expect("the work never ran"));
+    drained(&rig.host);
+}
+
+#[test]
+fn a_drained_host_refuses_the_work_and_never_calls_it() {
+    let rig = rig();
+    rig.host.close_gracefully();
+    drained(&rig.host);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    assert!(!rig.after.after(rig.marker, move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn work_still_parked_when_the_pool_is_dropped_is_told_it_never_ran_and_frees_the_host() {
+    let rig = rig();
+    let reply = Handoff::new();
+    let tell = Arc::clone(&reply);
+    assert!(rig.after.after(rig.marker, move |ran| tell.send(ran)));
+    rig.host.close_gracefully();
+    let Rig { host, after, .. } = rig;
+    drop(after);
+    assert!(!reply.wait(HANG).expect("the work was never told"));
+    drained(&host);
+}

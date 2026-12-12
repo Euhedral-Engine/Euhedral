@@ -135,6 +135,7 @@ impl Layers for Parts {
 }
 
 /// The host pool and the count of the frames it admitted. A graceful close ends the pool once the count drained.
+#[derive(Debug)]
 struct HostPool {
     frames: WorkPool<(), OnceFrame>,
     admissions: Admissions,
@@ -149,10 +150,13 @@ impl HostPool {
     }
 }
 
-/// One admitted frame, retired when dropped: after its closure returned or unwound, or with a closure never called.
-struct Admitted(Weak<HostPool>);
+/// One admitted unit of work, retired when dropped: after its closure returned or unwound, or with a closure never
+/// called. A graceful close of the host waits for every admission, so work parked outside the host pool (behind a
+/// device marker, say) holds one while it is parked.
+#[derive(Debug)]
+pub struct Admission(Weak<HostPool>);
 
-impl Drop for Admitted {
+impl Drop for Admission {
     fn drop(&mut self) {
         if let Some(pool) = self.0.upgrade() {
             pool.retire();
@@ -272,9 +276,9 @@ impl HostRuntime {
                 DeadLetterReason::SourceCompleted,
             );
         }
-        let admitted = Admitted(Arc::downgrade(pool));
+        let admitted = Admission(Arc::downgrade(pool));
         let frame = OnceFrame::unordered(seed, move |ran| {
-            let _admitted = admitted;
+            let _admission = admitted;
             work(ran);
         });
         match pool.frames.offer_by_hash(frame) {
@@ -283,6 +287,19 @@ impl HostRuntime {
                 .dead_letters
                 .try_send(refused.into_box(), DeadLetterReason::SourceCompleted),
         }
+    }
+
+    /// Counts one unit of work in until the returned [`Admission`] is dropped, so a graceful close waits for it, and
+    /// the work may still spawn follow-ups and submit I/O while the close is under way. `None` once the pool has
+    /// drained: the host no longer takes work, and the caller reports the refusal. Thread safe.
+    pub fn admit(&self) -> Option<Admission> {
+        let pool = &self.closing.layers().pool;
+        pool.admissions.admit().then(|| Admission(Arc::downgrade(pool)))
+    }
+
+    /// The dead letters of this host: a frame a layer refuses once it has ended is sent here, never dropped silently.
+    pub fn dead_letters(&self) -> &DeadLetterHandle {
+        &self.dead_letters
     }
 
     /// Starts the graceful close: the pool ends once every frame it admitted was called, then the I/O once nothing is
