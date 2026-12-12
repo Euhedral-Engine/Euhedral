@@ -46,8 +46,6 @@ pub struct Step {
     pub score: Score,
     /// The first quantum of a request: the sequence returns to position 0 before it.
     pub fresh: bool,
-    /// Prefill for the rows of the prompt, decode for the one row after.
-    pub kind: QuantumKind,
 }
 
 /// The device side of one sequence, as the owner uses it.
@@ -316,17 +314,7 @@ impl<S: Stepper> FlashOwner<S> {
             return self.fail(format!("the constraint could not prepare the next selection: {error}"));
         }
         let rows = tokens.len() as u32;
-        let kind = if prefill {
-            QuantumKind::Prefill
-        } else {
-            QuantumKind::Decode
-        };
-        let step = Step {
-            tokens,
-            score,
-            fresh,
-            kind,
-        };
+        let step = Step { tokens, score, fresh };
         run.flight = Some(Flight {
             rows,
             start,

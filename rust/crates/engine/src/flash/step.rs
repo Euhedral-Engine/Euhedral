@@ -269,6 +269,7 @@ impl FlashStep {
             to_stage: edge.to_stage,
             kind: EdgeKind::Submission,
         });
+        // The graph has one compute lane, the step's home, so no hash has a lane to pick.
         let reference = entry
             .graph
             .start(quantum, external, None)
