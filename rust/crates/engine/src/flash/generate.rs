@@ -24,9 +24,9 @@ use crate::generation::{
     AdmissionError, CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent,
     Speculation, TokenConstraint, Turn,
 };
-use crate::handoff::Handoff;
 use crate::sampling::{TokenFilter, TokenSampler};
 use crate::stages::QuantumKind;
+use euhedral_inference_runtime::Handoff;
 
 /// How the head's row of a quantum reaches the owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

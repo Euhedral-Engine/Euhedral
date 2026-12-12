@@ -16,7 +16,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, IoDoneOwned, OpenSpec, OwnedFile};
 use thiserror::Error;
 

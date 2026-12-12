@@ -18,6 +18,7 @@ euhedral-io.workspace = true
 euhedral-net.workspace = true
 euhedral-inference-api-protocol = { path = "../api-protocol" }
 euhedral-inference-engine = { path = "../engine" }
+euhedral-inference-runtime = { path = "../runtime" }
 euhedral-inference-settings = { path = "../settings" }
 euhedral-inference-tokenizer = { path = "../tokenizer" }
 log.workspace = true

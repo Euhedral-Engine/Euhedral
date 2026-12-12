@@ -17,8 +17,9 @@ use std::time::Duration;
 use euhedral_core::frames::{Frame, FrameError, FrameHeader};
 use euhedral_graph::{Lake, UnitGuard};
 use euhedral_hashing::hasher_api;
+use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, LogitsSink};
-use euhedral_inference_engine::{EngineRuntime, Handoff};
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, IoDoneOwned, OwnedFile, RawFile};
 use thiserror::Error;
 

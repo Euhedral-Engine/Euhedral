@@ -19,8 +19,8 @@ use euhedral_inference_cuda::{CudaError, PinnedBuffer, PinnedPool, PooledPinned}
 use super::routing::{DescriptorLayout, Routing};
 use super::source::HeldExpert;
 use crate::flash::FlashError;
-use crate::handoff::Handoff;
 use crate::stages::fatal;
+use euhedral_inference_runtime::Handoff;
 
 /// The experts of one planned block and the leases of those that arrived.
 #[derive(Debug)]

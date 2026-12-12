@@ -31,7 +31,7 @@ use euhedral_core::generics::LatticeSource;
 use euhedral_graph::{Lake, UnitGuard};
 use euhedral_inference_edrl::WriteClaim;
 use euhedral_inference_edrl::{FOOTER_BYTES, HEADER_BYTES, Header, TensorTable};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, Create, IoBuf, OpenSpec, RawFile};
 
 use crate::durable::{self, SharedFile};
@@ -1079,7 +1079,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use euhedral_core::control_plane::ControlPlaneLattice;
-    use euhedral_inference_engine::lattice_config;
+    use euhedral_inference_runtime::lattice_config;
     use euhedral_inference_settings::{ModelSettings, Settings};
 
     use super::*;

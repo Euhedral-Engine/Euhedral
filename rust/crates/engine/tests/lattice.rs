@@ -19,7 +19,8 @@ use euhedral_core::config::FragmentConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Frame, FrameError, FrameHeader};
 use euhedral_graph::Lake;
-use euhedral_inference_engine::{Handoff, RuntimeOwner, Teardown, fragment_config, lattice_config};
+use euhedral_inference_engine::{RuntimeOwner, Teardown};
+use euhedral_inference_runtime::{Handoff, fragment_config, lattice_config};
 use euhedral_inference_settings::{Auto, ModelSettings, Settings};
 
 /// The longest a test waits for its frames; past it the test fails, never hangs.

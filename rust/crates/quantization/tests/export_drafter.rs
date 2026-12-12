@@ -18,10 +18,10 @@ use std::time::Duration;
 use checkpoint_support::{Spec, World, bf16, safetensors};
 use euhedral_inference_edrl::tiny::TinyArtifact;
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_quantization::assemble::{ArtifactFile, AssembleError, Done};
 use euhedral_inference_quantization::mtp::export::{ExportError, Settings, export};
 use euhedral_inference_quantization::mtp::nvfp4;
+use euhedral_inference_runtime::Handoff;
 use tempfile::TempDir;
 
 /// A drafter layer of the smallest shape NVFP4 takes: rows of 128 columns.

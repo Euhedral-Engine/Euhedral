@@ -20,6 +20,7 @@ euhedral-inference-cuda = { path = "../cuda", features = ["test-oracles"] }
 euhedral-inference-edrl = { path = "../edrl" }
 euhedral-inference-engine = { path = "../engine" }
 euhedral-inference-quantization = { path = "../quantization" }
+euhedral-inference-runtime = { path = "../runtime" }
 euhedral-inference-settings = { path = "../settings" }
 euhedral-inference-tokenizer = { path = "../tokenizer" }
 serde.workspace = true

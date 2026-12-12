@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use super::error::MixedError;
 use super::knapsack;
-use crate::java_random::Random;
+use euhedral_inference_runtime::java_random::Random;
 
 /// The default number of steps.
 pub const DEFAULT_STEPS: usize = 200;

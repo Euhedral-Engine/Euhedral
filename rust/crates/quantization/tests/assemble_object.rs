@@ -18,10 +18,10 @@ use euhedral_inference_edrl::tiny::{TINY_ALIGNMENT, metadata};
 use euhedral_inference_edrl::{
     ArtifactPlan, HEADER_BYTES, ObjectSpec, TensorDataType, WeightFormat, WeightLayout, encode_metadata,
 };
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_quantization::assemble::{
     ArtifactFile, AssembleError, COMPANION_SUFFIXES, Done, ObjectBytes, read_object,
 };
+use euhedral_inference_runtime::Handoff;
 
 const TRELLIS: &str = "text/layers/0/mlp/down";
 const PLAIN: &str = "text/layers/0/norm";

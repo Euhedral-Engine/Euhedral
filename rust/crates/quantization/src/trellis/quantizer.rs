@@ -40,11 +40,11 @@ use super::{
     plan_tile_mean_square, plan_viterbi,
 };
 use crate::chain::{self, ChainError, Finished, Next, Parts, Stage, Unsettled, start};
-use crate::java_random::SplittableRandom;
 use crate::kernels::{Module, ModuleError, Modules};
 use crate::memory::{
     Claims, Device, DeviceRange, LaneMemory, Memory, MemoryError, Staged, StepBytes, pinned_bytes, reclaim,
 };
+use euhedral_inference_runtime::java_random::SplittableRandom;
 
 /// The sizes the quantizer is tuned by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

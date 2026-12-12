@@ -7,8 +7,8 @@ use std::time::Duration;
 use euhedral_core::frames::{Frame, FrameError, FrameHeader};
 use euhedral_graph::Lake;
 use euhedral_hashing::hasher_api;
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_quantization::mixed::search::{Fan, SearchFailure};
+use euhedral_inference_runtime::Handoff;
 
 /// Why a task has no answer: its frame was dropped before it ran, or its closure ended without sending (it panicked).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

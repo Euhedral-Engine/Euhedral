@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use euhedral_inference_edrl::{TensorEntry, TensorTable, WeightFormat};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, OwnedFile};
 use sha2::{Digest, Sha256};
 

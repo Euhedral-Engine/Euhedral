@@ -45,10 +45,8 @@ use euhedral_graph::{
     Completions, DEFAULT_RETRY_BACKSTOP, GraphRuntime, Lake, LanePool, Marker, QuantumOutcome, RetryCounts, UnitGuard,
 };
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, LaneOps, PinnedPool, SubmitMode};
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
 use euhedral_inference_engine::generation::{Accepted, accept};
-use euhedral_inference_engine::lattice_config;
 use euhedral_inference_engine::model::{
     LayerIndex, LayerKind, MTP_ATTENTION_PACK, ModelConfig, Residence, Role, WeightRef, object_key,
 };
@@ -68,6 +66,8 @@ use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
 use euhedral_inference_engine::state::released::ReleasedBuffers;
 use euhedral_inference_engine::state::{SequenceDevice, SequenceId, SequenceState};
 use euhedral_inference_engine::workspace::{BufferSlot, Workspace, WorkspaceRows};
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{KvFormat, ModelSettings, Settings, TrellisKernelSettings};
 use linear_gpu::Artifact;
 

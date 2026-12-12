@@ -46,12 +46,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Single};
 
 use super::mailbox::{Mailbox, Spawn, Turn};
-use crate::handoff::Handoff;
 use crate::pass_assembler::{PassAssembler, PassOffer, PassStatistics};
 use crate::prefix::CopyJob;
 use crate::quantum::{Executor, StartError, Started};
 use crate::stages::Quantum;
 use crate::state::SequenceId;
+use euhedral_inference_runtime::Handoff;
 
 /// What stands for "no quantum is gated on".
 const NONE: u64 = u64::MAX;

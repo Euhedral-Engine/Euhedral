@@ -15,8 +15,8 @@ use super::host::{CopyLane, DeviceSlots, Frames};
 use super::owner::{Listener, Message, Outcome, Owner, Parts, Reply, Request};
 use super::source::{Inbox, OwnerSource};
 use super::stats::{CacheSnapshot, CacheStats};
-use crate::handoff::Handoff;
 use crate::residency::experts::{ExpertError, ExpertId, ExpertStore, RamTierShard};
+use euhedral_inference_runtime::Handoff;
 
 /// Slots in a chunk of the owner's record queue.
 const INBOX_CHUNK: usize = 64;

@@ -31,7 +31,6 @@ use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_cuda::lanes::open_lane_set;
 use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
 use euhedral_inference_engine::generation::{check_marker_rings, markers_in_flight, staging_ring};
-use euhedral_inference_engine::lattice_config;
 use euhedral_inference_engine::model::{LayerIndex, ModelConfig, Residence, Role, WeightRef, object_key};
 use euhedral_inference_engine::plan::{Formats, Plan, PlanBuildError, StageKind, StagingRing, View, WeightLookup};
 use euhedral_inference_engine::quantum::{Dependency, Predecessor, external_edges};
@@ -39,6 +38,7 @@ use euhedral_inference_engine::residency::offload::StagingGeometry;
 use euhedral_inference_engine::residency::planner::{ResidencyPlan, plan as residency};
 use euhedral_inference_engine::runtime::stage_ring_for;
 use euhedral_inference_engine::stages::{Unmarked, submit_on};
+use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{ModelSettings, Settings, TrellisKernelSettings};
 
 mod common;

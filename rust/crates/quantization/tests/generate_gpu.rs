@@ -23,15 +23,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
 use euhedral_inference_engine::sampling::SamplingConfig;
-use euhedral_inference_engine::{EngineRuntime, Handoff};
 use euhedral_inference_quantization::corpus::{self, Writer};
 use euhedral_inference_quantization::generate::run::{Answerer, Options, start};
 use euhedral_inference_quantization::generate::{Prompt, seed};
 use euhedral_inference_quantization::reference::read_tokenizer;
+use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{ByteSize, ModelSettings, SamplingSettings, Settings};
 
 const WAIT: Duration = Duration::from_secs(20 * 60);

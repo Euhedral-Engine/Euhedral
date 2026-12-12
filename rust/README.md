@@ -112,10 +112,16 @@ Unpack it anywhere and run `bin/euhedral-server --config <file>`: with no `host.
 `docker build -f rust/Dockerfile .` (from the repository root) puts the linux-x64 bundle and `euhedral-health-probe`, the
 image's health check, into the distroless image; see `docs/OPERATIONS.md`.
 
+## Runtime
+
+`euhedral-inference-runtime` (`crates/runtime`) holds the host-side building blocks the higher crates share: `Handoff`, the
+closure frame `OnceFrame`, `HostRuntime` (a lattice with its asynchronous I/O and a pool of closure frames), seeded
+`Random` and `SplittableRandom` generators in the style of Java's (`java_random`), and the file and lattice
+configuration helpers.
+
 ## Quantization
 
-`euhedral-inference-quantization` (`crates/quantization`) is the library behind the quantization tools: seeded `Random` and
-`SplittableRandom` generators in the style of Java's (`java_random`), and the `.npy` and `.npz` formats (`npy`,
+`euhedral-inference-quantization` (`crates/quantization`) is the library behind the quantization tools, with the `.npy` and `.npz` formats (`npy`,
 `npz`). `euhedral-inference-quantize` (`crates/quantize`) is the command line, a binary called `quantization` that
 dispatches the quantization commands. A command whose work is not wired yet exits with code 3; `train-blocks`,
 `train-model` and `rotate` are not part of this tool.

@@ -24,13 +24,13 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::DummyFrame;
 use euhedral_core::generics::LatticeSource;
 use euhedral_graph::Lake;
-use euhedral_inference_engine::lattice_config;
 use euhedral_inference_quantization::calibrate::CalibrateError;
 use euhedral_inference_quantization::calibrate::files::{
     Region, StatesFile, read_states, resume, save, write_checkpoint,
 };
 use euhedral_inference_quantization::calibrate::manifest::{Ledger, Manifest, inspect};
 use euhedral_inference_quantization::resume::{HEADER, Header, ResumeError, Then};
+use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIo;
 

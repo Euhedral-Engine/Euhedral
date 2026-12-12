@@ -1,5 +1,5 @@
 {
-  "checksum": "f202e5b4b8b40b74aaf0e280ed617b14f128ef1c8d5d27b447498a85bae1b53c",
+  "checksum": "4b248e27802aa423db4534e6a9d5f13cf5af0b4e975420fa2ecd17ee1299799c",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -3193,6 +3193,51 @@
         {
           "Library": {
             "crate_name": "euhedral_inference_quantize",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "euhedral-inference-runtime 0.1.0": {
+      "common_attrs": {
+        "deps": [
+          {
+            "id": "euhedral-core 0.1.0",
+            "target": "euhedral_core"
+          },
+          {
+            "id": "euhedral-data-structures 0.1.0",
+            "target": "euhedral_data_structures"
+          },
+          {
+            "id": "euhedral-graph 0.1.0",
+            "target": "euhedral_graph"
+          },
+          {
+            "id": "euhedral-hardware-utils 0.1.0",
+            "target": "euhedral_hardware_utils"
+          },
+          {
+            "id": "euhedral-io 0.1.0",
+            "target": "euhedral_io"
+          }
+        ],
+        "deps_dev": [
+          {
+            "id": "tempfile 3.27.0",
+            "target": "tempfile"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "euhedral_inference_runtime",
+      "name": "euhedral-inference-runtime",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "euhedral_inference_runtime",
             "crate_root": "src/lib.rs"
           }
         }
@@ -10931,6 +10976,7 @@
     "euhedral-inference-hub-deps 0.1.0": "rust/crates/hub-deps",
     "euhedral-inference-quantization 0.1.0": "rust/crates/quantization",
     "euhedral-inference-quantize 0.1.0": "rust/crates/quantize",
+    "euhedral-inference-runtime 0.1.0": "rust/crates/runtime",
     "euhedral-inference-server 0.1.0": "rust/crates/server",
     "euhedral-inference-settings 0.1.0": "rust/crates/settings",
     "euhedral-inference-tokenizer 0.1.0": "rust/crates/tokenizer",

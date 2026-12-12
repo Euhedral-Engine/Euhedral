@@ -7,7 +7,6 @@ pub mod flash;
 pub mod formats;
 mod frames;
 pub mod generation;
-pub mod handoff;
 pub mod kernels;
 pub mod model;
 pub mod pass_assembler;
@@ -25,8 +24,5 @@ mod warmup;
 pub mod workspace;
 
 pub use composite::{Composite, Replacement};
-pub use handoff::{Handoff, TimedOut};
-pub use runtime::{
-    EngineRuntime, ReadyHandoff, RuntimeOwner, StartupReport, Teardown, fragment_config, lattice_config,
-};
+pub use runtime::{EngineRuntime, ReadyHandoff, RuntimeOwner, StartupReport, Teardown};
 pub use warmup::Warmed;

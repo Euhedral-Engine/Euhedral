@@ -28,14 +28,14 @@ use std::time::{Duration, Instant};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
 use euhedral_graph::Lake;
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationOutcome, GenerationRequest, HiddenSink, Speculation,
 };
-use euhedral_inference_engine::lattice_config;
 use euhedral_inference_quantization::corpus::{self, Entry, Sequence, Writer};
 use euhedral_inference_quantization::generate::run::{Answerer, Options, start};
 use euhedral_inference_quantization::generate::{GenerateError, Prompt, Summary, answers_greedily, seed};
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{ModelSettings, SamplingSettings, Settings};
 use euhedral_io::AsyncIo;
 
@@ -466,7 +466,7 @@ fn expected(prompt: &Prompt, sampled: bool) -> Sequence {
     }
 }
 
-fn wait<T>(done: &euhedral_inference_engine::Handoff<T>) -> T {
+fn wait<T>(done: &euhedral_inference_runtime::Handoff<T>) -> T {
     done.wait(Duration::from_secs(60)).expect("the run never ended")
 }
 

@@ -29,8 +29,8 @@ use super::buffers::{Carver, FlashRegions, ScratchSizes, StreamShape, bf16_bytes
 use super::linear::{Nvfp4Device, Nvfp4Weight};
 use super::sequence::{Op, OpList, queue_all};
 use super::{FlashError, Weight, ops};
-use crate::handoff::Handoff;
 use crate::stages::{Launch, Quantum, fatal};
+use euhedral_inference_runtime::Handoff;
 
 /// The ids of a quantum's rows and the context after them.
 #[derive(Debug)]

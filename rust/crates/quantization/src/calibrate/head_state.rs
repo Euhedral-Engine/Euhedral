@@ -10,7 +10,7 @@ use std::mem::take;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 
 use super::CalibrateError;
 use super::driver::Then;

@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_graph::Lake;
-use euhedral_inference_engine::lattice_config;
 use euhedral_inference_quantization::weight_cache::{Backend, HostFrames, Key, LoadError, WeightCache};
+use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{ModelSettings, Settings};
 
 const DEADLINE: Duration = Duration::from_secs(30);

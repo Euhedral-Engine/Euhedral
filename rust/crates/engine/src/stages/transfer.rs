@@ -10,9 +10,9 @@ use euhedral_inference_cuda::{DevicePtr, HostWeightsArena, KernelOps, PinnedBuff
 
 use super::{Launch, Quantum, fatal, run_stage};
 use crate::frames::{Kind, step};
-use crate::handoff::Handoff;
 use crate::residency::disk::{Claimed, DiskError, DiskReader, DiskUse, FailHandle};
 use crate::residency::offload::WindowGeometry;
+use euhedral_inference_runtime::Handoff;
 
 /// Copies one weight from the pinned host arena into a staging slot.
 ///

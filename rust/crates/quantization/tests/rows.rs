@@ -19,11 +19,11 @@ use std::time::Duration;
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
 use euhedral_graph::Lake;
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, LogitsSink};
-use euhedral_inference_engine::lattice_config;
 use euhedral_inference_quantization::kld::{self, Reference};
 use euhedral_inference_quantization::rows::{ReferenceRows, RowInput, RowSink, RowTask};
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIo;
 

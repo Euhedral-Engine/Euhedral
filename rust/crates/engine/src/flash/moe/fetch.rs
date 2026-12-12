@@ -16,9 +16,9 @@ use euhedral_graph::{Gate, GateRef, Stage, StageCx, StageError, Submitted};
 use super::host::MoeHost;
 use super::layer::MoeLayer;
 use super::source::Arrived;
-use crate::handoff::Handoff;
 use crate::residency::experts::ExpertId;
 use crate::stages::fatal;
+use euhedral_inference_runtime::Handoff;
 
 /// The fetch of the `index`-th expert of a layer's block.
 #[derive(Debug)]

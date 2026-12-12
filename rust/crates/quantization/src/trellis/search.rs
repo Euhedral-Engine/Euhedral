@@ -5,7 +5,7 @@
 use std::array::from_fn;
 use std::cmp::Ordering;
 
-use crate::java_random::SplittableRandom;
+use euhedral_inference_runtime::java_random::SplittableRandom;
 
 /// The share of the mean Hessian diagonal added as damping, and (twice) per Cholesky retry.
 pub const SIGMA_REG: f64 = 0.025;

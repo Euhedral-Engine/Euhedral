@@ -68,7 +68,6 @@ use super::request::{
 use super::sampled::{Answered, Guarded, LeasedRow, Prepared, Sampled, SampledRows, prepare_frame, sample_frame};
 use super::teacher_forced::LogitsSink;
 use crate::frames::{Kind, step};
-use crate::handoff::Handoff;
 use crate::model::ModelConfig;
 use crate::prefix::{
     CopyJob, FIRST_COPY_SERIAL, Hit, NodeId, PrefixCacheHandle, PromptCheckpoints, RestoreError, Restored,
@@ -85,6 +84,7 @@ use crate::stages::{
 use crate::state::kv::KvRetained;
 use crate::state::{Flight, SequenceId, SequenceState};
 use crate::workspace::Workspace;
+use euhedral_inference_runtime::Handoff;
 
 /// Decode quanta that start below this position overlap their launches with the quantum before them.
 pub(super) const OVERLAP_MAX_START_POSITION: u64 = 1024;

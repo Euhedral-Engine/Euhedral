@@ -46,9 +46,7 @@ use euhedral_inference_cuda::{
     CudaError, CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, LaneOps, PinnedPool, SubmitMode,
 };
 use euhedral_inference_edrl::{LayerType, ModelMetadata, TensorDataType, WeightFormat, WeightLayout};
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_engine::formats::{LinearFormat, LinearMode, ScratchRegion, TokenEmbedding};
-use euhedral_inference_engine::lattice_config;
 use euhedral_inference_engine::model::{ModelConfig, Residence, WeightRef};
 use euhedral_inference_engine::stages::attention::{AttentionCausal, KvAppend, KvSource, QkNormRope};
 use euhedral_inference_engine::stages::elementwise::{ResidualAdd, Swiglu};
@@ -67,6 +65,8 @@ use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
 use euhedral_inference_engine::state::released::ReleasedBuffers;
 use euhedral_inference_engine::state::{KvView, SequenceDevice, SequenceState};
 use euhedral_inference_engine::workspace::{BufferSlot, Workspace, WorkspaceRows};
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{Auto, GdnPromptRecurrence, KvFormat, ModelSettings, Settings};
 
 // The rig.

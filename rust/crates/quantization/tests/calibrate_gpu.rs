@@ -20,7 +20,6 @@ use std::sync::Arc;
 
 use checkpoint_support::World;
 use euhedral_inference_cuda::DeviceBuffer;
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_quantization::calibrate::rounding::{Ended, Linear, RoundSettings, Services, round_all};
 use euhedral_inference_quantization::calibrate::{CalibrateError, round_order};
 use euhedral_inference_quantization::gptq::format::Format;
@@ -28,6 +27,7 @@ use euhedral_inference_quantization::gptq::state::QuantState;
 use euhedral_inference_quantization::gptq::{GptqSettings, RoundRequest, TensorScales};
 use euhedral_inference_quantization::npy::Npy;
 use euhedral_inference_quantization::recipe::{Quantization, Recipe};
+use euhedral_inference_runtime::Handoff;
 use euhedral_memory::LocationId;
 use gptq_rig::{range_of, rig};
 use serde_json::Value;

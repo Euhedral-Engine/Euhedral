@@ -210,7 +210,7 @@ pub(crate) fn planned(rows: u32, ids: &[i32]) -> Arc<BlockPlan> {
 }
 
 use super::host::{MoeHost, MoeWork};
-use crate::handoff::Handoff;
+use euhedral_inference_runtime::Handoff;
 
 /// A quantum as the MoE stages see it: the plan, the router's picks, the words of the description and the work the
 /// stages queue, which is logged and answered from a script.

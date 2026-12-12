@@ -11,8 +11,9 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{Lake, Sequencer, Slot, Ticket, UnitGuard};
+use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, LogitsSink};
-use euhedral_inference_engine::{EngineRuntime, Handoff};
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::AsyncIo;
 
 use super::partial::{Mark, Partial, RowFile};
