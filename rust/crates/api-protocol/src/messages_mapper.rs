@@ -13,12 +13,14 @@ use crate::generation::{Defaults, GenerationRequest, GenerationSettings, Samplin
 use crate::json::JsonValue;
 use crate::pipeline::ToolChoice;
 use crate::response_format::ResponseFormat;
-use crate::responses_mapper::present;
+
+use crate::ToolDefinition;
+use crate::fields::{check_keys, member};
 use crate::served_model::require_served_model;
 use crate::template::{AssistantMessage, ContentPart, Effort, Message, TemplateOptions, ToolCall};
-use crate::tool_calling::{FunctionTool, ToolCalling, check_keys, is_parameter_name, member, parameters};
-use crate::tool_definition::ToolDefinition;
+use crate::tool_calling::{FunctionTool, ToolCalling, is_parameter_name, parameters};
 use crate::tool_results::ToolResults;
+use crate::wire::present;
 
 /// The most stop sequences a Messages request may carry.
 const MAX_STOP_SEQUENCES: usize = 32;
@@ -726,4 +728,5 @@ fn sampling(request: &MessagesRequest, defaults: &Defaults) -> Result<Sampling, 
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/messages_mapper.rs"]
 mod tests;

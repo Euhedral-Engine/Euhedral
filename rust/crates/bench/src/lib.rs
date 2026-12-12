@@ -1,5 +1,5 @@
-//! The benchmark: its configuration files and result rows, the deterministic prompt corpora
-//! ([`prompt`]) that reproduce its prompts byte for byte, and the runner that measures this engine on them.
+//! The benchmark: its configuration files and result rows, and the runner that measures this engine on the
+//! deterministic prompt corpora of [`euhedral_inference_tokenizer::prompt`].
 //!
 //! The quality tools ([`score`], [`drift`]) read a llama.cpp reference (the quantization library's `kld`) or compare two
 //! runs, scoring the engine's logits rows in `host` lake frames (its `rows`).
@@ -17,7 +17,6 @@ pub mod cpus;
 pub mod drift;
 pub mod dump;
 pub mod metrics;
-pub mod prompt;
 pub mod result;
 pub mod run;
 pub mod score;

@@ -5,11 +5,11 @@
 //! case. An assistant message's `tool_calls` are OpenAI's: `function.name` and `function.arguments`, a JSON object
 //! or its text. A tool is any JSON object; the template prints it as written, keys in the order of the record. The `id` is a string or an integer.
 
-use euhedral_inference_api_protocol::json::JsonValue;
-use euhedral_inference_api_protocol::template::{
+use euhedral_inference_tokenizer::Tokenizer;
+use euhedral_inference_tokenizer::json::JsonValue;
+use euhedral_inference_tokenizer::template::{
     AssistantMessage, ContentPart, Message, TemplateOptions, ToolCall, render_tool_objects,
 };
-use euhedral_inference_tokenizer::Tokenizer;
 
 use super::Prompt;
 

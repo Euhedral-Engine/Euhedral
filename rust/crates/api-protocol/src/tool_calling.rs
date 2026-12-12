@@ -5,10 +5,12 @@
 
 use std::collections::HashSet;
 
+use crate::ToolDefinition;
 use crate::error::ApiError;
+pub use crate::fields::is_function_name;
+use crate::fields::{check_keys, member};
 use crate::json::JsonValue;
 use crate::pipeline::{ToolChoice, ToolOptions};
-use crate::tool_definition::ToolDefinition;
 
 /// One validated function tool, from any API surface. `strict` tools have their arguments generated under their
 /// full schema, the others only as a JSON object. `parameters_param` names the schema's request field in errors.
@@ -165,23 +167,6 @@ fn bad_choice() -> ApiError {
         "'tool_choice' must be 'none', 'auto', 'required', or a function choice.",
         Some("tool_choice"),
     )
-}
-
-/// A member of an object that is present and not null.
-pub(crate) fn member<'a>(object: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
-    object.get(key).filter(|value| **value != JsonValue::Null)
-}
-
-/// The first member of `object` whose name is not in `known` is an unrecognized argument at `path`.
-pub(crate) fn check_keys(object: &JsonValue, known: &[&str], path: &str) -> Result<(), ApiError> {
-    if let JsonValue::Object(members) = object {
-        for (key, _) in members {
-            if !known.contains(&key.as_str()) {
-                return Err(ApiError::unrecognized_argument(&format!("{path}.{key}")));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn named_function(choice: &JsonValue, names: &HashSet<String>) -> Result<String, ApiError> {
@@ -355,14 +340,6 @@ pub fn parameters<'a>(value: Option<&'a JsonValue>, path: &str) -> Result<Option
         }
     }
     Ok(Some(value))
-}
-
-/// OpenAI's function-name rule, which every surface's tools follow: 1-64 of `a-z`, `A-Z`, `0-9`, `_` and `-`.
-pub fn is_function_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 /// A parameter is written as `<parameter=NAME>`, so its name cannot hold the tag's delimiters.

@@ -20,7 +20,7 @@ use euhedral_inference_tokenizer::Tokenizer;
 
 use crate::await_value;
 use crate::config::ConfigError;
-use crate::prompt::chat;
+use euhedral_inference_tokenizer::prompt::chat;
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ConfigError> {
     Err(ConfigError::Invalid(message.into()))

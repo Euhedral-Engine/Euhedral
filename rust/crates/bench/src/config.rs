@@ -23,9 +23,9 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::cpus::{CpuSelection, CpuTopology, ResolvedCpus};
-use crate::prompt::PromptCorpus;
-use crate::prompt::words::DEFAULT_SEED;
 use crate::result::civil;
+use euhedral_inference_tokenizer::prompt::PromptCorpus;
+use euhedral_inference_tokenizer::prompt::words::DEFAULT_SEED;
 
 /// The longest sequence the engine keeps device memory for when the file does not say.
 pub const DEFAULT_MAX_CONTEXT_TOKENS: u32 = 32768;

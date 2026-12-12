@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::slice;
 
 use crate::error::ApiError;
+use crate::fields::{check_keys, is_function_name, member};
 use crate::generation::{Defaults, GenerationRequest, GenerationSettings, Sampling};
 use crate::json::JsonValue;
 use crate::openai::{ChatCompletionRequest, ChatMessage};
@@ -15,7 +16,7 @@ use crate::reasoning;
 use crate::response_format::ResponseFormat;
 use crate::served_model::require_served_model;
 use crate::template::{AssistantMessage, ContentPart, Message, Role, ToolCall};
-use crate::tool_calling::{ToolCalling, check_keys, is_function_name, is_parameter_name, member};
+use crate::tool_calling::{ToolCalling, is_parameter_name};
 use crate::tool_results::ToolResults;
 
 /// The most stop sequences a Chat Completions request may carry.

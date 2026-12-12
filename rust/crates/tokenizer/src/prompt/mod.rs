@@ -7,7 +7,7 @@
 pub mod chat;
 pub mod words;
 
-use euhedral_inference_tokenizer::{Tokenizer, TokenizerError};
+use crate::{Tokenizer, TokenizerError};
 use sha2::{Digest, Sha256};
 
 /// One prompt: its text, the IDs a session encodes for it (model special tokens included) and the text's SHA-256.

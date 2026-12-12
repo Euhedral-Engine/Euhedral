@@ -18,7 +18,6 @@ euhedral-data-structures.workspace = true
 euhedral-gpu = { workspace = true, features = ["cuda"] }
 euhedral-graph.workspace = true
 euhedral-hashing.workspace = true
-euhedral-inference-api-protocol = { path = "../api-protocol" }
 euhedral-inference-cuda = { path = "../cuda" }
 euhedral-inference-edrl = { path = "../edrl" }
 euhedral-inference-engine = { path = "../engine" }

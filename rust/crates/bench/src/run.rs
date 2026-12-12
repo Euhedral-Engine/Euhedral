@@ -26,10 +26,10 @@ use sha2::{Digest, Sha256};
 use crate::await_value;
 use crate::config::{ConfigError, Options, Scenario, ScenarioKind, SpeculationMode};
 use crate::metrics::{self, Ending, Pass, Phase, QuantumRecord, Recorder, Step};
-use crate::prompt::Prompt;
 use crate::result::{
     self, Fork, GpuMemory, IMPLEMENTATION, Provenance, Row, SCHEMA, SCHEMA_VERSION, ScenarioRecord, TOOL, iso_instant,
 };
+use euhedral_inference_tokenizer::prompt::Prompt;
 
 /// The prompts of every scenario, built once per distinct target length.
 #[derive(Debug)]

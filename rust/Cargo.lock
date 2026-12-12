@@ -674,7 +674,6 @@ dependencies = [
  "euhedral-gpu",
  "euhedral-graph",
  "euhedral-hashing",
- "euhedral-inference-api-protocol",
  "euhedral-inference-cuda",
  "euhedral-inference-edrl",
  "euhedral-inference-engine",
@@ -754,8 +753,10 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "euhedral-inference-edrl",
+ "euhedral-inference-runtime",
  "serde",
  "serde_json",
+ "sha2",
  "test-support",
  "thiserror",
  "tokenizers",
