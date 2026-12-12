@@ -3,9 +3,10 @@
 //! The backend holds a number of sequences ([`Backend::max_active_generations`]); a request that finds them all busy
 //! waits in order, up to [`Limits::max_queued`], and is refused when the queue is full. A request is refused with the
 //! timeout error when it has waited longer than [`Limits::queue_limit`] or has been in the server longer than
-//! [`Limits::request_limit`] (a running one is interrupted instead); it leaves the queue when its owner cancels it;
-//! and [`Admission::stop`] refuses the waiting ones, interrupts the running ones and reports when every slot is free or
-//! [`Limits::shutdown_limit`] has passed.
+//! [`Limits::request_limit`] (a running one is interrupted instead); it leaves the queue when its owner cancels it.
+//! [`Admission::drain`] refuses every new offer and reports when the requests in flight (the waiting ones included)
+//! have finished; [`Admission::force`] also refuses the waiting ones and interrupts the running ones, and reports when
+//! every slot is free. Neither has a timeout: the owner that wants one calls `force` when it passes.
 //!
 //! **Who owns what.** The state (the waiting queue, the running entries, the stop) has one owner at a time: a
 //! [`ClaimCell`]. Every operation from outside (an offer, a release, a cancel, a stop, a timer that fired) is a command
@@ -20,7 +21,7 @@
 //! still runs its work, on the thread that dropped it: no entry is left without its start or its refusal, and no
 //! continuation is dropped.
 //!
-//! **Time.** The limits are timers of the lattice ([`Completions::at`]), never sleeps. At most the earliest deadline
+//! **Time.** The limits are timers of the lattice ([`Timers`]), never sleeps. At most the earliest deadline
 //! is armed; a timer that fires posts a sweep command, and the turn that handles it expires what is due and arms the
 //! next deadline. A timer cannot be cancelled, so one armed for an entry that finished early fires, finds nothing due
 //! and arms the next.
@@ -33,17 +34,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
-use euhedral_graph::Completions;
 use euhedral_inference_api_protocol::ApiError;
 
 use crate::backend::Backend;
-use crate::clock::{Clock, Timers};
 use crate::frames::once_or_refused;
 use crate::limits::Limits;
+use crate::timers::Timers;
 
 /// Turns one drive runs before it hands the rest to a new frame, so that a producer that never stops cannot hold a
 /// worker.
@@ -61,19 +61,14 @@ pub enum Interruption {
     Cancelled,
     /// The request limit passed.
     TimedOut,
-    /// The server is stopping.
+    /// The server is being forced to stop.
     Shutdown,
-    /// The shutdown limit passed and the entry still holds its slot: the last signal. The entry answers with
-    /// [`ApiError::interrupted_by_shutdown`] and releases its slot at once, without waiting for its generation to end.
-    Abandoned,
 }
 
 /// One request's claim on admission. Each entry receives exactly one of [`start`](Entry::start) and
 /// [`refuse`](Entry::refuse), each on a worker and none of them waiting. A started entry is [interrupted](Entry::interrupt)
-/// at most once for a cause ([`Cancelled`](Interruption::Cancelled), [`TimedOut`](Interruption::TimedOut) or
-/// [`Shutdown`](Interruption::Shutdown); the first that happens), and then at most once more with
-/// [`Abandoned`](Interruption::Abandoned) if the shutdown limit passes before it released its slot. An interruption is
-/// decided while the entry runs but delivered by a frame, so it may arrive before `start` has finished and after the
+/// at most once, for a cause ([`Cancelled`](Interruption::Cancelled), [`TimedOut`](Interruption::TimedOut) or
+/// [`Shutdown`](Interruption::Shutdown); the first that happens). An interruption is decided while the entry runs but delivered by a frame, so it may arrive before `start` has finished and after the
 /// entry released its slot: an entry tolerates one late interruption.
 pub trait Entry: Send + Sync + 'static {
     /// A slot is free: run. The entry releases `slot` when its generation has ended on every path (dropping the slot
@@ -137,7 +132,7 @@ pub struct Counts {
     pub waiting: usize,
 }
 
-/// What runs once the stop is done.
+/// What runs once the drain or the forced stop is done.
 type Continuation = Box<dyn FnOnce() + Send>;
 
 enum Command {
@@ -148,7 +143,8 @@ enum Command {
     },
     Release(u64),
     Cancel(u64),
-    Stop(Continuation),
+    Drain(Continuation),
+    Force(Continuation),
     /// A timer fired.
     Sweep,
 }
@@ -174,14 +170,22 @@ struct Running {
     arrived: Instant,
     /// An interruption for a cause was sent; one is enough.
     interrupted: bool,
-    /// The final interruption was sent.
-    abandoned: bool,
+}
+
+/// How far the stop has gone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Nothing is refused for the stop's sake.
+    Open,
+    /// New offers are refused; the requests in flight finish.
+    Draining,
+    /// New offers and the waiting entries are refused; the running ones are interrupted.
+    Forced,
 }
 
 struct Stopping {
-    /// When the stop reports itself done without the running entries; `None` when the limit is out of range.
-    deadline: Option<Instant>,
-    /// The continuations were sent.
+    mode: Mode,
+    /// The continuations were sent: every request in flight has ended.
     done: bool,
     continuations: Vec<Continuation>,
 }
@@ -191,7 +195,7 @@ struct Owner {
     inbox: Consumer<Command, Single>,
     waiting: VecDeque<Queued>,
     running: Vec<Running>,
-    stopping: Option<Stopping>,
+    stopping: Stopping,
     /// The earliest timer armed that has not fired.
     armed: Option<Instant>,
 }
@@ -202,42 +206,41 @@ struct Rules {
     max_queued: usize,
     queue_limit: Option<Duration>,
     request_limit: Duration,
-    shutdown_limit: Duration,
 }
 
 impl Owner {
-    fn turn(&mut self, rules: Rules, clock: &dyn Clock, max_active: usize, effects: &mut Vec<Effect>) {
+    fn turn(&mut self, rules: Rules, now: Instant, max_active: usize, effects: &mut Vec<Effect>) {
         while let Some(command) = self.inbox.poll() {
             match command {
                 Command::Offer { id, entry, arrived } => {
-                    self.offer(rules, clock, max_active, Queued { id, entry, arrived }, effects)
+                    self.offer(rules, now, max_active, Queued { id, entry, arrived }, effects)
                 }
                 Command::Release(id) => self.running.retain(|running| running.id != id),
                 Command::Cancel(id) => self.cancel(id, effects),
-                Command::Stop(continuation) => self.stop(rules, clock, continuation, effects),
+                Command::Drain(continuation) => self.stop(Mode::Draining, continuation, effects),
+                Command::Force(continuation) => self.stop(Mode::Forced, continuation, effects),
                 Command::Sweep => self.armed = None,
             }
         }
-        let now = clock.now();
         self.expire(rules, now, effects);
-        self.promote(clock, max_active, effects);
-        self.finish_stop(now, effects);
+        self.promote(now, max_active, effects);
+        self.finish_stop(effects);
         self.arm(rules, effects);
     }
 
     fn offer(
         &mut self,
         rules: Rules,
-        clock: &dyn Clock,
+        now: Instant,
         max_active: usize,
         Queued { id, entry, arrived }: Queued,
         effects: &mut Vec<Effect>,
     ) {
-        if self.stopping.is_some() {
+        if self.stopping.mode != Mode::Open {
             return effects.push(Effect::Refuse(entry, ApiError::shutting_down()));
         }
         if self.running.len() < max_active && self.waiting.is_empty() {
-            return self.run(clock, id, entry, arrived, effects);
+            return self.run(now, id, entry, arrived, effects);
         }
         if self.waiting.len() < rules.max_queued {
             self.waiting.push_back(Queued { id, entry, arrived });
@@ -246,13 +249,12 @@ impl Owner {
         }
     }
 
-    fn run(&mut self, clock: &dyn Clock, id: u64, entry: Arc<dyn Entry>, arrived: Instant, effects: &mut Vec<Effect>) {
+    fn run(&mut self, now: Instant, id: u64, entry: Arc<dyn Entry>, arrived: Instant, effects: &mut Vec<Effect>) {
         self.running.push(Running {
             id,
             entry: entry.clone(),
-            arrived: if entry.limit_from_start() { clock.now() } else { arrived },
+            arrived: if entry.limit_from_start() { now } else { arrived },
             interrupted: false,
-            abandoned: false,
         });
         effects.push(Effect::Start(entry, id));
     }
@@ -271,27 +273,26 @@ impl Owner {
         }
     }
 
-    fn stop(&mut self, rules: Rules, clock: &dyn Clock, continuation: Continuation, effects: &mut Vec<Effect>) {
-        if let Some(stopping) = &mut self.stopping {
-            if stopping.done {
-                effects.push(Effect::Stopped(vec![continuation]));
-            } else {
-                stopping.continuations.push(continuation);
-            }
+    /// Moves the stop to `mode` (never back), and keeps `continuation` for the moment every request in flight has ended.
+    fn stop(&mut self, mode: Mode, continuation: Continuation, effects: &mut Vec<Effect>) {
+        if self.stopping.done {
+            effects.push(Effect::Stopped(vec![continuation]));
             return;
         }
-        self.stopping = Some(Stopping {
-            deadline: clock.now().checked_add(rules.shutdown_limit),
-            done: false,
-            continuations: vec![continuation],
-        });
-        for queued in self.waiting.drain(..) {
-            effects.push(Effect::Refuse(queued.entry, ApiError::shutting_down()));
+        self.stopping.continuations.push(continuation);
+        if self.stopping.mode == Mode::Open {
+            self.stopping.mode = Mode::Draining;
         }
-        for running in &mut self.running {
-            if !running.interrupted {
-                running.interrupted = true;
-                effects.push(Effect::Interrupt(running.entry.clone(), Interruption::Shutdown));
+        if mode == Mode::Forced && self.stopping.mode != Mode::Forced {
+            self.stopping.mode = Mode::Forced;
+            for queued in self.waiting.drain(..) {
+                effects.push(Effect::Refuse(queued.entry, ApiError::shutting_down()));
+            }
+            for running in &mut self.running {
+                if !running.interrupted {
+                    running.interrupted = true;
+                    effects.push(Effect::Interrupt(running.entry.clone(), Interruption::Shutdown));
+                }
             }
         }
     }
@@ -319,39 +320,23 @@ impl Owner {
     }
 
     /// Starts waiting entries, in order, while slots are free.
-    fn promote(&mut self, clock: &dyn Clock, max_active: usize, effects: &mut Vec<Effect>) {
-        if self.stopping.is_some() {
-            return;
-        }
+    fn promote(&mut self, now: Instant, max_active: usize, effects: &mut Vec<Effect>) {
         while self.running.len() < max_active {
             let Some(queued) = self.waiting.pop_front() else {
                 return;
             };
-            self.run(clock, queued.id, queued.entry, queued.arrived, effects);
+            self.run(now, queued.id, queued.entry, queued.arrived, effects);
         }
     }
 
-    /// Reports the stop once every slot is free or the shutdown limit passed.
-    fn finish_stop(&mut self, now: Instant, effects: &mut Vec<Effect>) {
-        let Some(stopping) = &mut self.stopping else {
-            return;
-        };
-        if stopping.done {
+    /// Reports the stop once every request in flight has ended: nothing runs and nothing waits.
+    fn finish_stop(&mut self, effects: &mut Vec<Effect>) {
+        let stopping = &mut self.stopping;
+        if stopping.mode == Mode::Open || stopping.done || !self.running.is_empty() || !self.waiting.is_empty() {
             return;
         }
-        let late = stopping.deadline.is_some_and(|deadline| deadline <= now);
-        if late {
-            for running in &mut self.running {
-                if !running.abandoned {
-                    running.abandoned = true;
-                    effects.push(Effect::Interrupt(running.entry.clone(), Interruption::Abandoned));
-                }
-            }
-        }
-        if self.running.is_empty() || late {
-            stopping.done = true;
-            effects.push(Effect::Stopped(take(&mut stopping.continuations)));
-        }
+        stopping.done = true;
+        effects.push(Effect::Stopped(take(&mut stopping.continuations)));
     }
 
     /// Arms a timer for the earliest deadline, unless one at least as early is armed.
@@ -371,12 +356,6 @@ impl Owner {
         for running in self.running.iter().filter(|running| !running.interrupted) {
             consider(running.arrived, rules.request_limit);
         }
-        if let Some(stopping) = &self.stopping
-            && !stopping.done
-            && let Some(deadline) = stopping.deadline
-        {
-            next = Some(next.map_or(deadline, |earliest| earliest.min(deadline)));
-        }
         if let Some(deadline) = next
             && self.armed.is_none_or(|armed| deadline < armed)
         {
@@ -392,7 +371,7 @@ struct Shared {
     /// Weak: a frame queued in the sink holds this state, so a strong reference would be a cycle if the sink is
     /// detached with frames queued.
     sink: Weak<QueueIngestSink>,
-    clock: Arc<dyn Clock>,
+    timers: Arc<Timers>,
     inbox: Producer<Command, Multi>,
     owner: ClaimCell<Owner>,
     /// A command was posted that no turn has taken yet.
@@ -431,7 +410,7 @@ impl Shared {
     }
 
     /// Offers a frame to the sink; with the sink gone the frame is dropped, which runs its work in place.
-    fn offer_frame(&self, frame: Box<dyn Frame>) {
+    fn offer_frame(&self, frame: FrameBox) {
         if let Some(sink) = self.sink.upgrade() {
             drop(sink.offer(frame));
         }
@@ -446,7 +425,7 @@ impl Shared {
             let mut effects = Vec::new();
             claim.turn(
                 self.rules,
-                self.clock.as_ref(),
+                self.timers.now(),
                 self.backend.max_active_generations().max(1),
                 &mut effects,
             );
@@ -497,14 +476,11 @@ impl Shared {
             }),
             Effect::Arm(deadline) => {
                 let me = self.me.clone();
-                self.clock.at(
-                    deadline,
-                    once_or_refused(move |ran| {
-                        if ran && let Some(shared) = me.upgrade() {
-                            shared.post(Command::Sweep);
-                        }
-                    }),
-                );
+                self.timers.at(deadline, move |ran| {
+                    if ran && let Some(shared) = me.upgrade() {
+                        shared.post(Command::Sweep);
+                    }
+                });
             }
         }
     }
@@ -519,12 +495,15 @@ impl Drop for Shared {
                 owner.waiting.push_back(Queued {
                     id: 0,
                     entry,
-                    arrived: self.clock.now(),
+                    arrived: self.timers.now(),
                 });
             }
         }
         for queued in owner.waiting.drain(..) {
             queued.entry.refuse(ApiError::shutting_down());
+        }
+        for continuation in take(&mut owner.stopping.continuations) {
+            continuation();
         }
     }
 }
@@ -545,22 +524,13 @@ impl Debug for Admission {
 
 impl Admission {
     /// An admission over `backend`'s slots with the limits of `limits`. Its frames go through `sink` and its timers
-    /// through `timers`; both must be attached to the lattice and outlive the admission's work.
+    /// through `timers`; both must be attached to the lattice and outlive the admission's work. The moments it reads,
+    /// and the arrival it is told, are the timers' clock's.
     pub fn new(
         backend: Arc<dyn Backend>,
         limits: &Limits,
         sink: Arc<QueueIngestSink>,
-        timers: Arc<Completions>,
-    ) -> Admission {
-        Admission::with_clock(backend, limits, sink, Arc::new(Timers::new(timers)))
-    }
-
-    /// As [`new`](Admission::new), on `clock`: the moments admission reads and the timers it arms are the clock's.
-    pub fn with_clock(
-        backend: Arc<dyn Backend>,
-        limits: &Limits,
-        sink: Arc<QueueIngestSink>,
-        clock: Arc<dyn Clock>,
+        timers: Arc<Timers>,
     ) -> Admission {
         let queue = MpscQueue::<Command>::new(COMMANDS_PER_CHUNK);
         let inbox = queue.producer();
@@ -568,7 +538,11 @@ impl Admission {
             inbox: queue.consumer(),
             waiting: VecDeque::new(),
             running: Vec::new(),
-            stopping: None,
+            stopping: Stopping {
+                mode: Mode::Open,
+                done: false,
+                continuations: Vec::new(),
+            },
             armed: None,
         };
         let shared = Arc::new_cyclic(|me| Shared {
@@ -577,10 +551,9 @@ impl Admission {
                 max_queued: limits.max_queued,
                 queue_limit: limits.queue_limit,
                 request_limit: limits.request_limit,
-                shutdown_limit: limits.shutdown_limit,
             },
             sink: Arc::downgrade(&sink),
-            clock,
+            timers,
             inbox,
             owner: ClaimCell::new(owner),
             pending: AtomicBool::new(false),
@@ -594,13 +567,13 @@ impl Admission {
 
     /// The moment now, on the clock admission reads: the arrival of a request is told in it.
     pub fn now(&self) -> Instant {
-        self.shared.clock.now()
+        self.shared.timers.now()
     }
 
     /// Offers `entry`: it starts when a slot is free (first come, first served), or is refused with the error that
     /// says why. Returns at once; the request limit counts from this call.
     pub fn offer(&self, entry: Arc<dyn Entry>) -> Handle {
-        self.offer_at(entry, self.shared.clock.now())
+        self.offer_at(entry, self.shared.timers.now())
     }
 
     /// Offers `entry` as [`offer`](Admission::offer) does, for a request that arrived at `arrived`: the request limit
@@ -618,12 +591,19 @@ impl Admission {
         self.shared.post(Command::Cancel(handle.0));
     }
 
-    /// Stops admission. From now on every offer is refused with [`ApiError::shutting_down`]; the waiting entries are
+    /// Drains admission. From now on every offer is refused with [`ApiError::shutting_down`]; the requests in flight,
+    /// the waiting ones included, finish. `then` runs, on a worker, once none is left (at once when none is, or when
+    /// the stop already finished). Nothing interrupts a request: the caller forces the stop with
+    /// [`force`](Admission::force) when it wants the requests cut.
+    pub fn drain(&self, then: impl FnOnce() + Send + 'static) {
+        self.shared.post(Command::Drain(Box::new(then)));
+    }
+
+    /// Forces admission to stop: every offer is refused with [`ApiError::shutting_down`], the waiting entries are
     /// refused the same way and the running ones are interrupted with [`Interruption::Shutdown`]. `then` runs, on a
-    /// worker, once every slot is free or [`Limits::shutdown_limit`] has passed, whichever comes first (at once when
-    /// nothing runs, or when a stop already finished).
-    pub fn stop(&self, then: impl FnOnce() + Send + 'static) {
-        self.shared.post(Command::Stop(Box::new(then)));
+    /// worker, once every slot is free (at once when none is held, or when the stop already finished).
+    pub fn force(&self, then: impl FnOnce() + Send + 'static) {
+        self.shared.post(Command::Force(Box::new(then)));
     }
 
     /// How many entries run and wait, as the last turn left them.

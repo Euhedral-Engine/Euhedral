@@ -18,8 +18,8 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 
 use crate::backend::{
-    Backend, BackendError, EncodedPrompt, Generation, GenerationConfig, GenerationResult, Next,
-    OutputSpec, TextListener,
+    Backend, BackendError, EncodedPrompt, Generation, GenerationConfig, GenerationResult, Next, OutputSpec,
+    TextListener,
 };
 use crate::frames::once_or_refused;
 use crate::report::EngineReport;

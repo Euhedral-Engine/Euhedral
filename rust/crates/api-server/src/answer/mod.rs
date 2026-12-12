@@ -3,20 +3,17 @@
 //!
 //! A request is an [`Entry`] of the admission and has an owner that is touched by one turn at a time (see
 //! [`owner`]). Whoever has news posts a command to the owner's inbox and publishes the frame that drives it: the
-//! admission (the entry was started, refused or interrupted), the listener of the generation (text, the end) and the
+//! admission (the entry was started, refused or interrupted), the listener of the generation (the end) and the
 //! transport (the client went away). Nothing runs inside such a call but the hand-off. The owner decides; what it
 //! decides is carried out as frames of their own: the cancellation of a generation, the withdrawal of a queued
 //! request, and the conclusion, which builds the reply, sends it, records the request and closes the generation and
 //! releases its slot, in that order, so that the slot is freed exactly once on every path.
 //!
-//! The frames of a request after planning are the start (open the generation, launch it), the turns of the owner (one
-//! per hand-off), and the conclusion. A streamed request has the same frames. Its listener leaves the settled text in
-//! a relay (one wake for all that waits, so a fast generation cannot fill the inbox) and the owner turns it into events
-//! (see [`stream`]), which it writes through the transport one piece at a time: the continuation of a write posts the
-//! command that starts the next one, and the events that come meanwhile are held and sent together. What is held is
-//! bounded; a client that does not read is cut off and its generation cancelled. The head goes out as soon as the
-//! generation is open; an error after it is an event of the stream, and the conclusion then records the request
-//! without a reply of its own.
+//! A streamed request opens its stream when its generation is open, and the generation's listener writes the settled
+//! text to it as it comes (see [`stream`]): the transport holds what the client has not read, so nothing is held
+//! here. A write the transport refuses (the client left, or the cap on what is held for a stream is reached) drops
+//! the client: the generation is cancelled and the stream reset. The listener gives the stream back to the owner with
+//! the end of the generation; the conclusion completes it, with an in-stream error event when the answer is an error.
 
 mod owner;
 mod reply;
@@ -26,10 +23,10 @@ use std::fmt::{self, Debug, Formatter};
 use std::mem::take;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 use euhedral_data_structures::sync::ClaimCell;
@@ -37,28 +34,34 @@ use euhedral_inference_api_protocol::pipeline::{
     MalformedToolCall, Piece, PipelineError, PipelineOptions, TextPipeline,
 };
 use euhedral_inference_api_protocol::{ApiError, Surface};
-use euhedral_net::{Responder, no_work};
+use euhedral_net::DetachedResponder;
 use log::{error, info, warn};
 
 #[cfg(feature = "test-support")]
 use self::owner::Fault;
-use self::owner::{Batch, Command, Effect, Ending, Opened, Owner, Relay, Settled};
+use self::owner::{Command, Effect, Ending, Opened, Owner, Settled};
 use self::reply::{Completed, body};
-use self::stream::Encoder;
+use self::stream::{Encoder, Streamer, head};
 use crate::admission::{Admission, Counts, Entry, Interruption, Slot};
 use crate::backend::{Backend, BackendError, Generation, GenerationResult, TextListener};
-use crate::frames::{once, once_or_refused};
-use crate::limits::Limits;
-use crate::metrics::{Api, ConstraintFailure, FinishReason, Generation as Finished, Metrics, Outcome, RequestTimer};
 use crate::endpoint::Endpoint;
+use crate::frames::{once, once_or_refused};
+use crate::http_reply::{error_reply, json};
+use crate::metrics::{Api, ConstraintFailure, FinishReason, Generation as Finished, Metrics, Outcome, RequestTimer};
 use crate::planning::Planned;
-use crate::router::{error_response, json};
 
 /// Turns one drive runs before it hands the rest to a new frame.
 const TURNS_PER_DRIVE: usize = 4;
 
 /// Slots in a chunk of the inbox.
 const COMMANDS_PER_CHUNK: usize = 64;
+
+/// The responder of a request until it is used: the start takes it to open a stream, the owner takes it to answer.
+pub(crate) type Parked = Arc<Mutex<Option<DetachedResponder>>>;
+
+fn take_parked(parked: &Parked) -> Option<DetachedResponder> {
+    parked.lock().unwrap_or_else(|poison| poison.into_inner()).take()
+}
 
 /// The stages' instants of a request, in nanoseconds since the answerer began (the first instant is 1, so that 0 is
 /// "never").
@@ -88,8 +91,10 @@ pub(crate) enum Verdict {
 
 /// The end of a request: the answer, and what is given back after it.
 pub(crate) struct Conclusion {
-    pub(crate) responder: Option<Responder>,
+    pub(crate) responder: Option<DetachedResponder>,
     pub(crate) verdict: Verdict,
+    /// The open stream of a streamed reply: ended with the verdict.
+    streamer: Option<Streamer>,
     /// Closed after the answer: only a generation that ended.
     pub(crate) generation: Option<Arc<dyn Generation>>,
     /// Released last.
@@ -124,10 +129,9 @@ struct Shared {
     api: Api,
     epoch: Instant,
     inbox: Producer<Command, Multi>,
-    /// A stream's relay of settled text from the listener to the owner.
-    relay: Option<(Producer<Batch, Multi>, Arc<Relay>)>,
-    /// The most settled text a stream holds.
-    held_limit: usize,
+    parked: Parked,
+    /// The stream was opened: a client that half-closed its side still reads it.
+    stream_open: AtomicBool,
     owner: ClaimCell<Owner>,
     /// A command was posted that no turn has taken yet.
     pending: AtomicBool,
@@ -158,7 +162,7 @@ impl Shared {
     }
 
     /// Offers a frame to the sink; with the sink gone the frame is dropped, which runs its work in place.
-    fn publish(&self, frame: Box<dyn Frame>) {
+    fn publish(&self, frame: FrameBox) {
         if let Some(sink) = self.sink.upgrade() {
             drop(sink.offer(frame));
         }
@@ -177,10 +181,6 @@ impl Shared {
                 // What the turn decided before the panic still stands; the rest is salvaged.
                 if catch_unwind(AssertUnwindSafe(|| claim.salvage(&mut effects))).is_err() {
                     error!(target: "euhedral.requests", "{} {}: salvaging the request failed", self.api.label(), self.planned.id);
-                }
-                #[cfg(feature = "test-support")]
-                if claim.loses_the_wake() {
-                    self.pending.store(false, Ordering::SeqCst);
                 }
                 // Commands the turn did not reach are still queued, and the post that announced them may have been
                 // taken as seen: another turn must drain them, or the generation and the slot are never freed.
@@ -222,36 +222,6 @@ impl Shared {
                 let shared = self.clone();
                 self.publish(once_or_refused(move |_| conclusion.run(&shared)));
             }
-            Effect::OpenStream(responder, head) => {
-                let shared = self.clone();
-                responder.stream(
-                    head,
-                    // Once the head is out the client is found gone by a failed write, not by the transport's
-                    // cancel flag, which a half-closed client also raises.
-                    Box::new(move |opened| {
-                        if opened.is_ok() {
-                            shared.timer.opened();
-                        }
-                        shared.post(Command::Head(opened));
-                        no_work()
-                    }),
-                );
-            }
-            Effect::Write(stream, bytes) => {
-                let shared = self.clone();
-                stream.send(
-                    bytes,
-                    Box::new(move |sent| {
-                        shared.post(Command::Sent(sent));
-                        no_work()
-                    }),
-                );
-            }
-            Effect::End(stream) => {
-                // The head went out as a 200; the end is the last byte.
-                self.timer.finish(200);
-                stream.end();
-            }
         }
     }
 
@@ -264,6 +234,26 @@ impl Shared {
     fn client_gone(&self) {
         self.cut.store(true, Ordering::Release);
         self.post(Command::ClientGone);
+    }
+
+    /// The client half-closed its side: a request that was not answered by a stream is not wanted any more.
+    fn peer_eof(&self) {
+        if !self.stream_open.load(Ordering::Acquire) {
+            self.client_gone();
+        }
+    }
+
+    /// Opens the stream of a streamed reply: `Some(streamer)` with the stream open, `None` when the client is gone.
+    /// Returns `Err` when the owner took the responder to answer before.
+    fn open_stream(&self) -> Result<Option<Streamer>, ()> {
+        let Some(mut responder) = take_parked(&self.parked) else {
+            return Err(());
+        };
+        self.stream_open.store(true, Ordering::Release);
+        Ok(responder.open_stream(head()).ok().map(|sender| {
+            self.timer.opened();
+            Streamer::new(sender, Encoder::new(&self.planned, self.backend.model_id()))
+        }))
     }
 }
 
@@ -281,7 +271,25 @@ impl Entry for Shared {
             Ok(generation) => generation,
             Err(error) => return self.post(Command::Begun(slot, Opened::Failed(error))),
         };
-        self.post(Command::Begun(slot, Opened::Generation(generation.clone())));
+        let (streamer, stream_open) = if self.planned.request.stream {
+            match self.open_stream() {
+                Ok(streamer) => (streamer, true),
+                Err(()) => {
+                    guarded(|| generation.close());
+                    return self.post(Command::Begun(slot, Opened::Skipped));
+                }
+            }
+        } else {
+            (None, false)
+        };
+        let client_left = stream_open && streamer.is_none();
+        self.post(Command::Begun(
+            slot,
+            Opened::Generation(generation.clone(), stream_open),
+        ));
+        if client_left {
+            self.client_gone();
+        }
         let Some(shared) = self.me.upgrade() else {
             return;
         };
@@ -298,13 +306,9 @@ impl Entry for Shared {
             first_token_ns: 0,
             panicked: false,
             done: false,
-            handoff: self.relay.as_ref().map(|(texts, relay)| Handoff {
-                texts: texts.clone(),
-                relay: relay.clone(),
-                limit: self.held_limit,
-                overran: false,
-            }),
+            streamer,
             announced: false,
+            client_dropped: client_left,
         });
         // A panic drops the listener, which reports the end.
         let launched = catch_unwind(AssertUnwindSafe(|| {
@@ -332,32 +336,10 @@ impl Entry for Shared {
 #[cfg(feature = "test-support")]
 pub const OWNER_FAULT_MARKER: &str = "owner-turn-fault";
 
-/// Like [`OWNER_FAULT_MARKER`], but the turn waits for [`release_owner_fault`] before it panics, so that the end of
-/// the generation is queued behind the command it panics on.
-#[cfg(feature = "test-support")]
-pub const OWNER_FAULT_LATE_MARKER: &str = "owner-turn-fault-late";
-
-#[cfg(feature = "test-support")]
-static OWNER_FAULT_RELEASED: AtomicBool = AtomicBool::new(false);
-
-#[cfg(feature = "test-support")]
-static OWNER_FAULT_HELD: AtomicBool = AtomicBool::new(false);
-
-/// Whether an owner turn is held by [`OWNER_FAULT_LATE_MARKER`] (it has handled the launch).
-#[cfg(feature = "test-support")]
-pub fn owner_fault_is_held() -> bool {
-    OWNER_FAULT_HELD.load(Ordering::Acquire)
-}
-
-/// Lets the owner turns held by [`OWNER_FAULT_LATE_MARKER`] panic.
-#[cfg(feature = "test-support")]
-pub fn release_owner_fault() {
-    OWNER_FAULT_RELEASED.store(true, Ordering::Release);
-}
-
 /// The generation's ear. It reads the text through the pipeline, because its calls are serial and come in order: when
 /// the pipeline decides the output is complete (a stop sequence, the call limit, a malformed call) it cancels the
-/// generation before it returns, so what the backend counts is what the answer holds. Then it tells the owner.
+/// generation before it returns, so what the backend counts is what the answer holds. A streamed reply's text goes
+/// to the open stream as it settles. Then it tells the owner.
 struct Listener {
     /// Strong: the answer must be settled and the generation closed even when the request was abandoned meanwhile.
     shared: Arc<Shared>,
@@ -372,20 +354,12 @@ struct Listener {
     panicked: bool,
     /// `finished` was called.
     done: bool,
-    /// The reply is a stream: what the pipeline settles is handed to the owner as it comes.
-    handoff: Option<Handoff>,
-    /// The first text was handed over, with the prompt tokens the prefix cache restored.
+    /// The open stream of a streamed reply.
+    streamer: Option<Streamer>,
+    /// The first text was written, with the prompt tokens the prefix cache restored.
     announced: bool,
-}
-
-/// The listener's side of the relay to the owner of a stream.
-struct Handoff {
-    texts: Producer<Batch, Multi>,
-    relay: Arc<Relay>,
-    /// The most text that may wait for the owner.
-    limit: usize,
-    /// The limit was passed and the owner told.
-    overran: bool,
+    /// The stream refused a write and the owner was told.
+    client_dropped: bool,
 }
 
 impl Listener {
@@ -408,8 +382,8 @@ impl Listener {
         }
     }
 
-    /// Hands the owner what the pipeline settled so far.
-    fn hand_over(&mut self) {
+    /// Writes what the pipeline settled so far to the stream.
+    fn write(&mut self) {
         let cached = (!self.announced).then(|| {
             self.announced = true;
             self.generation
@@ -420,24 +394,26 @@ impl Listener {
         if cached.is_none() && pieces.is_empty() {
             return;
         }
-        let Some(handoff) = &mut self.handoff else {
+        let Some(s) = &mut self.streamer else {
             return;
         };
-        let batch = Batch { pieces, cached };
-        let weight = batch.weight();
-        let unread = handoff.relay.unread.fetch_add(weight, Ordering::SeqCst) + weight;
-        if handoff.texts.offer(batch).is_err() {
-            handoff.relay.unread.fetch_sub(weight, Ordering::SeqCst);
-            error!(target: "euhedral.requests", "{} {}: the text relay refused a batch", self.shared.api.label(), self.shared.planned.id);
-            return;
+        if let Some(cached) = cached {
+            s.encoder.start(cached, &mut s.buf);
         }
-        if !handoff.relay.wake.swap(true, Ordering::SeqCst) {
-            self.shared.post(Command::Text);
+        for piece in &pieces {
+            s.encoder.piece(piece, &mut s.buf);
         }
-        if unread > handoff.limit && !handoff.overran {
-            handoff.overran = true;
+        if !s.flush() {
+            self.drop_client();
+        }
+    }
+
+    /// The stream refuses what is written: the generation is cancelled and the owner is told.
+    fn drop_client(&mut self) {
+        if !self.client_dropped {
+            self.client_dropped = true;
             self.cancel();
-            self.shared.post(Command::Overrun);
+            self.shared.post(Command::ClientGone);
         }
     }
 
@@ -455,9 +431,7 @@ impl Listener {
                     // What the model said before the call is delivered to a stream ahead of the error.
                     let PipelineError::MalformedToolCall { message, cut, emitted } = error;
                     self.parts.extend(emitted);
-                    if self.handoff.is_some() {
-                        self.hand_over();
-                    }
+                    self.write();
                     return Err(MalformedToolCall { message, cut });
                 }
             }
@@ -507,30 +481,34 @@ impl Listener {
             engine_cancelled,
             settled,
             first_token_ns: self.first_token_ns,
+            streamer: self.streamer.take(),
         }
     }
 }
 
 impl TextListener for Listener {
     fn text(&mut self, text: &str) {
-        if self.done || self.panicked || self.failure.is_some() || self.pipeline.ended() {
+        if self.done || self.panicked || self.failure.is_some() || self.pipeline.ended() || self.client_dropped {
             return;
         }
         if catch_unwind(AssertUnwindSafe(|| self.push(text))).is_err() {
             error!(target: "euhedral.requests", "{} {}: the text pipeline panicked", self.shared.api.label(), self.shared.planned.id);
             self.panicked = true;
         }
-        if self.handoff.is_some() {
-            self.hand_over();
-        }
+        self.write();
         if self.panicked || self.failure.is_some() || self.pipeline.ended() {
             self.cancel();
         }
     }
 
     fn prefilled(&mut self) {
-        if self.handoff.is_some() && !self.done {
-            self.shared.post(Command::Prefilled);
+        if self.done || self.client_dropped {
+            return;
+        }
+        if let Some(s) = &mut self.streamer
+            && !s.prefilled()
+        {
+            self.drop_client();
         }
     }
 
@@ -562,17 +540,18 @@ impl Conclusion {
         let Conclusion {
             responder,
             verdict,
+            streamer,
             generation,
             slot,
             timing,
         } = self;
         let ended_ns = shared.nanos();
         let surface = shared.surface;
-        let (response, completed) = match verdict {
+        let (reply, completed) = match verdict {
             Verdict::Silent => (None, None),
             Verdict::Streamed(done) => (None, Some(Record::Answered(done))),
             Verdict::Error { error, outcome, log } => (
-                Some(error_response(&error, surface)),
+                Some(error_reply(&error, surface)),
                 Some(Record::Failed(error, outcome, log)),
             ),
             Verdict::Answer(done) => {
@@ -583,16 +562,24 @@ impl Conclusion {
                 match built {
                     Ok(bytes) => (Some(json(200, bytes)), Some(Record::Answered(done))),
                     Err(error) => (
-                        Some(error_response(&error, surface)),
+                        Some(error_reply(&error, surface)),
                         Some(Record::Failed(error, Outcome::Failed, None)),
                     ),
                 }
             }
         };
-        if let (Some(responder), Some(response)) = (responder, response) {
+        if let Some(streamer) = streamer {
+            // The head went out as a 200; the end of the stream is the last byte.
+            shared.timer.finish(200);
+            let error = match &completed {
+                Some(Record::Failed(error, ..)) => Some(error),
+                _ => None,
+            };
+            guarded(|| streamer.end(error));
+        } else if let (Some(mut responder), Some(reply)) = (responder, reply) {
             guarded(|| {
-                shared.timer.finish(response.status);
-                responder.send(response);
+                shared.timer.finish(reply.head.status);
+                drop(responder.respond(reply.head, reply.body));
             });
         }
         match completed {
@@ -699,7 +686,6 @@ pub struct Answerer {
     admission: Admission,
     sink: Arc<QueueIngestSink>,
     epoch: Instant,
-    held_limit: usize,
 }
 
 impl Debug for Answerer {
@@ -730,15 +716,7 @@ impl Answerer {
             admission,
             sink,
             epoch: Instant::now(),
-            held_limit: Limits::default().max_held_bytes,
         }
-    }
-
-    /// The most text, in bytes of what the model said, that a streamed reply takes in while a write is in flight; past it the generation is
-    /// cancelled and the stream cut.
-    pub fn with_held_limit(mut self, bytes: usize) -> Answerer {
-        self.held_limit = bytes;
-        self
     }
 
     /// How many generations run and wait.
@@ -762,11 +740,11 @@ impl Answerer {
 
     /// Takes a planned request to its answer, a whole reply or a stream: it is offered to the admission at `arrived` (the
     /// request limit counts from there) and `reply` is answered when it ends, or never if the client is gone. Returns
-    /// at once.
+    /// at once. A client that goes away, or that half-closes its side before the stream is open, cancels the request.
     pub fn answer(
         &self,
         planned: Planned,
-        reply: Responder,
+        reply: DetachedResponder,
         surface: Surface,
         arrived: Instant,
         timer: Arc<RequestTimer>,
@@ -776,23 +754,15 @@ impl Answerer {
             .unwrap_or(u64::MAX)
             .saturating_add(1);
         #[cfg(feature = "test-support")]
-        let fault = if planned.prompt.text.contains(OWNER_FAULT_LATE_MARKER) {
-            Fault::AfterFinish
-        } else if planned.prompt.text.contains(OWNER_FAULT_MARKER) {
+        let fault = if planned.prompt.text.contains(OWNER_FAULT_MARKER) {
             Fault::Now
         } else {
             Fault::None
         };
-        let texts = planned
-            .request
-            .stream
-            .then(|| MpscQueue::<Batch>::new(COMMANDS_PER_CHUNK));
-        let relay = texts
-            .as_ref()
-            .map(|queue| (queue.producer(), Arc::new(Relay::default())));
         let queue = MpscQueue::<Command>::new(COMMANDS_PER_CHUNK);
         let inbox = queue.producer();
         let consumer = queue.consumer();
+        let parked: Parked = Arc::new(Mutex::new(None));
         let shared = Arc::new_cyclic(|me: &Weak<Shared>| Shared {
             backend: self.backend.clone(),
             metrics: self.metrics.clone(),
@@ -803,35 +773,40 @@ impl Answerer {
             api,
             epoch: self.epoch,
             inbox,
-            relay,
-            held_limit: self.held_limit,
-            owner: ClaimCell::new(Owner::new(consumer, reply, queued_ns, self.epoch)),
+            parked: parked.clone(),
+            stream_open: AtomicBool::new(false),
+            owner: ClaimCell::new(Owner::new(consumer, parked.clone(), queued_ns, self.epoch)),
             pending: AtomicBool::new(false),
             cut: AtomicBool::new(false),
             me: me.clone(),
             timer,
         });
         // Nothing else holds the claim yet: the request was not offered.
+        #[cfg(feature = "test-support")]
         if let Some(mut claim) = shared.owner.try_claim() {
-            #[cfg(feature = "test-support")]
-            {
-                claim.fault = fault;
-            }
-            let gone = Arc::downgrade(&shared);
-            if let (Some(texts), Some((_, relay))) = (texts, &shared.relay) {
-                claim.stream(
-                    Encoder::new(&shared.planned, self.backend.model_id()),
-                    self.held_limit,
-                    texts.consumer(),
-                    relay.clone(),
-                );
-            }
-            claim.watch(once(move || {
-                if let Some(shared) = gone.upgrade() {
-                    shared.client_gone();
-                }
-            }));
+            claim.fault = fault;
             claim.release_seq_cst();
+        }
+        let gone = Arc::downgrade(&shared);
+        let eof = gone.clone();
+        // A callback that is refused, or dropped unrun, tells nothing: the flags are read after they are registered.
+        drop(reply.on_cancel(once(move || {
+            if let Some(shared) = gone.upgrade() {
+                shared.client_gone();
+            }
+        })));
+        drop(reply.on_peer_eof(once(move || {
+            if let Some(shared) = eof.upgrade() {
+                shared.peer_eof();
+            }
+        })));
+        let canceled = reply.is_canceled();
+        let half_closed = reply.is_peer_eof();
+        *parked.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(reply);
+        if canceled {
+            shared.client_gone();
+        } else if half_closed {
+            shared.peer_eof();
         }
         let handle = self.admission.offer_at(shared.clone(), arrived);
         shared.post(Command::Handle(handle));

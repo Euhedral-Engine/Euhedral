@@ -20,12 +20,15 @@ use euhedral_inference_api_protocol::responses::{
 };
 use euhedral_inference_api_protocol::responses_mapper::encrypt;
 use euhedral_inference_api_protocol::{ApiError, ToJson};
-use euhedral_net::Response as Head;
+use euhedral_net::{
+    HeaderName, HeaderValue, KnownHeader, Piece as Bytes, PieceChain, ProtocolError, ResponseHead, ServerStreamSender,
+};
 
 use super::reply::{count, opening_message, responses_extras, signature};
 use crate::backend::GenerationResult;
+use crate::endpoint::Endpoint;
 use crate::metrics::FinishReason;
-use crate::planning::{Endpoint, Extras, Planned, new_id};
+use crate::planning::{Extras, Planned, new_id};
 
 /// The comment a surface that has no ping event writes while the prompt is prefilled.
 const KEEP_ALIVE: &str = "keep-alive";
@@ -51,11 +54,86 @@ fn comment(out: &mut Vec<u8>, text: &str) {
 }
 
 /// The head of a stream: the status and the headers, with no length; the transport frames the body.
-pub(super) fn head() -> Head {
-    Head::with_status(200)
-        .header("Content-Type", "text/event-stream;charset=UTF-8")
-        .header("Cache-Control", "no-cache")
-        .header("X-Accel-Buffering", "no")
+pub(crate) fn head() -> ResponseHead {
+    let mut head = ResponseHead::new(200);
+    field(&mut head, KnownHeader::ContentType, "text/event-stream;charset=UTF-8");
+    field(&mut head, KnownHeader::CacheControl, "no-cache");
+    if let Ok(name) = HeaderName::from_static("x-accel-buffering") {
+        field(&mut head, name, "no");
+    }
+    head
+}
+
+fn field(head: &mut ResponseHead, name: impl Into<HeaderName>, value: &'static str) {
+    if let Ok(value) = HeaderValue::from_static(value) {
+        head.headers.push(name, value);
+    }
+}
+
+/// The open stream of a streamed reply, with the events that wait to be written to it. The events are written as the
+/// text settles, straight to the transport, which holds what the client has not yet read.
+pub(super) struct Streamer {
+    sender: ServerStreamSender,
+    pub(super) encoder: Encoder,
+    /// The events that were not written yet.
+    pub(super) buf: Vec<u8>,
+    /// The transport refused a write: the client is gone, or reads too slowly for the cap on what is held for it.
+    pub(super) dropped: bool,
+    quanta: usize,
+}
+
+impl Streamer {
+    pub(super) fn new(sender: ServerStreamSender, encoder: Encoder) -> Streamer {
+        Streamer {
+            sender,
+            encoder,
+            buf: Vec::new(),
+            dropped: false,
+            quanta: 0,
+        }
+    }
+
+    /// Writes the waiting events. A refusal (the client is gone, or its stream holds all it may) drops the client:
+    /// returns `false` and writes nothing more.
+    pub(super) fn flush(&mut self) -> bool {
+        if self.dropped {
+            return false;
+        }
+        if self.buf.is_empty() {
+            return true;
+        }
+        let chain = PieceChain::single(Bytes::from(take(&mut self.buf)));
+        if self.sender.send_pieces(chain).is_err() {
+            self.dropped = true;
+        }
+        !self.dropped
+    }
+
+    /// A prefill quantum retired: after the first, and until something else is written, the stream says it is alive.
+    pub(super) fn prefilled(&mut self) -> bool {
+        let seen = self.quanta;
+        self.quanta += 1;
+        if seen > 0 && !self.encoder.started() {
+            self.encoder.keep_alive(&mut self.buf);
+        }
+        self.flush()
+    }
+
+    /// Ends the body: the waiting events, then the in-stream `error` if there is one, then the end of the stream. A
+    /// client that is gone, or that was dropped, gets the stream reset instead.
+    pub(super) fn end(mut self, error: Option<&ApiError>) {
+        let gone = error.is_some_and(|error| error.code == Some("client_closed"));
+        if let Some(error) = error
+            && !gone
+        {
+            self.encoder.error(error, &mut self.buf);
+        }
+        if gone || !self.flush() {
+            drop(self.sender.reset(ProtocolError::Canceled));
+        } else {
+            drop(self.sender.complete());
+        }
+    }
 }
 
 /// The block of an Anthropic stream that is taking text.
