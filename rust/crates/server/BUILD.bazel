@@ -24,10 +24,13 @@ rust_library(
     crate_root = "src/lib.rs",
     deps = [
         "//rust/crates/api-server:euhedral_inference_api_server",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/settings:euhedral_inference_settings",
         "@euhedral_crates//:log",
         "@euhedral_crates//:socket2",
         "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
     ] + select({
         "@platforms//os:windows": [],
         "//conditions:default": [
@@ -81,10 +84,13 @@ rust_binary(
     deps = [
         ":euhedral_inference_server",
         "//rust/crates/api-server:euhedral_inference_api_server",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/settings:euhedral_inference_settings",
         "@euhedral_crates//:log",
         "@euhedral_crates//:socket2",
         "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
     ] + select({
         "@platforms//os:windows": [],
         "//conditions:default": [
@@ -131,10 +137,13 @@ rust_binary(
     deps = [
         ":euhedral_inference_server",
         "//rust/crates/api-server:euhedral_inference_api_server",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/settings:euhedral_inference_settings",
         "@euhedral_crates//:log",
         "@euhedral_crates//:socket2",
         "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
     ] + select({
         "@platforms//os:windows": [],
         "//conditions:default": [
@@ -204,12 +213,15 @@ rust_test(
     deps = [
         ":euhedral_inference_server",
         "//rust/crates/api-server:euhedral_inference_api_server",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/settings:euhedral_inference_settings",
         "//rust/crates/test-support:test_support",
         "@euhedral_crates//:log",
         "@euhedral_crates//:socket2",
         "@euhedral_crates//:tempfile",
         "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
     ] + select({
         "@platforms//os:windows": [],
         "//conditions:default": [
@@ -264,12 +276,15 @@ rust_test(
     deps = [
         ":euhedral_inference_server",
         "//rust/crates/api-server:euhedral_inference_api_server",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/settings:euhedral_inference_settings",
         "//rust/crates/test-support:test_support",
         "@euhedral_crates//:log",
         "@euhedral_crates//:socket2",
         "@euhedral_crates//:tempfile",
         "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
     ] + select({
         "@platforms//os:windows": [],
         "//conditions:default": [
@@ -325,12 +340,15 @@ rust_test(
     deps = [
         ":euhedral_inference_server",
         "//rust/crates/api-server:euhedral_inference_api_server",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/settings:euhedral_inference_settings",
         "//rust/crates/test-support:test_support",
         "@euhedral_crates//:log",
         "@euhedral_crates//:socket2",
         "@euhedral_crates//:tempfile",
         "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
     ] + select({
         "@platforms//os:windows": [],
         "//conditions:default": [
@@ -386,12 +404,15 @@ rust_test(
     deps = [
         ":euhedral_inference_server",
         "//rust/crates/api-server:euhedral_inference_api_server",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/settings:euhedral_inference_settings",
         "//rust/crates/test-support:test_support",
         "@euhedral_crates//:log",
         "@euhedral_crates//:socket2",
         "@euhedral_crates//:tempfile",
         "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
     ] + select({
         "@platforms//os:windows": [],
         "//conditions:default": [
@@ -447,12 +468,15 @@ rust_test(
     deps = [
         ":euhedral_inference_server",
         "//rust/crates/api-server:euhedral_inference_api_server",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/settings:euhedral_inference_settings",
         "//rust/crates/test-support:test_support",
         "@euhedral_crates//:log",
         "@euhedral_crates//:socket2",
         "@euhedral_crates//:tempfile",
         "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
+        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
+        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
     ] + select({
         "@platforms//os:windows": [],
         "//conditions:default": [

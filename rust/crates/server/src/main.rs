@@ -16,19 +16,13 @@ use std::env;
 #[cfg(feature = "scripted")]
 use std::ffi::OsString;
 use std::process::ExitCode;
-#[cfg(feature = "scripted")]
-use std::time::Duration;
 
 use euhedral_inference_server::engine::start_engine;
+use euhedral_inference_server::exit_codes::{EXIT_INVALID_SETTINGS, EXIT_START_FAILED};
 #[cfg(feature = "scripted")]
 use euhedral_inference_server::scripted::{script_named, start_with};
 use euhedral_inference_server::signals::install;
-#[cfg(feature = "scripted")]
-use euhedral_inference_server::{DRAIN_WINDOW, SHUTDOWN_WINDOW};
-use euhedral_inference_server::{
-    EXIT_INVALID_SETTINGS, EXIT_START_FAILED, StopWindows, ignored_arguments, install_logger, load_settings,
-    mark_process_start, say, serve,
-};
+use euhedral_inference_server::{ignored_arguments, install_logger, load_settings, mark_process_start, say, serve};
 use euhedral_inference_settings::process_env;
 
 fn main() -> ExitCode {
@@ -66,21 +60,9 @@ fn main() -> ExitCode {
             say(&format!("unknown scripted backend {name}"));
             return ExitCode::from(EXIT_INVALID_SETTINGS);
         };
-        let windows = StopWindows {
-            drain: scripted_millis(&args, "--scripted-drain-ms=").unwrap_or(DRAIN_WINDOW),
-            shutdown: scripted_millis(&args, "--scripted-shutdown-ms=").unwrap_or(SHUTDOWN_WINDOW),
-        };
-        return ExitCode::from(serve(&settings, windows, |_| start_with(script), wait));
+        return ExitCode::from(serve(&settings, |settings| start_with(settings, script), wait));
     }
-    ExitCode::from(serve(&settings, StopWindows::default(), start_engine, wait))
-}
-
-/// The duration in milliseconds that `--scripted-...-ms=N` states, if the argument is there.
-#[cfg(feature = "scripted")]
-fn scripted_millis(args: &[OsString], prefix: &str) -> Option<Duration> {
-    args.iter()
-        .find_map(|argument| argument.to_str()?.strip_prefix(prefix)?.parse().ok())
-        .map(Duration::from_millis)
+    ExitCode::from(serve(&settings, start_engine, wait))
 }
 
 /// The script named by `--scripted-backend` or `--scripted-backend=NAME` (`hello` when no name is given).

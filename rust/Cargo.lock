@@ -748,9 +748,12 @@ name = "euhedral-inference-server"
 version = "0.1.0"
 dependencies = [
  "euhedral-core",
+ "euhedral-graph",
  "euhedral-inference-api-server",
+ "euhedral-inference-runtime",
  "euhedral-inference-server",
  "euhedral-inference-settings",
+ "euhedral-io",
  "log",
  "signal-hook",
  "socket2",

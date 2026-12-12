@@ -132,7 +132,8 @@ pub struct ServerSettings {
     pub host: IpAddr,
     /// The port to listen on.
     pub port: u16,
-    /// How long closing the engine waits for its workers to stop.
+    /// How long a stop lets the requests in flight finish and the engine close, counted from the stop request. After it the
+    /// remaining connections are killed and the engine closes by force.
     pub shutdown_timeout: Duration,
     /// Limits on one request.
     pub requests: RequestSettings,

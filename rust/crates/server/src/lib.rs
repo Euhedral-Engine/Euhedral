@@ -5,15 +5,14 @@
 //! backend comes in through a start function and the stop request through a wait function, so a test drives them with
 //! a scripted backend and a closure, and the binary drives them with the engine and the signals.
 //!
-//! The shutdown order of [`serve`]:
+//! The shutdown of [`serve`] is the owner's, from the top down, under one deadline (`server.shutdown-timeout` after the
+//! stop request):
 //! 1. The wait function returns: the stop was requested.
-//! 2. [`ApiServer::stop`] stops accepting at once and lets the requests in flight, the waiting ones included, finish
-//!    for up to the drain window ([`DRAIN_WINDOW`]). Then admission refuses the requests that still wait with 503
-//!    "shutting down", interrupts the running generations with "Generation was interrupted by server shutdown." and
-//!    waits for them up to the shutdown window ([`SHUTDOWN_WINDOW`]), after which it tells them to give up.
-//! 3. The server is released (its sink, its timers and its sockets' engine are completed).
-//! 4. The backend's own shutdown (`Started::shutdown`) closes the engine and its lattice, within
-//!    `server.shutdown-timeout`.
+//! 2. [`ApiServer::stop`] accepts no new connection or request and lets the requests in flight, the waiting ones
+//!    included, run to their end. When the server reports it is empty before the deadline, it is released and the
+//!    backend closes gracefully ([`Close::Graceful`]) within what is left of the deadline.
+//! 3. When the deadline passes first, [`ApiServer::stop_now`] kills the connections and the backend closes by force
+//!    ([`Close::Forced`]), bottom up, and every generation ends. The server is released before the backend closes.
 //!
 //! This crate is a binary: its main thread may block, and does, only to wait for the stop request and for the server's
 //! report that it stopped. A packaged binary must be built with `-p euhedral-inference-server --bin euhedral-server`:
@@ -25,6 +24,7 @@
 )]
 
 pub mod engine;
+pub mod exit_codes;
 mod logger;
 #[cfg(feature = "scripted")]
 pub mod scripted;
@@ -35,48 +35,23 @@ use std::fmt::{self, Debug, Formatter};
 use std::io;
 use std::io::{Write, stderr};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_inference_api_server::{ApiConfig, Backend, Limits, RequestDefaults, once, start_on};
+use euhedral_core::frames::FrameBox;
+use euhedral_graph::Clock;
+use euhedral_inference_api_server::{ApiConfig, Backend, Limits, RequestDefaults, start_on};
+use euhedral_inference_runtime::OnceFrame;
 use euhedral_inference_settings::{Settings, load};
+use euhedral_io::AsyncIo;
 use socket2::{Domain, Socket, Type};
 
 pub use euhedral_inference_api_server::ApiServer;
 pub use logger::install_logger;
 
-/// The exit code when the settings cannot be used.
-pub const EXIT_INVALID_SETTINGS: u8 = 2;
-/// The exit code when the backend or the server did not start.
-pub const EXIT_START_FAILED: u8 = 1;
-/// The exit code of a stop by SIGTERM (128 plus the signal's number), and by SIGINT.
-pub const EXIT_SIGTERM: u8 = 143;
-pub const EXIT_SIGINT: u8 = 130;
-
-/// How long a stop lets the requests in flight, the waiting ones included, run on before it refuses and interrupts them.
-pub const DRAIN_WINDOW: Duration = Duration::from_secs(30);
-/// How long a stop waits for the interrupted generations to end.
-pub const SHUTDOWN_WINDOW: Duration = Duration::from_secs(30);
-
-/// The two windows of a stop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StopWindows {
-    /// See [`DRAIN_WINDOW`].
-    pub drain: Duration,
-    /// See [`SHUTDOWN_WINDOW`].
-    pub shutdown: Duration,
-}
-
-impl Default for StopWindows {
-    fn default() -> StopWindows {
-        StopWindows {
-            drain: DRAIN_WINDOW,
-            shutdown: SHUTDOWN_WINDOW,
-        }
-    }
-}
+use crate::exit_codes::{EXIT_START_FAILED, signal_name};
 
 const SETTINGS_HELP: &str = "The settings and their environment variables are listed in docs/OPERATIONS.md.";
 
@@ -87,9 +62,20 @@ pub struct Started {
     pub lattice: Arc<ControlPlaneLattice>,
     /// What the generating routes use.
     pub backend: Arc<dyn Backend>,
-    /// Stops the backend and closes the lattice, once the server is released, within the given time
-    /// (`server.shutdown-timeout`). Runs on the main thread.
-    pub shutdown: Box<dyn FnOnce(Duration) -> Result<(), String>>,
+    /// The asynchronous I/O attached to the lattice, which the server's sockets use; `None`: the server opens its own.
+    pub io: Option<Arc<AsyncIo>>,
+    /// Stops the backend and closes the lattice as asked, once the server is released (a graceful close) or after the
+    /// connections were killed (a forced one). Runs on the main thread and returns when the close is done.
+    pub shutdown: Box<dyn FnOnce(Close) -> Result<(), String>>,
+}
+
+/// How the backend closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Close {
+    /// Top down: what is in flight finishes, within `deadline`, the owner's.
+    Graceful(Instant),
+    /// Bottom up: the lattice closes at once and each layer drops what it holds.
+    Forced,
 }
 
 impl Debug for Started {
@@ -172,16 +158,13 @@ fn serve_report(host: IpAddr, port: u16, error: &io::Error) -> String {
     )
 }
 
-/// The limits of the server the settings state, with the windows of a stop. `server.shutdown-timeout` is not among
-/// them: it bounds the backend's own shutdown.
-pub fn limits(settings: &Settings, windows: StopWindows) -> Limits {
+/// The limits of the server the settings state. `server.shutdown-timeout` is not among them: it is the owner's.
+pub fn limits(settings: &Settings) -> Limits {
     let requests = &settings.server.requests;
     Limits {
         max_body_bytes: usize::try_from(requests.max_body_size.bytes()).unwrap_or(usize::MAX),
         max_queued: usize::try_from(requests.max_queued).unwrap_or(usize::MAX),
         request_limit: requests.timeout,
-        shutdown_limit: windows.shutdown,
-        drain_limit: windows.drain,
         ..Limits::default()
     }
 }
@@ -193,15 +176,6 @@ pub fn defaults(settings: &Settings) -> RequestDefaults {
         top_k: i32::try_from(settings.sampling.top_k).unwrap_or(i32::MAX),
         top_p: settings.sampling.top_p,
         max_tokens: i32::try_from(settings.server.requests.default_max_tokens).unwrap_or(i32::MAX),
-    }
-}
-
-/// The name of the signal a stop exit code stands for (128 plus its number), for the log.
-pub fn signal_name(code: u8) -> String {
-    match code {
-        EXIT_SIGTERM => "SIGTERM".to_owned(),
-        EXIT_SIGINT => "SIGINT".to_owned(),
-        other => format!("signal {}", other.saturating_sub(128)),
     }
 }
 
@@ -254,28 +228,15 @@ pub fn mark_process_start() {
 }
 
 /// Binds `settings.server.host` and `settings.server.port` (that address only; connections are refused while the
-/// backend loads), then starts the backend with `start_backend`, listens, serves the API on the socket, calls `wait_for_stop` with the address the server listens on and,
-/// when it returns, stops in order (see the crate documentation). Returns the process's exit
-/// code: what `wait_for_stop` returned after a stop, [`EXIT_START_FAILED`] when the address could not be listened on or
-/// the backend did not start (the report is on the error stream).
+/// backend loads), then starts the backend with `start_backend`, listens, serves the API on the socket, calls
+/// `wait_for_stop` with the address the server listens on and, when it returns, stops (see the crate documentation).
+/// Returns the process's exit code: what `wait_for_stop` returned after a stop, [`EXIT_START_FAILED`] when the address
+/// could not be listened on or the backend did not start (the report is on the error stream).
 ///
 /// `wait_for_stop` is where the caller installs its signals and blocks until the first one; it returns the exit code
-/// of that stop (128 plus the signal's number).
+/// of that stop (128 plus the signal's number). The stop is graceful for up to `server.shutdown-timeout`, then forced.
 pub fn serve(
     settings: &Settings,
-    windows: StopWindows,
-    start_backend: impl FnOnce(&Settings) -> Result<Started, StartError>,
-    wait_for_stop: impl FnOnce(SocketAddr) -> u8,
-) -> u8 {
-    serve_waiting(settings, windows, None, start_backend, wait_for_stop)
-}
-
-/// As [`serve`], with how long the stop waits for the server's report that it stopped: `None` is the two windows plus
-/// a margin for admission's own timer to report first. A test that must not race that margin gives a long time.
-pub fn serve_waiting(
-    settings: &Settings,
-    windows: StopWindows,
-    report_wait: Option<Duration>,
     start_backend: impl FnOnce(&Settings) -> Result<Started, StartError>,
     wait_for_stop: impl FnOnce(SocketAddr) -> u8,
 ) -> u8 {
@@ -298,26 +259,26 @@ pub fn serve_waiting(
     let Started {
         lattice,
         backend,
+        io,
         shutdown,
     } = started;
     let model = backend.model_id().to_owned();
     let config = ApiConfig {
         address: SocketAddr::new(host, port),
-        limits: limits(settings, windows),
+        limits: limits(settings),
         backend,
         created_at: now_seconds(),
         defaults: defaults(settings),
-        io: None,
-        clock: None,
+        io,
+        clock: Clock::wall(),
     };
-    let patience = windows.drain.saturating_add(windows.shutdown);
     let timeout = settings.server.shutdown_timeout;
     let started = listen(socket).and_then(|listener| start_on(&lattice, config, listener));
     let server = match started {
         Ok(server) => server,
         Err(error) => {
             say(&serve_report(host, port, &error));
-            stop_backend(shutdown, timeout);
+            stop_backend(shutdown, Close::Forced);
             return EXIT_START_FAILED;
         }
     };
@@ -327,24 +288,42 @@ pub fn serve_waiting(
     }
     let code = wait_for_stop(server.local_addr());
     log::info!("{}: shutting down", signal_name(code));
+    // The one deadline of the stop: the requests in flight finish before it, or the close is forced.
+    let deadline = Instant::now() + timeout;
     let (stopped, reported) = channel();
-    server.stop(once(move || {
-        stopped.send(()).ok();
-    }));
-    // Admission waits for the generations up to the shutdown limit and then tells them to give up; the margin lets its
-    // own timer report before this wait gives up first.
-    let wait = report_wait.unwrap_or_else(|| patience.saturating_add(patience.max(Duration::from_secs(1))));
-    match reported.recv_timeout(wait) {
-        Ok(()) => server.release(),
-        Err(_) => log::error!("the server did not report that it stopped; closing the backend anyway"),
+    server.stop(report(stopped));
+    match reported.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(()) => {
+            server.release();
+            stop_backend(shutdown, Close::Graceful(deadline));
+        }
+        Err(_) => {
+            log::warn!("the requests in flight did not end within {timeout:?}: closing by force");
+            let (killed, connections) = channel();
+            server.stop_now(report(killed));
+            // The connections are killed before anything below closes; the generations are the backend's to end.
+            connections.recv().ok();
+            server.release();
+            stop_backend(shutdown, Close::Forced);
+        }
     }
-    stop_backend(shutdown, timeout);
     log::info!("Stopped");
     code
 }
 
-fn stop_backend(shutdown: Box<dyn FnOnce(Duration) -> Result<(), String>>, timeout: Duration) {
-    if let Err(error) = shutdown(timeout) {
+/// A frame that sends `()` on `reported` when it runs. One that never runs drops the sender: the receiver then reads a
+/// disconnect, which it treats as no report.
+fn report(reported: Sender<()>) -> FrameBox {
+    OnceFrame::unordered(0, move |ran| {
+        if ran {
+            reported.send(()).ok();
+        }
+    })
+    .into_box()
+}
+
+fn stop_backend(shutdown: Box<dyn FnOnce(Close) -> Result<(), String>>, close: Close) {
+    if let Err(error) = shutdown(close) {
         log::error!("closing the backend failed: {error}");
     }
 }

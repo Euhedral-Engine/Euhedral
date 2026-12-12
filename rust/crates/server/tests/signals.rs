@@ -9,7 +9,7 @@
 
 use std::process::{Command, id};
 
-use euhedral_inference_server::EXIT_SIGTERM;
+use euhedral_inference_server::exit_codes::EXIT_SIGTERM;
 use euhedral_inference_server::signals::install;
 
 #[test]

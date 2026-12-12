@@ -218,14 +218,13 @@ fn a_port_in_use_exits_with_one_and_names_the_port() {
     assert!(text.contains(&format!("Port {port} was already in use")), "{text}");
 }
 
-/// Starts a scripted server and waits until its log says that it listens. `windows` are the hidden arguments that
-/// shorten the stop's windows.
-fn serving(directory: &Path, script: &str, windows: &[&str]) -> (Server, SocketAddr) {
+/// Starts a scripted server and waits until its log says that it listens. `timeout` is the value of
+/// `server.shutdown-timeout`.
+fn serving(directory: &Path, script: &str, timeout: &str) -> (Server, SocketAddr) {
     let port = free_port();
-    let file = config(directory, port, "");
+    let file = config(directory, port, &format!("  shutdown-timeout: {timeout}\n"));
     let backend = format!("--scripted-backend={script}");
-    let mut arguments = vec!["--config", file.to_str().expect("a path"), &backend];
-    arguments.extend_from_slice(windows);
+    let arguments = vec!["--config", file.to_str().expect("a path"), &backend];
     let mut server = spawn_with(&arguments, Stdio::piped());
     assert!(
         server.await_listening(),
@@ -249,7 +248,7 @@ fn signal(server: &Server, name: &str) {
 #[test]
 fn sigterm_stops_a_serving_process_with_143() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (mut server, _) = serving(directory.path(), "hello", &[]);
+    let (mut server, _) = serving(directory.path(), "hello", "10s");
     signal(&server, "TERM");
     assert_eq!(exit_code(&mut server, HANG_GUARD), 143);
 }
@@ -258,7 +257,7 @@ fn sigterm_stops_a_serving_process_with_143() {
 #[test]
 fn sigint_stops_a_serving_process_with_130() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (mut server, _) = serving(directory.path(), "hello", &[]);
+    let (mut server, _) = serving(directory.path(), "hello", "10s");
     signal(&server, "INT");
     assert_eq!(exit_code(&mut server, HANG_GUARD), 130);
 }
@@ -268,11 +267,7 @@ fn sigint_stops_a_serving_process_with_130() {
 fn a_second_signal_ends_the_process_at_once_with_the_code_of_the_signal() {
     let directory = tempfile::tempdir().expect("a directory");
     // A generation that never ends keeps the stop waiting for the whole shutdown timeout.
-    let (mut server, addr) = serving(
-        directory.path(),
-        "hung",
-        &["--scripted-drain-ms=0", "--scripted-shutdown-ms=60000"],
-    );
+    let (mut server, addr) = serving(directory.path(), "hung", "1h");
     spawn_thread(move || exchange(addr, "POST", "/v1/chat/completions", Some(&chat(true, 10))));
     until("the request to run", || {
         gauge(addr, "euhedral_generations_active") == Some(1.0)
@@ -290,28 +285,24 @@ fn a_second_signal_ends_the_process_at_once_with_the_code_of_the_signal() {
 
 #[cfg(unix)]
 #[test]
-fn a_stop_by_signal_interrupts_a_running_request_and_refuses_the_queued_one() {
+fn a_stop_by_signal_that_the_requests_outlast_is_forced_at_the_shutdown_timeout() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (mut server, addr) = serving(
-        directory.path(),
-        "hung",
-        &["--scripted-drain-ms=0", "--scripted-shutdown-ms=2000"],
-    );
-    let running = spawn_thread(move || exchange(addr, "POST", "/v1/chat/completions", Some(&chat(true, 10))));
+    let (mut server, addr) = serving(directory.path(), "hung", "1s");
+    let running = spawn_thread(move || try_exchange(addr, "POST", "/v1/chat/completions", Some(&chat(true, 10))));
     until("the request to run", || {
         gauge(addr, "euhedral_generations_active") == Some(1.0)
     });
-    let queued = spawn_thread(move || exchange(addr, "POST", "/v1/chat/completions", Some(&chat(false, 10))));
+    let queued = spawn_thread(move || try_exchange(addr, "POST", "/v1/chat/completions", Some(&chat(false, 10))));
     until("the request to wait", || {
         gauge(addr, "euhedral_generations_queued") == Some(1.0)
     });
     signal(&server, "TERM");
     assert_eq!(exit_code(&mut server, HANG_GUARD), 143);
-    let queued = queued.join().expect("a client");
-    assert_eq!(status(&queued), 503, "{queued}");
-    assert!(queued.contains("shutting down"), "{queued}");
-    let running = running.join().expect("a client");
-    assert!(running.contains("interrupted by server shutdown"), "{running}");
+    // The connections were killed at the timeout: the queued request got no reply, and the running stream never ended.
+    assert!(queued.join().expect("a client").is_err());
+    if let Ok(partial) = running.join().expect("a client") {
+        assert!(!partial.contains("[DONE]"), "{partial}");
+    }
 }
 
 /// RustEE logs through its own `log` dependency: the record only arrives when the whole build links one copy of the crate,
@@ -320,7 +311,7 @@ fn a_stop_by_signal_interrupts_a_running_request_and_refuses_the_queued_one() {
 #[test]
 fn the_log_carries_the_records_of_the_runtime_beside_the_servers() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (mut server, _) = serving(directory.path(), "hello", &[]);
+    let (mut server, _) = serving(directory.path(), "hello", "10s");
     signal(&server, "TERM");
     assert_eq!(exit_code(&mut server, HANG_GUARD), 143);
     let mut log = take(&mut server.announced);
@@ -341,7 +332,7 @@ fn the_log_carries_the_records_of_the_runtime_beside_the_servers() {
 #[test]
 fn a_stop_by_signal_still_ends_in_order_when_the_standard_output_is_closed() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (mut server, _) = serving(directory.path(), "hello", &[]);
+    let (mut server, _) = serving(directory.path(), "hello", "10s");
     // The reader goes away: from now on every line of the log fails to be written.
     drop(server.log.take());
     signal(&server, "TERM");
@@ -353,7 +344,7 @@ fn a_stop_by_signal_still_ends_in_order_when_the_standard_output_is_closed() {
 #[test]
 fn the_server_answers_on_both_loopback_addresses() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (_server, addr) = serving(directory.path(), "hello", &[]);
+    let (_server, addr) = serving(directory.path(), "hello", "10s");
     let v4 = try_exchange(addr, "GET", "/health", None).expect("an answer on 127.0.0.1");
     assert_eq!(status(&v4), 200, "{v4}");
     // A host without IPv6 cannot be asked.
