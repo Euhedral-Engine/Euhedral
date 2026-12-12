@@ -203,7 +203,7 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        self.host.close_gracefully();
+        self.host.close_gracefully(Instant::now() + Duration::from_secs(60));
         self.io.complete();
     }
 }

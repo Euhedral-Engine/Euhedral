@@ -830,7 +830,7 @@ fn admissions_are_taken_while_open_and_released_when_dropped() {
     drop((first, second));
     // Nothing is outstanding: the graceful close does not wait.
     let heard = completion_probe(&runtime, || true);
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     assert!(heard.wait(HANG).expect("the close never reached the lattice"));
     drop(runtime);
     lattice.close().wait();
@@ -844,7 +844,7 @@ fn a_graceful_close_waits_for_an_outstanding_admission_that_still_admits_until_i
     let seen = Arc::clone(&released);
     let heard = completion_probe(&runtime, move || seen.load(Ordering::SeqCst));
     let held = runtime.admit().expect("an open runtime admits");
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     // Closing with the count above zero: the work held may still take on follow-ups.
     drop(
         runtime
@@ -867,7 +867,7 @@ fn a_runtime_closed_with_nothing_outstanding_refuses_admissions() {
     let runtime = started();
     let lattice = Arc::clone(runtime.lattice());
     let heard = completion_probe(&runtime, || true);
-    runtime.close_gracefully();
+    runtime.close_gracefully(far());
     assert!(heard.wait(HANG).expect("the close never reached the lattice"));
     assert!(runtime.admit().is_none());
     drop(runtime);

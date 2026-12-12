@@ -302,11 +302,6 @@ impl HostRuntime {
         pool.admissions.admit().then(|| Admission(Arc::downgrade(pool)))
     }
 
-    /// The dead letters of this host: a frame a layer refuses once it has ended is sent here, never dropped silently.
-    pub fn dead_letters(&self) -> &DeadLetterHandle {
-        &self.dead_letters
-    }
-
     /// Starts the graceful close: the pool ends once every frame it admitted was called, then the I/O once nothing is
     /// in flight, then the dead letters once none is queued, then the lattice closes once its workers have run every
     /// frame queued in them. A frame waiting on a gate that never opens keeps it waiting: [`close`](Self::close)

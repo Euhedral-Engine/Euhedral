@@ -13,7 +13,7 @@ use std::mem::discriminant;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::{ModelSettings, Settings as Product};
@@ -158,7 +158,7 @@ impl World {
     }
 
     fn stop(self) {
-        self.host.close_gracefully();
+        self.host.close_gracefully(Instant::now() + HANG);
     }
 
     fn hidden(&self, path: &Path, rows: u64) -> Arc<OwnedFile> {

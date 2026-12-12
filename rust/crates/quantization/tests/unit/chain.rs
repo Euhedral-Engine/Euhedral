@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::ingest::DeadLetterReason;
 use euhedral_gpu::fake::{FakeGpu, FakeStream};
@@ -163,7 +163,7 @@ fn the_next_stage_runs_only_after_the_device_retired_the_work_before_it() {
 fn a_graceful_close_waits_for_a_parked_chain() {
     let mut rig = rig();
     let ended = rig.begin(Probe(Arc::default()));
-    rig.host.close_gracefully();
+    rig.host.close_gracefully(Instant::now() + HANG);
     // The chain is parked: the host still takes the work its stages spawn.
     assert!(
         rig.host.admit().is_some(),
@@ -177,7 +177,7 @@ fn a_graceful_close_waits_for_a_parked_chain() {
 #[test]
 fn a_chain_started_on_a_drained_host_ends_with_the_refusal_before_its_first_stage() {
     let mut rig = rig();
-    rig.host.close_gracefully();
+    rig.host.close_gracefully(Instant::now() + HANG);
     rig.drained();
     let ended = rig.begin(Probe(Arc::default()));
     assert!(matches!(rig.home(&ended), Err(Failure::Broken)));
@@ -189,7 +189,7 @@ fn a_continuation_the_pool_gives_up_goes_to_the_dead_letters_and_frees_the_host(
     let mut rig = rig();
     let dropped = Arc::new(AtomicUsize::new(0));
     let _ended = rig.begin(Probe(Arc::clone(&dropped)));
-    rig.host.close_gracefully();
+    rig.host.close_gracefully(Instant::now() + HANG);
     rig.pool.retire.complete();
     rig.drained();
     assert!(matches!(rig.letters.wait(HANG), Ok(DeadLetterReason::SourceCompleted)));

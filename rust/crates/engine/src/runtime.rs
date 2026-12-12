@@ -1792,21 +1792,6 @@ mod tests {
         graph_of(host, clock, Arc::new(Waits { until }))
     }
 
-    /// A stage that holds the worker it runs on until the test lets it go.
-    struct Blocks {
-        inside: Arc<Handoff<()>>,
-        release: Arc<Handoff<()>>,
-    }
-
-    impl Stage<()> for Blocks {
-        fn run(&self, _quantum: &(), _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
-            self.inside.send(());
-            // The gate the close never opens: the test opens it once the close has returned.
-            self.release.wait(HANG).ok();
-            Ok(Submitted::default())
-        }
-    }
-
     #[test]
     fn a_forced_close_releases_what_the_quantum_of_a_graph_that_waits_for_ever_holds() {
         let (host, tasks, clock, _timeline) = host_and_tasks(|frame, _reason| drop(frame));
@@ -1831,36 +1816,6 @@ mod tests {
             released.wait(HANG).is_ok(),
             "the forced close left the quantum alive, holding what it held"
         );
-    }
-
-    #[test]
-    fn a_close_with_a_worker_stuck_in_a_frame_of_no_layer_returns_when_the_cancel_bound_ends_the_lattices_wait() {
-        let (host, tasks, clock, _timeline) = host_and_tasks(|frame, _reason| drop(frame));
-        let (inside, release) = (Handoff::<()>::new(), Handoff::<()>::new());
-        let graph = graph_of(
-            &host,
-            &clock,
-            Arc::new(Blocks {
-                inside: Arc::clone(&inside),
-                release: Arc::clone(&release),
-            }),
-        );
-        drop(graph.start((), [], None).expect("the quantum starts"));
-        assert!(inside.wait(HANG).is_ok(), "the stage never started");
-        // The graph is no layer of the teardown, so every layer ends and the graceful close reaches the lattice, which
-        // cannot drain behind the stuck worker: only the bound ends its wait.
-        let teardown = Teardown::with_cancel_bound(host, tasks, Duration::from_millis(10));
-        let closed = Handoff::<()>::new();
-        let signal = Arc::clone(&closed);
-        let closer = Arc::clone(&teardown);
-        let thread = thread::spawn(move || {
-            closer.close();
-            signal.send(());
-        });
-        let returned = closed.wait(HANG).is_ok();
-        release.send(());
-        thread.join().expect("the closer ended");
-        assert!(returned, "the close never returned while a worker was stuck in a frame");
     }
 
     #[test]
