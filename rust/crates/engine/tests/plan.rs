@@ -11,15 +11,14 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::{FrameSink, LatticeSource};
+use euhedral_graph::testing::FakeTimeline;
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, GraphRuntime, Lake, LaneId, LanePool, QuantumOutcome, QueueId,
-    RetryCounts, Stage, StageCx, StageError, StageGraph, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, QuantumOutcome, RetryCounts, Stage, StageCx, StageError,
+    StageGraph, Submitted,
 };
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::{TensorTable, WeightFormat, WeightLayout};
@@ -28,9 +27,9 @@ use euhedral_inference_model::config::{LayerKind, ModelConfig};
 use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
 use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency};
 use euhedral_inference_model::weights::{Residence, WeightRef, object_key};
-use euhedral_inference_runtime::Handoff;
-use euhedral_inference_runtime::lattice_config;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ModelSettings, Settings, TrellisKernelSettings};
+use euhedral_io::AsyncIoOptions;
 
 mod common;
 
@@ -532,23 +531,6 @@ impl Stage<()> for Records {
     }
 }
 
-#[derive(Debug)]
-struct Idle(QueueId);
-
-impl DeviceQueue for Idle {
-    fn completed(&self) -> u64 {
-        u64::MAX
-    }
-
-    fn name(&self) -> &str {
-        "idle"
-    }
-
-    fn id(&self) -> QueueId {
-        self.0
-    }
-}
-
 /// The lane RustEE's graph gives each stage of the plan's graph of `view`, run on a lattice of its own over lanes that
 /// do nothing.
 fn placed_by_rustee(plan: &Plan, view: View) -> Vec<u16> {
@@ -564,42 +546,30 @@ fn placed_by_rustee(plan: &Plan, view: View) -> Vec<u16> {
         })
         .collect();
     let settings = Settings::with_model(ModelSettings::default());
-    let lattice = ControlPlaneLattice::new(lattice_config(&settings)).unwrap();
-    let lake = Lake::new(
-        Arc::clone(&lattice),
-        NonZeroUsize::new(2).unwrap(),
-        Duration::from_secs(1),
-    );
-    let pool = Arc::new(LanePool::new(
-        (0..plan.fan_out_width())
-            .map(|_| Arc::new(Idle(QueueId::next())) as Arc<dyn DeviceQueue>)
-            .collect(),
-    ));
-    let completions = Completions::new(&pool);
-    lattice
-        .add_upstream(Arc::clone(&completions) as Arc<dyn LatticeSource>)
-        .unwrap();
+    let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _reason| drop(frame)).unwrap();
+    let names: Vec<String> = (0..plan.fan_out_width()).map(|lane| format!("lane {lane}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (pool, _timelines) = FakeTimeline::pool(&names);
     let finished = Handoff::new();
     let done = Arc::clone(&finished);
     let graph = StageGraph::new(
         spec,
         stages,
         GraphRuntime {
-            stages: Arc::clone(&lake) as Arc<dyn FrameSink>,
-            completions,
             lanes: pool,
+            clock: Clock::wall(),
             retries: Arc::new(RetryCounts::default()),
             retry_backstop: DEFAULT_RETRY_BACKSTOP,
         },
+        host.lattice(),
+        NonZeroUsize::MIN,
         move |(), outcome| done.send(outcome),
     )
     .unwrap();
-    let unit = lake.admit().unwrap();
-    let _ = graph.start((), Arc::new(AtomicBool::new(false)), Vec::new());
+    drop(graph.start((), [], Some(0)).unwrap());
     assert_eq!(finished.wait(Duration::from_secs(60)), Ok(QuantumOutcome::Completed));
-    drop(unit);
-    lake.complete_gracefully();
-    lattice.close();
+    graph.complete_gracefully();
+    host.close();
     lanes.iter().map(|lane| lane.load(Ordering::Acquire) as u16).collect()
 }
 

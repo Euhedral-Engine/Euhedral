@@ -12,7 +12,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use euhedral_graph::{Completions, LaneId};
+use euhedral_graph::LaneId;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, HostWeightsArena};
 use euhedral_inference_engine::plan::{
     DECODE_MAX_ROWS, Formats, Plan, PlanBuildError, StageKind, StagingRing, View, WeightLookup,
@@ -777,7 +777,7 @@ fn a_view_with_disk_uses_is_never_captured_and_the_draft_views_still_are() {
         slot_bytes: 1 << 30,
     };
     let reader = DiskReader::new(Arc::new(NoPort), geometry, Box::new(|_| false));
-    let tier = DiskTier::detached(reader, geometry, Completions::without_lanes());
+    let tier = DiskTier::detached(reader, geometry);
     let ring = fixture.ring(&chosen, 2);
     let plan = Plan::build_tiered(
         &fixture.config,
