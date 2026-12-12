@@ -23,7 +23,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::mem::take;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use euhedral_core::frames::FrameBox;
@@ -34,6 +34,7 @@ use euhedral_inference_api_protocol::pipeline::{
     MalformedToolCall, Piece, PipelineError, PipelineOptions, TextPipeline,
 };
 use euhedral_inference_api_protocol::{ApiError, Surface};
+use euhedral_inference_runtime::Handoff;
 use euhedral_net::DetachedResponder;
 use log::{error, info, warn};
 
@@ -57,11 +58,7 @@ const TURNS_PER_DRIVE: usize = 4;
 const COMMANDS_PER_CHUNK: usize = 64;
 
 /// The responder of a request until it is used: the start takes it to open a stream, the owner takes it to answer.
-pub(crate) type Parked = Arc<Mutex<Option<DetachedResponder>>>;
-
-fn take_parked(parked: &Parked) -> Option<DetachedResponder> {
-    parked.lock().unwrap_or_else(|poison| poison.into_inner()).take()
-}
+pub(crate) type Parked = Arc<Handoff<DetachedResponder>>;
 
 /// The stages' instants of a request, in nanoseconds since the answerer began (the first instant is 1, so that 0 is
 /// "never").
@@ -246,7 +243,7 @@ impl Shared {
     /// Opens the stream of a streamed reply: `Some(streamer)` with the stream open, `None` when the client is gone.
     /// Returns `Err` when the owner took the responder to answer before.
     fn open_stream(&self) -> Result<Option<Streamer>, ()> {
-        let Some(mut responder) = take_parked(&self.parked) else {
+        let Some(mut responder) = self.parked.take() else {
             return Err(());
         };
         self.stream_open.store(true, Ordering::Release);
@@ -384,6 +381,10 @@ impl Listener {
 
     /// Writes what the pipeline settled so far to the stream.
     fn write(&mut self) {
+        // A reply that is not streamed keeps what settled, for its one body.
+        let Some(s) = &mut self.streamer else {
+            return;
+        };
         let cached = (!self.announced).then(|| {
             self.announced = true;
             self.generation
@@ -394,9 +395,6 @@ impl Listener {
         if cached.is_none() && pieces.is_empty() {
             return;
         }
-        let Some(s) = &mut self.streamer else {
-            return;
-        };
         if let Some(cached) = cached {
             s.encoder.start(cached, &mut s.buf);
         }
@@ -519,7 +517,7 @@ impl TextListener for Listener {
         self.done = true;
         let ending = self.end(result);
         self.generation = None;
-        self.shared.post(Command::Finished(ending));
+        self.shared.post(Command::Finished(Box::new(ending)));
     }
 }
 
@@ -762,7 +760,7 @@ impl Answerer {
         let queue = MpscQueue::<Command>::new(COMMANDS_PER_CHUNK);
         let inbox = queue.producer();
         let consumer = queue.consumer();
-        let parked: Parked = Arc::new(Mutex::new(None));
+        let parked: Parked = Handoff::new();
         let shared = Arc::new_cyclic(|me: &Weak<Shared>| Shared {
             backend: self.backend.clone(),
             metrics: self.metrics.clone(),
@@ -802,7 +800,7 @@ impl Answerer {
         })));
         let canceled = reply.is_canceled();
         let half_closed = reply.is_peer_eof();
-        *parked.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(reply);
+        parked.send(reply);
         if canceled {
             shared.client_gone();
         } else if half_closed {

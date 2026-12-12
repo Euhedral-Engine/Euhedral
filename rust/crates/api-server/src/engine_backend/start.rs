@@ -643,9 +643,7 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
 
-    use euhedral_inference_engine::runtime::Teardown;
-    use euhedral_inference_runtime::{Handoff, lattice_config};
-    use euhedral_inference_settings::ModelSettings;
+    use euhedral_inference_runtime::Handoff;
 
     use euhedral_inference_edrl::{FOOTER_BYTES, TOKENIZER_ENTRIES, TokenizerFooter};
     use serde_json::{Value, json};
@@ -818,15 +816,9 @@ mod tests {
 
     #[test]
     fn a_start_dropped_without_waiting_is_abandoned() {
-        let settings = Settings::with_model(ModelSettings {
-            artifact: PathBuf::from("m.edrl"),
-            name: "n".to_owned(),
-        });
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-        let owner = RuntimeOwner::over(Teardown::new(lattice, Vec::new()));
         let ready = Handoff::new();
         drop(DensePending {
-            owner: Some(owner),
+            owner: Some(RuntimeOwner::idle()),
             ready: Arc::clone(&ready),
         });
         // An arrival after the drop finds the start abandoned and is released by its sender, once.
@@ -911,7 +903,7 @@ mod flash_device {
     use std::time::Instant;
 
     use euhedral_inference_engine::generation::{GenerationListener, GenerationOutcome, QuantumEvent};
-    use euhedral_inference_engine::sampling::SamplingConfig;
+    use euhedral_inference_model::sampling::SamplingConfig;
     use euhedral_inference_runtime::Handoff;
     use euhedral_inference_settings::{Auto, ByteSize, ModelSettings};
 

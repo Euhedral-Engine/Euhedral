@@ -725,7 +725,7 @@ impl RuntimeOwner {
     }
 
     /// The owner of a start that failed before it had a lattice: it closes nothing.
-    pub(crate) fn idle() -> RuntimeOwner {
+    pub fn idle() -> RuntimeOwner {
         RuntimeOwner { teardown: None }
     }
 

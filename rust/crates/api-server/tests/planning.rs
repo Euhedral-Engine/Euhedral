@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::{Fixture, HANG_GUARD, assert_json, lattice, small_limits};
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_inference_api_protocol::ApiError;
 use euhedral_inference_api_protocol::json::JsonValue;
@@ -43,7 +43,7 @@ struct Recording {
 }
 
 impl Publisher for Recording {
-    fn publish(&self, frame: Box<dyn Frame>) {
+    fn publish(&self, frame: FrameBox) {
         self.hashes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -706,7 +706,7 @@ fn a_backend_that_drops_its_continuation_gets_the_servers_error() {
 struct Inline;
 
 impl Publisher for Inline {
-    fn publish(&self, mut frame: Box<dyn Frame>) {
+    fn publish(&self, mut frame: FrameBox) {
         let ran = catch_unwind(AssertUnwindSafe(|| frame.execute()));
         drop(ran);
     }

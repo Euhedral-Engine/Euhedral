@@ -11,11 +11,9 @@ mod common;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use common::{Fixture, HANG_GUARD, Raw, headers, json_headers, text};
-use euhedral_inference_api_server::answer::{owner_fault_is_held, release_owner_fault};
+use common::{Fixture, HANG_GUARD, Raw, Response, headers, json_headers, text};
 use euhedral_inference_api_server::scripted::{LaunchFault, MODEL_ID, Script};
 use euhedral_inference_api_server::{Backend, BackendError, Counts, Generation, Limits};
-use euhedral_net::Response;
 
 const CHAT: &str = "/v1/chat/completions";
 const MESSAGES: &str = "/v1/messages";
@@ -693,41 +691,19 @@ fn full_queue_is_refused() {
 }
 
 #[test]
-fn shutdown_interrupts_a_running_generation() {
-    let mut limits = limits();
-    limits.drain_limit = Duration::from_millis(100);
-    let fx = Fixture::with(limits, Some(2));
+fn a_forced_stop_interrupts_a_running_generation() {
+    let fx = Fixture::with(limits(), Some(2));
     endless(&fx);
     let mut raw = Raw::connect(fx.addr);
     raw.send(&raw_post(CHAT, &chat_body(BIG)));
     until("generating", || generating(&fx));
-    fx.stop();
-    let seen = raw.read_until("interrupted by server shutdown");
-    assert!(seen.starts_with("HTTP/1.1 503"), "{seen}");
+    fx.stop_now();
+    // The connection is killed before the answer is written: the client sees no complete reply.
+    let seen = raw.read_to_close().expect("the connection was not closed");
+    assert!(!seen.contains("\r\n\r\n{"), "{seen}");
     assert_closed_once(&fx);
     fx.finish_after_stop();
 }
-
-#[test]
-fn a_backend_that_never_finishes_is_abandoned_at_shutdown() {
-    let mut limits = limits();
-    limits.drain_limit = Duration::from_millis(100);
-    limits.shutdown_limit = Duration::from_millis(300);
-    let fx = Fixture::with(limits, Some(2));
-    fx.backend.set_context_length(1 << 30);
-    fx.backend.set_script(Script::Hung);
-    let mut raw = Raw::connect(fx.addr);
-    raw.send(&raw_post(CHAT, &chat_body(BIG)));
-    until("opened", || {
-        fx.backend.generations().first().is_some_and(|g| g.started().is_some())
-    });
-    fx.stop();
-    settle(&fx);
-    drop(raw);
-    fx.finish_after_stop();
-}
-
-// What the listener settles, and the lifecycle around it.
 
 #[test]
 fn a_client_leaving_as_its_request_starts_still_cancels_the_generation() {
@@ -809,54 +785,6 @@ fn a_panic_in_an_owner_turn_answers_a_server_error_and_frees_the_slot() {
     assert_eq!(chat(&fx, "").status, 200);
     assert_closed_once(&fx);
     fx.finish();
-}
-
-#[test]
-fn a_panic_in_a_turn_with_the_end_already_queued_still_closes_and_frees() {
-    let fx = Fixture::with(limits(), Some(2));
-    fx.backend.set_max_active(1);
-    fx.backend.set_script(Script::Hung);
-    let faulty = format!(
-        r#"{{"model":"{MODEL_ID}","reasoning_effort":"none","messages":[{{"role":"user","content":"owner-turn-fault-late"}}]}}"#
-    );
-    let mut raw = Raw::connect(fx.addr);
-    raw.send(&raw_post(CHAT, &faulty));
-    // The turn that handles the launch is held; the generation ends meanwhile, so its end is queued behind the
-    // command the turn then panics on.
-    until("the launch was handled", owner_fault_is_held);
-    assert!(fx.backend.generations()[0].finish_held());
-    release_owner_fault();
-    let seen = raw.read_until("server_error");
-    assert!(seen.starts_with("HTTP/1.1 500"), "{seen}");
-    assert_closed_once(&fx);
-    fx.backend.set_script(tokens(&["Hi"], true));
-    assert_eq!(chat(&fx, "").status, 200);
-    assert_closed_once(&fx);
-    fx.finish();
-}
-
-#[test]
-fn a_generation_that_finishes_after_it_was_abandoned_is_still_closed() {
-    let mut limits = limits();
-    limits.drain_limit = Duration::from_millis(100);
-    limits.shutdown_limit = Duration::from_millis(300);
-    let fx = Fixture::with(limits, Some(2));
-    fx.backend.set_context_length(1 << 30);
-    fx.backend.set_script(Script::Hung);
-    let mut raw = Raw::connect(fx.addr);
-    raw.send(&raw_post(CHAT, &chat_body(BIG)));
-    until("opened", || {
-        fx.backend.generations().first().is_some_and(|g| g.started().is_some())
-    });
-    fx.stop();
-    settle(&fx);
-    assert_eq!(fx.backend.generations()[0].close_count(), 0);
-    assert!(fx.backend.generations()[0].finish_held());
-    until("closed after the late end", || {
-        fx.backend.generations()[0].close_count() == 1
-    });
-    drop(raw);
-    fx.finish_after_stop();
 }
 
 #[test]

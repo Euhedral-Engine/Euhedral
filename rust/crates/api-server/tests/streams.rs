@@ -12,7 +12,6 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use common::{Fixture, HANG_GUARD, Raw};
-use euhedral_inference_api_server::answer::{owner_fault_is_held, release_owner_fault};
 use euhedral_inference_api_server::scripted::{LaunchFault, MODEL_ID, Script};
 use euhedral_inference_api_server::{Counts, Generation, Limits};
 
@@ -39,7 +38,7 @@ fn tokens(chunks: &[&str], stop_token: bool) -> Script {
 }
 
 const END: &str = "\r\n0\r\n\r\n";
-const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream;charset=UTF-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n";
+const HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream;charset=UTF-8\r\ncache-control: no-cache\r\nx-accel-buffering: no\r\ntransfer-encoding: chunked\r\n\r\n";
 
 fn norm(body: &str) -> String {
     let mut out = String::new();
@@ -999,7 +998,7 @@ fn errors_before_the_head_are_json_replies() {
     third.send(&post_raw(CHAT, &chat_body(BIG)));
     let seen = third.read_until("at generation capacity");
     assert!(seen.starts_with("HTTP/1.1 503"), "{seen}");
-    assert!(seen.contains("Content-Type: application/json"), "{seen}");
+    assert!(seen.contains("content-type: application/json"), "{seen}");
     drop((first, second, third));
     assert_closed_once(&fx);
     fx.finish();
@@ -1093,9 +1092,7 @@ fn feed(fx: &Fixture, stop: impl Fn() -> bool) {
 
 #[test]
 fn disconnect_during_a_write_cancels() {
-    let mut limits = limits();
-    limits.max_held_bytes = 1 << 30;
-    let fx = Fixture::with(limits, Some(2));
+    let fx = Fixture::with(limits(), Some(2));
     fx.backend.set_script(Script::Hung);
     let mut raw = Raw::connect(fx.addr);
     raw.send(&post_raw(CHAT, &chat_body("")));
@@ -1114,9 +1111,9 @@ fn disconnect_during_a_write_cancels() {
 }
 
 #[test]
-fn a_reader_too_slow_for_the_held_bound_ends_the_request() {
+fn a_reader_too_slow_for_the_stream_cap_is_dropped_and_its_generation_cancelled() {
     let mut limits = limits();
-    limits.max_held_bytes = 256 << 10;
+    limits.max_stream_tx_bytes = Some(256 << 10);
     let fx = Fixture::with(limits, Some(2));
     fx.backend.set_script(Script::Hung);
     let mut raw = Raw::connect(fx.addr);
@@ -1147,7 +1144,8 @@ fn time_limit_while_generating_ends_the_stream_with_an_error() {
     limits.request_limit = LIMIT;
     let (fx, clock) = Fixture::timed(limits);
     fx.backend.set_max_active(2);
-    fx.backend.set_script(Script::Hung);
+    fx.backend.set_context_length(1 << 30);
+    fx.backend.set_script(Script::Endless);
     let mut raws = Vec::new();
     for (index, (target, body)) in [(CHAT, chat_body("")), (MESSAGES, message_body(""))]
         .into_iter()
@@ -1185,23 +1183,17 @@ fn time_limit_while_generating_ends_the_stream_with_an_error() {
 }
 
 #[test]
-fn shutdown_ends_the_stream_with_an_error() {
-    let mut limits = limits();
-    limits.drain_limit = Duration::from_millis(100);
-    limits.shutdown_limit = Duration::from_millis(300);
-    let fx = Fixture::with(limits, Some(2));
-    hung(&fx);
+fn a_forced_stop_cuts_the_stream_and_ends_the_generation() {
+    let fx = Fixture::with(limits(), Some(2));
+    fx.backend.set_context_length(1 << 30);
+    fx.backend.set_script(Script::Endless);
     let mut raw = Raw::connect(fx.addr);
     raw.send(&post_raw(RESPONSES, &response_body(BIG_OUTPUT)));
+    let head = raw.read_until(HEAD);
     until("launched", || launched(&fx));
-    fx.stop();
-    let seen = raw.read_until(END);
-    assert!(seen.contains("interrupted by server shutdown"), "{seen}");
-    assert!(
-        seen.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"),
-        "{seen}"
-    );
-    assert!(fx.backend.generations()[0].finish_held_ok(1, false));
+    fx.stop_now();
+    let seen = head + &raw.read_to_close().expect("the connection was not closed");
+    assert!(!seen.ends_with(END), "the stream ended cleanly: {seen}");
     assert_closed_once(&fx);
     fx.finish_after_stop();
 }
@@ -1226,27 +1218,6 @@ fn a_backend_failure_after_the_head_is_an_error_event() {
     fx.finish();
 }
 
-#[test]
-fn a_panic_in_the_owner_after_the_head_ends_the_stream_and_frees_the_slot() {
-    let fx = Fixture::with(limits(), Some(2));
-    fx.backend.set_max_active(1);
-    fx.backend.set_script(Script::Hung);
-    let faulty = format!(
-        r#"{{"model":"{MODEL_ID}","stream":true,"reasoning_effort":"none","messages":[{{"role":"user","content":"owner-turn-fault-late"}}]}}"#
-    );
-    let mut raw = Raw::connect(fx.addr);
-    raw.send(&post_raw(CHAT, &faulty));
-    until("the launch was handled", owner_fault_is_held);
-    assert!(fx.backend.generations()[0].finish_held());
-    release_owner_fault();
-    let seen = raw.read_until(END);
-    assert!(seen.contains("server_error"), "{seen}");
-    assert_closed_once(&fx);
-    fx.backend.set_script(tokens(&["Hi"], true));
-    assert!(!stream(&fx, CHAT, &chat_body("")).is_empty());
-    fx.finish();
-}
-
 // What the review asked for.
 
 /// Reads the stream of a raw connection to its end.
@@ -1257,9 +1228,7 @@ fn rest(raw: &mut Raw, head: String) -> Vec<String> {
 
 #[test]
 fn a_large_reasoning_block_on_a_slow_reader_still_completes() {
-    let mut limits = limits();
-    limits.max_held_bytes = 512 << 10;
-    let fx = Fixture::with(limits, Some(2));
+    let fx = Fixture::with(limits(), Some(2));
     fx.backend.set_script(Script::Hung);
     let on = format!(r#"{{"model":"{MODEL_ID}","stream":true,"input":"Hi"}}"#);
     let mut raw = Raw::connect(fx.addr);

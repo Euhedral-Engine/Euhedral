@@ -6,6 +6,7 @@ use std::time::Duration;
 use euhedral_inference_api_protocol::ApiError;
 use euhedral_net::HttpServerConfig;
 use euhedral_net::proto::h1::H1Limits;
+use euhedral_net::proto::h2::H2Config;
 
 /// Limits on requests, connections and streams.
 ///
@@ -91,6 +92,12 @@ impl Limits {
                 max_header_bytes: self.max_header_bytes,
                 max_body_bytes: self.transport_body_bytes() as u64,
                 ..defaults.h1
+            },
+            // The port is cleartext: a client that speaks HTTP/2 does so with prior knowledge.
+            h2: H2Config {
+                enable_h2c_prior_knowledge: true,
+                max_body_bytes: self.transport_body_bytes() as u64,
+                ..defaults.h2
             },
             ..defaults
         }

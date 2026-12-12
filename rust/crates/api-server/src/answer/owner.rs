@@ -49,7 +49,7 @@ pub(super) enum Command {
     /// `generate` returned.
     Launched,
     /// The generation ended and the listener settled the text.
-    Finished(Ending),
+    Finished(Box<Ending>),
     /// The entry never ran and never will.
     Refused(ApiError),
     Interrupt(Interruption),
@@ -92,7 +92,7 @@ pub(super) enum Effect {
     /// Take the entry out of the admission's queue.
     Withdraw(Handle),
     CancelGeneration(Arc<dyn Generation>),
-    Conclude(Conclusion),
+    Conclude(Box<Conclusion>),
 }
 
 /// The outcome a refusal of admission is recorded with.
@@ -195,7 +195,7 @@ impl Owner {
                     self.raise_fault();
                     self.apply_cancel(effects);
                 }
-                Command::Finished(ending) => self.ended(ending, effects),
+                Command::Finished(ending) => self.ended(*ending, effects),
                 Command::Refused(error) => self.refused(error, effects),
                 Command::Interrupt(why) => self.interrupted(why, effects),
                 Command::ClientGone => self.gone(effects),
@@ -285,20 +285,20 @@ impl Owner {
     }
 
     fn conclude(&mut self, verdict: Verdict, effects: &mut Vec<Effect>) {
-        effects.push(Effect::Conclude(Conclusion {
+        effects.push(Effect::Conclude(Box::new(Conclusion {
             responder: self.take_responder(),
             verdict,
             streamer: self.streamer.take(),
             generation: self.generation.take(),
             slot: self.slot.take(),
             timing: self.timing,
-        }));
+        })));
         self.over = true;
     }
 
     /// The responder, unless the stream took it.
     fn take_responder(&self) -> Option<DetachedResponder> {
-        self.parked.lock().unwrap_or_else(|poison| poison.into_inner()).take()
+        self.parked.take()
     }
 
     fn named(&mut self, handle: Handle, effects: &mut Vec<Effect>) {
@@ -325,14 +325,14 @@ impl Owner {
         self.answered = true;
         let verdict = Verdict::Error { error, outcome, log };
         match self.take_responder() {
-            Some(responder) => effects.push(Effect::Conclude(Conclusion {
+            Some(responder) => effects.push(Effect::Conclude(Box::new(Conclusion {
                 responder: Some(responder),
                 verdict,
                 streamer: None,
                 generation: None,
                 slot,
                 timing: self.timing,
-            })),
+            }))),
             None => {
                 self.early = Some(verdict);
                 drop(slot);

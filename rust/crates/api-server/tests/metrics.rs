@@ -355,8 +355,7 @@ fn a_streamed_reply_is_timed_when_its_last_byte_is_written() {
 
 /// A streaming chat request whose generation the test drives: the backend holds it after the launch, and the test
 /// gives it its one piece, `tok0`, once the launch has happened. An unthrottled generator would instead outrun a
-/// loaded host's write of the head and the client's reads, and the server would rightly cut the stream of a
-/// reader that falls behind (`Limits::max_held_bytes`), which is not what these tests look at.
+/// loaded host's write of the head and the client's reads, which is not what these tests look at.
 fn open_stream(fixture: &Fixture) -> Raw {
     fixture.backend.set_max_active(1);
     fixture.backend.set_context_length(1 << 30);

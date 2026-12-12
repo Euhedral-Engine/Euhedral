@@ -8,23 +8,42 @@
 )]
 
 use std::io::{ErrorKind, Read, Write};
+use std::mem::take;
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::slice::Iter;
 use std::str::from_utf8;
+use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use euhedral_core::config::{FragmentConfig, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
+use euhedral_core::frames::{FrameError, FrameHeader};
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+use euhedral_graph::Clock;
+use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
 use euhedral_inference_api_server::scripted::ScriptedBackend;
-use euhedral_inference_api_server::{ApiConfig, ApiServer, Clock, EngineReport, Limits, RequestDefaults, once, start};
-use euhedral_io::AsyncIo;
-use euhedral_net::{ClientConfig, Method, NetError, Request, Response, request};
+use euhedral_inference_api_server::{ApiConfig, ApiServer, EngineReport, Limits, RequestDefaults, start};
+use euhedral_inference_runtime::OnceFrame;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
+use euhedral_net::client::{
+    AlpnPreference, CallOptions, ClientConfig, ClientResponseHandler, EuhedralHttpClient, NetError,
+};
+use euhedral_net::{
+    Authority, HeaderList, HeaderName, HeaderValue, Method, Piece, PieceChain, RequestHead, ResponseHead, Scheme,
+};
+
+/// A frame that calls `work` once on a worker.
+pub fn once(work: impl FnOnce() + Send + 'static) -> FrameBox {
+    OnceFrame::unordered(0, move |ran| {
+        if ran {
+            work();
+        }
+    })
+    .into_box()
+}
 
 /// The bound of a test that waits for something that never happens: a hang guard, not a speed limit. No test passes or
 /// fails on how fast the host ran it, so the bound is long enough that a loaded host never reaches it.
@@ -46,86 +65,222 @@ pub fn lattice(cpus: Option<usize>) -> Arc<ControlPlaneLattice> {
     lattice
 }
 
-/// The time admission sees, which only the test moves: the moments are a base plus what was [advanced](Self::advance),
-/// and a timer fires, as a frame into the lattice, when the test moves the clock to its deadline or past it.
-pub struct ManualClock {
-    base: Instant,
-    sink: Arc<QueueIngestSink>,
-    state: Mutex<ClockState>,
+/// Time that only the test moves: the server's clock reads it, and a timer of the server fires, as a frame of the
+/// lattice, when the test moves it to the timer's deadline or past it.
+pub struct Stepped {
+    step: Arc<StepClock>,
+    clock: Clock,
 }
 
-struct ClockState {
-    moved: Duration,
-    timers: Vec<(Instant, Box<dyn Frame>)>,
-}
-
-impl ManualClock {
-    pub fn new() -> Arc<ManualClock> {
-        Arc::new(ManualClock {
-            base: Instant::now(),
-            sink: Arc::new(QueueIngestSink::new()),
-            state: Mutex::new(ClockState {
-                moved: Duration::ZERO,
-                timers: Vec::new(),
-            }),
+impl Stepped {
+    pub fn new() -> Arc<Stepped> {
+        let step = StepClock::new();
+        Arc::new(Stepped {
+            clock: Clock::stepped(step.clone()),
+            step,
         })
     }
 
-    /// Attaches the clock's timers to `lattice`, which emits them when they fire.
-    pub fn attach(&self, lattice: &ControlPlaneLattice) {
-        lattice
-            .add_upstream(self.sink.delegate())
-            .expect("the timers are attached");
+    /// The clock the server and its timers read.
+    pub fn clock(&self) -> Clock {
+        self.clock.clone()
     }
 
-    /// Completes the clock's timers: call it before the lattice closes.
-    pub fn complete(&self) {
-        self.sink.complete_gracefully();
+    /// The moment now on the stepped clock.
+    pub fn now(&self) -> Instant {
+        self.clock.now()
     }
 
-    fn lock(&self) -> MutexGuard<'_, ClockState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Moves the clock on by `by` and emits the timers that are due.
+    /// Moves the clock on by `by`; the timers that are due fire.
     pub fn advance(&self, by: Duration) {
-        let due = {
-            let mut state = self.lock();
-            state.moved += by;
-            let now = self.base + state.moved;
-            let (due, later): (Vec<_>, Vec<_>) = state.timers.drain(..).partition(|(deadline, _)| *deadline <= now);
-            state.timers = later;
-            due
-        };
-        for (_, frame) in due {
-            drop(self.sink.offer(frame));
-        }
-    }
-
-    /// The earliest deadline of a timer that has not fired.
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.lock().timers.iter().map(|(deadline, _)| *deadline).min()
-    }
-
-    /// The moment `after` from the start of the clock.
-    pub fn at_offset(&self, after: Duration) -> Instant {
-        self.base + after
+        self.step.advance_by(by);
     }
 }
 
-impl Clock for ManualClock {
-    fn now(&self) -> Instant {
-        self.base + self.lock().moved
+/// A request to send.
+pub struct Request {
+    method: Method,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    pub fn new(method: Method, target: &str) -> Request {
+        Request {
+            method,
+            target: target.to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
     }
 
-    fn at(&self, deadline: Instant, frame: Box<dyn Frame>) {
-        let mut state = self.lock();
-        if deadline <= self.base + state.moved {
-            drop(state);
-            drop(self.sink.offer(frame));
-        } else {
-            state.timers.push((deadline, frame));
+    pub fn header(mut self, name: &str, value: &str) -> Request {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    pub fn with_body(mut self, body: impl AsRef<[u8]>) -> Request {
+        self.body = body.as_ref().to_vec();
+        self
+    }
+}
+
+/// An answer, collected whole.
+#[derive(Debug)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Headers,
+    pub body: Vec<u8>,
+}
+
+/// The fields of an answer, in the order they arrived.
+#[derive(Debug)]
+pub struct Headers(pub Vec<(String, String)>);
+
+impl Headers {
+    /// The first value of the field `name` (any case).
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(field, _)| field.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn iter(&self) -> Iter<'_, (String, String)> {
+        self.0.iter()
+    }
+}
+
+/// The name with each word capitalized, as the API writes its headers.
+fn title_case(name: &str) -> String {
+    name.split('-')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|first| first.to_ascii_uppercase().to_string() + &chars.as_str().to_ascii_lowercase())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Collects a response and reports it, once, on a channel.
+struct Collect {
+    status: u16,
+    headers: HeaderList,
+    body: Vec<u8>,
+    done: Option<Sender<Result<Response, NetError>>>,
+}
+
+impl ClientResponseHandler for Collect {
+    fn on_head(&mut self, head: ResponseHead, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.status = head.status;
+        self.headers = head.headers;
+        Ok(())
+    }
+
+    fn on_pieces(&mut self, pieces: PieceChain, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        for piece in pieces.iter() {
+            self.body.extend_from_slice(piece.as_slice());
         }
+        Ok(())
+    }
+
+    fn on_complete(&mut self, _trailers: Option<HeaderList>, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        if let Some(done) = self.done.take() {
+            let headers = self
+                .headers
+                .iter()
+                .map(|field| {
+                    (
+                        title_case(&String::from_utf8_lossy(field.name.as_bytes())),
+                        String::from_utf8_lossy(field.value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect();
+            done.send(Ok(Response {
+                status: self.status,
+                headers: Headers(headers),
+                body: take(&mut self.body),
+            }))
+            .ok();
+        }
+        Ok(())
+    }
+
+    fn on_error(&mut self, error: NetError) {
+        if let Some(done) = self.done.take() {
+            done.send(Err(error)).ok();
+        }
+    }
+}
+
+/// A client of the server under test: the net crate's HTTP client on the test's lattice.
+pub struct Client {
+    inner: EuhedralHttpClient,
+}
+
+impl Client {
+    /// A client on `lattice`, whose sockets are `io` (attached to it already).
+    pub fn start(lattice: &Arc<ControlPlaneLattice>, io: &Arc<AsyncIo>) -> Client {
+        let inner =
+            EuhedralHttpClient::start(ClientConfig::default(), lattice, io, Clock::wall()).expect("a started client");
+        Client { inner }
+    }
+
+    /// One request to `addr`, and the answer or the client's error.
+    pub fn try_call(
+        &self,
+        addr: SocketAddr,
+        request_to_send: &Request,
+        alpn: AlpnPreference,
+    ) -> Result<Response, NetError> {
+        let (tx, rx) = channel();
+        let mut head = RequestHead::new(
+            request_to_send.method.clone(),
+            Piece::from(request_to_send.target.clone().into_bytes()),
+        )
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("t").expect("an authority"));
+        for (name, value) in &request_to_send.headers {
+            head.headers.push(
+                HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+                HeaderValue::from_bytes(value.as_bytes()).expect("a header value"),
+            );
+        }
+        let body = if request_to_send.body.is_empty() {
+            PieceChain::empty()
+        } else {
+            PieceChain::single(Piece::from(request_to_send.body.clone()))
+        };
+        let options = CallOptions::default().with_explicit_addr(addr).with_alpn(alpn);
+        let handler = Collect {
+            status: 0,
+            headers: HeaderList::new(),
+            body: Vec::new(),
+            done: Some(tx),
+        };
+        if self.inner.unary(head, body, options, handler).is_err() {
+            panic!("the client refused the call");
+        }
+        rx.recv_timeout(HANG_GUARD).expect("the client reported")
+    }
+
+    /// One request to `addr` over HTTP/1.1, which must be answered.
+    pub fn call(&self, addr: SocketAddr, request_to_send: &Request) -> Response {
+        self.try_call(addr, request_to_send, AlpnPreference::Http1Only)
+            .expect("an answer")
+    }
+
+    /// Stops the client and waits (bounded) for it to say so.
+    pub fn stop(&self) {
+        let (tx, rx) = channel();
+        self.inner.stop(once(move || {
+            tx.send(()).ok();
+        }));
+        rx.recv_timeout(HANG_GUARD).expect("the client did not stop");
     }
 }
 
@@ -149,9 +304,8 @@ pub struct Fixture {
     pub backend: Arc<ScriptedBackend>,
     pub server: ApiServer,
     pub addr: SocketAddr,
+    pub client: Client,
     io: Arc<AsyncIo>,
-    sink: Arc<QueueIngestSink>,
-    clock: Option<Arc<ManualClock>>,
 }
 
 impl Fixture {
@@ -165,78 +319,61 @@ impl Fixture {
 
     /// A server whose backend reports `report` for the metrics.
     pub fn reporting(limits: Limits, cpus: Option<usize>, report: EngineReport) -> Fixture {
-        Fixture::build(limits, cpus, report, None)
+        Fixture::build(limits, cpus, report, Clock::wall())
     }
 
-    /// A server on a clock the test moves: its limits pass when [`ManualClock::advance`] reaches them.
-    pub fn timed(limits: Limits) -> (Fixture, Arc<ManualClock>) {
-        let clock = ManualClock::new();
-        let fixture = Fixture::build(limits, Some(2), EngineReport::default(), Some(clock.clone()));
-        (fixture, clock)
+    /// A server on a clock the test moves: its limits pass when [`Stepped::advance`] reaches them.
+    pub fn timed(limits: Limits) -> (Fixture, Arc<Stepped>) {
+        let stepped = Stepped::new();
+        let fixture = Fixture::build(limits, Some(2), EngineReport::default(), stepped.clock());
+        (fixture, stepped)
     }
 
-    fn build(limits: Limits, cpus: Option<usize>, report: EngineReport, clock: Option<Arc<ManualClock>>) -> Fixture {
+    fn build(limits: Limits, cpus: Option<usize>, report: EngineReport, clock: Clock) -> Fixture {
         let lattice = lattice(cpus);
         let backend = ScriptedBackend::on(&lattice);
         backend.set_engine_report(report);
+        let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("an AsyncIo");
         let config = ApiConfig {
             address: "127.0.0.1:0".parse().expect("an address"),
             limits,
             backend: backend.clone(),
             defaults: RequestDefaults::default(),
-            io: None,
-            clock: clock.clone().map(|clock| clock as Arc<dyn Clock>),
+            io: Some(io.clone()),
+            clock: clock.clone(),
             created_at: CREATED,
         };
         let server = start(&lattice, config).expect("a started server");
-        let io = AsyncIo::open().expect("an AsyncIo");
-        if let Some(clock) = &clock {
-            clock.attach(&lattice);
-        }
-        let sink = Arc::new(QueueIngestSink::new());
-        lattice.add_upstream(io.clone()).expect("io attached");
-        lattice.add_upstream(sink.delegate()).expect("sink attached");
+        let client = Client::start(&lattice, &io);
         let addr = server.local_addr();
         Fixture {
             lattice,
             backend,
             server,
             addr,
+            client,
             io,
-            sink,
-            clock,
         }
     }
 
-    /// One request, and the answer or the client's error.
+    /// One request over HTTP/1.1, and the answer or the client's error.
     pub fn try_call(&self, request_to_send: &Request) -> Result<Response, NetError> {
-        let (tx, rx): (Sender<Result<Response, NetError>>, _) = channel();
-        let config = ClientConfig {
-            time_limit: Some(HANG_GUARD),
-            ..ClientConfig::default()
-        };
-        request(
-            &self.io,
-            &self.sink,
-            self.addr,
-            request_to_send,
-            config,
-            Box::new(move |outcome| {
-                drop(tx.send(outcome));
-                once(|| {})
-            }),
-        );
-        rx.recv_timeout(HANG_GUARD + Duration::from_secs(5))
-            .expect("the client reported")
+        self.client
+            .try_call(self.addr, request_to_send, AlpnPreference::Http1Only)
+    }
+
+    /// One request, with the protocol the client is told to use.
+    pub fn try_call_over(&self, request_to_send: &Request, alpn: AlpnPreference) -> Result<Response, NetError> {
+        self.client.try_call(self.addr, request_to_send, alpn)
     }
 
     pub fn call(&self, request_to_send: &Request) -> Response {
         self.try_call(request_to_send).expect("an answer")
     }
 
-    /// A request with the `Host` the client needs.
+    /// A request.
     pub fn req(method: Method, target: &str) -> Request {
-        Request::new(method, target).header("Host", "t")
+        Request::new(method, target)
     }
 
     pub fn get(&self, target: &str) -> Response {
@@ -251,7 +388,7 @@ impl Fixture {
         self.call(&post.with_body(body))
     }
 
-    /// Stops the server, waits for the report and releases everything.
+    /// Stops the server gracefully, waits for the report and releases everything.
     pub fn finish(self) {
         self.stop();
         self.finish_after_stop();
@@ -259,21 +396,37 @@ impl Fixture {
 
     /// Releases everything of a server that was stopped.
     pub fn finish_after_stop(self) {
-        let counters = self.server.counters();
-        assert_eq!(counters.open, 0, "a connection is still counted");
-        self.server.release();
-        if let Some(clock) = &self.clock {
-            clock.complete();
-        }
-        self.backend.release();
-        self.sink.complete_gracefully();
-        self.lattice.close();
+        let Fixture {
+            lattice,
+            backend,
+            server,
+            client,
+            io,
+            ..
+        } = self;
+        let counters = server.counters().clone();
+        assert_eq!(counters.active_connections(), 0, "a connection is still counted");
+        server.release();
+        client.stop();
+        backend.release();
+        io.complete_gracefully();
+        lattice.close();
     }
 
-    /// Stops the server and waits (bounded) for it to say so.
+    /// Stops the server gracefully and waits (bounded) for it to say so.
     pub fn stop(&self) {
         let (tx, rx) = channel();
         self.server.stop(once(move || {
+            tx.send(()).ok();
+        }));
+        rx.recv_timeout(HANG_GUARD)
+            .expect("the server did not report that it stopped");
+    }
+
+    /// Stops the server at once and waits (bounded) for it to say so.
+    pub fn stop_now(&self) {
+        let (tx, rx) = channel();
+        self.server.stop_now(once(move || {
             tx.send(()).ok();
         }));
         rx.recv_timeout(HANG_GUARD)
@@ -399,20 +552,5 @@ impl Raw {
             }
         }
         None
-    }
-}
-
-impl Fixture {
-    /// Waits, within the hang guard, until the server counts `open` connections.
-    pub fn wait_open(&self, open: u64) {
-        let end = Instant::now() + HANG_GUARD;
-        while self.server.counters().open != open {
-            assert!(
-                Instant::now() < end,
-                "never {open} open connections: {:?}",
-                self.server.counters()
-            );
-            sleep(Duration::from_millis(10));
-        }
     }
 }

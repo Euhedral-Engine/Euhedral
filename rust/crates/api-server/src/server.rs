@@ -206,19 +206,18 @@ impl ApiServer {
         self.admission.drain(move || admitted.arrive());
     }
 
-    /// Stops the server at once and offers `stopped` when it is done; returns at once. The transport kills its
-    /// connections, admission refuses the waiting entries and interrupts the running generations, and `stopped` is
-    /// offered when both are done. It escalates a [`stop`](ApiServer::stop) already running.
+    /// Stops the server at once and returns at once. The transport kills its connections and offers `stopped` when
+    /// every operation it had pending is reaped, which does not wait for the backend; admission refuses the waiting
+    /// entries and interrupts the running generations, which end as the backend ends them. It escalates a
+    /// [`stop`](ApiServer::stop) already running.
     pub fn stop_now(&self, stopped: FrameBox) {
-        let join = Join::new(stopped, self.sink.clone());
-        let transport = join.clone();
-        let admitted = join;
-        self.handle.stop_now(once(move || transport.arrive()));
-        self.admission.force(move || admitted.arrive());
+        self.handle.stop_now(stopped);
+        self.admission.force(|| {});
     }
 
     /// Completes everything the server opened: its sink, its timers and, if it opened it, the sockets' engine. Call it
-    /// once the stop was reported (no operation is pending then) and before the lattice closes.
+    /// once the stop was reported (no transport operation is pending then; after [`stop_now`](ApiServer::stop_now)
+    /// generations may still run, and the close of the backend below ends them) and before the lattice closes.
     pub fn release(self) {
         self.sink.complete_gracefully();
         self.timers.complete();

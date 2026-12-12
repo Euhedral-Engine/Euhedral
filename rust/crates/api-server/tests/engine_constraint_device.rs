@@ -19,16 +19,16 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use common::{CREATED, Raw, text};
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+use common::{CREATED, Client, Request, Response, once, text};
+use euhedral_graph::Clock;
 use euhedral_inference_api_protocol::json::JsonValue;
 use euhedral_inference_api_server::engine_backend::{EngineHost, start};
-use euhedral_inference_api_server::{ApiConfig, ApiServer, Limits, RequestDefaults, once, start as start_server};
+use euhedral_inference_api_server::{ApiConfig, ApiServer, Limits, RequestDefaults, start as start_server};
 use euhedral_inference_settings::{ModelSettings, Settings};
-use euhedral_io::AsyncIo;
-use euhedral_net::{ClientConfig, Method, Request, Response, request};
+use euhedral_io::{AsyncIo, AsyncIoOptions};
+use euhedral_net::Method;
 
 /// The longest the test waits for the engine to load or for one answer.
 const WAIT: Duration = Duration::from_secs(9 * 60);
@@ -51,7 +51,7 @@ struct Served {
     host: EngineHost,
     server: ApiServer,
     io: Arc<AsyncIo>,
-    sink: Arc<QueueIngestSink>,
+    client: Client,
     addr: SocketAddr,
     /// Released last, after the engine is gone, also when the test panics.
     _card: MutexGuard<'static, ()>,
@@ -67,26 +67,24 @@ impl Served {
         });
         settings.context.max_tokens = 4096;
         let host = start(&settings, &library, WAIT, None).expect("the engine starts");
+        let io = AsyncIo::attached(host.lattice(), AsyncIoOptions::default()).expect("an AsyncIo");
         let config = ApiConfig {
             address: "127.0.0.1:0".parse().expect("an address"),
             limits: Limits::default(),
             backend: host.backend(),
             defaults: RequestDefaults::default(),
-            io: None,
-            clock: None,
+            io: Some(io.clone()),
+            clock: Clock::wall(),
             created_at: CREATED,
         };
         let server = start_server(host.lattice(), config).expect("a started server");
-        let io = AsyncIo::open().expect("an AsyncIo");
-        let sink = Arc::new(QueueIngestSink::new());
-        host.lattice().add_upstream(io.clone()).expect("io attached");
-        host.lattice().add_upstream(sink.delegate()).expect("sink attached");
+        let client = Client::start(host.lattice(), &io);
         let addr = server.local_addr();
         Some(Served {
             host,
             server,
             io,
-            sink,
+            client,
             addr,
             _card: card,
         })
@@ -94,42 +92,15 @@ impl Served {
 
     fn post(&self, target: &str, body: &str) -> Response {
         let post = Request::new(Method::Post, target)
-            .header("Host", "t")
             .header("Content-Type", "application/json")
             .with_body(body);
-        let (tx, rx) = channel();
-        let config = ClientConfig {
-            time_limit: Some(WAIT),
-            ..ClientConfig::default()
-        };
-        request(
-            &self.io,
-            &self.sink,
-            self.addr,
-            &post,
-            config,
-            Box::new(move |outcome| {
-                drop(tx.send(outcome));
-                once(|| {})
-            }),
-        );
-        rx.recv_timeout(WAIT + Duration::from_secs(5))
-            .expect("the client reported")
-            .expect("an answer")
+        self.client.call(self.addr, &post)
     }
 
     /// The value of a counter series of the server's metrics, summed over its labels.
     fn counter(&self, name: &str) -> f64 {
-        let mut raw = Raw::connect(self.addr);
-        raw.send("GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
-        let end = Instant::now() + Duration::from_secs(30);
-        let mut seen = String::new();
-        while Instant::now() < end {
-            match raw.read_for(Duration::from_millis(200)) {
-                Some(more) => seen.push_str(&more),
-                None => break,
-            }
-        }
+        let metrics = self.client.call(self.addr, &Request::new(Method::Get, "/metrics"));
+        let seen = text(&metrics);
         let total: f64 = seen
             .lines()
             .filter(|line| line.starts_with(name) && line[name.len()..].starts_with('{'))
@@ -146,7 +117,8 @@ impl Served {
         }));
         rx.recv_timeout(Duration::from_secs(30)).expect("the server stopped");
         self.server.release();
-        self.sink.complete_gracefully();
+        self.client.stop();
+        self.io.complete_gracefully();
         self.host.shutdown(Duration::from_secs(30)).expect("the engine stops");
     }
 }
