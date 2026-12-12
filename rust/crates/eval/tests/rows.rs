@@ -1,5 +1,5 @@
 //! The row pipeline on a real lattice, without a GPU: rows are handed to a sink as the engine hands them, the reference
-//! records are read with `AsyncIo`, and the steps are scored in `host` lake frames.
+//! records are read with `AsyncIo`, and the steps are scored in `host` runtime frames.
 
 #![allow(
     clippy::unwrap_used,

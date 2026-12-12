@@ -21,7 +21,7 @@ use euhedral_inference_quantization::checkpoint::writer::{SafetensorsWriter, Sou
 use serde_json::Value;
 
 fn finish(world: &World, writer: SafetensorsWriter) -> Result<(), CheckpointError> {
-    world.call(|done| writer.finish(&world.io, &world.host, done))
+    world.call(|done| writer.finish(&world.io, done))
 }
 
 /// Like `finish`, and also the number of times the callback ran, once the lattice has drained.
@@ -31,7 +31,6 @@ fn finish_counted(world: World, writer: SafetensorsWriter) -> (Result<(), Checkp
     let result = world.call(|done| {
         writer.finish(
             &world.io,
-            &world.host,
             Arc::new(move |result| {
                 counted.fetch_add(1, Ordering::SeqCst);
                 done(result);
@@ -332,15 +331,15 @@ fn a_file_with_no_tensors_and_a_missing_directory() {
 }
 
 #[test]
-fn a_closed_host_lake_refuses_before_anything_is_written() {
+fn a_closed_io_engine_refuses_before_anything_is_written() {
     let world = World::start();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("model.safetensors");
-    world.host.complete_gracefully();
+    world.io.complete();
     let mut writer = SafetensorsWriter::new(&path);
     writer.add("a", "U8", &[1], vec![1]).unwrap();
-    let refused = writer.finish(&world.io, &world.host, Arc::new(|_| panic!("nothing was started")));
-    assert!(matches!(refused, Err(CheckpointError::LakeClosed)));
+    let refused = writer.finish(&world.io, Arc::new(|_| panic!("nothing was started")));
+    assert!(matches!(refused, Err(CheckpointError::Io { .. })), "{refused:?}");
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     world.finish();
 }
@@ -355,33 +354,13 @@ fn write_file_writes_whole_and_names_the_file_when_it_fails() {
     let path = directory.path().join("notes.txt");
     let size = data.len() as u64;
     world
-        .call(|done| {
-            write_file(
-                &path,
-                size,
-                bytes_source(data.clone()),
-                64,
-                &world.io,
-                &world.host,
-                done,
-            )
-        })
+        .call(|done| write_file(&path, size, bytes_source(data.clone()), 64, &world.io, done))
         .unwrap();
     assert_eq!(fs::read(&path).unwrap(), data);
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1, "no part is left");
 
     let nowhere = directory.path().join("missing").join("notes.txt");
-    let failed = world.call(|done| {
-        write_file(
-            &nowhere,
-            size,
-            bytes_source(data.clone()),
-            64,
-            &world.io,
-            &world.host,
-            done,
-        )
-    });
+    let failed = world.call(|done| write_file(&nowhere, size, bytes_source(data.clone()), 64, &world.io, done));
     let message = failed.unwrap_err().to_string();
     assert!(message.contains("notes.txt"), "{message}");
     assert!(!message.contains("safetensors"), "{message}");
@@ -396,7 +375,7 @@ fn write_file_writes_whole_and_names_the_file_when_it_fails() {
         }
         Ok(())
     });
-    let failed = world.call(|done| write_file(&target, 128, source, 64, &world.io, &world.host, done));
+    let failed = world.call(|done| write_file(&target, 128, source, 64, &world.io, done));
     let message = failed.unwrap_err().to_string();
     assert!(message.contains("cut") && message.contains("half.txt"), "{message}");
     assert!(!target.exists());
@@ -413,7 +392,7 @@ fn a_step_accepted_and_discarded_unrun_ends_the_call_once_with_the_closing_error
     let steps = every_step_dropped_unrun(|io, done| {
         let mut writer = SafetensorsWriter::with_buffer(&directory.path().join("model.safetensors"), 8)?;
         writer.add("a", "U8", &[16], (0..16).collect())?;
-        writer.finish(io, &world.host, done)
+        writer.finish(io, done)
     });
     assert!(steps >= 4, "open, header, data and rename are steps: only {steps}");
     assert!(directory.path().join("model.safetensors").exists());

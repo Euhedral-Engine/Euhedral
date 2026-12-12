@@ -6,26 +6,24 @@
 //!
 //! The continuation of a write ends the write exactly once. A call that returns `Err` started nothing and never calls
 //! it. Otherwise each step hands the chain, with the continuation, to the next step through a take-once cell, and every
-//! failure ends the chain with its own error. A step that the I/O engine or the host lake accepted and later discards
-//! unrun (they are closing) drops the chain with it: the drop ends the call with [`CheckpointError::LakeClosed`], so a
-//! caller that waits for the continuation is never left waiting. The `.part` file may be left then, as when the host
-//! lake closes mid-write.
+//! failure ends the chain with its own error. A step that the I/O engine or the host runtime accepted and later
+//! discards unrun (they are closing) drops the chain with it: the drop ends the call with
+//! [`CheckpointError::Closed`], so a caller that waits for the continuation is never left waiting. The `.part` file
+//! may be left then, as when the I/O engine closes mid-write.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt::{Debug, Formatter, Result as FmtResult, Write as _};
-use std::io::Error as IoError;
+use std::io::{Error as IoError, ErrorKind};
 use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use euhedral_graph::{Lake, UnitGuard};
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, raw_file};
 use euhedral_io::{AsyncIo, Create, IoBuf, IoDone, OpenSpec, OwnedFile};
 
-use super::io::{Closing, Next, file_length, open_read, raw_file, read_exact, submit_error};
+use super::io::{Closing, Next, file_length, open_read, read_exact, submit_error};
 use super::{CheckpointError, Done};
-use crate::durable;
 use crate::step::{Kind, idle, step};
 
 /// The size of the buffer the tensors are copied to the file through: 16 MiB.
@@ -185,26 +183,19 @@ impl SafetensorsWriter {
     }
 
     /// Writes the file: `then` gets the result once it is complete under its final name, or has failed and left no
-    /// `.part` file. The durability and removal calls run as frames of `host`, which is held admitted until the end.
-    /// If `host` closes before the data is made durable, or before a failed file can be removed, the error says that
-    /// the `.part` file was left. `Err` started nothing.
-    pub fn finish(self, io: &Arc<AsyncIo>, host: &Arc<Lake>, then: Done<()>) -> Result<(), CheckpointError> {
+    /// `.part` file. The durability, removal and rename calls go through `io`. If `io` closes before the data is made
+    /// durable, or before a failed file can be removed, the error says that the `.part` file was left. `Err` started
+    /// nothing.
+    pub fn finish(self, io: &Arc<AsyncIo>, then: Done<()>) -> Result<(), CheckpointError> {
         let json = self.header();
         let mut head = Vec::with_capacity(8 + json.len());
         head.extend_from_slice(&(json.len() as u64).to_le_bytes());
         head.extend_from_slice(&json);
-        self.finish_with(head, io, host, then)
+        self.finish_with(head, io, then)
     }
 
     /// The write chain: `head` first, then the tensors' data.
-    fn finish_with(
-        self,
-        head: Vec<u8>,
-        io: &Arc<AsyncIo>,
-        host: &Arc<Lake>,
-        then: Done<()>,
-    ) -> Result<(), CheckpointError> {
-        let unit = host.admit().map_err(|_| CheckpointError::LakeClosed)?;
+    fn finish_with(self, head: Vec<u8>, io: &Arc<AsyncIo>, then: Done<()>) -> Result<(), CheckpointError> {
         let then = Closing::new(then);
         let mut part: OsString = self.file.clone().into_os_string();
         part.push(".part");
@@ -220,8 +211,6 @@ impl SafetensorsWriter {
         };
         let writing = Writing {
             io: Arc::clone(io),
-            host: Arc::clone(host),
-            unit,
             part: part.clone(),
             target: self.file,
             entries: self.entries,
@@ -251,12 +240,12 @@ impl SafetensorsWriter {
                 })
             }),
         )
-        .map_err(|error| {
+        .map_err(|refused| {
             // Nothing started: the refusal is the caller's, and the continuation is not called.
             if let Some(writing) = cell.take() {
                 writing.then.release();
             }
-            submit_error(&name, error)
+            submit_error(&name, refused.into_error())
         })
     }
 
@@ -289,9 +278,6 @@ fn quote(out: &mut String, text: &str) {
 /// The chain that writes the header and then the tensors' chunks, one write at a time.
 struct Writing {
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
-    /// Keeps the host lake admitted until the chain has ended.
-    unit: UnitGuard,
     part: PathBuf,
     target: PathBuf,
     entries: Vec<Entry>,
@@ -323,25 +309,20 @@ impl Writing {
         Step { file, writing: self }.submit(head, filled, false);
     }
 
-    /// Hands the result over and lets the lake go.
+    /// Hands the result over.
     fn end(self, result: Result<(), CheckpointError>) {
-        let Writing { then, unit, .. } = self;
-        then.end(result);
-        drop(unit);
+        self.then.end(result);
     }
 
-    /// Ends the chain with `error`, once the `.part` file is removed (or cannot be: the lake is closed).
+    /// Ends the chain with `error`, once the `.part` file is removed (or cannot be: the I/O engine is closed).
     fn fail(self, error: CheckpointError) {
-        let Writing {
-            host, unit, part, then, ..
-        } = self;
+        let Writing { io, part, then, .. } = self;
         let Some(then) = then.release() else {
             return;
         };
-        if matches!(error, CheckpointError::LakeClosed) {
-            // A closing lake or engine may be discarding this chain from the tail of a pull, where nothing may be
+        if matches!(error, CheckpointError::Closed) {
+            // A closing runtime or engine may be discarding this chain from the tail of a pull, where nothing may be
             // offered: the removal is not offered, and the file is said to be left.
-            drop(unit);
             then(Err(CheckpointError::io(
                 "the write was cut short and the .part file was left",
                 IoError::other(error.to_string()),
@@ -352,14 +333,16 @@ impl Writing {
             error: Some(error),
             then,
         };
-        // A refused or discarded removal drops its closure, and the guard in it ends the call: the lake is closed and
-        // nothing can remove the file.
-        let _ = durable::remove(
-            &host,
+        // A refused or discarded removal drops its closure, and the guard in it ends the call: the I/O engine is
+        // closed and nothing can remove the file. A file that is already gone is removed as far as it can be.
+        let _ = io.unlink(
             &part,
             Box::new(move |removed| {
-                removal.end(removed);
-                step(Kind::Release, move || drop(unit))
+                removal.end(match removed {
+                    Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                    other => other,
+                });
+                idle()
             }),
         );
     }
@@ -389,7 +372,7 @@ impl Drop for Removal {
         if let Some(error) = self.error.take() {
             (self.then)(Err(CheckpointError::io(
                 format!("{error}; the .part file was not removed"),
-                IoError::other("the host lake is closed"),
+                IoError::other("the I/O engine is closed"),
             )));
         }
     }
@@ -435,12 +418,12 @@ impl Step {
                 })
             }),
         );
-        if let Err(error) = submitted
+        if let Err(refused) = submitted
             && let Some(Step { file, writing }) = started.take()
         {
             drop(file);
             let context = writing.part.display().to_string();
-            writing.fail(submit_error(&context, error));
+            writing.fail(submit_error(&context, refused.into_error()));
         }
     }
 
@@ -482,9 +465,9 @@ impl Step {
                         bytes.len()
                     )));
                 }
-                Err(CheckpointError::LakeClosed) => {
+                Err(CheckpointError::Closed) => {
                     drop(file);
-                    writing.fail(CheckpointError::LakeClosed);
+                    writing.fail(CheckpointError::Closed);
                 }
                 Err(error) => {
                     drop(file);
@@ -504,52 +487,48 @@ impl Step {
 impl Writing {
     /// Makes the data durable, closes the file and renames it to its final name.
     fn finish(self, file: OwnedFile) {
-        let shared = durable::share(file);
-        let host = Arc::clone(&self.host);
+        let (io, raw) = (Arc::clone(&self.io), raw_file(&file));
         let cell = Handoff::new();
         cell.send(self);
         let waiting = Arc::clone(&cell);
-        // The call gives up its reference before the completion runs, so the file is closed before it is renamed (a
-        // file that is open cannot be renamed on Windows).
-        let started = durable::sync_and_close(
-            &host,
-            shared,
+        let started = io.sync_data(
+            raw,
             Box::new(move |synced| {
-                let Some(writing) = waiting.take() else {
-                    return idle();
-                };
-                match synced {
-                    Ok(()) => writing.rename(),
-                    Err(error) => {
-                        let context = format!("cannot sync {}", writing.part.display());
-                        writing.fail(CheckpointError::io(context, error));
+                step(Kind::Resolve, move || {
+                    // The file is closed before it is renamed (a file that is open cannot be renamed on Windows).
+                    drop(file);
+                    let Some(writing) = waiting.take() else {
+                        return;
+                    };
+                    match synced {
+                        Ok(()) => writing.rename(),
+                        Err(error) => {
+                            let context = format!("cannot sync {}", writing.part.display());
+                            writing.fail(CheckpointError::io(context, error));
+                        }
                     }
-                }
-                idle()
+                })
             }),
         );
-        if started.is_err()
+        if let Err(refused) = started
             && let Some(writing) = cell.take()
         {
             let context = format!(
                 "cannot sync {}: the .part file is complete and was left",
                 writing.part.display()
             );
-            writing.end(Err(CheckpointError::io(
-                context,
-                IoError::other("the host lake is closed"),
-            )));
+            writing.end(Err(CheckpointError::io(context, refused.into_error())));
         }
     }
 
-    /// Renames the finished `.part` file to its final name.
+    /// Renames the finished `.part` file to its final name, and makes the rename durable.
     fn rename(self) {
         let io = Arc::clone(&self.io);
         let (part, target) = (self.part.clone(), self.target.clone());
         let cell = Handoff::new();
         cell.send(self);
         let waiting = Arc::clone(&cell);
-        let renamed = io.rename(
+        let renamed = io.rename_durable(
             &part,
             &target,
             Box::new(move |result| {
@@ -567,11 +546,11 @@ impl Writing {
                 })
             }),
         );
-        if let Err(error) = renamed
+        if let Err(refused) = renamed
             && let Some(writing) = cell.take()
         {
             let context = writing.part.display().to_string();
-            writing.fail(submit_error(&context, error));
+            writing.fail(submit_error(&context, refused.into_error()));
         }
     }
 }
@@ -592,14 +571,13 @@ pub fn bytes_source(data: Vec<u8>) -> Source {
 
 /// Writes the `size` bytes that `source` produces as the whole of `file`: as `<file>.part`, made durable and renamed
 /// once complete, with nothing left behind on failure, and with no more than `buffer_bytes` (a positive multiple of 8)
-/// in memory at a time. `then` and the host lake are as for [`SafetensorsWriter::finish`]. `Err` started nothing.
+/// in memory at a time. `then` and `io` are as for [`SafetensorsWriter::finish`]. `Err` started nothing.
 pub fn write_file(
     file: &Path,
     size: u64,
     source: Source,
     buffer_bytes: usize,
     io: &Arc<AsyncIo>,
-    host: &Arc<Lake>,
     then: Done<()>,
 ) -> Result<(), CheckpointError> {
     let target = Target {
@@ -607,7 +585,7 @@ pub fn write_file(
         label: file.display().to_string(),
         size,
     };
-    write_target(target, source, buffer_bytes, io, host, then)
+    write_target(target, source, buffer_bytes, io, then)
 }
 
 /// The file a write makes, the name its read errors give for where the bytes come from, and its size.
@@ -622,7 +600,6 @@ fn write_target(
     source: Source,
     buffer_bytes: usize,
     io: &Arc<AsyncIo>,
-    host: &Arc<Lake>,
     then: Done<()>,
 ) -> Result<(), CheckpointError> {
     let mut writer = SafetensorsWriter::with_buffer(target.file, buffer_bytes)?;
@@ -634,7 +611,7 @@ fn write_target(
         bytes: target.size,
         source,
     });
-    writer.finish_with(Vec::new(), io, host, then)
+    writer.finish_with(Vec::new(), io, then)
 }
 
 /// Copies `from` to `to` the way [`write_file`] writes a file, a buffer at a time, so a file of any size can be
@@ -644,15 +621,9 @@ pub(crate) fn copy_file(
     to: &Path,
     buffer_bytes: usize,
     io: &Arc<AsyncIo>,
-    host: &Arc<Lake>,
     then: Done<()>,
 ) -> Result<(), CheckpointError> {
-    let (io_next, host, to, label) = (
-        Arc::clone(io),
-        Arc::clone(host),
-        to.to_path_buf(),
-        from.display().to_string(),
-    );
+    let (io_next, to, label) = (Arc::clone(io), to.to_path_buf(), from.display().to_string());
     let handed = Handoff::new();
     handed.send(Closing::new(then));
     let waiting = Arc::clone(&handed);
@@ -692,7 +663,7 @@ pub(crate) fn copy_file(
                         label: label.clone(),
                         size,
                     };
-                    if let Err(error) = write_target(target, source, buffer_bytes, &io, &host, then) {
+                    if let Err(error) = write_target(target, source, buffer_bytes, &io, then) {
                         report(Err(error));
                     }
                 }),
@@ -737,7 +708,7 @@ mod tests {
     fn a_chain_dropped_unended_ends_the_call_and_one_that_ended_says_nothing() {
         let (calls, told, then) = recording();
         drop(Closing::new(then));
-        assert_eq!(told.take(), Some(CheckpointError::LakeClosed.to_string()));
+        assert_eq!(told.take(), Some(CheckpointError::Closed.to_string()));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let (calls, told, then) = recording();
@@ -758,7 +729,7 @@ mod tests {
         });
         assert_eq!(
             told.take().as_deref(),
-            Some("boom; the .part file was not removed: the host lake is closed")
+            Some("boom; the .part file was not removed: the I/O engine is closed")
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 

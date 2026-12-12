@@ -25,13 +25,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule, CudaQueue, CudaStream};
 use euhedral_gpu::{Gpu, GpuError, Lane, Stream, StreamOptions, open_shared_lanes};
-use euhedral_graph::{Completions, DeviceQueue, Lake, LaneId, Marker};
+use euhedral_graph::{LaneId, Marker, Timeline};
 use euhedral_inference_cuda::launch::load::{KernelSources, KernelTable, load};
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::{LaneHandles, MathLibraries};
 use euhedral_inference_cuda::types::Modes;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, KernelOps, LaneOps, PinnedBuffer, PinnedPool, PooledPinned};
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_io::AsyncIo;
 use euhedral_memory::{LocationId, LocationKind, LocationSpec, OwnerSpec, Planner, Priority, Scope};
 
@@ -57,7 +57,8 @@ use crate::kernels::{Module, ModuleOptions, Modules};
 use crate::memory::LaneMemory;
 use crate::recipe::Recipe;
 use crate::resume::ResumeFile;
-use crate::step::{Kind, idle, step};
+use crate::step::idle;
+use crate::{AfterMarker, chain_pool};
 
 mod heads;
 mod staging;
@@ -191,7 +192,7 @@ struct Inner {
     kernels: Arc<ForwardKernels>,
     main: Arc<CudaQueue>,
     home: Marker,
-    completions: Arc<Completions>,
+    after: Arc<AfterMarker>,
     pipeline: ForwardPipeline,
     staging: Arc<PinnedPool>,
     /// The buffer the embedding read, the MTP block and the heads read their tensors into.
@@ -332,17 +333,16 @@ fn lane_pinned_budget(set: Option<u64>, needed: u64, trellis: bool) -> Result<u6
 }
 
 impl Calibration {
-    /// Opens the device and everything a run uses on it. `objects` is the checkpoint, already opened. The returned
-    /// completions are the sources of the frames that continue the chains: the caller adds them to its lattice
-    /// before it drives the run.
+    /// Opens the device and everything a run uses on it. `objects` is the checkpoint, already opened. The pools that
+    /// continue the chains are added to `host`'s lattice.
     pub fn open(
         settings: Settings,
         objects: Arc<Qwen38Objects>,
         library: &Path,
         math_directory: &Path,
         io: Arc<AsyncIo>,
-        host: Arc<Lake>,
-    ) -> Result<(Calibration, Vec<Arc<Completions>>), CalibrateError> {
+        host: Arc<HostRuntime>,
+    ) -> Result<Calibration, CalibrateError> {
         let head_rows = objects
             .object(OUTPUT_HEAD)
             .map_err(|error| CalibrateError::failed(OUTPUT_HEAD, error))?
@@ -402,13 +402,21 @@ impl Calibration {
             .collect();
         let shared =
             open_shared_lanes(&gpu, &named).map_err(|error| CalibrateError::failed("the pipeline lanes", error))?;
-        let main = Arc::clone(shared.pool.lane(LaneId(0)));
-        let slots: Vec<Arc<CudaQueue>> = (1..=batch)
-            .map(|slot| Arc::clone(shared.pool.lane(LaneId(slot as u16))))
-            .collect();
-        let completions = Completions::new(&shared.queues);
+        let lane = |index: usize| -> Result<Arc<CudaQueue>, CalibrateError> {
+            let id = u16::try_from(index)
+                .map_err(|_| CalibrateError::Invalid(format!("{index} pipeline lanes are too many")))?;
+            shared
+                .pool
+                .lane(LaneId(id))
+                .map(Arc::clone)
+                .map_err(|error| CalibrateError::failed("a pipeline lane", error))
+        };
+        let main = lane(0)?;
+        let slots = (1..=batch).map(lane).collect::<Result<Vec<_>, _>>()?;
+        let after = AfterMarker::new(&host, &gpu, &shared.queues, batch + 1)
+            .map_err(|error| CalibrateError::failed("the pipeline retirements", error))?;
         let staging = PinnedPool::new(&library, settings.staging_bytes);
-        let home = Marker::new(DeviceQueue::id(&*main), Lane::lane(&*main), 0);
+        let home = Marker::new(Timeline::id(&*main), Lane::lane(&*main), 0);
 
         let made = main.submit_marked(|queue| {
             let mut ops = RusteeOps::new(queue, &table, Modes::default()).on_lane(&library, home);
@@ -427,8 +435,8 @@ impl Calibration {
             handles: pipeline_handles,
             main: Arc::clone(&main),
             slots,
-            completions: Arc::clone(&completions),
-            lake: Arc::clone(&host),
+            after: Arc::clone(&after),
+            host: Arc::clone(&host),
         })
         .map_err(|error| CalibrateError::failed("the pipeline", error))?;
 
@@ -454,7 +462,8 @@ impl Calibration {
         let (pool, streams) = gpu
             .open_lanes(&lane_refs, StreamOptions::default())
             .map_err(|error| CalibrateError::failed("the GPTQ lanes", error))?;
-        let gptq_completions = Completions::new(&pool);
+        let chains = chain_pool(&host, &gpu, &pool, gptq_lanes)
+            .map_err(|error| CalibrateError::failed("the GPTQ retirements", error))?;
         let lane_pinned = PinnedPool::new(&library, lane_pinned_bytes);
         let gptq_settings = GptqSettings {
             search: settings.search,
@@ -469,7 +478,7 @@ impl Calibration {
                 handles,
                 Arc::clone(&gptq_kernels),
                 memory,
-                Arc::clone(&gptq_completions),
+                Arc::clone(&chains),
                 gptq_settings,
             )
             .map_err(|error| CalibrateError::failed("a GPTQ lane", error))?;
@@ -543,10 +552,6 @@ impl Calibration {
         prewarm(&services, &lanes, &warm)?;
         // The device and its lane pools stay open for the lanes' life: the queues hold them weakly.
         forget((gpu, shared, pool));
-        let (trellis, trellis_completions) = match trellis {
-            Some((trellis, completions)) => (Some(trellis), Some(completions)),
-            None => (None, None),
-        };
         let inner = Arc::new(Inner {
             settings,
             objects,
@@ -555,7 +560,7 @@ impl Calibration {
             kernels,
             main,
             home,
-            completions: Arc::clone(&completions),
+            after,
             pipeline,
             staging,
             head_staging,
@@ -574,9 +579,7 @@ impl Calibration {
         inner.heads.send(HeadState::default());
         inner.handles.send(symmetric);
         inner.lanes.send(lanes);
-        let mut sources = vec![completions, gptq_completions];
-        sources.extend(trellis_completions);
-        Ok((Calibration { inner }, sources))
+        Ok(Calibration { inner })
     }
 }
 
@@ -745,12 +748,11 @@ fn describe(target: Target) -> String {
 
 fn begin(inner: Arc<Inner>, layers: usize, then: Once<usize>) {
     let path = inner.settings.out.join(RESUME_FILE);
-    let (io, host) = (Arc::clone(&inner.services.io), Arc::clone(&inner.services.host));
+    let io = Arc::clone(&inner.services.io);
     let failed = Arc::clone(&then);
     let opening = Arc::clone(&inner);
     let opened = ResumeFile::open(
         &io,
-        &host,
         &path,
         Box::new(move |opened| {
             match opened {
@@ -844,12 +846,11 @@ fn checkpoint(inner: &Arc<Inner>, done: usize, then: Then<()>) {
 
 /// The save of the manifest's bytes over its file, for the ledger.
 fn save_manifest(inner: &Arc<Inner>) -> impl FnOnce(Vec<u8>, Then<()>) + use<> {
-    let (io, host) = (Arc::clone(&inner.services.io), Arc::clone(&inner.services.host));
+    let io = Arc::clone(&inner.services.io);
     let path = inner.settings.out.join(MANIFEST_FILE);
     move |bytes, saved| {
         save(
             &io,
-            &host,
             path,
             bytes,
             Box::new(move |result| {
@@ -862,9 +863,36 @@ fn save_manifest(inner: &Arc<Inner>) -> impl FnOnce(Vec<u8>, Then<()>) + use<> {
 
 // ---- a layer ----
 
-/// Registers `work` to run in the frame that follows `marker` on the pipeline's lanes.
-fn after(inner: &Arc<Inner>, marker: Marker, work: impl FnOnce() + Send + 'static) {
-    inner.completions.after_marker(marker, step(Kind::Resolve, work));
+/// Registers `work` to run on a lattice worker once `marker` is reached on the pipeline's lanes. When the host runtime
+/// refuses the work, or lets it go unrun, the chain ends with the failure through `then`.
+fn after<T: Send + 'static>(inner: &Arc<Inner>, marker: Marker, then: &Once<T>, work: impl FnOnce() + Send + 'static) {
+    after_or_end(&inner.after, marker, then, work);
+}
+
+fn after_or_end<T: Send + 'static>(
+    after: &AfterMarker,
+    marker: Marker,
+    then: &Once<T>,
+    work: impl FnOnce() + Send + 'static,
+) {
+    let given_up = Arc::clone(then);
+    let refused = Arc::clone(then);
+    let parked = after.after(marker, move |ran| {
+        if ran {
+            work();
+        } else {
+            end(&given_up, Err(unrun()));
+        }
+    });
+    if !parked {
+        end(&refused, Err(unrun()));
+    }
+}
+
+fn unrun() -> CalibrateError {
+    CalibrateError::Failed(
+        "the host runtime took no more work: a layer's wait ended before the device reached it".into(),
+    )
 }
 
 /// The chain of one layer's calls for `target`, from its read to the end of its write pass; `then` gets its end. The
@@ -903,7 +931,8 @@ fn upload(inner: Arc<Inner>, target: Target, staged: StagedLayer, then: Once<()>
         }
         Ok((weights, marker)) => {
             let next = Arc::clone(&inner);
-            after(&inner, marker, move || {
+            let cell = Arc::clone(&then);
+            after(&inner, marker, &cell, move || {
                 drop(staged);
                 observe(next, target, weights, then);
             });
@@ -981,7 +1010,10 @@ fn complete(inner: Arc<Inner>, target: Target, weights: LayerWeights, set: Hessi
         Err(error) => return end(&then, Err(CalibrateError::failed("completing the Hessians", error))),
     };
     let next = Arc::clone(&inner);
-    after(&inner, marker, move || round(next, weights, set, decoded, order, then));
+    let cell = Arc::clone(&then);
+    after(&inner, marker, &cell, move || {
+        round(next, weights, set, decoded, order, then)
+    });
 }
 
 fn round(
@@ -1077,7 +1109,8 @@ fn swap(inner: Arc<Inner>, mut weights: LayerWeights, set: HessianSet<DeviceBuff
         ),
         Ok(((), marker)) => {
             let next = Arc::clone(&inner);
-            after(&inner, marker, move || write_pass(next, weights, then));
+            let cell = Arc::clone(&then);
+            after(&inner, marker, &cell, move || write_pass(next, weights, then));
         }
     }
 }
@@ -1114,7 +1147,10 @@ fn release(inner: Arc<Inner>, weights: LayerWeights, then: Once<()>) {
     });
     match submitted {
         Err(error) => end(&then, Err(CalibrateError::failed("freeing the layer", error))),
-        Ok(((), marker)) => after(&inner, marker, move || end(&then, Ok(()))),
+        Ok(((), marker)) => {
+            let cell = Arc::clone(&then);
+            after(&inner, marker, &cell, move || end(&then, Ok(())));
+        }
     }
 }
 
@@ -1122,6 +1158,13 @@ fn release(inner: Arc<Inner>, weights: LayerWeights, then: Once<()>) {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    use std::time::Duration;
+
+    use euhedral_gpu::fake::FakeGpu;
+    use euhedral_gpu::{StreamOptions, open_shared_lanes};
+    use euhedral_inference_settings::{ModelSettings, Settings};
+    use euhedral_io::AsyncIoOptions;
 
     use crate::recipe::Quantization;
 
@@ -1268,5 +1311,83 @@ mod tests {
             Err(CalibrateError::Invalid(text)) => assert!(text.contains("8191") && text.contains("8192"), "{text}"),
             other => panic!("not refused: {other:?}"),
         }
+    }
+
+    /// What a layer's wait needs: a marker the fake device has not reached, a pool behind it and the host.
+    struct Wait {
+        gpu: Arc<FakeGpu>,
+        host: Arc<HostRuntime>,
+        after: Arc<AfterMarker>,
+        marker: Marker,
+    }
+
+    fn wait() -> Wait {
+        let gpu = FakeGpu::new();
+        let lanes = open_shared_lanes(&gpu, &[("layer", StreamOptions::default())]).unwrap();
+        let host = Arc::new(
+            HostRuntime::start(
+                &Settings::with_model(ModelSettings::default()),
+                AsyncIoOptions::default(),
+                |frame, _| drop(frame),
+            )
+            .unwrap(),
+        );
+        let after = AfterMarker::new(&host, &gpu, &lanes.queues, 1).unwrap();
+        let lane = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));
+        let ((), marker) = lane.submit_marked(|_| Ok(())).unwrap();
+        Wait {
+            gpu,
+            host,
+            after,
+            marker,
+        }
+    }
+
+    /// A chain whose end is reported to the returned handoff.
+    fn chain() -> (Once<()>, Arc<Handoff<Result<(), CalibrateError>>>) {
+        let ended = Handoff::new();
+        let report = Arc::clone(&ended);
+        (single(Box::new(move |result| report.send(result))), ended)
+    }
+
+    const HANG: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_wait_the_closing_host_refuses_ends_the_chain_with_the_failure() {
+        let wait = wait();
+        wait.host.close_gracefully();
+        let drained = Handoff::new();
+        let tell = Arc::clone(&drained);
+        assert!(wait.host.on_complete(Box::new(move || tell.send(()))).is_ok());
+        drained.wait(HANG).expect("the host never drained");
+        let (then, ended) = chain();
+        after_or_end(&wait.after, wait.marker, &then, || panic!("the work ran"));
+        assert!(matches!(
+            ended.wait(HANG).expect("the chain never ended"),
+            Err(CalibrateError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn a_wait_dropped_before_the_device_reached_it_ends_the_chain_with_the_failure() {
+        let wait = wait();
+        let (then, ended) = chain();
+        after_or_end(&wait.after, wait.marker, &then, || panic!("the work ran"));
+        let Wait { after, .. } = wait;
+        drop(after);
+        assert!(matches!(
+            ended.wait(HANG).expect("the chain never ended"),
+            Err(CalibrateError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn a_wait_the_device_reached_runs_its_work_and_leaves_the_chain_to_it() {
+        let wait = wait();
+        let (then, ended) = chain();
+        let done = Arc::clone(&then);
+        after_or_end(&wait.after, wait.marker, &then, move || end(&done, Ok(())));
+        wait.gpu.run_until_idle();
+        assert!(matches!(ended.wait(HANG).expect("the chain never ended"), Ok(())));
     }
 }

@@ -72,12 +72,6 @@ LAYERS = {
 # depends on them.
 TOOLS = {XTASK, BAZEL_GEN}
 
-# Edges that predate the layers and are allowed until the change that removes them: (crate, dependency) -> the kinds
-# of dependency it covers (None is a normal dependency). Each entry is deleted when its condition holds.
-TEMPORARY = {
-    # Deleted when quantization no longer depends on the engine.
-    (QUANTIZATION, ENGINE): {None},
-}
 # Crates whose normal and build dependencies on workspace crates are exactly a fixed set (below the layer rule): the
 # crates with none, and those whose full set is fixed. Their dev-dependencies may name only the crate itself and
 # test-support (which the layer rule refuses for a layer-0 crate).
@@ -167,8 +161,6 @@ def check(meta, clippy_texts):
                 continue  # the entry of that crate reports it
             if dep == name and kind == "dev":
                 continue
-            if kind in TEMPORARY.get((name, dep), ()):
-                continue
             if LAYERS[dep] >= LAYERS[name]:
                 relation = "the same layer" if LAYERS[dep] == LAYERS[name] else "a higher layer"
                 errors.append(f"{name} (layer {LAYERS[name]}) may not have {how} on {dep} (layer {LAYERS[dep]}): "
@@ -256,7 +248,9 @@ def self_test(meta, texts):
     plant("server depending on the engine", f"{SERVER} may not have a dependency on {ENGINE}", edge=(SERVER, ENGINE))
     plant("server build-depending on the engine", f"{SERVER} may not have a build dependency on {ENGINE}",
           edge=(SERVER, ENGINE, "build"))
-    plant("quantization build-depending on the engine (the exemption is a normal dependency)",
+    plant("quantization depending on the engine (the same layer)",
+          f"{QUANTIZATION} (layer 3) may not have a dependency on {ENGINE}", edge=(QUANTIZATION, ENGINE))
+    plant("quantization build-depending on the engine",
           f"{QUANTIZATION} (layer 3) may not have a build dependency on {ENGINE}", edge=(QUANTIZATION, ENGINE, "build"))
     plant("quantization dev-depending on the engine", f"{QUANTIZATION} (layer 3) may not have a dev-dependency on {ENGINE}",
           edge=(QUANTIZATION, ENGINE, "dev"))
@@ -279,11 +273,11 @@ def self_test(meta, texts):
           f"{ENGINE} (layer 3) may not have a dev-dependency on {QUANTIZE}", edge=(ENGINE, QUANTIZE, "dev"))
     plant("an engine dev-dependency on quantization (the same layer)",
           f"{ENGINE} (layer 3) may not have a dev-dependency on {QUANTIZATION}", edge=(ENGINE, QUANTIZATION, "dev"))
-    plant("a quantization dependency on the API server (the exemption names the engine)",
+    plant("a quantization dependency on the API server (the same layer)",
           f"{QUANTIZATION} (layer 3) may not have a dependency on {API_SERVER}", edge=(QUANTIZATION, API_SERVER))
     plant("a quantization dependency on bench", f"{QUANTIZATION} (layer 3) may not have a dependency on {BENCH}",
           edge=(QUANTIZATION, BENCH))
-    plant("an API protocol dependency on the engine (the exemption is quantization's)",
+    plant("an API protocol dependency on the engine (the same layer)",
           f"{API_PROTOCOL} (layer 3) may not have a dependency on {ENGINE}", edge=(API_PROTOCOL, ENGINE))
     plant("an engine dependency on the API protocol", f"{ENGINE} (layer 3) may not have a dependency on {API_PROTOCOL}",
           edge=(ENGINE, API_PROTOCOL))
@@ -308,13 +302,12 @@ def self_test(meta, texts):
         if not any(phrase in e for e in found):
             print(f"self-test: NOT caught: {description} (expected {phrase!r}, got {found})", file=sys.stderr)
             ok = False
-    # What the table allows: a dev-dependency on a lower layer, on the crate itself, and on an external crate; and each
-    # temporary edge in the kind it covers. The result stays that of the unmodified workspace.
+    # What the table allows: a dev-dependency on a lower layer, on the crate itself, and on an external crate. The
+    # result stays that of the unmodified workspace.
     allowed = (
         (EDRL, TEST_SUPPORT, "dev", "a dev-dependency on a lower layer"),
         (EDRL, EDRL, "dev", "a dev-dependency on the crate itself"),
         (SETTINGS, "serde_json", "dev", "a dev-dependency on an external crate"),
-        (QUANTIZATION, ENGINE, None, "quantization's dependency on the engine"),
     )
     for crate, dependency, kind, description in allowed:
         planted = copy.deepcopy(meta)

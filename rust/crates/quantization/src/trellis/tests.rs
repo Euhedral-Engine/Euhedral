@@ -284,7 +284,7 @@ fn rig() -> Rig {
 
 fn run(rig: &Rig, kernels: &TrellisKernels<FakeModule>, steps: &[Step]) -> Result<(), TrellisError> {
     let lanes = open_shared_lanes(&rig.gpu, &[("test", StreamOptions::default())]).unwrap();
-    let lane = Arc::clone(lanes.pool.lane(LaneId(0)));
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));
     let mut refused = None;
     lane.submit(|queue| {
         // SAFETY: the fake kernels read no memory.

@@ -7,8 +7,8 @@
 //! unrun, from wherever it is dropped, and must not wait. A call that cannot be done (a refusal, or a file that could
 //! not be written) gives the writer back with the error and with its record of the files written unchanged, so the
 //! call can be made again; the one thing it does not give back is the results a [`Exl3Writer::layer`] call took. A call
-//! that is dropped while it is in flight (a step that was accepted but never ran, because a lake closed under it) ends
-//! with [`CheckpointError::LakeClosed`] and the writer, so the callback runs once in every case.
+//! that is dropped while it is in flight (a step that was accepted but never ran, because the I/O engine closed under it) ends
+//! with [`CheckpointError::Closed`] and the writer, so the callback runs once in every case.
 //!
 //! The directory of the output must exist. `AsyncIo` cannot make or list directories, so the caller makes the output
 //! directory and lists the source and output directories (as a [`Listing`]) when it calls [`Exl3Writer::finish`].
@@ -20,7 +20,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use euhedral_graph::Lake;
 use euhedral_inference_runtime::Handoff;
 use euhedral_io::AsyncIo;
 use serde_json::Value;
@@ -203,7 +202,7 @@ fn after(then: Done, next: impl FnOnce(Exl3Writer, Done) + Send + 'static) -> Do
 type EndOf<W> = Arc<dyn Fn(W, Result<(), CheckpointError>) + Send + Sync>;
 
 /// The writer and the callback of a call, parked while an asynchronous step holds the call. The step takes them; if the
-/// step is dropped without running, the last holder's drop ends the call with [`CheckpointError::LakeClosed`], so the
+/// step is dropped without running, the last holder's drop ends the call with [`CheckpointError::Closed`], so the
 /// callback always runs. The caller of a step keeps one holder until the step is accepted, so a step that is refused
 /// reports its own error first.
 struct Parked<W, E> {
@@ -282,7 +281,7 @@ impl<W, E> Drop for Taken<W, E> {
 impl<W, E> Drop for Parked<W, E> {
     fn drop(&mut self) {
         if let Some((writer, then, _)) = self.cell.take() {
-            then(writer, Err(CheckpointError::LakeClosed));
+            then(writer, Err(CheckpointError::Closed));
         }
     }
 }
@@ -302,7 +301,6 @@ impl<W, E> Drop for Parked<W, E> {
 /// Only one layer's results are held at a time and source tensors are streamed through a fixed chunk buffer.
 pub struct Exl3Writer {
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
     objects: Qwen38Objects,
     source: PathBuf,
     out: PathBuf,
@@ -323,19 +321,11 @@ impl fmt::Debug for Exl3Writer {
 }
 
 impl Exl3Writer {
-    /// A writer of the checkpoint of `objects` (read from `source`) into the existing directory `out`. The host lake
-    /// runs the durability calls of each file.
-    pub fn new(
-        io: Arc<AsyncIo>,
-        host: Arc<Lake>,
-        objects: Qwen38Objects,
-        source: &Path,
-        out: &Path,
-        settings: Exl3Settings,
-    ) -> Self {
+    /// A writer of the checkpoint of `objects` (read from `source`) into the existing directory `out`. The durability calls
+    /// of each file go through `io`.
+    pub fn new(io: Arc<AsyncIo>, objects: Qwen38Objects, source: &Path, out: &Path, settings: Exl3Settings) -> Self {
         Self {
             io,
-            host,
             objects,
             source: source.to_path_buf(),
             out: out.to_path_buf(),
@@ -493,12 +483,11 @@ impl Exl3Writer {
             }
             listed.push((name, Stored { dtype, shape, bytes }));
         }
-        let (io, host) = (Arc::clone(&self.io), Arc::clone(&self.host));
+        let io = Arc::clone(&self.io);
         let parked = Parked::new(self, then, (file, listed, mtp));
         let waiting = Arc::clone(&parked);
         let started = writer.finish(
             &io,
-            &host,
             Arc::new(move |result| {
                 let Some(mut taken) = waiting.take() else {
                     return;
@@ -786,7 +775,7 @@ impl Exl3Writer {
                 self.write_bytes(name, bytes, after(then, move |writer, then| writer.run(jobs, then)))
             }
             Job::Copy(name) => {
-                let (io, host) = (Arc::clone(&self.io), Arc::clone(&self.host));
+                let io = Arc::clone(&self.io);
                 let (from, to) = (self.source.join(&name), self.out.join(&name));
                 let buffer = self.settings.buffer_bytes;
                 let parked = Parked::new(self, then, jobs);
@@ -796,7 +785,6 @@ impl Exl3Writer {
                     &to,
                     buffer,
                     &io,
-                    &host,
                     Arc::new(move |result| {
                         let Some(taken) = waiting.take() else {
                             return;
@@ -828,7 +816,7 @@ impl Exl3Writer {
 
     /// Writes `bytes` as the file `name` of the output.
     fn write_bytes(self, name: String, bytes: Vec<u8>, then: Done) {
-        let (io, host, path) = (Arc::clone(&self.io), Arc::clone(&self.host), self.out.join(&name));
+        let (io, path) = (Arc::clone(&self.io), self.out.join(&name));
         let (size, buffer) = (bytes.len() as u64, self.settings.buffer_bytes);
         let parked = Parked::new(self, then, ());
         let waiting = Arc::clone(&parked);
@@ -838,7 +826,6 @@ impl Exl3Writer {
             bytes_source(bytes),
             buffer,
             &io,
-            &host,
             Arc::new(move |result| {
                 if let Some(taken) = waiting.take() {
                     taken.end(result);

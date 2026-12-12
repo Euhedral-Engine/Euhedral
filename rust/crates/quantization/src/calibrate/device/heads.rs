@@ -127,7 +127,11 @@ pub(super) fn on_main<K, T>(
             forget(keep);
             then(Err(CalibrateError::failed(what, error)));
         }
-        Ok((value, marker)) => after(inner, marker, move || then(Ok((value, keep)))),
+        Ok((value, marker)) => {
+            let cell = single(Box::new(then));
+            let done = Arc::clone(&cell);
+            after(inner, marker, &cell, move || end(&done, Ok((value, keep))));
+        }
     }
 }
 

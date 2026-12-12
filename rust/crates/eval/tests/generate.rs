@@ -84,7 +84,7 @@ fn four_sequences() -> Vec<Sequence> {
 
 /// Appends `sequence` and waits for it to be durable; the writer comes back with the outcome.
 fn append(rig: &Rig, writer: Writer, sequence: &Sequence) -> (Writer, io::Result<()>) {
-    let _unit = rig.host.admit().expect("the host lake admits");
+    let _unit = rig.host.admit().expect("the host runtime admits");
     let done = Handoff::new();
     let sent = Arc::clone(&done);
     writer.append(

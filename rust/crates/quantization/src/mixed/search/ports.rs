@@ -1,5 +1,5 @@
 //! What a search is given to work with: its scorer, its assembly, its ledger and its host fan-out. Each is a narrow
-//! trait so the search's own contract is proved with fakes; the command supplies the device, the files and the lake.
+//! trait so the search's own contract is proved with fakes; the command supplies the device, the files and the host runtime.
 
 use std::fmt;
 use std::sync::Arc;
@@ -76,7 +76,7 @@ pub trait Ledger {
 }
 
 /// Runs independent host tasks and joins them, in the order they were given, whichever order they finish in: the fits
-/// of the ensemble's members and the cells of the RCO sweep. The command runs them as frames on the host lake; a
+/// of the ensemble's members and the cells of the RCO sweep. The command runs them as frames on the host runtime; a
 /// result must not depend on where a task ran.
 pub trait Fan {
     fn map<T: Send + 'static>(&self, tasks: Vec<Box<dyn FnOnce() -> T + Send>>) -> Result<Vec<T>, SearchFailure>;

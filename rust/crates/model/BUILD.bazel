@@ -6,6 +6,7 @@ load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_test")
 exports_files([
     "BUILD.bazel",
     "Cargo.toml",
+    "tests/fixtures/rco_table.tsv",
 ])
 
 # The library.

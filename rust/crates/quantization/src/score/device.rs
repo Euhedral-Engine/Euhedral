@@ -11,12 +11,11 @@ use std::sync::Arc;
 
 use euhedral_gpu::cuda::{CudaKernel, CudaModule, CudaStream};
 use euhedral_gpu::{Args, Dim3, GpuError, LaneEnqueue, Launch, Stream};
-use euhedral_graph::Completions;
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DeviceBuffer, PinnedBuffer};
 use thiserror::Error;
 
 use super::summary::FIELDS;
-use crate::chain::{self, ChainError, Next, Parts, Unsettled};
+use crate::chain::{self, ChainError, ChainPool, Next, Parts, Unsettled};
 use crate::kernels::{Module, ModuleError, Modules};
 
 /// The threads of a block: the kernel's reductions are written for this many.
@@ -139,13 +138,13 @@ struct LaneParts {
     kernels: Arc<ScoreKernels>,
     geometry: Geometry,
     staging: Staging,
-    completions: Arc<Completions>,
+    pool: Arc<ChainPool>,
     unsettled: Unsettled,
 }
 
 impl Parts for LaneParts {
-    fn completions(&self) -> &Arc<Completions> {
-        &self.completions
+    fn pool(&self) -> &Arc<ChainPool> {
+        &self.pool
     }
 
     fn unsettled(&mut self) -> &mut Unsettled {
@@ -177,13 +176,13 @@ pub struct Refused {
 pub type Finished = chain::Finished<ScoreLane, Vec<f64>, ScoreError>;
 
 impl ScoreLane {
-    /// A lane from its stream, the kernel, the sizes of its groups and the completions that deliver its retirements.
+    /// A lane from its stream, the kernel, the sizes of its groups and the pool that delivers its retirements.
     pub fn new(
         stream: CudaStream,
         kernels: Arc<ScoreKernels>,
         library: &Arc<CudaLibrary>,
         geometry: Geometry,
-        completions: Arc<Completions>,
+        pool: Arc<ChainPool>,
     ) -> Result<ScoreLane, ScoreError> {
         if geometry.group == 0 || geometry.vocabulary == 0 || geometry.record_bytes < 8 {
             return Err(ScoreError::Request(format!("a lane cannot hold {geometry:?}")));
@@ -201,7 +200,7 @@ impl ScoreLane {
                 kernels,
                 geometry,
                 staging,
-                completions,
+                pool,
                 unsettled: Unsettled::default(),
             },
         })

@@ -24,9 +24,11 @@ use euhedral_inference_cuda::lanes::open_device;
 use euhedral_inference_engine::EngineRuntime;
 
 use super::chunk::ChunkScore;
-use super::device::{Finished, Geometry, ScoreError, ScoreKernels, ScoreLane, ScoreRow};
-use super::summary::FIELDS;
-use crate::kernels::{ModuleOptions, Modules};
+use euhedral_inference_quantization::kernels::{ModuleOptions, Modules};
+use euhedral_inference_quantization::score::device::{
+    Finished, Geometry, ScoreError, ScoreKernels, ScoreLane, ScoreRow,
+};
+use euhedral_inference_quantization::score::summary::FIELDS;
 
 /// The jobs and lanes a queue holds per chunk of storage.
 const CHUNK: usize = 64;

@@ -8,7 +8,7 @@
 //! [`SHARD`]. The replacements then shadow the source's copies whatever the source's shard names are, and an overlay
 //! of an overlay shadows the first one's.
 //!
-//! Nothing here blocks the caller: the index is read through `AsyncIo`, the links are made by a frame of the host lake,
+//! Nothing here blocks the caller: the index is read through `AsyncIo`, the links are made by a frame of the host runtime,
 //! and the two files are written as [`write_file`] and [`SafetensorsWriter`] write them, whole or not at all. The shard
 //! is complete before the index that names it is replaced.
 
@@ -18,15 +18,13 @@ use std::io::Result as IoResult;
 use std::path::{self, Path, PathBuf};
 use std::sync::Arc;
 
-use euhedral_graph::Lake;
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_io::AsyncIo;
 use serde_json::Value;
 
 use super::io::{Closing, read_file};
 use super::writer::{SafetensorsWriter, bytes_source, write_file};
 use super::{CheckpointError, Done};
-use crate::step::{Kind, step};
 
 /// The file the replacements are written to, unless a shard of the source sorts at or after it.
 pub const SHARD: &str = "trained.safetensors";
@@ -36,7 +34,7 @@ const BUFFER_BYTES: usize = 1 << 20;
 /// What the overlay's steps share.
 struct Overlaying {
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
     source: PathBuf,
     target: PathBuf,
     tensors: BTreeMap<String, Vec<f32>>,
@@ -50,19 +48,12 @@ struct Overlaying {
 /// once, from a frame, with the result; `Err` here started nothing.
 pub fn write(
     io: &Arc<AsyncIo>,
-    host: &Arc<Lake>,
+    host: &Arc<HostRuntime>,
     source: &Path,
     target: &Path,
     tensors: BTreeMap<String, Vec<f32>>,
     then: Done<()>,
 ) -> Result<(), CheckpointError> {
-    // The host lake takes frames only while a unit is admitted: this one is held until the result is delivered.
-    let unit = Handoff::new();
-    unit.send(host.admit().map_err(|_| CheckpointError::LakeClosed)?);
-    let then: Done<()> = Arc::new(move |result| {
-        drop(unit.take());
-        then(result);
-    });
     let overlaying = Overlaying {
         io: Arc::clone(io),
         host: Arc::clone(host),
@@ -123,32 +114,28 @@ impl Overlaying {
         serde_json::to_vec_pretty(&index).map_err(|error| CheckpointError::Format(format!("the index: {error}")))
     }
 
-    /// Links the source's files into the target, on the host lake, then writes the shard.
+    /// Links the source's files into the target, on the host runtime, then writes the shard.
     fn link(self, index: Vec<u8>) {
         let host = Arc::clone(&self.host);
-        let cell = Handoff::new();
-        cell.send((self, index));
-        let held = Arc::clone(&cell);
-        let frame = step(Kind::Durable, move || {
+        let held = Handoff::new();
+        held.send((self, index));
+        // A frame that is refused or discarded unrun is told so, and the call ends as closed.
+        drop(host.spawn_unordered(move |ran| {
             let Some((overlaying, index)) = held.take() else { return };
+            if !ran {
+                return overlaying.then.end(Err(CheckpointError::Closed));
+            }
             match link_files(&overlaying.source, &overlaying.target, &overlaying.shard) {
                 Ok(()) => overlaying.shard(index),
                 Err(error) => overlaying.then.end(Err(error)),
             }
-        });
-        // A frame that is accepted and later discarded unrun drops the overlay with it, and the drop ends the call.
-        if host.offer(frame).is_err()
-            && let Some((overlaying, _)) = cell.take()
-        {
-            overlaying.then.end(Err(CheckpointError::LakeClosed));
-        }
+        }));
     }
 
     /// Writes the replacements, then the index that names them.
     fn shard(self, index: Vec<u8>) {
         let Overlaying {
             io,
-            host,
             target,
             tensors,
             shard,
@@ -163,14 +150,13 @@ impl Overlaying {
             }
         }
         let cell = Handoff::new();
-        cell.send((index, Arc::clone(&io), Arc::clone(&host), target));
+        cell.send((index, Arc::clone(&io), target));
         let failed = Arc::clone(&then);
         let next = Arc::clone(&then);
         let started = writer.finish(
             &io,
-            &host,
             Arc::new(move |written| {
-                let Some((index, io, host, target)) = cell.take() else {
+                let Some((index, io, target)) = cell.take() else {
                     return;
                 };
                 if let Err(error) = written {
@@ -183,7 +169,6 @@ impl Overlaying {
                     bytes_source(index),
                     BUFFER_BYTES,
                     &io,
-                    &host,
                     Arc::clone(&next),
                 ) {
                     next(Err(error));
@@ -200,7 +185,7 @@ impl Overlaying {
 /// `target` already has is left alone.
 #[expect(
     clippy::disallowed_methods,
-    reason = "no-wait, blocking directory calls with no AsyncIo form: run as a host lake frame"
+    reason = "no-wait, blocking directory calls with no AsyncIo form: run as a host runtime frame"
 )]
 fn link_files(source: &Path, target: &Path, shard: &str) -> Result<(), CheckpointError> {
     let context = |what: &str, path: &Path, error| CheckpointError::io(format!("{what} {}", path.display()), error);

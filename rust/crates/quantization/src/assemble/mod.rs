@@ -7,9 +7,8 @@
 //! - [`view`]: which object comes from which source, in the order the written artifact holds them.
 //! - [`write`]: the artifact as a file, each payload copied from its source in chunks, through `AsyncIo`.
 //!
-//! Every operation that touches a file goes through `AsyncIo` (the durability barrier and the removal of a failed
-//! file, which it has no call for yet, go through [`durable`](crate::durable) on a host lake) and reports through a
-//! [`Done`] callback, called once from a frame of the lattice that drives the `AsyncIo`. A function that returns `Err`
+//! Every operation that touches a file goes through `AsyncIo` (its sync, truncate, unlink and durable rename
+//! included) and reports through a [`Done`] callback, called once from a frame of the lattice that drives the `AsyncIo`. A function that returns `Err`
 //! started nothing and never calls its callback.
 
 mod artifact;

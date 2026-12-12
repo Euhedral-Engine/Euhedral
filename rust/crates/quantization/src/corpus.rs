@@ -13,22 +13,19 @@
 //! opening it for writing makes its labels its tokens. A corpus left with rows beyond its index (a stopped run) is cut
 //! back to the index.
 //!
-//! Appends go through `AsyncIo` (the offset writes) and [`durable`](crate::durable) (the durability barrier), one
-//! append at a time, each step the completion of the one before; nothing waits. Opening a corpus is the one blocking
+//! Appends go through `AsyncIo` (the offset writes and the durability barriers), one append at a time, each step the
+//! completion of the one before; nothing waits. Opening a corpus is the one blocking
 //! part: it reads the index, cuts the files back and opens them, on the thread that calls it, before a run starts
 //! (see [`startup`]).
 
 use std::collections::{HashSet, VecDeque};
-use std::fs::File;
 use std::io::{self, Error as IoError};
 use std::path::Path;
 use std::sync::Arc;
 
-use euhedral_graph::Lake;
-use euhedral_inference_runtime::Handoff;
-use euhedral_io::{AsyncIo, IoBuf, IoDone, RawFile};
+use euhedral_inference_runtime::{Handoff, raw_file};
+use euhedral_io::{AsyncIo, IoBuf, IoDone, OwnedFile};
 
-use crate::durable::{self, SharedFile};
 use crate::step::{Kind, step};
 
 pub use startup::entries;
@@ -107,20 +104,6 @@ fn token_bytes(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|value| value.to_le_bytes()).collect()
 }
 
-#[cfg(unix)]
-fn raw_file(file: &File) -> RawFile {
-    use std::os::fd::AsRawFd;
-
-    file.as_raw_fd()
-}
-
-#[cfg(windows)]
-fn raw_file(file: &File) -> RawFile {
-    use std::os::windows::io::AsRawHandle;
-
-    file.as_raw_handle()
-}
-
 /// What follows an append: the writer, back, and whether the sequence is in the corpus and durable.
 pub type Appended = Box<dyn FnOnce(Writer, io::Result<()>) + Send>;
 
@@ -128,9 +111,8 @@ pub type Appended = Box<dyn FnOnce(Writer, io::Result<()>) + Send>;
 #[derive(Debug)]
 pub struct Writer {
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
     /// `tokens.bin`, `labels.bin`, `hidden.bin` and `index.jsonl`, in that order.
-    files: [SharedFile; 4],
+    files: [Arc<OwnedFile>; 4],
     /// Hidden values in a row: 0 when the corpus is opened only to read its ids.
     width: usize,
     ids: HashSet<String>,
@@ -158,12 +140,11 @@ struct Append {
 
 impl Writer {
     /// Opens the corpus in `directory` (made if it is not there) for rows of `width` hidden values (0: only to read
-    /// its ids), cutting it back to its index. Appends go through `io`, their durability barriers through `host`.
-    pub fn open(directory: &Path, width: usize, io: Arc<AsyncIo>, host: Arc<Lake>) -> io::Result<Writer> {
+    /// its ids), cutting it back to its index. Appends and their durability barriers go through `io`.
+    pub fn open(directory: &Path, width: usize, io: Arc<AsyncIo>) -> io::Result<Writer> {
         let opened = startup::open(directory, width)?;
         Ok(Writer {
             io,
-            host,
             files: opened.files,
             width,
             ids: opened.ids,
@@ -180,8 +161,8 @@ impl Writer {
 
     /// Appends a sequence and makes it durable: its tokens, labels and hidden rows first, then its index line, so
     /// that an index line only ever names rows that are there. `then` is called once, from a frame, with the writer
-    /// back; a sequence refused before anything is written calls it at once. `then` never runs if the host lake or
-    /// the `AsyncIo` closes first.
+    /// back; a sequence refused before anything is written calls it at once. `then` never runs if the `AsyncIo` closes
+    /// first.
     pub fn append(self, sequence: Sequence, then: Appended) {
         let length = sequence.tokens.len();
         if length == 0 || sequence.labels.len() != length || sequence.prompt > length {
@@ -277,19 +258,18 @@ impl Append {
                         })
                     }),
                 );
-                if let Err(error) = submitted
+                if let Err(refused) = submitted
                     && let Some(append) = started.take()
                 {
-                    append.finish(Err(error));
+                    append.finish(Err(refused.into_error()));
                 }
             }
             Op::Sync { file } => {
-                let (host, shared) = (Arc::clone(&self.writer.host), Arc::clone(&self.writer.files[file]));
+                let (io, raw) = (Arc::clone(&self.writer.io), raw_file(&self.writer.files[file]));
                 cell.send(self);
                 let started = Arc::clone(&cell);
-                let submitted = durable::sync(
-                    &host,
-                    &shared,
+                let submitted = io.sync_data(
+                    raw,
                     Box::new(move |result| {
                         step(Kind::Corpus, move || {
                             let Some(append) = cell.take() else { return };
@@ -300,10 +280,10 @@ impl Append {
                         })
                     }),
                 );
-                if submitted.is_err()
+                if let Err(refused) = submitted
                     && let Some(append) = started.take()
                 {
-                    append.finish(Err(IoError::other("the host lake is closed")));
+                    append.finish(Err(refused.into_error()));
                 }
             }
         }
@@ -346,14 +326,14 @@ mod startup {
     use std::path::Path;
     use std::sync::Arc;
 
+    use euhedral_io::OwnedFile;
     use serde_json::Value;
 
     use super::{Entry, HIDDEN, INDEX, LABELS, TOKEN_BYTES, TOKENS, VALUE_BYTES, invalid};
-    use crate::durable::SharedFile;
 
     /// What opening a corpus found, and its files.
     pub(super) struct Opened {
-        pub files: [SharedFile; 4],
+        pub files: [Arc<OwnedFile>; 4],
         pub ids: HashSet<String>,
         pub token_count: u64,
         pub row_count: u64,
@@ -455,12 +435,12 @@ mod startup {
     }
 
     /// The files of a corpus for the asynchronous writes: on Windows opened for overlapped I/O, as `AsyncIo` needs.
-    fn open_shared(path: &Path) -> io::Result<SharedFile> {
+    fn open_shared(path: &Path) -> io::Result<Arc<OwnedFile>> {
         let mut options = OpenOptions::new();
         options.create(true).read(true).write(true);
         #[cfg(windows)]
         options.custom_flags(0x4000_0000);
-        Ok(Arc::new(options.open(path)?))
+        Ok(Arc::new(OwnedFile::from(options.open(path)?)))
     }
 
     /// Cuts the corpus in `directory` back to its index (and the index to its last whole line), makes the labels of

@@ -1,9 +1,9 @@
 //! What an engine needs on the device beyond its objects, from the engine's residency planner.
 
 use euhedral_inference_edrl::TensorTable;
-use euhedral_inference_engine::error::PlanError;
-use euhedral_inference_engine::model::ModelConfig;
-use euhedral_inference_engine::residency::planner::{PlanInputs, plan_closest};
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::planner::{PlanInputs, plan_closest};
 use euhedral_inference_settings::Settings;
 
 /// The device figures of one engine: whether it keeps every object on the device, and what it needs besides them.

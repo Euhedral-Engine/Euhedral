@@ -29,7 +29,7 @@ fn a_step_dropped_unrun_ends_the_call_with_the_writer() {
     drop(parked);
     assert!(ended.take().is_none(), "the step still holds the call");
     drop(step);
-    let closed = CheckpointError::LakeClosed.to_string();
+    let closed = CheckpointError::Closed.to_string();
     assert_eq!(ended.take(), Some(("writer".to_owned(), closed)));
 }
 

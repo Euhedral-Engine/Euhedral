@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 
+use euhedral_inference_runtime::raw_file;
 use euhedral_io::{AsyncIo, IoBuf, IoDone, OwnedFile};
 
 use super::AssembleError;
 use crate::checkpoint::CheckpointError;
-use crate::checkpoint::io::{raw_file, submit_error};
+use crate::checkpoint::io::submit_error;
 use crate::step::{Kind, step};
 
 /// What follows a chunk read: the buffer, holding exactly the chunk, or why it could not be read.
@@ -49,5 +50,5 @@ pub(crate) fn read_chunk(
             })
         }),
     )
-    .map_err(|error| submit_error(&failed, error).into())
+    .map_err(|refused| submit_error(&failed, refused.into_error()).into())
 }

@@ -1,7 +1,7 @@
 //! A chain of stages on one lane's stream: each stage submits work that ends in a readback, and the retirement of that
-//! work, delivered by the lane's [`Completions`], runs the next stage as a frame. Nothing waits on the device.
+//! work, delivered by the lane's [`ChainPool`], runs the next stage on a lattice worker. Nothing waits on the device.
 //!
-//! The stream, the state the stages share and the lane's own parts travel with the chain from frame to frame. When
+//! The stream, the state the stages share and the lane's own parts travel with the chain from stage to stage. When
 //! the chain ends, by a result or by a failure, [`Finished`] hands the lane back with the state. Dropping the state
 //! gives its device buffers to the lane's queue (freed in stream order by the lane's next step) and its pinned staging
 //! to the pool: nothing waits for the device.
@@ -13,17 +13,86 @@
 
 use std::any::Any;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+#[cfg(feature = "test-hooks")]
+use std::mem::take;
 use std::sync::Arc;
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_gpu::cuda::CudaStream;
-use euhedral_gpu::{GpuError, OnceFrame, RetireError, RetireTicket, Stream, retire_into_with};
-use euhedral_graph::Completions;
+use euhedral_gpu::{Gpu, GpuError, RetireError, RetirePool, RetireTicket, Stream, retire_into_with, retire_pool_spec};
+use euhedral_graph::{LaneId, LanePool, WorkPool, WorkPoolError};
+use euhedral_inference_runtime::{Admission, HostRuntime};
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// One chain between two of its stages, as the pool's continuations carry it.
+pub trait Chain<Q: Stream = CudaStream>: sealed::Sealed + Send + 'static {
+    /// The retirement arrived: confirms it, then runs the next stage or ends the chain.
+    fn resume(self: Box<Self>, stream: Q, ticket: RetireTicket);
+
+    /// The retirement could not be armed: ends the chain with the failure, parking its state in the lane.
+    fn refused(self: Box<Self>, stream: Q, error: GpuError);
+}
+
+/// The pool whose continuations run the chains of every lane that holds it, and the host that counts them: a chain
+/// holds an admission of the host from its start to its end, so the host's graceful close waits for chains parked in
+/// the pool, and a continuation the pool cannot run goes to the host's dead letters.
+pub struct ChainPool<Q: Stream = CudaStream> {
+    retire: Arc<RetirePool<Q, Box<dyn Chain<Q>>>>,
+    host: Arc<HostRuntime>,
+}
+
+impl<Q: Stream> Debug for ChainPool<Q> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter.debug_struct("ChainPool").finish_non_exhaustive()
+    }
+}
+
+/// The readiness check of a pool over `lanes`: asks each lane's queue whether its marked work completed (a failed
+/// query poisons the device) and declares the device dead once `gpu` is poisoned, which releases the waits behind a
+/// fault.
+pub(crate) fn health_check<G: Gpu>(
+    gpu: &Arc<G>,
+    lanes: &Arc<LanePool>,
+) -> impl Fn(usize, u64, &mut dyn FnMut(FrameBox)) + Send + Sync + 'static {
+    let (gpu, watched) = (Arc::clone(gpu), Arc::clone(lanes));
+    move |_, _, _| {
+        for index in 0..watched.len() {
+            let lane = u16::try_from(index).ok().and_then(|id| watched.lane(LaneId(id)).ok());
+            if let Some(lane) = lane {
+                let _ = lane.completed();
+            }
+        }
+        if gpu.poisoned().is_some() {
+            watched.declare_dead();
+        }
+    }
+}
+
+/// A pool of chain continuations over `lanes`, added to the lattice of `host`, with `partitions` partitions. Its
+/// readiness check is [`health_check`], which releases the continuations behind a fault. Every lane that runs chains
+/// in the pool is one of `lanes`.
+pub fn chain_pool<Q: Stream, G: Gpu>(
+    host: &Arc<HostRuntime>,
+    gpu: &Arc<G>,
+    lanes: &Arc<LanePool>,
+    partitions: usize,
+) -> Result<Arc<ChainPool<Q>>, WorkPoolError> {
+    let spec = retire_pool_spec::<Q, Box<dyn Chain<Q>>>(lanes, partitions).with_readiness(health_check(gpu, lanes));
+    WorkPool::attached(host.lattice(), spec).map(|retire| {
+        Arc::new(ChainPool {
+            retire: Arc::new(retire),
+            host: Arc::clone(host),
+        })
+    })
+}
 
 /// What a lane's parts must tell the chain.
-pub(crate) trait Parts: Send + 'static {
-    /// The completions that deliver the lane's retirements.
-    fn completions(&self) -> &Arc<Completions>;
+pub(crate) trait Parts<Q: Stream = CudaStream>: Send + 'static {
+    /// The pool that delivers the lane's retirements.
+    fn pool(&self) -> &Arc<ChainPool<Q>>;
     /// The states of chains that could not arm their retirement.
     fn unsettled(&mut self) -> &mut Unsettled;
 }
@@ -38,6 +107,8 @@ pub(crate) trait ChainError: From<GpuError> + Send + 'static {
 #[derive(Default)]
 pub(crate) struct Unsettled {
     held: Vec<Box<dyn Any + Send>>,
+    #[cfg(feature = "test-hooks")]
+    refuse_next: bool,
 }
 
 impl Unsettled {
@@ -50,6 +121,17 @@ impl Unsettled {
         self.held.clear();
     }
 
+    /// Makes the lane's next chain fail to arm its retirement.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn refuse_next_arming(&mut self) {
+        self.refuse_next = true;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn take_refusal(&mut self) -> bool {
+        take(&mut self.refuse_next)
+    }
+
     /// How many failed chains' states are parked.
     pub(crate) fn len(&self) -> usize {
         self.held.len()
@@ -57,7 +139,7 @@ impl Unsettled {
 
     /// For a shutdown: calls `before_wait` if anything is parked, waits for the stream, then releases it. A frame never
     /// calls this.
-    pub(crate) fn settle(&mut self, stream: &mut CudaStream, before_wait: impl FnOnce()) {
+    pub(crate) fn settle<Q: Stream>(&mut self, stream: &mut Q, before_wait: impl FnOnce()) {
         if self.held.is_empty() {
             return;
         }
@@ -105,45 +187,56 @@ pub struct Finished<L, T, E> {
 }
 
 /// What a stage ends with.
-pub(crate) enum Next<P, S, T, E> {
+pub(crate) enum Next<P, S, T, E, Q: Stream = CudaStream> {
     /// It submitted work ending in a readback: run the next stage when that retires.
-    Wait(Stage<P, S, T, E>),
+    Wait(Stage<P, S, T, E, Q>),
     /// The result is complete.
     Done(T),
 }
 
 /// One stage: it may submit on the stream and read what the previous stage's readback brought.
-pub(crate) type Stage<P, S, T, E> =
-    Box<dyn FnOnce(&mut CudaStream, &mut P, &mut S) -> Result<Next<P, S, T, E>, E> + Send>;
+pub(crate) type Stage<P, S, T, E, Q = CudaStream> =
+    Box<dyn FnOnce(&mut Q, &mut P, &mut S) -> Result<Next<P, S, T, E, Q>, E> + Send>;
 
 type Done<L, T, E> = Box<dyn FnOnce(Finished<L, T, E>) + Send>;
-type Rebuild<L, P> = fn(CudaStream, P) -> L;
+type Rebuild<L, P, Q = CudaStream> = fn(Q, P) -> L;
 
-struct Link<L, P, S, T, E> {
+struct Link<L, P, S, T, E, Q: Stream = CudaStream> {
     parts: P,
     state: S,
     done: Done<L, T, E>,
-    rebuild: Rebuild<L, P>,
+    rebuild: Rebuild<L, P, Q>,
     /// A stage failed with work possibly in flight: the chain waits for the retirement, then ends with this.
     failure: Option<E>,
+    /// Counts the chain in the host until it ends, whether it runs, is refused or is dropped as a dead letter.
+    _admission: Admission,
 }
 
-/// Runs the first stage here, then each next one in the frame the lane's completions emit. `rebuild` puts the lane
+/// Runs the first stage here, then each next one when the lane's retirement arrives. `rebuild` puts the lane
 /// back together for `done`.
-pub(crate) fn start<L, P, S, T, E>(
-    stream: CudaStream,
+pub(crate) fn start<L, P, S, T, E, Q>(
+    stream: Q,
     parts: P,
     state: S,
-    rebuild: Rebuild<L, P>,
+    rebuild: Rebuild<L, P, Q>,
     done: Done<L, T, E>,
-    first: Stage<P, S, T, E>,
+    first: Stage<P, S, T, E, Q>,
 ) where
     L: Send + 'static,
-    P: Parts,
+    Q: Stream,
+    P: Parts<Q>,
     S: Send + 'static,
     T: Send + 'static,
     E: ChainError,
 {
+    let Some(admission) = parts.pool().host.admit() else {
+        // Nothing was submitted: the chain ends before its first stage.
+        return done(Finished {
+            lane: rebuild(stream, parts),
+            scratch: Scratch::new(state),
+            result: Err(E::broken("the host takes no more work")),
+        });
+    };
     advance(
         stream,
         Link {
@@ -152,15 +245,17 @@ pub(crate) fn start<L, P, S, T, E>(
             done,
             rebuild,
             failure: None,
+            _admission: admission,
         },
         first,
     );
 }
 
-fn advance<L, P, S, T, E>(mut stream: CudaStream, mut link: Link<L, P, S, T, E>, stage: Stage<P, S, T, E>)
+fn advance<L, P, S, T, E, Q>(mut stream: Q, mut link: Link<L, P, S, T, E, Q>, stage: Stage<P, S, T, E, Q>)
 where
     L: Send + 'static,
-    P: Parts,
+    Q: Stream,
+    P: Parts<Q>,
     S: Send + 'static,
     T: Send + 'static,
     E: ChainError,
@@ -175,31 +270,30 @@ where
     }
 }
 
-fn arm<L, P, S, T, E>(stream: CudaStream, link: Link<L, P, S, T, E>, next: Option<Stage<P, S, T, E>>)
+/// A chain waiting for its retirement: what the pool's continuation carries.
+struct Armed<L, P, S, T, E, Q: Stream> {
+    link: Link<L, P, S, T, E, Q>,
+    next: Option<Stage<P, S, T, E, Q>>,
+}
+
+impl<L, P, S, T, E, Q: Stream> sealed::Sealed for Armed<L, P, S, T, E, Q> {}
+
+impl<L, P, S, T, E, Q> Chain<Q> for Armed<L, P, S, T, E, Q>
 where
     L: Send + 'static,
-    P: Parts,
+    Q: Stream,
+    P: Parts<Q>,
     S: Send + 'static,
     T: Send + 'static,
     E: ChainError,
 {
-    let completions = Arc::clone(link.parts.completions());
-    let id = u64::from(stream.lane().0);
-    let armed = retire_into_with(
-        stream,
-        (link, next),
-        &completions,
-        move |stream, (link, next), ticket| {
-            let frame: Box<dyn Frame> = Box::new(OnceFrame::new(id, move || resume(stream, link, next, ticket)));
-            frame
-        },
-    );
-    if let Err(RetireError {
-        stream,
-        state: (mut link, _),
-        error,
-    }) = armed
-    {
+    fn resume(self: Box<Self>, stream: Q, ticket: RetireTicket) {
+        let Armed { link, next } = *self;
+        resume(stream, link, next, ticket);
+    }
+
+    fn refused(self: Box<Self>, stream: Q, error: GpuError) {
+        let Armed { mut link, .. } = *self;
         // Work may still be queued behind this failure: the state stays with the lane until a retirement is confirmed.
         let cause = link.failure.take().unwrap_or_else(|| E::from(error));
         let Link {
@@ -218,14 +312,48 @@ where
     }
 }
 
-fn resume<L, P, S, T, E>(
-    mut stream: CudaStream,
-    mut link: Link<L, P, S, T, E>,
-    next: Option<Stage<P, S, T, E>>,
+fn arm<L, P, S, T, E, Q>(stream: Q, link: Link<L, P, S, T, E, Q>, next: Option<Stage<P, S, T, E, Q>>)
+where
+    L: Send + 'static,
+    Q: Stream,
+    P: Parts<Q>,
+    S: Send + 'static,
+    T: Send + 'static,
+    E: ChainError,
+{
+    let pool = Arc::clone(link.parts.pool());
+    #[cfg(feature = "test-hooks")]
+    let mut link = link;
+    #[cfg(feature = "test-hooks")]
+    let refused = link.parts.unsettled().take_refusal();
+    let armed = Armed { link, next };
+    #[cfg(feature = "test-hooks")]
+    if refused {
+        let error = GpuError::Invalid("the retirement was refused by a test hook".into());
+        return Box::new(armed).refused(stream, error);
+    }
+    let chain: Box<dyn Chain<Q>> = Box::new(armed);
+    let outcome = retire_into_with(
+        stream,
+        chain,
+        &pool.retire,
+        Some(pool.host.dead_letters()),
+        |stream, chain, ticket, _pool| chain.resume(stream, ticket),
+    );
+    if let Err(RetireError { stream, state, error }) = outcome {
+        state.refused(stream, error);
+    }
+}
+
+fn resume<L, P, S, T, E, Q>(
+    mut stream: Q,
+    mut link: Link<L, P, S, T, E, Q>,
+    next: Option<Stage<P, S, T, E, Q>>,
     ticket: RetireTicket,
 ) where
     L: Send + 'static,
-    P: Parts,
+    Q: Stream,
+    P: Parts<Q>,
     S: Send + 'static,
     T: Send + 'static,
     E: ChainError,
@@ -245,10 +373,11 @@ fn resume<L, P, S, T, E>(
     }
 }
 
-fn finish<L, P, S, T, E>(stream: CudaStream, link: Link<L, P, S, T, E>, result: Result<T, E>)
+fn finish<L, P, S, T, E, Q>(stream: Q, link: Link<L, P, S, T, E, Q>, result: Result<T, E>)
 where
     L: Send + 'static,
-    P: Parts,
+    Q: Stream,
+    P: Parts<Q>,
     S: Send + 'static,
     T: Send + 'static,
     E: ChainError,
@@ -268,9 +397,9 @@ where
 }
 
 /// Runs `body` as one submission, keeping its own error type.
-pub(crate) fn submit<R, E: ChainError>(
-    stream: &mut CudaStream,
-    body: impl for<'a> FnOnce(&mut <CudaStream as Stream>::Enqueue<'a>) -> Result<R, E>,
+pub(crate) fn submit<R, E: ChainError, Q: Stream>(
+    stream: &mut Q,
+    body: impl for<'a> FnOnce(&mut <Q as Stream>::Enqueue<'a>) -> Result<R, E>,
 ) -> Result<R, E> {
     let mut failure = None;
     let outcome = stream.submit(|queue| match body(queue) {
@@ -286,19 +415,6 @@ pub(crate) fn submit<R, E: ChainError>(
     outcome?.ok_or_else(|| E::broken("a submission produced nothing"))
 }
 
-/// Arms a retirement on the stream that nobody collects, so the next chain's own cannot be armed and fails after it
-/// enqueued its work. For tests of that path.
-#[cfg(feature = "test-hooks")]
-pub(crate) fn block_arming(stream: &mut CudaStream) -> Result<(), GpuError> {
-    stream.arm_retirement()
-}
-
-/// Collects the retirement [`block_arming`] armed, once the stream has run up to it. Returns false when it has not
-/// arrived yet.
-#[cfg(feature = "test-hooks")]
-pub(crate) fn unblock_arming(stream: &mut CudaStream) -> bool {
-    match stream.poll_retired() {
-        Some(ticket) => stream.confirm_retired(ticket).is_none(),
-        None => false,
-    }
-}
+#[cfg(test)]
+#[path = "../tests/unit/chain.rs"]
+mod tests;

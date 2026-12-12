@@ -12,17 +12,14 @@
 
 mod checkpoint_support;
 
-use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
 
 use checkpoint_support::World;
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
-use euhedral_hashing::hasher_api;
 use euhedral_inference_quantization::forward::ForwardError;
-use euhedral_inference_quantization::forward::pipeline::{Attempt, LaneRef, Scheduler, Stages};
+use euhedral_inference_quantization::forward::pipeline::{Attempt, LaneRef, Scheduler, Stages, Work};
 use euhedral_inference_runtime::Handoff;
 
 const LONGEST: Duration = Duration::from_secs(8);
@@ -79,8 +76,8 @@ struct Fake {
     fence_busy: AtomicBool,
     /// `after` refuses its frame.
     refuse_after: bool,
-    parked: Mutex<Vec<(LaneRef, Box<dyn Frame>)>>,
-    ended: Handoff<(u64, Box<dyn Frame>)>,
+    parked: Mutex<Vec<(LaneRef, Work)>>,
+    ended: Handoff<(u64, Work)>,
 }
 
 impl Default for Fake {
@@ -126,7 +123,10 @@ impl Fake {
         let frames: Vec<_> = self.parked.lock().unwrap().drain(..).collect();
         let count = frames.len();
         for (_, frame) in frames {
-            assert!(world.host.offer(frame).is_ok(), "the lake refused a retry");
+            assert!(
+                world.host.spawn_unordered(frame).is_ok(),
+                "the host runtime refused a retry"
+            );
         }
         count
     }
@@ -207,12 +207,12 @@ impl Stages for Fake {
         Ok(Ok(self.mark()))
     }
 
-    fn retry(&self, lane: LaneRef, then: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn retry(&self, lane: LaneRef, then: Work) -> Result<(), Work> {
         self.parked.lock().unwrap().push((lane, then));
         Ok(())
     }
 
-    fn after(&self, mark: u64, then: Box<dyn Frame>) -> Result<(), ForwardError> {
+    fn after(&self, mark: u64, then: Work) -> Result<(), ForwardError> {
         if self.refuse_after {
             drop(then);
             return Err(ForwardError::Invalid("the completions refused".to_owned()));
@@ -228,45 +228,17 @@ impl Stages for Fake {
 
 type Outcome = Handoff<Result<(), ForwardError>>;
 
-/// A frame that runs a closure: offered to the lake, it runs after every frame offered before it.
-struct Probe {
-    header: FrameHeader,
-    work: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl Debug for Probe {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        formatter.debug_struct("Probe").finish_non_exhaustive()
-    }
-}
-
-impl Frame for Probe {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
-        if let Some(work) = self.work.take() {
-            work();
-        }
-        Ok(())
-    }
-}
-
-/// Waits until the lake has run everything offered to it so far, and everything those frames offered. The lake of a
+/// Waits until the host runtime has run everything offered to it so far, and everything those frames offered. The host runtime of a
 /// test has one sink, which takes frames in the order they were offered, so a probe offered now runs after them.
 fn drained(world: &World) {
     let ran = Handoff::new();
     let sender = Arc::clone(&ran);
-    let probe = Probe {
-        header: FrameHeader::new(hasher_api::mix(0x0fe5_7a11 | 1 << 63)),
-        work: Some(Box::new(move || sender.send(()))),
+    let probe = move |ran: bool| {
+        if ran {
+            sender.send(());
+        }
     };
-    assert!(world.host.offer(Box::new(probe)).is_ok(), "the lake refused a probe");
+    assert!(world.host.spawn_unordered(probe).is_ok(), "the host refused a probe");
     ran.wait(LONGEST).expect("the probe never ran");
 }
 
@@ -283,7 +255,7 @@ fn settle(world: &World, scheduler: &Scheduler<Fake>, outcome: &Outcome) {
         assert!(begun.elapsed() < LONGEST, "the pass never ended");
         scheduler.stages().complete(world);
         if let Some((_, frame)) = scheduler.stages().ended.take() {
-            assert!(world.host.offer(frame).is_ok());
+            assert!(world.host.spawn_unordered(frame).is_ok());
         }
     }
 }
@@ -295,15 +267,15 @@ fn start(scheduler: &Scheduler<Fake>, sequences: u32, batch: u32) -> (Arc<Outcom
     (outcome, started)
 }
 
-/// What the device does when the last marker is reached: the frame the pass handed to `after` runs on the lake.
+/// What the device does when the last marker is reached: the frame the pass handed to `after` runs on the host runtime.
 fn reach(world: &World, scheduler: &Scheduler<Fake>) -> u64 {
     let (mark, frame) = scheduler
         .stages()
         .ended
         .wait(LONGEST)
         .expect("the pass never asked to be ended behind a marker");
-    if world.host.offer(frame).is_err() {
-        panic!("the lake refused the ending frame");
+    if world.host.spawn_unordered(frame).is_err() {
+        panic!("the host runtime refused the ending frame");
     }
     mark
 }
@@ -406,7 +378,7 @@ fn the_end_waits_for_the_device_and_the_state_comes_back() {
         scheduler.run((), 1, 1, Box::new(|_| {})).is_err(),
         "a pass runs while another is running"
     );
-    assert!(world.host.offer(frame).is_ok());
+    assert!(world.host.spawn_unordered(frame).is_ok());
     ended(&outcome).unwrap();
     let events = scheduler.stages().events();
     assert!(
@@ -491,7 +463,7 @@ fn a_busy_lane_is_asked_again_only_after_a_completion_and_nothing_is_lost() {
 /// A sequence held behind a gate holds the batch's tail: it runs after the gate opened, with every sequence's mark.
 #[test]
 fn the_tail_of_a_batch_waits_for_its_slowest_sequence() {
-    let world = World::with_sinks(1);
+    let world = World::ordered();
     let fake = Fake {
         held: Some(0),
         ..Fake::default()
@@ -515,7 +487,7 @@ fn the_tail_of_a_batch_waits_for_its_slowest_sequence() {
             "sequence 1 never ran or sequence 0 never parked"
         );
     }
-    // Sequence 1 arrived after its event: the lake runs what that offered (a tail, were one wrongly published) before
+    // Sequence 1 arrived after its event: the host runtime runs what that offered (a tail, were one wrongly published) before
     // anything offered from here, one probe for the arrival and one for the frame it offered.
     drained(&world);
     drained(&world);
@@ -581,7 +553,7 @@ fn a_fence_that_is_refused_keeps_the_marks_it_made() {
 }
 
 /// The caller's buffers are not handed back while the device may still use them: a pass whose frames were dropped
-/// (the lake closed), and a failed pass that could not be fenced, tell the caller so.
+/// (the host runtime closed), and a failed pass that could not be fenced, tell the caller so.
 #[test]
 fn a_pass_that_cannot_be_fenced_says_the_device_may_still_use_the_buffers() {
     let world = World::start();
@@ -630,7 +602,7 @@ fn a_failed_sequence_ends_the_pass_behind_a_fence_with_its_error() {
         !outcome.is_set(),
         "the error was delivered before the device reached the fence"
     );
-    assert!(world.host.offer(frame).is_ok());
+    assert!(world.host.spawn_unordered(frame).is_ok());
     let error = ended(&outcome).expect_err("the pass reports the failure");
     assert!(error.to_string().contains("sequence 1 failed"), "{error}");
     let events = scheduler.stages().events();
@@ -657,7 +629,7 @@ fn a_failed_sequence_ends_the_pass_behind_a_fence_with_its_error() {
         .ended
         .wait(LONGEST)
         .expect("the next pass never ended");
-    assert!(world.host.offer(frame).is_ok());
+    assert!(world.host.spawn_unordered(frame).is_ok());
     // Sequence 1 does not exist in a pass of one sequence: it succeeds.
     ended(&second).unwrap();
     drop(world);

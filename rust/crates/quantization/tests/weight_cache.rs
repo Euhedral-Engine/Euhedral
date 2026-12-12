@@ -1,4 +1,4 @@
-//! The weight cache on a real lattice: engines that ask for the same object through the `host` lake share one load.
+//! The weight cache on a real lattice: engines that ask for the same object through the host runtime share one load.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,18 +11,16 @@
     reason = "a channel carries each answer to the waiting test thread, under a deadline that names what never arrived"
 )]
 
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_graph::Lake;
 use euhedral_inference_quantization::weight_cache::{Backend, HostFrames, Key, LoadError, WeightCache};
-use euhedral_inference_runtime::lattice_config;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_io::AsyncIoOptions;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -38,13 +36,11 @@ impl Backend for Reads {
 }
 
 #[test]
-fn engines_asking_through_the_host_lake_share_one_load() {
+fn engines_asking_through_the_host_runtime_share_one_load() {
     let settings = Settings::with_model(ModelSettings::default());
-    let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-    let host = Lake::new(
-        Arc::clone(&lattice),
-        NonZeroUsize::new(2).unwrap(),
-        Duration::from_secs(1),
+    let host = Arc::new(
+        HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame))
+            .expect("the host runtime starts"),
     );
     let frames = HostFrames::new(Arc::clone(&host));
     let reads = Arc::new(AtomicUsize::new(0));
@@ -89,6 +85,5 @@ fn engines_asking_through_the_host_lake_share_one_load() {
     assert_eq!(cache.size(), 0);
     assert_eq!(cache.resident_bytes(), 0);
 
-    host.complete_gracefully();
-    lattice.close();
+    host.close_gracefully();
 }

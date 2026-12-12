@@ -614,7 +614,7 @@ fn a_chain_that_cannot_arm_keeps_its_staging_until_a_retirement_is_confirmed() {
     let mut rig = rig(GptqSettings::default());
     let hessian = rig.upload(&floats(&p.h));
     assert_eq!(rig.pinned.allocated_bytes(), 0);
-    // A retirement nobody collected is outstanding: the chain's own cannot be armed, after it enqueued its copies.
+    // The chain's retirement is refused after it enqueued its copies.
     rig.block_arming();
     let failed = rig.factor(&hessian, p.k, p.damp, false);
     assert!(matches!(failed, Err(GptqError::Gpu(_))), "{failed:?}");
@@ -625,7 +625,6 @@ fn a_chain_that_cannot_arm_keeps_its_staging_until_a_retirement_is_confirmed() {
         0,
         "the staging went back to the pool while its download was still queued"
     );
-    rig.unblock_arming();
     // The next chain's confirmed retirement is behind the queued work: the staging is released then.
     rig.factor(&hessian, p.k, p.damp, false).unwrap();
     assert_eq!(rig.unsettled(), 0);

@@ -1,5 +1,5 @@
 {
-  "checksum": "f30abc089638f6e77b8b5226d00a51ef27d7629d5909f48077d651b7cc0fc963",
+  "checksum": "eb2961e8a299634df293216960976317c40665862cbc06a47c009fff336fba00",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -3176,6 +3176,10 @@
           }
         ],
         "deps_dev": [
+          {
+            "id": "euhedral-hardware-utils 0.1.0",
+            "target": "euhedral_hardware_utils"
+          },
           {
             "id": "tempfile 3.27.0",
             "target": "tempfile"

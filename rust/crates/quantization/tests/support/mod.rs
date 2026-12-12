@@ -53,7 +53,7 @@ pub fn device_with(modules_wanted: &[Module], name: &'static str) -> (Device, Ve
         .map(|module| modules.load(*module).unwrap_or_else(|error| panic!("{error}")))
         .collect();
     let lanes = open_shared_lanes(&gpu, &[(name, StreamOptions::default())]).expect("a lane opens");
-    let lane = Arc::clone(lanes.pool.lane(LaneId(0)));
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));
     let device = Device {
         library,
         lanes,
