@@ -183,7 +183,7 @@ fn validate_drafter(config: &ModelConfig, table: &TensorTable) -> Result<(), Pla
     }) {
         return invalid(format!("the drafter's '{CONFIG_OBJECT}' must be an I32 vector"));
     }
-    drafter.check_against(config)?;
+    config.check_drafter(drafter)?;
     let names = drafter_names(drafter);
     if present != names.len()
         && let Some(extra) = table

@@ -5,7 +5,7 @@ use std::path::Path;
 use euhedral_inference_edrl::{LayerType, ModelMetadata, TensorTable, WeightFormat, WeightLayout};
 use euhedral_inference_settings::{KvFormat, SpeculationMode};
 
-use crate::dflash2::Dflash2Config;
+use crate::dflash2::{Dflash2Config, HEAD_DIM, MAX_ATTENTION_TILE_ROWS, MAX_SELECTOR_RANK, MAX_WINDOW, SELECTOR_TOP_K};
 use crate::error::PlanError;
 use crate::residency::layout::PAGE_TOKENS;
 
@@ -93,6 +93,86 @@ impl From<&ModelMetadata> for ModelConfig {
 }
 
 impl ModelConfig {
+    /// Refuses a drafter the model or the kernels cannot run: the taps must be increasing layers of the target, the
+    /// hidden and vocabulary widths the target's, the mask token inside the vocabulary, the epsilon and the rotary base
+    /// finite and positive, and the sizes within what the kernels hold.
+    pub fn check_drafter(&self, drafter: &Dflash2Config) -> Result<(), PlanError> {
+        let unsupported = |why: String| Err(PlanError::Unsupported(why));
+        if let Some(tap) = drafter.taps.iter().find(|tap| **tap >= self.num_hidden_layers) {
+            return unsupported(format!(
+                "a drafter tap reads layer {tap}, the target has {} layers",
+                self.num_hidden_layers
+            ));
+        }
+        if drafter.taps.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return unsupported(format!(
+                "the drafter's taps {:?} are not strictly increasing",
+                drafter.taps
+            ));
+        }
+        if drafter.hidden != self.hidden_size || drafter.vocab != self.vocab_size {
+            return unsupported(format!(
+                "the drafter's hidden {} and vocabulary {} must be the target's ({} and {})",
+                drafter.hidden, drafter.vocab, self.hidden_size, self.vocab_size
+            ));
+        }
+        if drafter.mask_token as usize >= self.vocab_size {
+            return unsupported(format!(
+                "the drafter's mask token {} is outside the target's vocabulary of {}",
+                drafter.mask_token, self.vocab_size
+            ));
+        }
+        if !drafter.eps.is_finite() || drafter.eps <= 0.0 {
+            return unsupported(format!(
+                "the drafter's norm epsilon is {}, it must be finite and above 0",
+                drafter.eps
+            ));
+        }
+        if !drafter.theta.is_finite() || drafter.theta <= 0.0 {
+            return unsupported(format!(
+                "the drafter's rotary base is {}, it must be finite and above 0",
+                drafter.theta
+            ));
+        }
+        if drafter.head_dim != HEAD_DIM {
+            return unsupported(format!(
+                "the drafter's head dimension is {}, the kernels run {HEAD_DIM}",
+                drafter.head_dim
+            ));
+        }
+        if drafter.sliding_window == 0 || drafter.sliding_window > MAX_WINDOW {
+            return unsupported(format!(
+                "the drafter's window is {}, the ring holds 1 to {MAX_WINDOW}",
+                drafter.sliding_window
+            ));
+        }
+        let group = drafter.heads / drafter.kv_heads;
+        if group > 4 || drafter.block_size * group > MAX_ATTENTION_TILE_ROWS {
+            return unsupported(format!(
+                "the drafter's {} heads over {} KV heads with {} rows exceed the attention tile of {MAX_ATTENTION_TILE_ROWS} \
+                 rows at 4 heads per KV head",
+                drafter.heads, drafter.kv_heads, drafter.block_size
+            ));
+        }
+        if drafter.selector_top_k != SELECTOR_TOP_K
+            || drafter.selector_rank == 0
+            || drafter.selector_rank > MAX_SELECTOR_RANK
+        {
+            return unsupported(format!(
+                "the drafter's selector takes the top {} at rank {}, the kernels run the top {SELECTOR_TOP_K} at rank \
+                 1 to {MAX_SELECTOR_RANK}",
+                drafter.selector_top_k, drafter.selector_rank
+            ));
+        }
+        if drafter.vocab < 1024 {
+            return unsupported(format!(
+                "the drafter's top-k needs a vocabulary of 1024 or more, got {}",
+                drafter.vocab
+            ));
+        }
+        Ok(())
+    }
+
     /// The decoder layers of the one model the engine runs (`check_supported`).
     pub const SUPPORTED_LAYERS: usize = 64;
 

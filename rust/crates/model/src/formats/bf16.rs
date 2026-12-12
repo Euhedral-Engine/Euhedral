@@ -49,7 +49,7 @@ impl Bf16Linear {
     }
 
     /// The launch of `rows` rows at `x` over `weight`, the result at `y`. The weight was checked when the plan was
-    /// built ([`Formats::of`](crate::plan::Formats::of)).
+    /// built, by [`Bf16Linear::check`].
     pub fn launch(weight: &WeightRef, x: DevicePtr, y: DevicePtr, rows: usize) -> Result<Launch, CudaError> {
         debug_assert!(Self::check(weight).is_ok(), "the plan build checked {}", weight.name);
         let mut planned = None;

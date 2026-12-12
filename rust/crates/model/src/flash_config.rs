@@ -169,7 +169,18 @@ const LOGIT_ROWS: u64 = 8;
 /// The longest prefill chunk the plan sizes for.
 pub const LARGEST_PREFILL_CHUNK_TOKENS: u64 = 4096;
 
-/// The accounting of one configuration.
+/// The device bytes a running sequence and the execution workspaces need, from the configuration alone: what the
+/// residency plan sets aside beside the weights.
+///
+/// - Attention keys and values live in NVFP4 pages of [`PAGE_TOKENS`] tokens: a row of 256 values takes 144 bytes, and
+///   a token stores one key row and one value row per 256 values of each KV head, in every sparse-attention layer.
+/// - The indexer keeps one BF16 key of `qsa.head_dim` per `qsa.kv_heads` for every complete block of
+///   `qsa.compress_ratio` tokens of each sparse-attention layer, and two raw tails of the incomplete block's keys.
+/// - Gated DeltaNet keeps an FP32 `key_head_dim x value_head_dim` state per value head and the last
+///   `conv_kernel_dim - 1` inputs of its convolution in BF16, for each GDN layer, whatever the length.
+///
+/// Every size is `None` when it overflows 64 bits; [`FlashModelConfig::check_supported`] proves the sizes a plan asks
+/// for do not.
 #[derive(Clone, Copy, Debug)]
 pub struct SequenceState<'a> {
     config: &'a FlashModelConfig,

@@ -70,6 +70,7 @@ fn a_stated_figure_above_the_headroom_is_refused_naming_both_values() {
     assert_eq!(
         error,
         PlanError::HostLimitBeyondAvailable {
+            setting: "memory.host-limit",
             stated: 24 * GIB,
             available: 16 * GIB
         }
@@ -139,4 +140,28 @@ fn a_read_piece_that_is_zero_unaligned_or_over_the_limit_is_refused_naming_the_v
 fn a_read_piece_is_the_option_every_read_of_the_port_carries() {
     let piece = DiskReadPiece::from_setting(Auto::Value(ByteSize(BLOCK))).expect("a block");
     assert_eq!(piece.options().piece, Some(BLOCK as usize));
+}
+
+#[test]
+fn a_weights_limit_above_the_headroom_is_refused_naming_the_setting_and_both_values() {
+    let error = refuse_weights_limit_against(host(16 * GIB), 24 * GIB).expect_err("refused");
+    assert_eq!(
+        error,
+        PlanError::HostLimitBeyondAvailable {
+            setting: "memory.host-weights-limit",
+            stated: 24 * GIB,
+            available: 16 * GIB
+        }
+    );
+    let message = error.to_string();
+    assert!(message.contains("memory.host-weights-limit"), "{message}");
+    assert!(message.contains(&(24 * GIB).to_string()), "{message}");
+    assert!(message.contains(&(16 * GIB).to_string()), "{message}");
+}
+
+#[test]
+fn a_weights_limit_equal_to_the_headroom_or_with_no_known_headroom_is_admitted() {
+    assert_eq!(refuse_weights_limit_against(host(16 * GIB), 16 * GIB), Ok(()));
+    assert_eq!(refuse_weights_limit_against(host(16 * GIB), 0), Ok(()));
+    assert_eq!(refuse_weights_limit_against(None, 200 * GIB), Ok(()));
 }

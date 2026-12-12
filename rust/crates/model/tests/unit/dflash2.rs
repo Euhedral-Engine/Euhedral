@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::ModelConfig;
 
 pub(crate) fn words() -> Vec<i32> {
     vec![
@@ -103,12 +104,11 @@ fn a_drafter_the_target_or_kernels_cannot_run_is_refused() {
     let refused = |edit: &dyn Fn(&mut Dflash2Config)| {
         let mut config = Dflash2Config::parse(&bytes(&words())).unwrap();
         edit(&mut config);
-        config.check_against(&target).unwrap_err().to_string()
+        target.check_drafter(&config).unwrap_err().to_string()
     };
     assert!(
-        Dflash2Config::parse(&bytes(&words()))
-            .unwrap()
-            .check_against(&target)
+        target
+            .check_drafter(&Dflash2Config::parse(&bytes(&words())).unwrap())
             .is_ok()
     );
     assert!(refused(&|c| c.taps[4] = 64).contains("layer 64"));

@@ -13,6 +13,12 @@ use euhedral_memory::{HostMemory, probe_host_memory};
 
 use crate::error::PlanError;
 
+/// The setting a stated host budget comes from.
+const HOST_LIMIT: &str = "memory.host-limit";
+
+/// The setting a stated pinned weights budget comes from.
+const HOST_WEIGHTS_LIMIT: &str = "memory.host-weights-limit";
+
 /// The alignment of a host object and the block a direct read moves.
 pub const HOST_ALIGNMENT: u64 = 4096;
 
@@ -110,10 +116,8 @@ impl HostBudget {
         runtime_reserve: u64,
     ) -> Result<Self, PlanError> {
         let available = host.map(|host| host.available);
-        if let (Some(stated), Some(available)) = (stated, available)
-            && stated > available
-        {
-            return Err(PlanError::HostLimitBeyondAvailable { stated, available });
+        if let Some(stated) = stated {
+            refuse_beyond_available(HOST_LIMIT, stated, available)?;
         }
         Ok(Self::of(stated, available, margin, runtime_reserve))
     }
@@ -127,6 +131,30 @@ impl HostBudget {
             BudgetSource::Unknown => None,
         }
     }
+}
+
+/// Refuses a `stated` figure of `setting` above what the machine can spare now (`available`, when known), naming the
+/// setting and both values.
+fn refuse_beyond_available(setting: &'static str, stated: u64, available: Option<u64>) -> Result<(), PlanError> {
+    match available {
+        Some(available) if stated > available => Err(PlanError::HostLimitBeyondAvailable {
+            setting,
+            stated,
+            available,
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a stated `memory.host-weights-limit` above what this machine can spare now, as [`HostBudget::probe`]
+/// refuses `memory.host-limit`. Nothing is refused when the machine does not report it.
+pub fn refuse_host_weights_limit(stated: u64) -> Result<(), PlanError> {
+    refuse_weights_limit_against(probe_host_memory(), stated)
+}
+
+/// [`refuse_host_weights_limit`] over a probe result already read.
+fn refuse_weights_limit_against(host: Option<HostMemory>, stated: u64) -> Result<(), PlanError> {
+    refuse_beyond_available(HOST_WEIGHTS_LIMIT, stated, host.map(|host| host.available))
 }
 
 /// What `memory.pinned-buffer-pool: auto` resolves to: 1/256 of the machine's memory, at least 64 MiB

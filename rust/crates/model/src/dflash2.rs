@@ -1,7 +1,6 @@
 //! The DFlash2 drafter's configuration: the words of the artifact's `dflash2/config` object, read on the host, and the
 //! limits the drafter's kernels put on them (`DFlash2Config`).
 
-use crate::config::ModelConfig;
 use crate::error::PlanError;
 
 /// The artifact's name for the drafter's configuration object.
@@ -148,83 +147,6 @@ impl Dflash2Config {
                 self.conv_kernel,
                 self.conv_group,
             )));
-        }
-        Ok(())
-    }
-
-    /// Refuses a drafter the target or the kernels cannot run: the taps must be increasing layers of the target, the
-    /// hidden and vocabulary widths the target's, the mask token inside the vocabulary, the epsilon and the rotary base
-    /// finite and positive, and the sizes within what the kernels hold.
-    pub fn check_against(&self, target: &ModelConfig) -> Result<(), PlanError> {
-        let unsupported = |why: String| Err(PlanError::Unsupported(why));
-        if let Some(tap) = self.taps.iter().find(|tap| **tap >= target.num_hidden_layers) {
-            return unsupported(format!(
-                "a drafter tap reads layer {tap}, the target has {} layers",
-                target.num_hidden_layers
-            ));
-        }
-        if self.taps.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return unsupported(format!(
-                "the drafter's taps {:?} are not strictly increasing",
-                self.taps
-            ));
-        }
-        if self.hidden != target.hidden_size || self.vocab != target.vocab_size {
-            return unsupported(format!(
-                "the drafter's hidden {} and vocabulary {} must be the target's ({} and {})",
-                self.hidden, self.vocab, target.hidden_size, target.vocab_size
-            ));
-        }
-        if self.mask_token as usize >= target.vocab_size {
-            return unsupported(format!(
-                "the drafter's mask token {} is outside the target's vocabulary of {}",
-                self.mask_token, target.vocab_size
-            ));
-        }
-        if !self.eps.is_finite() || self.eps <= 0.0 {
-            return unsupported(format!(
-                "the drafter's norm epsilon is {}, it must be finite and above 0",
-                self.eps
-            ));
-        }
-        if !self.theta.is_finite() || self.theta <= 0.0 {
-            return unsupported(format!(
-                "the drafter's rotary base is {}, it must be finite and above 0",
-                self.theta
-            ));
-        }
-        if self.head_dim != HEAD_DIM {
-            return unsupported(format!(
-                "the drafter's head dimension is {}, the kernels run {HEAD_DIM}",
-                self.head_dim
-            ));
-        }
-        if self.sliding_window == 0 || self.sliding_window > MAX_WINDOW {
-            return unsupported(format!(
-                "the drafter's window is {}, the ring holds 1 to {MAX_WINDOW}",
-                self.sliding_window
-            ));
-        }
-        let group = self.heads / self.kv_heads;
-        if group > 4 || self.block_size * group > MAX_ATTENTION_TILE_ROWS {
-            return unsupported(format!(
-                "the drafter's {} heads over {} KV heads with {} rows exceed the attention tile of {MAX_ATTENTION_TILE_ROWS} \
-                 rows at 4 heads per KV head",
-                self.heads, self.kv_heads, self.block_size
-            ));
-        }
-        if self.selector_top_k != SELECTOR_TOP_K || self.selector_rank == 0 || self.selector_rank > MAX_SELECTOR_RANK {
-            return unsupported(format!(
-                "the drafter's selector takes the top {} at rank {}, the kernels run the top {SELECTOR_TOP_K} at rank \
-                 1 to {MAX_SELECTOR_RANK}",
-                self.selector_top_k, self.selector_rank
-            ));
-        }
-        if self.vocab < 1024 {
-            return unsupported(format!(
-                "the drafter's top-k needs a vocabulary of 1024 or more, got {}",
-                self.vocab
-            ));
         }
         Ok(())
     }

@@ -147,14 +147,18 @@ pub enum PlanError {
     )]
     HostBudgetUnknown { needed: u64 },
 
-    /// `memory.host-limit` states more than the machine can spare now.
+    /// A host memory limit setting states more than the machine can spare now.
     #[error(
-        "memory.host-limit is {stated} bytes ({} MiB), more than the {available} bytes ({} MiB) this machine can spare \
+        "{setting} is {stated} bytes ({} MiB), more than the {available} bytes ({} MiB) this machine can spare \
          now: lower it, or free memory or raise the container's memory limit",
         stated >> 20,
         available >> 20
     )]
-    HostLimitBeyondAvailable { stated: u64, available: u64 },
+    HostLimitBeyondAvailable {
+        setting: &'static str,
+        stated: u64,
+        available: u64,
+    },
 
     /// The Flash-Next artifact's configuration is malformed, as its reader names.
     #[error("the Flash-Next configuration is malformed: {0}")]
