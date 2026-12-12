@@ -2,7 +2,7 @@
 //! they queue through it.
 //!
 //! The stages are written against [`MoeHost`], so their contracts (which lease goes where, what a refusal leaves
-//! behind, what an idle stage does) are tested with a fake host that needs no device. [`DenseQuantum`] is the host of the
+//! behind, what an idle stage does) are tested with a fake host that needs no device. [`FlashQuantum`] is the host of the
 //! real engine: it keeps the block's hand-over ([`MoeBlock`]) and queues the work as launches of a stage.
 
 use std::sync::Arc;
@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use euhedral_graph::{Marker, StageCx, StageError, Submitted, Timeline};
 use euhedral_inference_cuda::KernelOps;
 
-use super::block::{BlockPlan, MoeBlock};
+use super::block::BlockPlan;
 use super::layer::MoeLayer;
 use super::routing::{DescriptorLayout, Routing};
-use crate::stages::{DenseQuantum, Launch, fatal, run_stage};
+use crate::flash::quantum::FlashQuantum;
+use crate::stages::{Launch, await_failed, fatal, run_stage};
 use euhedral_inference_model::flash::sequence::{Op, queue_all};
 
 /// The device work of a MoE stage that depends on the block's plan.
@@ -74,13 +75,6 @@ pub trait MoeHost: Send + Sync {
     ) -> Result<Submitted, StageError>;
 }
 
-/// The block hand-over of `quantum`, or the failure of a quantum built without one.
-pub(super) fn block_of(quantum: &DenseQuantum) -> Result<&Arc<MoeBlock>, StageError> {
-    quantum
-        .moe_block()
-        .ok_or_else(|| fatal("the quantum carries no mixture-of-experts block"))
-}
-
 /// `MoeWork` as the launch of a stage.
 struct Queued<'a> {
     layer: &'a MoeLayer,
@@ -88,14 +82,14 @@ struct Queued<'a> {
     work: MoeWork,
 }
 
-impl Launch for Queued<'_> {
-    fn waits(&self, _quantum: &DenseQuantum) -> Vec<Marker> {
+impl Launch<FlashQuantum> for Queued<'_> {
+    fn waits(&self, _quantum: &FlashQuantum) -> Vec<Marker> {
         self.waits.to_vec()
     }
 
-    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let layout = self.layer.shape().layout();
-        let descriptor = block_of(quantum)?.staging().descriptor();
+        let descriptor = quantum.moe_block().staging().descriptor();
         match self.work {
             MoeWork::Expert {
                 index,
@@ -131,20 +125,17 @@ impl Launch for Queued<'_> {
     }
 }
 
-impl MoeHost for DenseQuantum {
+impl MoeHost for FlashQuantum {
     fn block_plan(&self) -> Result<&Arc<BlockPlan>, StageError> {
-        block_of(self).map(|block| block.plan())
+        Ok(self.moe_block().plan())
     }
 
     fn stopped(&self) -> bool {
-        self.stop_requested()
+        false
     }
 
     fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
-        match self.segments() {
-            [segment] => segment.cancel.clone(),
-            _ => None,
-        }
+        None
     }
 
     fn rows(&self) -> usize {
@@ -152,7 +143,7 @@ impl MoeHost for DenseQuantum {
     }
 
     fn check_staging(&self, layout: &DescriptorLayout) -> Result<(), StageError> {
-        let staged = block_of(self)?.staging().layout();
+        let staged = self.moe_block().staging().layout();
         if staged != layout {
             return Err(fatal(format!(
                 "the quantum's staging is sized for {staged:?}, not for the layer's {layout:?}"
@@ -162,33 +153,28 @@ impl MoeHost for DenseQuantum {
     }
 
     fn take_routing(&self) -> Result<Box<Routing>, StageError> {
-        block_of(self)?.staging().take_routing()
+        self.moe_block().staging().take_routing()
     }
 
     fn give_back(&self, routing: Box<Routing>) {
-        if let Some(block) = self.moe_block() {
-            block.staging().give_back(routing);
-        }
+        self.moe_block().staging().give_back(routing);
     }
 
     fn router_pick(&self, i: usize) -> (i32, u16) {
-        self.moe_block()
-            .map_or((0, 0), |block| (block.staging().id(i), block.staging().weight(i)))
+        let staging = self.moe_block().staging();
+        (staging.id(i), staging.weight(i))
     }
 
     fn put_word(&self, word: usize, value: u32) {
-        if let Some(block) = self.moe_block() {
-            block.staging().descriptor().word(word).store(value, Ordering::Relaxed);
-        }
+        self.moe_block()
+            .staging()
+            .descriptor()
+            .word(word)
+            .store(value, Ordering::Relaxed);
     }
 
     fn await_unmarked(&self, home: &dyn Timeline) {
-        for error in self
-            .unmarked
-            .await_on(home, |lane| self.lanes.get(lane).map(|queue| queue.id()))
-        {
-            log::error!("{error}");
-        }
+        await_failed(self, Some(home));
     }
 
     fn queue(

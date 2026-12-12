@@ -10,13 +10,14 @@ use std::sync::Arc;
 use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::KernelOps;
 
-use super::host::{MoeHost, MoeWork, block_of};
+use super::host::{MoeHost, MoeWork};
 use super::layer::MoeLayer;
-use crate::stages::{DenseQuantum, Launch, fatal};
+use crate::flash::quantum::FlashQuantum;
+use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::sequence::{Op, queue_all};
 
 /// The rows of `quantum`, within what `layer` routes.
-fn rows_of(quantum: &DenseQuantum, layer: &MoeLayer) -> Result<u32, StageError> {
+fn rows_of(quantum: &FlashQuantum, layer: &MoeLayer) -> Result<u32, StageError> {
     check_rows(quantum.rows_u32()?, layer)
 }
 
@@ -44,15 +45,15 @@ impl MoeRoute {
     }
 }
 
-impl Launch for MoeRoute {
-    fn idle(&self, quantum: &DenseQuantum) -> bool {
+impl Launch<FlashQuantum> for MoeRoute {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
         quantum.check_staging(self.layer.shape().layout())?;
-        let staging = block_of(quantum)?.staging();
+        let staging = quantum.moe_block().staging();
         let (ids, weights) = self.layer.router_outputs();
         let top_k = self.layer.shape().layout().top_k() as usize;
         let pairs = rows as usize * top_k;
@@ -92,12 +93,12 @@ impl MoeShared {
     }
 }
 
-impl Launch for MoeShared {
-    fn idle(&self, quantum: &DenseQuantum) -> bool {
+impl Launch<FlashQuantum> for MoeShared {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
         let ops = self.layer.shared_ops(rows, kernels.exact_numerics()).map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
@@ -155,14 +156,14 @@ impl MoeFinish {
     }
 }
 
-impl Launch for MoeFinish {
-    fn idle(&self, quantum: &DenseQuantum) -> bool {
+impl Launch<FlashQuantum> for MoeFinish {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
-        let pairs = block_of(quantum)?.plan().pairs();
+        let pairs = quantum.moe_block().plan().pairs();
         let ops = self.layer.finish_ops(rows, pairs).map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
     }

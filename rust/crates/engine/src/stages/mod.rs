@@ -45,14 +45,11 @@ use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
 use crate::error::EngineError;
-use crate::flash::moe::block::MoeBlock;
-use crate::flash::ple::PleRows;
 use crate::quantum::Capture;
 use crate::state::FlightGuard;
 use attention::KvSource;
 pub use euhedral_inference_cuda::lanes::{LaneTable, SubmitError, Unmarked, UnmarkedError};
 use euhedral_inference_model::config::ModelConfig;
-use euhedral_inference_model::flash::chunk::ChunkPlacement;
 use euhedral_inference_model::residency::layout::DRAFT_TOKEN_SLOTS;
 use euhedral_inference_model::state::kv::KvView;
 use euhedral_inference_model::state::{SequenceDevice, SequenceId};
@@ -705,16 +702,15 @@ pub struct DenseQuantum {
     /// What the quantum owes the disk reader, set by the executor as the quantum starts when its view reads weights
     /// from disk.
     pub(crate) disk: Option<Arc<transfer::DiskLedger>>,
-    /// What the Flash-Next n-gram embedding's stages hand to one another for this quantum ([`DenseQuantum::with_ple_rows`]).
-    pub(crate) ple: Option<Arc<PleRows>>,
-    /// What the Flash-Next mixture-of-experts stages hand to one another for this quantum ([`DenseQuantum::with_moe_block`]).
-    pub(crate) moe: Option<Arc<MoeBlock>>,
-    /// Where the quantum's rows lie in their sequence and the cache tables its cache layers read ([`DenseQuantum::with_chunk_placement`]).
-    pub(crate) placement: Option<Arc<ChunkPlacement>>,
 }
 
 /// The next quantum's id.
 static NEXT_QUANTUM: AtomicU64 = AtomicU64::new(0);
+
+/// A number no other quantum, of any kind, has.
+pub(crate) fn next_quantum_id() -> u64 {
+    NEXT_QUANTUM.fetch_add(1, Ordering::Relaxed)
+}
 
 impl DenseQuantum {
     /// The quantum's segments, in row order. Never empty.
@@ -777,7 +773,7 @@ impl DenseQuantum {
         let logits_rows = if kind == QuantumKind::Verify { rows } else { 1 };
         workspace.rows().check_logits(logits_rows as u64)?;
         Ok(Self {
-            id: NEXT_QUANTUM.fetch_add(1, Ordering::Relaxed),
+            id: next_quantum_id(),
             kind,
             rows,
             workspace,
@@ -799,9 +795,6 @@ impl DenseQuantum {
             prepared: None,
             capture: None,
             disk: None,
-            ple: None,
-            moe: None,
-            placement: None,
         })
     }
 
@@ -868,7 +861,7 @@ impl DenseQuantum {
             segments.push(segment);
         }
         Ok(Self {
-            id: NEXT_QUANTUM.fetch_add(1, Ordering::Relaxed),
+            id: next_quantum_id(),
             kind: QuantumKind::Verify,
             rows,
             workspace,
@@ -890,9 +883,6 @@ impl DenseQuantum {
             prepared: None,
             capture: None,
             disk: None,
-            ple: None,
-            moe: None,
-            placement: None,
         })
     }
 
@@ -1313,42 +1303,6 @@ impl DenseQuantum {
         Ok(self)
     }
 
-    /// The hand-over of the Flash-Next n-gram embedding's stages for this quantum, built over the context the sequence
-    /// carried into it.
-    pub fn with_ple_rows(mut self, rows: Arc<PleRows>) -> Self {
-        self.ple = Some(rows);
-        self
-    }
-
-    /// The hand-over of the Flash-Next mixture-of-experts stages for this quantum: the experts its blocks name and the
-    /// pinned memory the router's choice and the block's description pass through.
-    pub fn with_moe_block(mut self, block: Arc<MoeBlock>) -> Self {
-        self.moe = Some(block);
-        self
-    }
-
-    /// Where this quantum's rows lie in their sequence, with the page tables of the layers that read the cache: the
-    /// chunk position a Flash-Next sequence's owner supplies.
-    pub fn with_chunk_placement(mut self, placement: Arc<ChunkPlacement>) -> Self {
-        self.placement = Some(placement);
-        self
-    }
-
-    /// The chunk placement, if the quantum carries one.
-    pub fn chunk_placement(&self) -> Option<&Arc<ChunkPlacement>> {
-        self.placement.as_ref()
-    }
-
-    /// The hand-over of the mixture-of-experts stages, if the quantum carries one.
-    pub fn moe_block(&self) -> Option<&Arc<MoeBlock>> {
-        self.moe.as_ref()
-    }
-
-    /// The hand-over of the n-gram embedding, if the quantum carries one.
-    pub fn ple_rows(&self) -> Option<&Arc<PleRows>> {
-        self.ple.as_ref()
-    }
-
     pub fn kind(&self) -> QuantumKind {
         self.kind
     }
@@ -1432,11 +1386,59 @@ pub(crate) fn launch_u32(value: usize, what: &str) -> Result<u32, StageError> {
     u32::try_from(value).map_err(|_| fatal(format!("{what} {value} exceeds a launch")))
 }
 
+/// What a stage graph's stages need of the quantum they run for, whatever kind of quantum it is: the lanes it submits
+/// on, the mode it submits in, the record of its failed submissions, and whether its input record is ordered.
+pub trait StageQuantum: Send + Sync + 'static {
+    /// The lanes the quantum's stages submit on.
+    fn lanes(&self) -> &LaneTable;
+
+    /// The mode its submissions run in.
+    fn submit_mode(&self) -> SubmitMode;
+
+    /// The markers of the quantum's failed submissions, which its home lane is ordered behind on abandonment.
+    fn failed_markers(&self) -> &Unmarked;
+
+    /// Refuses to run a quantum whose input record was queued for upload without the marker that orders its stages
+    /// behind it.
+    fn check_prepared(&self) -> Result<(), StageError>;
+}
+
+impl StageQuantum for DenseQuantum {
+    fn lanes(&self) -> &LaneTable {
+        &self.lanes
+    }
+
+    fn submit_mode(&self) -> SubmitMode {
+        self.mode
+    }
+
+    fn failed_markers(&self) -> &Unmarked {
+        &self.unmarked
+    }
+
+    fn check_prepared(&self) -> Result<(), StageError> {
+        DenseQuantum::check_prepared(self)
+    }
+}
+
+/// Orders `home`, the lane `quantum` retires on, behind the work that failed after it was queued on any lane, and logs
+/// a failure to do so: the abandonment goes on.
+pub fn await_failed<Q: StageQuantum>(quantum: &Q, home: Option<&dyn Timeline>) {
+    let lanes = quantum.lanes();
+    for error in home.into_iter().flat_map(|home| {
+        quantum
+            .failed_markers()
+            .await_on(home, |lane| lanes.get(lane).map(|queue| queue.id()))
+    }) {
+        log::error!("{error}");
+    }
+}
+
 /// The launches of a stage for one quantum.
-pub trait Launch: Send + Sync {
+pub trait Launch<Q: StageQuantum = DenseQuantum>: Send + Sync {
     /// Whether the stage has nothing to queue for `quantum` (a norm of no logits rows, a selection that scores
     /// nothing). An idle stage queues nothing and leaves no marker, so its successors wait for nothing.
-    fn idle(&self, quantum: &DenseQuantum) -> bool {
+    fn idle(&self, quantum: &Q) -> bool {
         let _ = quantum;
         false
     }
@@ -1444,7 +1446,7 @@ pub trait Launch: Send + Sync {
     /// Markers, beyond those of its predecessors, that the stage's work must wait for on the device: the work that
     /// allocated the pages it reads (`KvView::ready`), when that ran on another lane. Waits are not part of a
     /// capture, so they are listed apart from [`Launch::launch`]; eager submission waits for them ([`run_eager`]).
-    fn waits(&self, quantum: &DenseQuantum) -> Vec<Marker> {
+    fn waits(&self, quantum: &Q) -> Vec<Marker> {
         let _ = quantum;
         Vec::new()
     }
@@ -1453,26 +1455,26 @@ pub trait Launch: Send + Sync {
     /// marker, no marker, no completion signal, no synchronization, no allocation, so the launches can be captured
     /// into a graph. It reads, and does not change, anything the quantum shares. A quantum for which the stage is
     /// [`Launch::idle`] queues nothing: calling `launch` on it is allowed (a capture does not ask) and does nothing.
-    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError>;
+    fn launch(&self, quantum: &Q, kernels: &mut dyn KernelOps) -> Result<(), StageError>;
 }
 
 /// [`Launch`] without its generics, for the stages a plan keeps as a list: what a graph capture calls, in order.
-pub trait StageLaunch: Send + Sync {
-    fn idle(&self, quantum: &DenseQuantum) -> bool;
-    fn waits(&self, quantum: &DenseQuantum) -> Vec<Marker>;
-    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError>;
+pub trait StageLaunch<Q: StageQuantum = DenseQuantum>: Send + Sync {
+    fn idle(&self, quantum: &Q) -> bool;
+    fn waits(&self, quantum: &Q) -> Vec<Marker>;
+    fn launch(&self, quantum: &Q, kernels: &mut dyn KernelOps) -> Result<(), StageError>;
 }
 
-impl<L: Launch> StageLaunch for L {
-    fn idle(&self, quantum: &DenseQuantum) -> bool {
+impl<Q: StageQuantum, L: Launch<Q>> StageLaunch<Q> for L {
+    fn idle(&self, quantum: &Q) -> bool {
         Launch::idle(self, quantum)
     }
 
-    fn waits(&self, quantum: &DenseQuantum) -> Vec<Marker> {
+    fn waits(&self, quantum: &Q) -> Vec<Marker> {
         Launch::waits(self, quantum)
     }
 
-    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &Q, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         Launch::launch(self, quantum, kernels)
     }
 }
@@ -1483,7 +1485,11 @@ impl<L: Launch> StageLaunch for L {
 ///
 /// A lane held by another submission answers [`StageError::Retry`], before anything was queued; every other failure
 /// is fatal to the quantum.
-pub fn run_eager<L: Launch>(stage: &L, quantum: &DenseQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+pub fn run_eager<Q: StageQuantum, L: Launch<Q>>(
+    stage: &L,
+    quantum: &Q,
+    cx: &StageCx<'_>,
+) -> Result<Submitted, StageError> {
     run_stage(stage, quantum, cx)
 }
 
@@ -1492,9 +1498,9 @@ pub fn run_eager<L: Launch>(stage: &L, quantum: &DenseQuantum, cx: &StageCx<'_>)
 /// Every submission ends with a marker of its own on the lane ([`submit_on`]), which RustEE's stage graph records, so
 /// that the quantum retires behind the latest marker of each lane it used. A stage with nothing to launch for the
 /// quantum queues nothing and leaves no marker: the markers of its predecessors pass through it.
-pub fn run_stage<L: StageLaunch + ?Sized>(
+pub fn run_stage<Q: StageQuantum, L: StageLaunch<Q> + ?Sized>(
     stage: &L,
-    quantum: &DenseQuantum,
+    quantum: &Q,
     cx: &StageCx<'_>,
 ) -> Result<Submitted, StageError> {
     if stage.idle(quantum) {
@@ -1506,18 +1512,16 @@ pub fn run_stage<L: StageLaunch + ?Sized>(
     let id = cx
         .lane
         .ok_or_else(|| fatal("a stage with device work was given no lane"))?;
-    let lane = quantum
-        .lanes
+    let lanes = quantum.lanes();
+    let lane = lanes
         .get(id)
         .ok_or_else(|| fatal(format!("lane {} is not in the lane table", id.0)))?;
-    let modes = quantum.lanes.modes(quantum.mode.row_exact, quantum.mode.prompt);
-    let table = quantum.lanes.kernels();
+    let mode = quantum.submit_mode();
+    let modes = lanes.modes(mode.row_exact, mode.prompt);
+    let table = lanes.kernels();
     let waits = cx.waits.iter().copied().chain(stage.waits(quantum));
-    let marker = submit_on(&**lane, waits, &quantum.unmarked, |queue| {
-        stage.launch(
-            quantum,
-            &mut RusteeOps::new(queue, table, modes).with_pdl(quantum.mode.pdl),
-        )
+    let marker = submit_on(&**lane, waits, quantum.failed_markers(), |queue| {
+        stage.launch(quantum, &mut RusteeOps::new(queue, table, modes).with_pdl(mode.pdl))
     })?;
     Ok(Submitted::marker(marker))
 }
@@ -1662,13 +1666,7 @@ impl Stage<DenseQuantum> for Placed {
     }
 
     fn abandoned(&self, quantum: &DenseQuantum, home: Option<&(dyn Timeline + 'static)>) {
-        for error in home.into_iter().flat_map(|home| {
-            quantum
-                .unmarked
-                .await_on(home, |lane| quantum.lanes.get(lane).map(|queue| queue.id()))
-        }) {
-            log::error!("{error}");
-        }
+        await_failed(quantum, home);
     }
 }
 
