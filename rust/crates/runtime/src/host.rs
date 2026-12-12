@@ -187,6 +187,17 @@ impl HostRuntime {
             return Err(StartError::TaskParallelism(partitions));
         }
         let lattice = ControlPlaneLattice::new(lattice_config(settings)).map_err(StartError::Lattice)?;
+        Self::on_lattice(lattice, settings, io_options, dead_letter)
+    }
+
+    /// Builds the runtime on `lattice`, not yet started, as [`start`](Self::start) describes, after `start` checked
+    /// `host.task-parallelism`; closes `lattice` when it fails.
+    pub(crate) fn on_lattice(
+        lattice: Arc<ControlPlaneLattice>,
+        settings: &Settings,
+        io_options: AsyncIoOptions,
+        dead_letter: impl Fn(FrameBox, DeadLetterReason) + Send + Sync + 'static,
+    ) -> Result<HostRuntime, StartError> {
         let sink = Arc::new(QueueIngestSink::new());
         if let Err(error) = lattice.add_upstream(sink.delegate()) {
             lattice.close();
@@ -201,7 +212,8 @@ impl HostRuntime {
                 return Err(StartError::Io(error));
             }
         };
-        let pool = match WorkPool::attached(&lattice, pool_spec(partitions as usize, dead_letters.clone())) {
+        let partitions = settings.host.task_parallelism as usize;
+        let pool = match WorkPool::attached(&lattice, pool_spec(partitions, dead_letters.clone())) {
             Ok(pool) => pool,
             Err(error) => {
                 lattice.close();
@@ -254,15 +266,17 @@ impl HostRuntime {
     pub fn spawn_unordered(&self, work: impl FnOnce(bool) + Send + 'static) -> Result<(), FrameBox> {
         let seed = self.seeds.fetch_add(1, Ordering::Relaxed);
         let pool = &self.closing.layers().pool;
-        let frame = if pool.admissions.admit() {
-            let admitted = Admitted(Arc::downgrade(pool));
-            OnceFrame::unordered(seed, move |ran| {
-                let _admitted = admitted;
-                work(ran);
-            })
-        } else {
-            OnceFrame::unordered(seed, work)
-        };
+        if !pool.admissions.admit() {
+            return self.dead_letters.try_send(
+                OnceFrame::unordered(seed, work).into_box(),
+                DeadLetterReason::SourceCompleted,
+            );
+        }
+        let admitted = Admitted(Arc::downgrade(pool));
+        let frame = OnceFrame::unordered(seed, move |ran| {
+            let _admitted = admitted;
+            work(ran);
+        });
         match pool.frames.offer_by_hash(frame) {
             Ok(()) => Ok(()),
             Err(refused) => self
@@ -274,7 +288,7 @@ impl HostRuntime {
     /// Starts the graceful close: the pool ends once every frame it admitted was called, then the I/O once nothing is
     /// in flight, then the dead letters once none is queued, then the lattice closes once its workers have run every
     /// frame queued in them. A frame waiting on a gate that never opens keeps it waiting: [`close`](Self::close)
-    /// forces. A continuation an I/O completion spawns after the pool ended goes to the dead letters. Returns at once;
+    /// forces. A frame an I/O completion spawns once every frame the pool admitted was called goes to the dead letters. Returns at once;
     /// idempotent; a no-op after [`close`](Self::close). Thread safe.
     pub fn close_gracefully(&self) {
         self.closing.close_gracefully();

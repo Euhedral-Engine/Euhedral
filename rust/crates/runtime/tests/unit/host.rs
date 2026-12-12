@@ -13,8 +13,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
+use euhedral_core::control_plane::{ControlPlaneLattice, UtilizationListener, UtilizationSource};
 use euhedral_core::frames::FrameBox;
 use euhedral_hardware_utils::affinity;
+use euhedral_hardware_utils::monitor::{HardwareUtilization, HardwareUtilizationParts, MonitorError};
+use euhedral_hardware_utils::topology::TopologyMapper;
+use euhedral_hardware_utils::topology::source::{CoreKind, LogicalCpu, TopologyInput, normalize};
+use euhedral_hardware_utils::util::CpuSet;
 use euhedral_inference_settings::{CpuList, ModelSettings};
 
 use super::*;
@@ -52,6 +57,68 @@ fn one_worker() -> HostRuntime {
     settings.host.cpus = Auto::Value(CpuList::parse(&cpu.to_string()).expect("a CPU list"));
     settings.host.max_batch_size = Auto::Value(1);
     HostRuntime::start(&settings, AsyncIoOptions::default(), drop_letter).expect("the runtime starts on one CPU")
+}
+
+/// The utilization a lattice in a test follows: fixed, never published again.
+struct FixedUtilization(Arc<HardwareUtilization>);
+
+impl UtilizationSource for FixedUtilization {
+    fn utilization(&self) -> Option<Arc<HardwareUtilization>> {
+        Some(Arc::clone(&self.0))
+    }
+
+    fn subscribe(&self, _listener: UtilizationListener) {}
+
+    fn start(&self) -> Result<(), MonitorError> {
+        Ok(())
+    }
+
+    fn close(&self) {}
+}
+
+/// A runtime with two partitions on two workers, each taking one frame at a time. The lattice sees the first two CPUs
+/// this process may run on as two cores of one socket, whatever the host's topology, so it starts a worker on each
+/// even when the host's two are SMT siblings.
+fn two_workers() -> HostRuntime {
+    let cpus = affinity::base_mask().iter().take(2).collect::<Vec<_>>();
+    assert_eq!(cpus.len(), 2, "the test needs two CPUs this process may run on");
+    let topology = normalize(TopologyInput {
+        provider: "fallback".to_string(),
+        cpus: cpus
+            .iter()
+            .map(|&cpu| LogicalCpu {
+                id: cpu,
+                socket_key: "fallback:package:0".to_string(),
+                die_key: "fallback:die:0".to_string(),
+                core_key: format!("fallback:core:{cpu:08x}"),
+                kind: CoreKind::Unknown,
+            })
+            .collect(),
+        caches: Vec::new(),
+    })
+    .expect("two cores of one socket are a valid topology");
+    let allowed = cpus.iter().copied().collect::<CpuSet>();
+    let utilization = HardwareUtilization::new(HardwareUtilizationParts {
+        quota_cpus: cpus.len() as f64,
+        global_effective_cpus: allowed.clone(),
+        ..Default::default()
+    });
+    let mut settings = settings();
+    settings.host.max_batch_size = Auto::Value(1);
+    settings.host.task_parallelism = 2;
+    let lattice = ControlPlaneLattice::with_source(
+        lattice_config(&settings),
+        Arc::new(TopologyMapper::with_topology(topology, &allowed)),
+        Arc::new(FixedUtilization(Arc::new(utilization))),
+    );
+    let runtime = HostRuntime::on_lattice(lattice, &settings, AsyncIoOptions::default(), drop_letter)
+        .expect("the runtime starts on two cores");
+    assert_eq!(
+        runtime.lattice().active_workers(),
+        2,
+        "the lattice started a worker on each of the two cores"
+    );
+    runtime
 }
 
 #[test]
@@ -547,28 +614,9 @@ fn a_graceful_close_on_two_workers_waits_for_a_running_frame_and_takes_its_follo
 
     use euhedral_io::IoBuf;
 
-    // Two partitions, each visited by its own worker, which takes one frame at a time: while one worker runs the
-    // first frame, the other visits its partition.
-    let cpus = affinity::base_mask();
-    let (first, last) = (
-        cpus.iter().next().expect("a CPU this process may run on"),
-        cpus.iter().last().expect("a CPU this process may run on"),
-    );
-    let mut settings = settings();
-    settings.host.cpus = Auto::Value(CpuList::parse(&format!("{first},{last}")).expect("a CPU list"));
-    settings.host.max_batch_size = Auto::Value(1);
-    settings.host.task_parallelism = 2;
-    let runtime = Arc::new(
-        HostRuntime::start(&settings, AsyncIoOptions::default(), drop_letter)
-            .expect("the runtime starts on two CPUs with two partitions"),
-    );
+    // While one worker runs the first frame, the other visits its own partition.
+    let runtime = Arc::new(two_workers());
     let lattice = Arc::clone(runtime.lattice());
-    if lattice.active_workers() < 2 {
-        // One worker visits every partition and runs every frame: no partition is visited while a frame runs.
-        drop(runtime);
-        lattice.close().wait();
-        return;
-    }
     let gate = Gate::new();
     let release = Release(Arc::clone(&gate));
     // The byte the frame's receive reads, so the receive completes as soon as it is submitted.
@@ -687,6 +735,58 @@ fn a_graceful_close_on_two_workers_waits_for_a_running_frame_and_takes_its_follo
         "the running frame's I/O was accepted during the graceful close"
     );
     assert_eq!(received.take(), Some(true), "the I/O completed");
+    drop(runtime);
+    lattice.close().wait();
+    drop(ours);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_spawn_once_every_admitted_frame_was_called_goes_to_the_dead_letters_while_the_pool_still_runs_frames() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    use euhedral_io::IoBuf;
+
+    let runtime = one_worker();
+    let lattice = Arc::clone(runtime.lattice());
+    let gate = Gate::new();
+    let release = Release(Arc::clone(&gate));
+    let (ours, mut theirs) = UnixStream::pair().expect("a socket pair");
+    theirs.write_all(b"x").expect("the write the receive reads");
+    let entered = Handoff::new();
+    let (sender, inside) = (Arc::clone(&entered), Arc::clone(&gate));
+    // The only worker blocks in an I/O continuation, a frame the pool never admitted.
+    let submitted = runtime.io().recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 1],
+            filled: 0,
+        },
+        Box::new(move |_done| {
+            OnceFrame::ordered(0, move |_| {
+                sender.send(());
+                assert!(
+                    inside.wait(),
+                    "the gate never opened: the test did not release the worker"
+                );
+            })
+            .into()
+        }),
+    );
+    assert!(submitted.is_ok(), "an open runtime takes the receive");
+    entered.wait(HANG).expect("the continuation never ran");
+
+    // No admitted frame is live, so the close drains the count at once, while the pool's partitions, which no worker
+    // visits, still take offers.
+    runtime.close_gracefully();
+    let report = spawn_reporting(&runtime);
+    drop(release);
+    assert!(
+        !report.wait(HANG).expect("the spawned frame was never called"),
+        "a frame spawned once the count drained ran: the pool took it untracked"
+    );
     drop(runtime);
     lattice.close().wait();
     drop(ours);
