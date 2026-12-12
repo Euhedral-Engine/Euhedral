@@ -1463,6 +1463,10 @@ fn build_composite(
 mod seat_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/runtime/owner.rs"]
+mod owner_tests;
+
+#[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
