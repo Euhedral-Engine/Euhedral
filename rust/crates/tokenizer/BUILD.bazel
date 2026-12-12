@@ -6,6 +6,7 @@ load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_test")
 exports_files([
     "BUILD.bazel",
     "Cargo.toml",
+    "tests/data/qwen-chat-template.jinja",
 ])
 
 # The library.
@@ -18,13 +19,17 @@ rust_library(
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//rust:resources/bench/chat-corpus-v1-document.md",
+    ],
     crate_name = "euhedral_inference_tokenizer",
     crate_root = "src/lib.rs",
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "@euhedral_crates//:serde",
         "@euhedral_crates//:serde_json",
+        "@euhedral_crates//:sha2",
         "@euhedral_crates//:thiserror",
         "@euhedral_crates//:tokenizers",
     ],
@@ -67,6 +72,165 @@ rust_doc_test(
 )
 
 rust_test(
+    name = "artifact_tokens_test",
+    compile_data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ) + [
+        "//rust:resources/bench/chat-corpus-v1-document.md",
+    ],
+    crate_name = "artifact_tokens",
+    crate_root = "tests/artifact_tokens.rs",
+    data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    deps = [
+        ":euhedral_inference_tokenizer",
+        "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/runtime:euhedral_inference_runtime",
+        "//rust/crates/test-support:test_support",
+        "@euhedral_crates//:crc32fast",
+        "@euhedral_crates//:serde",
+        "@euhedral_crates//:serde_json",
+        "@euhedral_crates//:sha2",
+        "@euhedral_crates//:thiserror",
+        "@euhedral_crates//:tokenizers",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "rust/crates/tokenizer",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/artifact_tokens.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "chat_template_source_test",
+    compile_data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ) + [
+        "//rust:resources/bench/chat-corpus-v1-document.md",
+    ],
+    crate_name = "chat_template_source",
+    crate_root = "tests/chat_template_source.rs",
+    data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    deps = [
+        ":euhedral_inference_tokenizer",
+        "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/runtime:euhedral_inference_runtime",
+        "//rust/crates/test-support:test_support",
+        "@euhedral_crates//:crc32fast",
+        "@euhedral_crates//:serde",
+        "@euhedral_crates//:serde_json",
+        "@euhedral_crates//:sha2",
+        "@euhedral_crates//:thiserror",
+        "@euhedral_crates//:tokenizers",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "rust/crates/tokenizer",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/chat_template_source.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "prompt_sizes_test",
+    compile_data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ) + [
+        "//rust:resources/bench/chat-corpus-v1-document.md",
+    ],
+    crate_name = "prompt_sizes",
+    crate_root = "tests/prompt_sizes.rs",
+    data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    deps = [
+        ":euhedral_inference_tokenizer",
+        "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/runtime:euhedral_inference_runtime",
+        "//rust/crates/test-support:test_support",
+        "@euhedral_crates//:crc32fast",
+        "@euhedral_crates//:serde",
+        "@euhedral_crates//:serde_json",
+        "@euhedral_crates//:sha2",
+        "@euhedral_crates//:thiserror",
+        "@euhedral_crates//:tokenizers",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "rust/crates/tokenizer",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/prompt_sizes.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "real_vocabulary_test",
     compile_data = glob(
         [
@@ -77,7 +241,9 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//rust:resources/bench/chat-corpus-v1-document.md",
+    ],
     crate_name = "real_vocabulary",
     crate_root = "tests/real_vocabulary.rs",
     data = glob(
@@ -93,10 +259,12 @@ rust_test(
     deps = [
         ":euhedral_inference_tokenizer",
         "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "@euhedral_crates//:crc32fast",
         "@euhedral_crates//:serde",
         "@euhedral_crates//:serde_json",
+        "@euhedral_crates//:sha2",
         "@euhedral_crates//:thiserror",
         "@euhedral_crates//:tokenizers",
     ],
@@ -126,7 +294,9 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//rust:resources/bench/chat-corpus-v1-document.md",
+    ],
     crate_name = "synthetic",
     crate_root = "tests/synthetic.rs",
     data = glob(
@@ -142,10 +312,12 @@ rust_test(
     deps = [
         ":euhedral_inference_tokenizer",
         "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "@euhedral_crates//:crc32fast",
         "@euhedral_crates//:serde",
         "@euhedral_crates//:serde_json",
+        "@euhedral_crates//:sha2",
         "@euhedral_crates//:thiserror",
         "@euhedral_crates//:tokenizers",
     ],
@@ -157,6 +329,59 @@ rust_test(
     srcs = glob(
         [
             "tests/synthetic.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "template_test",
+    compile_data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ) + [
+        "//rust:resources/bench/chat-corpus-v1-document.md",
+    ],
+    crate_name = "template",
+    crate_root = "tests/template.rs",
+    data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    deps = [
+        ":euhedral_inference_tokenizer",
+        "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/runtime:euhedral_inference_runtime",
+        "//rust/crates/test-support:test_support",
+        "@euhedral_crates//:crc32fast",
+        "@euhedral_crates//:serde",
+        "@euhedral_crates//:serde_json",
+        "@euhedral_crates//:sha2",
+        "@euhedral_crates//:thiserror",
+        "@euhedral_crates//:tokenizers",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "rust/crates/tokenizer",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/template.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,

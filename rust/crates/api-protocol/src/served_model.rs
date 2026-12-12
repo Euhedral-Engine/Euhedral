@@ -1,6 +1,8 @@
-//! The served-model check every API surface makes first.
+//! The served-model check every API surface makes first, and the model listing types of the surfaces.
 
 use crate::error::ApiError;
+use crate::json::JsonValue;
+use crate::wire::{ToJson, int, list, object, text};
 
 /// The model a request names, which must be the served one; a missing or blank name is an invalid request.
 /// `missing` is the message when the name is absent or blank.
@@ -26,40 +28,61 @@ pub(crate) fn is_blank(text: &str) -> bool {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The `/v1/models` listing; only the public model id is exposed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelList {
+    pub object: String,
+    pub data: Vec<Model>,
+}
 
-    const MISSING: &str = "model: Field required";
+/// One served model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub id: String,
+    pub object: String,
+    pub created: i64,
+    pub owned_by: String,
+}
 
-    #[test]
-    fn blank_is_empty_or_only_the_wire_formats_whitespace() {
-        assert!(is_blank(""));
-        assert!(is_blank(" \t\n\u{b}\u{c}\r\u{1c}\u{2003}\u{2028}\u{3000}"));
-        assert!(!is_blank("\u{a0}"));
-        assert!(!is_blank("\u{2007}"));
-        assert!(!is_blank("\u{85}"));
-        assert!(!is_blank(" m "));
-    }
-
-    #[test]
-    fn the_served_model_is_required() {
-        assert_eq!(require_served_model(Some("m"), "m", MISSING), Ok("m".to_owned()));
-        assert_eq!(
-            require_served_model(Some("\u{a0}"), "m", MISSING)
-                .expect_err("unknown")
-                .status,
-            404
-        );
-        assert_eq!(
-            require_served_model(Some("  "), "m", MISSING)
-                .expect_err("blank")
-                .param
-                .as_deref(),
-            Some("model")
-        );
-        let missing = require_served_model(None, "m", MISSING).expect_err("missing");
-        assert_eq!(missing.status, 400);
-        assert_eq!(missing.message, MISSING);
+impl Model {
+    /// The model `id`, created at `created` (seconds since the epoch).
+    pub fn of(id: &str, created: i64) -> Model {
+        Model {
+            id: id.to_owned(),
+            object: "model".to_owned(),
+            created,
+            owned_by: "euhedral".to_owned(),
+        }
     }
 }
+
+impl ModelList {
+    /// A listing of the one served model.
+    pub fn of(model: Model) -> ModelList {
+        ModelList {
+            object: "list".to_owned(),
+            data: vec![model],
+        }
+    }
+}
+
+impl ToJson for Model {
+    fn to_json(&self) -> JsonValue {
+        object([
+            ("id", text(&self.id)),
+            ("object", text(&self.object)),
+            ("created", int(self.created)),
+            ("owned_by", text(&self.owned_by)),
+        ])
+    }
+}
+
+impl ToJson for ModelList {
+    fn to_json(&self) -> JsonValue {
+        object([("object", text(&self.object)), ("data", list(&self.data))])
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/served_model.rs"]
+mod tests;

@@ -3,9 +3,9 @@
 
 #![allow(clippy::expect_used, clippy::panic)]
 
-use euhedral_inference_api_protocol::template::check_template_source;
 use euhedral_inference_edrl::{FOOTER_BYTES, TOKENIZER_ENTRIES, TokenizerFooter, TokenizerSection};
 use euhedral_inference_tokenizer::chat_template;
+use euhedral_inference_tokenizer::template::check_template_source;
 use serde_json::json;
 
 const CHECKPOINT_TEMPLATE: &str = include_str!("data/qwen-chat-template.jinja");

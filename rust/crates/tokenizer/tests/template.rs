@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use euhedral_inference_api_protocol::template::{
+use euhedral_inference_tokenizer::template::{
     AssistantMessage, CONTROL_TOKENS, ContentPart, Effort, JsonInteger, JsonValue, Message, TemplateError,
     TemplateInput, TemplateOptions, ToolCall, ToolDefinition, check_template_source, render,
 };

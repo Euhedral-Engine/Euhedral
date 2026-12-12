@@ -19,7 +19,7 @@ rust_library(
         exclude = ["src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_features = ["test-support"],
     crate_name = "euhedral_inference_api_server",
@@ -97,7 +97,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_features = ["test-support"],
     crate_name = "admission",
@@ -160,7 +160,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_features = ["test-support"],
     crate_name = "engine_backend",
@@ -223,7 +223,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_features = ["test-support"],
     crate_name = "engine_constraint_device",
@@ -286,7 +286,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_features = ["test-support"],
     crate_name = "engine_device",
@@ -349,7 +349,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_features = ["test-support"],
     crate_name = "metrics",
@@ -412,7 +412,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_features = ["test-support"],
     crate_name = "planning",
@@ -475,7 +475,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_features = ["test-support"],
     crate_name = "replies",
@@ -538,7 +538,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_features = ["test-support"],
     crate_name = "routes",
@@ -601,7 +601,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_features = ["test-support"],
     crate_name = "scripted",
@@ -664,7 +664,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_features = ["test-support"],
     crate_name = "streams",

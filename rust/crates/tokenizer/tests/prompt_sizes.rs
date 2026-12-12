@@ -5,7 +5,7 @@
 //! the tokenizer section.
 //!
 //! ```text
-//! cargo test -p euhedral-inference-bench -- --ignored
+//! cargo test -p euhedral-inference-tokenizer --test prompt_sizes -- --ignored
 //! ```
 
 #![allow(
@@ -20,8 +20,8 @@
 
 use std::path::PathBuf;
 
-use euhedral_inference_bench::prompt::words::DEFAULT_SEED;
-use euhedral_inference_bench::prompt::{Prompt, PromptCorpus, chat, sha256_hex};
+use euhedral_inference_tokenizer::prompt::words::DEFAULT_SEED;
+use euhedral_inference_tokenizer::prompt::{Prompt, PromptCorpus, chat, sha256_hex};
 use euhedral_inference_tokenizer::{Tokenizer, read_artifact_tokenizer};
 
 const KEY: &str = "euhedral.qwen.rco-artifact";

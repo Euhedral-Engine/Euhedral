@@ -445,4 +445,5 @@ fn summary(message: &str) -> String {
 #[cfg(test)]
 mod real_vocabulary;
 #[cfg(test)]
+#[path = "../tests/unit/output_grammar.rs"]
 mod tests;
