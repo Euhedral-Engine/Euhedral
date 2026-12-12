@@ -20,8 +20,8 @@ rust_library(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -110,8 +110,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -185,8 +185,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -260,8 +260,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -335,8 +335,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -410,8 +410,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -485,8 +485,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -560,8 +560,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -635,8 +635,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -710,8 +710,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -785,8 +785,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -860,8 +860,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -935,8 +935,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1010,8 +1010,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1085,8 +1085,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1160,8 +1160,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1235,8 +1235,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1310,8 +1310,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1385,8 +1385,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1460,8 +1460,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1535,8 +1535,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1610,8 +1610,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1685,8 +1685,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1760,8 +1760,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1835,8 +1835,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1910,8 +1910,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1985,8 +1985,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2060,8 +2060,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2137,8 +2137,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2212,8 +2212,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2287,8 +2287,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2362,8 +2362,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2437,8 +2437,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2512,8 +2512,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2587,8 +2587,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2662,8 +2662,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2737,8 +2737,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2812,8 +2812,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2887,8 +2887,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2962,8 +2962,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -3037,8 +3037,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -3112,8 +3112,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -3187,8 +3187,8 @@ rust_test(
         allow_empty = True,
     ) + [
         "//:native/src/trellis/codebook.cuh",
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
         "//rust/crates/engine:tests/fixtures/rco_table.tsv",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",

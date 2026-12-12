@@ -19,7 +19,7 @@ rust_library(
         exclude = ["src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_name = "euhedral_inference_quantize",
     crate_root = "src/lib.rs",
@@ -136,7 +136,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_name = "assemble",
     crate_root = "tests/assemble.rs",
@@ -196,7 +196,7 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ) + [
-        "//rust/crates/api-protocol:tests/data/qwen-chat-template.jinja",
+        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
     ],
     crate_name = "package_tokenizer",
     crate_root = "tests/package_tokenizer.rs",

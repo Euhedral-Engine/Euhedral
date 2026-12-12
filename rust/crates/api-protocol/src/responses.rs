@@ -5,7 +5,7 @@
 //! several shapes stay [`JsonValue`]s. A `null` is the same as an absent field. Replies are [`ToJson`]: their members
 //! are written in declaration order.
 
-pub use crate::openai::{Model, ModelList};
+pub use crate::served_model::{Model, ModelList};
 
 use crate::coerce;
 use crate::error::ApiError;

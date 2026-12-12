@@ -27,3 +27,7 @@ pub fn is_function_name(name: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/fields.rs"]
+mod tests;

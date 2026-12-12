@@ -1,4 +1,4 @@
-//! The served-model check every API surface makes first.
+//! The served-model check every API surface makes first, and the model listing types of the surfaces.
 
 use crate::error::ApiError;
 use crate::json::JsonValue;

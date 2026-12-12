@@ -864,4 +864,5 @@ fn sampling(request: &ResponsesRequest, defaults: &Defaults) -> Result<Sampling,
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/responses_mapper.rs"]
 mod tests;

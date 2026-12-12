@@ -41,7 +41,7 @@ use euhedral_io::AsyncIo;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const TEMPLATE: &str = include_str!("../../api-protocol/tests/data/qwen-chat-template.jinja");
+const TEMPLATE: &str = include_str!("../../tokenizer/tests/data/qwen-chat-template.jinja");
 
 /// The expression the Qwen checkpoints split with.
 const SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";

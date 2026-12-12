@@ -527,4 +527,5 @@ fn number(value: &JsonValue) -> Option<f64> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/chat_mapper.rs"]
 mod tests;

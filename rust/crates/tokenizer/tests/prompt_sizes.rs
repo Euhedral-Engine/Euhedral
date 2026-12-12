@@ -5,7 +5,7 @@
 //! the tokenizer section.
 //!
 //! ```text
-//! cargo test -p euhedral-inference-bench -- --ignored
+//! cargo test -p euhedral-inference-tokenizer --test prompt_sizes -- --ignored
 //! ```
 
 #![allow(

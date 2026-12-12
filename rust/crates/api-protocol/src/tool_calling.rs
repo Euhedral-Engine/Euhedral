@@ -7,8 +7,7 @@ use std::collections::HashSet;
 
 use crate::ToolDefinition;
 use crate::error::ApiError;
-pub use crate::fields::is_function_name;
-use crate::fields::{check_keys, member};
+use crate::fields::{check_keys, is_function_name, member};
 use crate::json::JsonValue;
 use crate::pipeline::{ToolChoice, ToolOptions};
 
