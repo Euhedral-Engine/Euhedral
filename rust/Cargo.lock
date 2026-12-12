@@ -665,6 +665,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "euhedral-inference-model"
+version = "0.1.0"
+dependencies = [
+ "euhedral-inference-cuda",
+ "euhedral-inference-edrl",
+ "euhedral-inference-model",
+ "euhedral-inference-settings",
+ "euhedral-io",
+ "euhedral-memory",
+ "smallvec",
+ "test-support",
+ "thiserror",
+]
+
+[[package]]
 name = "euhedral-inference-quantization"
 version = "0.1.0"
 dependencies = [

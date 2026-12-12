@@ -4,18 +4,14 @@
 pub mod composite;
 pub mod error;
 pub mod flash;
-pub mod formats;
 mod frames;
 pub mod generation;
-pub mod kernels;
-pub mod model;
 pub mod pass_assembler;
 pub mod plan;
 pub mod prefix;
 pub mod quantum;
 pub mod residency;
 pub mod runtime;
-pub mod sampling;
 pub mod stages;
 mod startup;
 pub mod state;

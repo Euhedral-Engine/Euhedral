@@ -1,0 +1,111 @@
+use super::*;
+
+use crate::error::PlanError;
+
+const GIB: u64 = 1 << 30;
+
+#[test]
+fn available_memory_keeps_ten_percent_and_never_less_than_four_gib() {
+    // 100 GiB available: the 10% margin (10 GiB) is above the floor.
+    assert_eq!(HostBudget::of_available(100 * GIB, Auto::Auto).resident_bytes, 90 * GIB);
+    // 20 GiB: 10% is 2 GiB, the 4 GiB floor applies.
+    assert_eq!(HostBudget::of_available(20 * GIB, Auto::Auto).resident_bytes, 16 * GIB);
+    // 10% of 123 GiB + 1 byte rounds down; the margin is 12.3 GiB, above the floor.
+    let odd = 123 * GIB + 1;
+    assert_eq!(HostBudget::of_available(odd, Auto::Auto).resident_bytes, odd - odd / 10);
+    // Under the floor nothing is left.
+    assert_eq!(HostBudget::of_available(3 * GIB, Auto::Auto).resident_bytes, 0);
+}
+
+#[test]
+fn a_stated_margin_replaces_the_rule() {
+    let margin = |bytes| Auto::Value(ByteSize(bytes));
+    assert_eq!(
+        HostBudget::of_available(100 * GIB, margin(GIB)).resident_bytes,
+        99 * GIB
+    );
+    assert_eq!(HostBudget::of_available(100 * GIB, margin(0)).resident_bytes, 100 * GIB);
+    assert_eq!(HostBudget::of_available(20 * GIB, margin(30 * GIB)).resident_bytes, 0);
+    let of = HostBudget::of(None, Some(100 * GIB), margin(2 * GIB), GIB);
+    assert_eq!(of.pinned_bytes(), Some(97 * GIB));
+}
+
+#[test]
+fn a_stated_budget_is_used_as_stated_and_an_automatic_one_leaves_the_runtime_its_reserve() {
+    let automatic = HostBudget::of(None, Some(100 * GIB), Auto::Auto, GIB);
+    assert_eq!(automatic.source, BudgetSource::Automatic);
+    assert_eq!(automatic.pinned_bytes(), Some(89 * GIB));
+
+    let stated = HostBudget::of(Some(200 * GIB), Some(100 * GIB), Auto::Auto, GIB);
+    assert_eq!(stated.source, BudgetSource::Explicit);
+    assert_eq!(
+        stated.pinned_bytes(),
+        Some(200 * GIB),
+        "larger than the machine can spare, used as stated"
+    );
+
+    assert_eq!(
+        HostBudget::of(Some(0), Some(100 * GIB), Auto::Auto, 0).pinned_bytes(),
+        Some(0)
+    );
+    assert_eq!(
+        HostBudget::of(Some(8 * GIB), None, Auto::Auto, 0).pinned_bytes(),
+        Some(8 * GIB),
+        "a stated budget needs no figure from the machine"
+    );
+}
+
+fn host(available: u64) -> Option<HostMemory> {
+    Some(HostMemory {
+        total: 2 * available,
+        available,
+    })
+}
+
+#[test]
+fn a_stated_figure_above_the_headroom_is_refused_naming_both_values() {
+    let error = HostBudget::from_probe(host(16 * GIB), Some(24 * GIB), Auto::Auto, 0).expect_err("refused");
+    assert_eq!(
+        error,
+        PlanError::HostLimitBeyondAvailable {
+            stated: 24 * GIB,
+            available: 16 * GIB
+        }
+    );
+    let message = error.to_string();
+    assert!(message.contains("memory.host-limit"), "{message}");
+    assert!(message.contains(&(24 * GIB).to_string()), "{message}");
+    assert!(message.contains(&(16 * GIB).to_string()), "{message}");
+}
+
+#[test]
+fn a_stated_figure_up_to_the_headroom_or_with_no_known_headroom_is_admitted() {
+    for (probed, stated) in [(host(16 * GIB), 16 * GIB), (host(16 * GIB), 0), (None, 200 * GIB)] {
+        let budget = HostBudget::from_probe(probed, Some(stated), Auto::Auto, 0).unwrap();
+        assert_eq!(budget.source, BudgetSource::Explicit);
+        assert_eq!(budget.pinned_bytes(), Some(stated));
+    }
+}
+
+#[test]
+fn an_unstated_budget_is_derived_from_the_probe_and_unknown_without_one() {
+    let derived = HostBudget::from_probe(host(100 * GIB), None, Auto::Auto, GIB).unwrap();
+    assert_eq!(derived, HostBudget::of(None, Some(100 * GIB), Auto::Auto, GIB));
+    assert_eq!(derived.source, BudgetSource::Automatic);
+    let unknown = HostBudget::from_probe(None, None, Auto::Auto, 0).unwrap();
+    assert_eq!(unknown, HostBudget::unknown());
+}
+
+#[test]
+fn nothing_stated_and_nothing_known_is_an_unknown_budget() {
+    let unknown = HostBudget::of(None, None, Auto::Auto, 0);
+    assert_eq!(unknown.source, BudgetSource::Unknown);
+    assert_eq!(unknown.pinned_bytes(), None);
+}
+
+#[test]
+fn auto_pinned_pool_is_a_256th_of_memory_and_at_least_64_mib() {
+    assert_eq!(default_pinned_pool_bytes(Some(64 * GIB)), 256 << 20);
+    assert_eq!(default_pinned_pool_bytes(Some(8 * GIB)), 64 << 20);
+    assert_eq!(default_pinned_pool_bytes(None), 64 << 20);
+}

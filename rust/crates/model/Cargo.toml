@@ -1,0 +1,28 @@
+[package]
+name = "euhedral-inference-model"
+version = "0.1.0"
+description = "The model as the engine describes it, and its memory plan: configurations, tensor identities, linear formats, sampling, residency arithmetic and device-state layouts. Nothing here runs a stage."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# The sampler's reference implementation and the seeded generator its tests use.
+test-oracles = []
+
+[dependencies]
+euhedral-io.workspace = true
+euhedral-memory.workspace = true
+euhedral-inference-cuda = { path = "../cuda" }
+euhedral-inference-edrl = { path = "../edrl" }
+euhedral-inference-settings = { path = "../settings" }
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+euhedral-inference-model = { path = ".", features = ["test-oracles"] }
+euhedral-inference-edrl = { path = "../edrl", features = ["test-util"] }
+test-support = { path = "../test-support" }
+
+[lints]
+workspace = true
