@@ -32,23 +32,19 @@ use common::Card;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
 use std::mem;
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_gpu::cuda::CudaQueue;
 use euhedral_gpu::{GraphStats, Ran};
-use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, GraphRuntime, Lake, LanePool, Marker, QuantumOutcome, RetryCounts, UnitGuard,
-};
+use euhedral_graph::{LanePool, Marker, QuantumOutcome};
 use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DeviceBuffer, LaneOps, PinnedPool, SubmitMode};
 use euhedral_inference_engine::plan::{Formats, Plan, View, WeightLookup};
 use euhedral_inference_engine::quantum::{CaptureKey, Executor};
+use euhedral_inference_engine::runtime::GraphSeat;
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::{RowReadback, SelectedRows, SelectionPool};
 use euhedral_inference_engine::stages::{
@@ -69,8 +65,8 @@ use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef, 
 use euhedral_inference_model::workspace::Workspace;
 use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
 use euhedral_inference_runtime::Handoff;
-use euhedral_inference_runtime::lattice_config;
-use euhedral_inference_settings::{KvFormat, ModelSettings, Settings, TrellisKernelSettings};
+use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_settings::{KvFormat, TrellisKernelSettings};
 use linear_gpu::Artifact;
 
 /// Layers of the reduced model: the artifact's layers 0 to 3.
@@ -225,13 +221,11 @@ struct World {
     typed: Typed,
     table: LaneTable,
     pool: Arc<LanePool>,
-    runtime: GraphRuntime,
+    seat: GraphSeat,
     workspace: Arc<Workspace>,
     pinned: Arc<PinnedPool>,
     released: Arc<ReleasedBuffers>,
-    lattice: Arc<ControlPlaneLattice>,
-    lake: Arc<Lake>,
-    unit: Option<UnitGuard>,
+    host: Arc<HostRuntime>,
     /// The weights the plan addresses: freed before the card is let go.
     _model: Arc<Model>,
     /// The card, held until the world is gone: a capture in one thread fails when another thread of the process
@@ -260,24 +254,8 @@ impl World {
         let typed = Typed::plain(&library, width + 1, 8192);
         let table = typed.table.clone();
         let pool = Arc::clone(&typed.queues);
-        let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).unwrap();
-        let lake = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        let completions = Completions::new(&pool);
-        lattice
-            .add_upstream(Arc::clone(&completions) as Arc<dyn LatticeSource>)
-            .unwrap();
-        let runtime = GraphRuntime {
-            stages: Arc::clone(&lake) as Arc<dyn FrameSink>,
-            completions,
-            lanes: Arc::clone(&pool),
-            retries: Arc::new(RetryCounts::default()),
-            retry_backstop: DEFAULT_RETRY_BACKSTOP,
-        };
+        let host = typed::host();
+        let seat = typed.seat(&host);
         let nvfp4_native = residency
             .device
             .iter()
@@ -295,7 +273,6 @@ impl World {
             residency.decode_scratch_bytes,
         ];
         let workspace = Arc::new(Workspace::allocate(&library, &config, residency.rows, &regions).unwrap());
-        let unit = lake.admit().unwrap();
         Some(World {
             _model: model,
             pinned: PinnedPool::new(&library, 64 << 20),
@@ -307,19 +284,15 @@ impl World {
             typed,
             table,
             pool,
-            runtime,
+            seat,
             workspace,
-            lattice,
-            lake,
-            unit: Some(unit),
+            host,
             _card: card,
         })
     }
 
-    fn close(mut self) {
-        drop(self.unit.take());
-        self.lake.complete_gracefully();
-        self.lattice.close();
+    fn close(self) {
+        self.host.close();
         self.typed.sync();
     }
 
@@ -482,7 +455,7 @@ impl Run {
         let again = Arc::clone(&steps);
         let executor = Executor::new(
             Arc::clone(&world.plan),
-            &world.runtime,
+            &world.seat,
             world.plan.fan_out_width(),
             Arc::clone(&world.typed.gpu),
             captures,

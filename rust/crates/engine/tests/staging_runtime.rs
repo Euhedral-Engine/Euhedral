@@ -626,14 +626,14 @@ fn a_copy_overlaps_the_tail_of_the_previous_quantum_and_never_its_reader() {
         .2
         .iter()
         .enumerate()
-        .filter_map(|(slot, reader)| reader.map(|reader| (slot, usize::from(reader.0))))
+        .filter_map(|(slot, reader)| reader.map(|reader| (slot, reader.0)))
         .max_by_key(|&(_, reader)| reader)
         .unwrap();
     let transfers: Vec<(usize, usize)> = rig
         .plan
         .first_transfers(rig.view)
         .iter()
-        .map(|&(slot, unit)| (slot, usize::from(unit.0)))
+        .map(|&(slot, unit)| (slot, unit.0))
         .collect();
     lock(&rig.held).push((1, late_reader));
     let first = rig.start(1, &[]);

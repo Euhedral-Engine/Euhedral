@@ -746,8 +746,12 @@ fn the_next_checkpoint_is_the_first_wanted_position_whatever_the_chunk() {
         "the interval and the last granule boundary coincide"
     );
     assert_eq!(walk(257), [256]);
-    assert_eq!(walk(256), [], "a prompt of one granule has no checkpoint");
-    assert_eq!(walk(100), []);
+    assert_eq!(
+        walk(256),
+        Vec::<u32>::new(),
+        "a prompt of one granule has no checkpoint"
+    );
+    assert_eq!(walk(100), Vec::<u32>::new());
     assert_eq!(
         rig.cache.next_checkpoint(1024, 2000),
         Some(1792),

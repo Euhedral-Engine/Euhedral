@@ -588,7 +588,7 @@ fn check_units(staged: &Plan, resident: &Plan, view: View) {
             .rfind(|(index, _)| index % slots == slot)
             .unwrap()
             .1;
-        let unit = &units[usize::from(reader.0)];
+        let unit = &units[reader.0];
         assert_eq!(
             unit.last(),
             Some(last),
@@ -696,13 +696,13 @@ fn the_plan_names_each_slots_last_reader_and_first_transfer() {
             for (slot, reader) in readers.iter().enumerate() {
                 let last = uses.iter().enumerate().rfind(|(index, _)| index % slots == slot);
                 let expected = last.map(|(_, &(_, consumer))| unit_of(&plan, view, consumer));
-                assert_eq!(reader.map(|id| usize::from(id.0)), expected, "{view:?}: slot {slot}");
+                assert_eq!(reader.map(|id| id.0), expected, "{view:?}: slot {slot}");
             }
             let first = plan.first_transfers(view);
             assert_eq!(first.len(), slots.min(uses.len()), "{view:?}");
             for &(slot, id) in first {
                 let (transfer, _) = uses[slot];
-                let unit = usize::from(id.0);
+                let unit = id.0;
                 assert_eq!(plan.units(view).unwrap()[unit], vec![transfer], "{view:?}: slot {slot}");
                 assert!(
                     plan.unit_edges(view).unwrap()[unit].is_empty(),

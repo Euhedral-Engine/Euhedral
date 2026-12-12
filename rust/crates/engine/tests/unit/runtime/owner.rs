@@ -5,6 +5,7 @@ use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use super::*;
+use crate::frames::Kind;
 
 const HANG: Duration = Duration::from_secs(60);
 

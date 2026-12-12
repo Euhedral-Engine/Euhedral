@@ -21,7 +21,6 @@ use crate::common;
 use crate::typed;
 
 use std::fmt::Display;
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -29,16 +28,15 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::Duration;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_gpu::cuda::CudaQueue;
-use euhedral_graph::{Completions, DEFAULT_RETRY_BACKSTOP, GraphRuntime, Lake, LaneId, RetryCounts, UnitGuard};
+use euhedral_graph::LaneId;
 use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, LaneOps, PinnedBuffer, PinnedPool};
 use euhedral_inference_engine::generation::Spawn;
 use euhedral_inference_engine::prefix::{
     CacheSpec, CheckpointLayout, Copier, PrefixCacheHandle, SequenceAddresses, Submit, open_prefix_cache,
 };
+use euhedral_inference_engine::runtime::GraphSeat;
 use euhedral_inference_engine::stages::SequenceRefs;
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::SelectionPool;
@@ -48,8 +46,8 @@ use euhedral_inference_model::state::attention::AttentionScratch;
 use euhedral_inference_model::state::gdn::GdnStates;
 use euhedral_inference_model::state::kv::{KvCache, KvRetained};
 use euhedral_inference_model::state::{SequenceDevice, SequenceId};
-use euhedral_inference_runtime::lattice_config;
-use euhedral_inference_settings::{ByteSize, KvFormat, ModelSettings, PrefixCacheSettings, Settings};
+use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_settings::{ByteSize, KvFormat, PrefixCacheSettings};
 use typed::Typed;
 
 /// How long the cache may take to answer: a few copies of a few megabytes.
@@ -73,11 +71,9 @@ fn pattern(seed: u8, bytes: usize) -> Vec<u8> {
 struct World {
     library: Arc<CudaLibrary>,
     typed: Typed,
-    runtime: GraphRuntime,
+    seat: GraphSeat,
     config: Arc<ModelConfig>,
-    lattice: Arc<ControlPlaneLattice>,
-    lake: Arc<Lake>,
-    unit: Option<UnitGuard>,
+    host: Arc<HostRuntime>,
 }
 
 impl World {
@@ -90,34 +86,14 @@ impl World {
         config.num_hidden_layers = LAYERS;
         assert_eq!(config.layer_kinds[3], LayerKind::FullAttention);
         let typed = Typed::plain(&library, 1 + SEQUENCES, 1024);
-        let pool = Arc::clone(&typed.queues);
-        let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).unwrap();
-        let lake = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        let completions = Completions::new(&pool);
-        lattice
-            .add_upstream(Arc::clone(&completions) as Arc<dyn LatticeSource>)
-            .unwrap();
-        let runtime = GraphRuntime {
-            stages: Arc::clone(&lake) as Arc<dyn FrameSink>,
-            completions,
-            lanes: pool,
-            retries: Arc::new(RetryCounts::default()),
-            retry_backstop: DEFAULT_RETRY_BACKSTOP,
-        };
-        let unit = lake.admit().unwrap();
+        let host = typed::host();
+        let seat = typed.seat(&host);
         Some(World {
             library,
             typed,
-            runtime,
+            seat,
             config: Arc::new(config),
-            lattice,
-            lake,
-            unit: Some(unit),
+            host,
         })
     }
 
@@ -130,10 +106,8 @@ impl World {
         self.typed.sync();
     }
 
-    fn close(mut self) {
-        drop(self.unit.take());
-        self.lake.complete_gracefully();
-        self.lattice.close();
+    fn close(self) {
+        self.host.close();
         self.typed.sync();
     }
 
@@ -227,10 +201,9 @@ impl Sequence {
         }
         let copier = Arc::new(
             Copier::new(
-                &world.runtime,
+                &world.seat,
                 world.typed.table.clone(),
                 LaneId(index as u16),
-                SequenceId(index),
                 Box::new(|_| ()),
             )
             .expect("the copier builds"),
@@ -250,9 +223,7 @@ impl Sequence {
     fn submit(&self) -> Submit {
         let copier = Arc::clone(&self.copier);
         Box::new(move |job| {
-            copier
-                .start(job, Arc::new(AtomicBool::new(false)), &[])
-                .expect("the copy job starts");
+            copier.start(job, &[]).expect("the copy job starts");
         })
     }
 

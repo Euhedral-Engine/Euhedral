@@ -494,6 +494,18 @@ impl KvCache {
         self.host.as_ref().map(|host| &*host.arena)
     }
 
+    /// The device region the host pages are read and written through, when the cache has host pages.
+    #[cfg(feature = "test-oracles")]
+    pub fn host_region(&self) -> Option<&DeviceBuffer> {
+        self.host.as_ref().map(|host| &*host.region)
+    }
+
+    /// The arena, for writing, while no quantum's view holds it.
+    #[cfg(feature = "test-oracles")]
+    pub fn host_arena_mut(&mut self) -> Option<&mut HostWeightsArena> {
+        self.host.as_mut().and_then(|host| Arc::get_mut(&mut host.arena))
+    }
+
     /// The device pages of layer `layer`, each its K plane then its V plane.
     pub fn pages(&self, layer: usize) -> impl Iterator<Item = DevicePtr> + '_ {
         self.store
