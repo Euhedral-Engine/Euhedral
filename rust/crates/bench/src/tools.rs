@@ -1,21 +1,20 @@
 //! What the quality commands share: the engine settings of a tool run, and the few blocking file calls of the
 //! binary's main thread.
 
-use std::fmt::Display;
+use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
 use euhedral_inference_quantization::kld::{KldError, Reference, open_records};
-use euhedral_inference_runtime::lattice_config;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ByteSize, ModelSettings, Settings, load_file, process_env};
-use euhedral_io::{AsyncIo, OwnedFile};
+use euhedral_io::{AsyncIo, AsyncIoOptions, OwnedFile};
 
 use crate::await_value;
-use crate::config::ConfigError;
+use crate::error::ConfigError;
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ConfigError> {
     Err(ConfigError::Invalid(message.into()))
@@ -58,22 +57,64 @@ pub fn append_text(path: &Path, text: &str) -> Result<(), ConfigError> {
         .or_else(|error| invalid(format!("{}: {error}", path.display())))
 }
 
-/// Reads the references at `paths` (the headers and tokens, not the records) through `AsyncIo`, on a lattice of its
-/// own that lives only for the reads: a run's context, which its engine's settings need, is known only once the
-/// headers are read. Waits for the reads: called by the binary's main thread only.
-pub fn read_references(paths: &[PathBuf]) -> Result<Vec<Reference>, KldError> {
-    let io_error = |what: &str, error: &dyn Display| KldError::Io(format!("{what}: {error}"));
-    let lattice = ControlPlaneLattice::new(lattice_config(&Settings::with_model(ModelSettings::default())))
-        .map_err(|error| io_error("the lattice for the reference files would not start", &error))?;
-    let io = AsyncIo::open().map_err(|error| io_error("the asynchronous file I/O would not open", &error))?;
-    lattice
-        .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-        .map_err(|error| io_error("the lattice would not take the asynchronous file I/O", &error))?;
-    let pending: Vec<_> = paths.iter().map(|path| Reference::read(&io, path)).collect();
-    let read = pending.iter().map(|handoff| await_value(handoff)).collect();
-    io.complete();
-    lattice.close();
-    read
+/// The host runtime of a tool run: its asynchronous file I/O reads the references and the records, and its pool runs
+/// the scoring of the rows. Dropping it closes the runtime gracefully, for up to the settings' shutdown timeout, and
+/// forces the close past that, so drop it after the engine has shut down.
+pub struct Host {
+    runtime: Arc<HostRuntime>,
+    timeout: Duration,
+    closed: Arc<Handoff<()>>,
+}
+
+impl fmt::Debug for Host {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Host").finish_non_exhaustive()
+    }
+}
+
+impl Host {
+    /// Starts the host runtime `settings` describe.
+    pub fn start(settings: &Settings) -> Result<Host, ConfigError> {
+        let runtime = HostRuntime::start(settings, AsyncIoOptions::default(), |frame, _| drop(frame))
+            .map_err(|error| ConfigError::Invalid(format!("the host runtime would not start: {error}")))?;
+        let closed = Handoff::new();
+        let sender = Arc::clone(&closed);
+        runtime
+            .on_complete(Box::new(move || sender.send(())))
+            .map_err(|_| ConfigError::Invalid("the host runtime's close was already claimed".to_owned()))?;
+        Ok(Host {
+            runtime: Arc::new(runtime),
+            timeout: settings.server.shutdown_timeout,
+            closed,
+        })
+    }
+
+    /// The runtime, to start runs on and to read files through.
+    pub fn runtime(&self) -> &Arc<HostRuntime> {
+        &self.runtime
+    }
+}
+
+impl Drop for Host {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the binary's main thread, after the engine has shut down: it waits for the close it started"
+    )]
+    fn drop(&mut self) {
+        self.runtime.close_gracefully(Instant::now() + self.timeout);
+        if self.closed.wait(self.timeout).is_err() {
+            self.runtime.close();
+            let _ = self.closed.wait(self.timeout);
+        }
+    }
+}
+
+/// Reads the references at `paths` (the headers and tokens, not the records) through `io`: a run's context, which its
+/// engine's settings need, is known only once the headers are read. Waits for the reads: called by the binary's main
+/// thread only.
+pub fn read_references(io: &Arc<AsyncIo>, paths: &[PathBuf]) -> Result<Vec<Reference>, KldError> {
+    let pending: Vec<_> = paths.iter().map(|path| Reference::read(io, path)).collect();
+    pending.iter().map(|handoff| await_value(handoff)).collect()
 }
 
 /// Opens the record files at `paths` through `io`, the `AsyncIo` that will read them (a file belongs to the one that

@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::ConfigError;
+use crate::error::ConfigError;
 
 pub const SCHEMA: &str = "euhedral-inference.benchmark-result";
 pub const DOCUMENT_SCHEMA: &str = "euhedral-inference.benchmark-results";

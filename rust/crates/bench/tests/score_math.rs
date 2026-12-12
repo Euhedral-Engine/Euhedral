@@ -8,7 +8,7 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use euhedral_inference_bench::config::ConfigError;
+use euhedral_inference_bench::error::ConfigError;
 use euhedral_inference_bench::score::{FIELDS, percentile, score_row, standard_error, summary_lines, values_bytes};
 use euhedral_inference_quantization::kld::{self, Reference, Row};
 

@@ -15,10 +15,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
-use euhedral_inference_bench::config::{ConfigError, Options, Scenario, ScenarioKind};
+use euhedral_inference_bench::config::{Options, Scenario, ScenarioKind};
 use euhedral_inference_bench::cpus::CpuSelection;
+use euhedral_inference_bench::error::ConfigError;
 use euhedral_inference_bench::run::generation;
-use euhedral_inference_engine::sampling::SamplingConfig;
+use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_tokenizer::prompt::PromptCorpus;
 
 fn configs_dir() -> PathBuf {

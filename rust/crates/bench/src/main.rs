@@ -29,14 +29,15 @@ use std::time::{Instant, SystemTime};
 
 use euhedral_inference_bench::artifact::load_tokenizer;
 use euhedral_inference_bench::await_value;
-use euhedral_inference_bench::config::{ConfigError, Options};
+use euhedral_inference_bench::config::Options;
 use euhedral_inference_bench::cpus::{CpuTopology, ResolvedCpus, apply};
 use euhedral_inference_bench::drift::{self, Candidate, RowStore};
 use euhedral_inference_bench::dump::{split_document, teacher_forced_report, write_report};
+use euhedral_inference_bench::error::ConfigError;
 use euhedral_inference_bench::result::{Fork, ResultWriter, SUCCESS, iso_instant, summary};
 use euhedral_inference_bench::run::{self, Context, prepare, provenance, run_id};
 use euhedral_inference_bench::score::{score, summary_lines, values_bytes};
-use euhedral_inference_bench::tools::{append_text, open_record_files, read_references, tool_settings};
+use euhedral_inference_bench::tools::{Host, append_text, open_record_files, read_references, tool_settings};
 use euhedral_inference_cuda::CudaLibrary;
 use euhedral_inference_engine::{EngineRuntime, RuntimeOwner};
 use euhedral_inference_quantization::kld::KldError;
@@ -384,11 +385,12 @@ fn score_command(args: &[String]) -> Result<u8, Failure> {
             "score needs --cuda-library on this platform".to_string(),
         ));
     };
-    let opened = read_references(&references)?;
+    let host = Host::start(&Settings::with_model(ModelSettings::default()))?;
+    let opened = read_references(host.runtime().io(), &references)?;
     let context = opened.iter().map(|reference| reference.context).max().unwrap_or(0);
     let settings = tool_settings(&artifact, config.as_deref(), context)?;
     let (runtime, owner) = start_engine(&settings, &library)?;
-    let files = match open_record_files(runtime.io(), &references) {
+    let files = match open_record_files(host.runtime().io(), &references) {
         Ok(files) => files,
         Err(error) => {
             shutdown(owner, runtime);
@@ -397,7 +399,7 @@ fn score_command(args: &[String]) -> Result<u8, Failure> {
     };
     let mut outcome = Ok(0);
     for ((reference, file), (path, name)) in opened.iter().zip(&files).zip(references.iter().zip(&names)) {
-        let step = score(&runtime, reference, file).and_then(|scored| {
+        let step = score(&runtime, host.runtime(), reference, file).and_then(|scored| {
             let summary = summary_lines(
                 name,
                 &path.display().to_string(),
@@ -513,10 +515,11 @@ fn drift_command(args: &[String]) -> Result<u8, Failure> {
     let exact = (candidate == Candidate::ExactNumerics)
         .then(|| ExactNumerics::select(&library))
         .transpose()?;
+    let host = Host::start(&first)?;
     let (mut runtime, mut owner) = start_engine(&first, &library)?;
     let store = Arc::new(RowStore::new(steps + 1));
     let started = Instant::now();
-    let collected = drift::collect(&runtime, prefix_ids.clone(), forced.clone(), &store);
+    let collected = drift::collect(&runtime, host.runtime(), prefix_ids.clone(), forced.clone(), &store);
     eprintln!("drift: first run took {:.1} s", started.elapsed().as_secs_f64());
     if let (Ok(()), Some(exact)) = (&collected, &exact) {
         shutdown(owner, runtime);
@@ -531,7 +534,7 @@ fn drift_command(args: &[String]) -> Result<u8, Failure> {
     }
     let started = Instant::now();
     let ran = collected.is_ok();
-    let compared = collected.and_then(|()| drift::compare(&runtime, prefix_ids, forced, &store));
+    let compared = collected.and_then(|()| drift::compare(&runtime, host.runtime(), prefix_ids, forced, &store));
     if ran {
         eprintln!("drift: second run took {:.1} s", started.elapsed().as_secs_f64());
     }
