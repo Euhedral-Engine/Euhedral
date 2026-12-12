@@ -16,7 +16,7 @@ use std::time::Instant;
 /// How a place in the order is completed.
 pub(crate) enum Retirement {
     /// A quantum, or this sequence's part of a pass, retired.
-    DenseQuantum(Box<Retired>),
+    Quantum(Box<Retired>),
     /// A prefix-cache copy job ended.
     Copy,
 }

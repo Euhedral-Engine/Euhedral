@@ -13,7 +13,7 @@ use euhedral_inference_cuda::{DevicePtr, KernelOps, PinnedPool, PooledPinned, Su
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::flash::chunk::ChunkPlacement;
 use euhedral_inference_model::workspace::Workspace;
-use euhedral_inference_model::workspace_layout::BufferSlot;
+use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
 
 use super::moe::block::MoeBlock;
 use super::ple::PleRows;
@@ -30,6 +30,68 @@ pub enum Scoring {
     Device(Arc<Selection>),
     /// The row's logits are copied to the host, which selects.
     Host(Arc<RowReadback>),
+}
+
+impl Scoring {
+    fn kind(&self) -> ScoringKind {
+        match self {
+            Scoring::None => ScoringKind::None,
+            Scoring::Device(_) => ScoringKind::Device,
+            Scoring::Host(_) => ScoringKind::Host,
+        }
+    }
+}
+
+/// What a [`Scoring`] does, without what it carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScoringKind {
+    None,
+    Device,
+    Host,
+}
+
+impl ScoringKind {
+    /// The logits rows the scoring fills: none for a chunk that scores nothing, else the last row.
+    pub(crate) fn logits_rows(self) -> usize {
+        match self {
+            ScoringKind::None => 0,
+            ScoringKind::Device | ScoringKind::Host => 1,
+        }
+    }
+}
+
+/// The logits rows a quantum of `tokens` scored as `scoring` fills, or the refusal of what a workspace sized for
+/// `capacity` rows and a model of `vocabulary` ids cannot take: more rows than the workspace holds, a token id at or
+/// above `vocabulary`, or more scored rows than its logits hold.
+pub(crate) fn admit(
+    tokens: &[u32],
+    scoring: ScoringKind,
+    capacity: WorkspaceRows,
+    vocabulary: usize,
+) -> Result<usize, QuantumError> {
+    capacity.check(tokens.len() as u64)?;
+    if let Some((row, id)) = tokens.iter().enumerate().find(|(_, id)| **id as usize >= vocabulary) {
+        return Err(QuantumError::TokenOutsideVocabulary {
+            id: *id,
+            row,
+            vocabulary,
+        });
+    }
+    let logits_rows = scoring.logits_rows();
+    capacity.check_logits(logits_rows as u64)?;
+    Ok(logits_rows)
+}
+
+/// Whether a quantum whose input record `uploaded` is ready to start: an upload needs the marker of its work, which
+/// `recorded` says was kept.
+pub(crate) fn check_upload(uploaded: bool, recorded: bool) -> Result<(), StageError> {
+    if uploaded && !recorded {
+        return Err(fatal(
+            "the quantum's input record was queued for upload, but the marker of that work was never recorded \
+             with `prepared_after`",
+        ));
+    }
+    Ok(())
 }
 
 /// One chunk of a Flash-Next sequence, as its stages see it.
@@ -76,24 +138,12 @@ impl FlashQuantum {
         lanes: LaneTable,
     ) -> Result<Self, QuantumError> {
         let rows = tokens.len();
-        workspace.view(rows as u64)?;
-        if let Some((row, id)) = tokens
-            .iter()
-            .enumerate()
-            .find(|(_, id)| **id as usize >= config.vocab_size)
-        {
-            return Err(QuantumError::TokenOutsideVocabulary {
-                id: *id,
-                row,
-                vocabulary: config.vocab_size,
-            });
-        }
-        let (logits_rows, selection, row_readback) = match scoring {
-            Scoring::None => (0, None, None),
-            Scoring::Device(selection) => (1, Some(selection), None),
-            Scoring::Host(readback) => (1, None, Some(readback)),
+        let logits_rows = admit(&tokens, scoring.kind(), workspace.rows(), config.vocab_size)?;
+        let (selection, row_readback) = match scoring {
+            Scoring::None => (None, None),
+            Scoring::Device(selection) => (Some(selection), None),
+            Scoring::Host(readback) => (None, Some(readback)),
         };
-        workspace.rows().check_logits(logits_rows as u64)?;
         Ok(Self {
             id: next_quantum_id(),
             rows,
@@ -199,13 +249,10 @@ impl StageQuantum for FlashQuantum {
     }
 
     fn check_prepared(&self) -> Result<(), StageError> {
-        if self.uploaded && self.prepared.is_none() {
-            Err(fatal(
-                "the quantum's input record was queued for upload, but the marker of that work was never recorded \
-                 with `prepared_after`",
-            ))
-        } else {
-            Ok(())
-        }
+        check_upload(self.uploaded, self.prepared.is_some())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/quantum.rs"]
+mod tests;

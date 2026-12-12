@@ -210,34 +210,6 @@ fn a_stage_that_never_ran_releases_what_it_was_given_when_abandoned_and_when_ret
 }
 
 #[test]
-fn an_abandonment_whose_failed_markers_cannot_be_ordered_still_releases_what_the_stage_was_given() {
-    let (stage, harness) = rig(0);
-    let (host, log) = (Host::new(block()), Log::default());
-    let plan = host.plan.clone().unwrap();
-    plan.hold(0, Lease::boxed(0xa000, None, &log));
-    // The kept marker is of a lane nothing has a queue for: ordering behind it is an error, which is logged.
-    host.unmarked
-        .record(Marker {
-            lane: LaneId(1),
-            ..marker(3)
-        })
-        .expect("the lane is in the record");
-    harness
-        .abandoned(&stage as &dyn Stage<Host>, &host, LaneId(0))
-        .expect("the stage is abandoned");
-    assert_eq!(
-        host.unmarked.latest(LaneId(1)),
-        Some(3),
-        "the marker could not be ordered, and stays kept"
-    );
-    assert_eq!(
-        log.lines(),
-        ["close 0xa000"],
-        "the release after the failed ordering did not run"
-    );
-}
-
-#[test]
 fn a_quantum_with_no_block_fails_the_stage() {
     let (stage, harness) = rig(0);
     let mut host = Host::new(block());

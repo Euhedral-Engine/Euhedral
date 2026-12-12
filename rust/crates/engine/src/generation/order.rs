@@ -427,9 +427,10 @@ impl<L: Launch> WorkspaceOwner<L> {
         }
     }
 
-    /// The slot `sequence`'s quanta use.
+    /// The slot `sequence`'s quanta use: below the slot count, which [`Order::new`] checked, for each sequence it was
+    /// given.
     fn slot(&self, sequence: SequenceId) -> usize {
-        self.slot_of.get(sequence.0).copied().unwrap_or(0)
+        self.slot_of[sequence.0]
     }
 
     /// Starts `job` of `sequence` behind the sequence's last quantum and, with `on_workspace`, the workspace's. `more`
@@ -973,10 +974,12 @@ impl<L: Launch> Order<L> {
     /// The owner for the sequences `replies` lead to (one for each, by sequence number), each with `records` input
     /// records; `spawn` runs a frame on a worker. `slots` is the workspace slot each sequence uses (one for each, by
     /// sequence number): the quanta of a slot start one behind another, and the slots do not wait for one another. A
-    /// sequence's slot never changes. A `slots` of another length than `replies` is refused.
+    /// sequence's slot never changes. The engine has `workspaces` workspaces, so a slot is below it. A `slots` of another
+    /// length than `replies`, and a slot that is not below `workspaces`, are refused.
     pub(crate) fn new(
         replies: Vec<Reply>,
         slots: Vec<usize>,
+        workspaces: usize,
         records: usize,
         caps: PassCaps,
         spawn: Spawn,
@@ -990,8 +993,12 @@ impl<L: Launch> Order<L> {
         }
         let queue = MpscQueue::<Message>::new(INBOX_CHUNK);
         let (producer, inbox) = (queue.producer(), queue.consumer());
-        let count = slots.iter().max().map_or(1, |last| last + 1);
-        let gates: Arc<[AtomicU64]> = (0..count).map(|_| AtomicU64::new(NONE)).collect();
+        if let Some((sequence, slot)) = slots.iter().enumerate().find(|(_, slot)| **slot >= workspaces) {
+            return Err(format!(
+                "sequence {sequence} uses workspace slot {slot}, but the engine has {workspaces} workspaces"
+            ));
+        }
+        let gates: Arc<[AtomicU64]> = (0..workspaces).map(|_| AtomicU64::new(NONE)).collect();
         let slot_of: Arc<[usize]> = slots.into();
         let replies: Arc<[Reply]> = replies.into();
         let ended: Arc<[AtomicU64]> = (0..replies.len()).map(|_| AtomicU64::new(NONE)).collect();
@@ -1613,6 +1620,7 @@ mod tests {
         let order = Order::<Fake>::new(
             vec![Box::new(|_, _| {}), Box::new(|_, _| {})],
             vec![0; 2],
+            1,
             2,
             PassCaps::new(64, 8).unwrap(),
             Box::new(|_| false),
@@ -1637,6 +1645,7 @@ mod tests {
         let order = Order::<Fake>::new(
             vec![reply],
             vec![0],
+            1,
             2,
             PassCaps::new(64, 8).unwrap(),
             Box::new(|_| false),
@@ -1656,6 +1665,7 @@ mod tests {
         let order = Order::<Fake>::new(
             vec![Box::new(|_, _| {}), Box::new(|_, _| {})],
             vec![0; 2],
+            1,
             2,
             PassCaps::new(64, 8).unwrap(),
             Box::new(|_| false),
@@ -1683,6 +1693,7 @@ mod tests {
         let order = Order::<Fake>::new(
             vec![Box::new(|_, _| {}), Box::new(|_, _| {}), Box::new(|_, _| {})],
             vec![0; 3],
+            1,
             3,
             PassCaps::new(64, 8).unwrap(),
             Box::new(|_| false),

@@ -831,7 +831,7 @@ impl Owner {
         let concluded = Arc::clone(&shared.address);
         let conclusion = Conclusion::new(move |retirement| {
             concluded.post(match retirement {
-                Retirement::DenseQuantum(retired) => Message::Concluded(retired),
+                Retirement::Quantum(retired) => Message::Concluded(retired),
                 Retirement::Copy => Message::CopyConcluded,
             });
         });

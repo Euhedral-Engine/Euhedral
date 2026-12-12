@@ -105,6 +105,7 @@ fn an_order_refuses_slots_that_do_not_match_its_sequences() {
     let refused = Order::<Fake>::new(
         vec![Box::new(|_, _| {})],
         vec![0, 0],
+        1,
         2,
         PassCaps::new(64, 8).unwrap(),
         Box::new(|_| false),
@@ -112,11 +113,44 @@ fn an_order_refuses_slots_that_do_not_match_its_sequences() {
     assert!(refused.is_err());
 }
 
+/// The refusal of an order of `slots` over `workspaces` workspaces.
+fn slots_refusal(slots: Vec<usize>, workspaces: usize) -> String {
+    let replies: Vec<Reply> = slots.iter().map(|_| Box::new(|_, _: StartError| {}) as Reply).collect();
+    Order::<Fake>::new(
+        replies,
+        slots,
+        workspaces,
+        2,
+        PassCaps::new(64, 8).unwrap(),
+        Box::new(|_| false),
+    )
+    .expect_err("the slots are refused")
+}
+
+#[test]
+fn an_order_refuses_a_slot_at_or_above_the_workspaces_naming_the_slot_and_the_limit() {
+    let refused = slots_refusal(vec![0, 2], 2);
+    assert!(
+        refused.contains("slot 2") && refused.contains("2 workspaces"),
+        "the refusal does not name the slot and the limit: {refused}"
+    );
+}
+
+#[test]
+fn an_order_refuses_the_largest_slot_instead_of_overflowing_or_sizing_a_table_by_it() {
+    let refused = slots_refusal(vec![usize::MAX], 1);
+    assert!(
+        refused.contains(&usize::MAX.to_string()),
+        "the refusal does not name the slot: {refused}"
+    );
+}
+
 #[test]
 fn the_retirement_an_order_is_told_opens_the_slot_of_the_sequence() {
     let order = Order::<Fake>::new(
         vec![Box::new(|_, _| {}), Box::new(|_, _| {}), Box::new(|_, _| {})],
         vec![0, 1, 0],
+        2,
         2,
         PassCaps::new(64, 8).unwrap(),
         Box::new(|_| false),

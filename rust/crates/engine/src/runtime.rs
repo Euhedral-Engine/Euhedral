@@ -1459,6 +1459,10 @@ fn build_composite(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/runtime/seat.rs"]
+mod seat_tests;
+
+#[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,

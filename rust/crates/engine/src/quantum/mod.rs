@@ -806,7 +806,7 @@ pub fn external_edges(first_transfers: &[(usize, StageId)], after: &[Predecessor
 #[derive(Debug, Error)]
 pub enum StartError {
     #[error(transparent)]
-    DenseQuantum(#[from] QuantumError),
+    QuantumRefused(#[from] QuantumError),
     #[error("the plan has no graph for {0:?}")]
     NoView(View),
     #[error("the workspace's owner is closed")]

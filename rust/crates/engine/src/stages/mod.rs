@@ -63,7 +63,7 @@ pub use place_probe::{PlaceProbe, ProbePlace};
 pub(crate) use retired::{Kept, Retired, Retirement};
 use sampling::{RowReadback, Selection, SelectionLease};
 
-/// What a quantum is, which sets the routes of its stages (`DenseQuantum.ExecutionKind`).
+/// What a quantum is, which sets the routes of its stages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QuantumKind {
     /// Rows of the prompt, in chunks.
@@ -107,7 +107,7 @@ impl InputRecordRef {
     }
 }
 
-/// A source of the rows an MTP draft quantum normalizes beside its embedding rows (`DenseQuantum.draftSeedAddress`).
+/// A source of the rows an MTP draft quantum normalizes beside its embedding rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftSeed {
     /// Hidden rows at this device address (the previous MTP row's hidden, for a recursive draft).
@@ -118,7 +118,7 @@ pub enum DraftSeed {
 }
 
 /// Where a draft quantum's selected token goes: the sequence's step tokens, so that the next quantum of the step
-/// reads it on the device (`DenseQuantum.writingDraftToken`).
+/// reads it on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DraftTokenWrite {
     /// The slot of the step's tokens (1 and up; 0 is the step's current token).
@@ -1166,7 +1166,7 @@ impl DenseQuantum {
     }
 
     /// The selected token of a draft quantum goes to the step's tokens. The slot is 1 or more (slot 0 is the step's
-    /// current token) and below the slots the step's tokens hold (`DenseQuantum.writingDraftToken`).
+    /// current token) and below the slots the step's tokens hold.
     pub fn with_draft_token_write(mut self, write: DraftTokenWrite) -> Result<Self, QuantumError> {
         self.require_draft("passes a drafted token on")?;
         if write.slot < 1 || write.slot as u64 >= DRAFT_TOKEN_SLOTS {
@@ -1178,8 +1178,7 @@ impl DenseQuantum {
     }
 
     /// The rows read their token ids from the step's tokens on the device, from `slot` (the tokens the quanta before
-    /// this one wrote), not from the input record. The slots `slot..slot + rows` are those the step's tokens hold
-    /// (`DenseQuantum.readingDraftTokens`).
+    /// this one wrote), not from the input record. The slots `slot..slot + rows` are those the step's tokens hold.
     pub fn reading_draft_tokens(mut self, slot: usize) -> Result<Self, QuantumError> {
         let end = slot + self.rows;
         if end as u64 > DRAFT_TOKEN_SLOTS {

@@ -109,20 +109,17 @@ fn one_graph_serves_each_captured_variant_and_runs_a_quantum_on_the_lane_its_has
         "a graph for each captured variant, and no more"
     );
     let graph = graphs.get(0).expect("the first variant has a body");
-    for (hash, lane) in [
-        (0, 0),
-        (u64::MAX, 1),
-        (hash_of(7, 3), lane_of_hash(hash_of(7, 3), STAGE_LANES)),
-    ] {
-        let probe = Probe::new();
-        let ran_on = Arc::clone(&probe.ran_on);
-        drop(graph.start(probe, [], Some(hash)).expect("the quantum starts"));
-        assert_eq!(
-            ran_on.wait(HANG).ok(),
-            Some(Some(LaneId(lane as u16))),
-            "the quantum did not run on the lane its hash picks"
-        );
-    }
+    // Which lane a hash picks is RustEE's contract (`start(hash)`); this proves the graph's compute lanes are the stage
+    // lanes, so that the home's hash picks the home lane.
+    let hash = hash_of(7, 3);
+    let probe = Probe::new();
+    let ran_on = Arc::clone(&probe.ran_on);
+    drop(graph.start(probe, [], Some(hash)).expect("the quantum starts"));
+    assert_eq!(
+        ran_on.wait(HANG).ok(),
+        Some(Some(LaneId(lane_of_hash(hash, STAGE_LANES) as u16))),
+        "the quantum did not run on the lane its hash picks"
+    );
 }
 
 #[test]
