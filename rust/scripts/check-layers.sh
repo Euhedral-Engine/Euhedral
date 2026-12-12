@@ -93,6 +93,7 @@ WORKSPACE_DEPS = {
     EDRL: set(),
     CUDA: set(),
     TOKENIZER: {EDRL, RUNTIME},
+    MODEL: {SETTINGS, EDRL, CUDA},
     SERVER: {SETTINGS, RUNTIME, API_SERVER},
 }
 # Crates that no crate may depend on except as a dev-dependency.

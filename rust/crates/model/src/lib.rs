@@ -9,7 +9,8 @@
 //! - frames (they queue launches): [`formats`], [`flash::sequence`];
 //! - top (what owns the plan): [`inventory`].
 //!
-//! Nothing here opens a device, a thread or a file. Whatever launches goes through a [`KernelOps`] the caller supplies.
+//! Nothing here opens a device or a thread. Whatever launches goes through a [`KernelOps`] the caller supplies; the
+//! one read of the machine is [`residency::budget::HostBudget::probe`].
 //!
 //! [`KernelOps`]: euhedral_inference_cuda::KernelOps
 

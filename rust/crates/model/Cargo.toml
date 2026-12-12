@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# The sampler's reference implementation and the seeded generator its tests use.
+# The sampler's reference implementation and seeded generator, and the small Flash-Next configuration the sizing tests use.
 test-oracles = []
 
 [dependencies]

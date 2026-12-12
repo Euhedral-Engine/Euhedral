@@ -47,10 +47,3 @@ use euhedral_inference_cuda::DevicePtr;
 pub use euhedral_inference_cuda::flash_error::FlashError;
 pub use euhedral_inference_cuda::launch::flash_kernels as kernels;
 pub use euhedral_inference_cuda::launch::flash_ops as ops;
-
-/// A weight tensor on the device: its address and its size in bytes (the NVFP4 linears take both).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Weight {
-    pub address: DevicePtr,
-    pub bytes: u64,
-}

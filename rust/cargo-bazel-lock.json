@@ -3070,6 +3070,44 @@
       ],
       "version": "0.1.0"
     },
+    "euhedral-inference-model 0.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "test-oracles"
+        ],
+        "deps": [
+          {
+            "id": "euhedral-io 0.1.0",
+            "target": "euhedral_io"
+          },
+          {
+            "id": "euhedral-memory 0.1.0",
+            "target": "euhedral_memory"
+          },
+          {
+            "id": "smallvec 1.16.4",
+            "target": "smallvec"
+          },
+          {
+            "id": "thiserror 2.0.21",
+            "target": "thiserror"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "euhedral_inference_model",
+      "name": "euhedral-inference-model",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "euhedral_inference_model",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
     "euhedral-inference-quantization 0.1.0": {
       "common_attrs": {
         "crate_features": [
@@ -10974,6 +11012,7 @@
     "euhedral-inference-engine 0.1.0": "rust/crates/engine",
     "euhedral-inference-host-gemv 0.1.0": "rust/crates/host-gemv",
     "euhedral-inference-hub-deps 0.1.0": "rust/crates/hub-deps",
+    "euhedral-inference-model 0.1.0": "rust/crates/model",
     "euhedral-inference-quantization 0.1.0": "rust/crates/quantization",
     "euhedral-inference-quantize 0.1.0": "rust/crates/quantize",
     "euhedral-inference-runtime 0.1.0": "rust/crates/runtime",

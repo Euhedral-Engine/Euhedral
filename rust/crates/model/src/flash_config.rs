@@ -296,7 +296,7 @@ impl<'a> SequenceState<'a> {
 }
 
 #[cfg(any(test, feature = "test-oracles"))]
-#[path = "../tests/unit/flash_config/fixtures.rs"]
+#[path = "flash_config/fixtures.rs"]
 pub mod fixtures;
 
 #[cfg(test)]

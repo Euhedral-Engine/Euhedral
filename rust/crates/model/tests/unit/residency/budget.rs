@@ -1,8 +1,10 @@
-use super::*;
+use euhedral_io::MAX_PIECE;
 
+use super::*;
 use crate::error::PlanError;
 
 const GIB: u64 = 1 << 30;
+const BLOCK: u64 = HOST_ALIGNMENT;
 
 #[test]
 fn available_memory_keeps_ten_percent_and_never_less_than_four_gib() {
@@ -108,4 +110,33 @@ fn auto_pinned_pool_is_a_256th_of_memory_and_at_least_64_mib() {
     assert_eq!(default_pinned_pool_bytes(Some(64 * GIB)), 256 << 20);
     assert_eq!(default_pinned_pool_bytes(Some(8 * GIB)), 64 << 20);
     assert_eq!(default_pinned_pool_bytes(None), 64 << 20);
+}
+
+#[test]
+fn an_unset_read_piece_is_the_most_the_ring_allows() {
+    let piece = DiskReadPiece::from_setting(Auto::Auto).expect("auto is valid");
+    assert_eq!(piece.bytes(), MAX_PIECE);
+}
+
+#[test]
+fn a_stated_read_piece_of_whole_blocks_is_kept() {
+    let piece = DiskReadPiece::from_setting(Auto::Value(ByteSize::mib(8))).expect("8 MiB is whole blocks");
+    assert_eq!(piece.bytes(), 8 << 20);
+    let limit = DiskReadPiece::from_setting(Auto::Value(ByteSize(MAX_PIECE as u64))).expect("the limit");
+    assert_eq!(limit.bytes(), MAX_PIECE);
+}
+
+#[test]
+fn a_read_piece_that_is_zero_unaligned_or_over_the_limit_is_refused_naming_the_value() {
+    for bytes in [0, 1, BLOCK + 1, MAX_PIECE as u64 + BLOCK] {
+        let refusal = DiskReadPiece::from_setting(Auto::Value(ByteSize(bytes))).expect_err("refused");
+        assert!(refusal.contains(&format!("is {bytes} bytes")), "{refusal}");
+        assert!(refusal.contains(&MAX_PIECE.to_string()), "{refusal}");
+    }
+}
+
+#[test]
+fn a_read_piece_is_the_option_every_read_of_the_port_carries() {
+    let piece = DiskReadPiece::from_setting(Auto::Value(ByteSize(BLOCK))).expect("a block");
+    assert_eq!(piece.options().piece, Some(BLOCK as usize));
 }

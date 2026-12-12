@@ -20,6 +20,7 @@ use euhedral_inference_cuda::launch::nvfp4::{SKINNY_MAX_ROWS, nvfp4_native_scrat
 use euhedral_inference_cuda::launch::q3::linear_scratch_bytes_upto;
 use euhedral_inference_cuda::types::skinny_target_ctas;
 use euhedral_inference_edrl::{TensorDataType, TensorEntry, TensorTable, WeightFormat, WeightLayout};
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
 use euhedral_inference_settings::{Auto, BatchingSettings, GdnPromptRecurrence, KvFormat, Settings};
 
 use euhedral_memory::{
