@@ -23,6 +23,8 @@ pub mod router;
 #[cfg(any(test, feature = "test-support"))]
 pub mod scripted;
 mod server;
+#[cfg(any(test, feature = "test-support"))]
+pub mod signal;
 pub mod timers;
 
 pub use admission::{Admission, Counts, Entry, Handle, Interruption, Slot};
@@ -33,7 +35,7 @@ pub use backend::{
 };
 pub use endpoint::Endpoint;
 pub use engine_backend::{Codec, Engine, EngineBackend, EngineHost, EngineStarting, StartError, TextStream};
-pub use limits::Limits;
+pub use limits::{Limits, MIN_STREAM_TX_BYTES};
 pub use planning::{DefaultsError, Extras, Outcome, Planned, Planner, Publisher, RequestDefaults};
 pub use report::{EngineReport, PrefixCacheReport};
 pub use server::{ApiConfig, ApiServer, start, start_on};

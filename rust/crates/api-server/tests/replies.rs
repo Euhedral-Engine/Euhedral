@@ -8,8 +8,7 @@
 
 mod common;
 
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{Fixture, HANG_GUARD, Raw, Response, headers, json_headers, text};
 use euhedral_inference_api_server::scripted::{LaunchFault, MODEL_ID, Script};
@@ -107,27 +106,14 @@ fn json(response: &Response, status: u16) -> String {
     norm(text(response))
 }
 
-/// Waits, within the hang guard, until no request holds or awaits a slot.
+/// Waits until no request holds or awaits a slot.
 fn settle(fx: &Fixture) {
-    let end = Instant::now() + HANG_GUARD;
-    while fx.server.admission().counts() != Counts::default() {
-        assert!(Instant::now() < end, "slots held: {:?}", fx.server.admission().counts());
-        sleep(Duration::from_millis(5));
-    }
-}
-
-/// Waits until `check` holds.
-fn until(what: &str, check: impl Fn() -> bool) {
-    let end = Instant::now() + HANG_GUARD;
-    while !check() {
-        assert!(Instant::now() < end, "never: {what}");
-        sleep(Duration::from_millis(5));
-    }
+    fx.until("no slot held", || fx.server.admission().counts() == Counts::default());
 }
 
 /// The scripted prompt has one token per character.
 fn prompt_tokens(fx: &Fixture, index: usize) -> usize {
-    until("a generation started", || {
+    fx.until("a generation started", || {
         fx.backend
             .generations()
             .get(index)
@@ -155,7 +141,7 @@ fn usage(prompt: usize, completion: usize, cached: usize, reasoning: usize) -> S
 }
 
 fn assert_closed_once(fx: &Fixture) {
-    until("every generation closed", || {
+    fx.until("every generation closed", || {
         fx.backend.generations().iter().all(|g| g.close_count() == 1)
     });
     settle(fx);
@@ -335,7 +321,7 @@ fn chat_invalid_tool_calls_fail_and_stop_decoding() {
         let body = norm(text(&response));
         assert!(body.contains(r#""type":"server_error""#), "{body}");
         assert!(body.contains(r#""code":"invalid_tool_call""#), "{body}");
-        until("closed", || fx.backend.generations()[index].close_count() == 1);
+        fx.until("closed", || fx.backend.generations()[index].close_count() == 1);
         let generation = &fx.backend.generations()[index];
         assert!(generation.is_cancelled(), "{case}");
         settle(&fx);
@@ -587,9 +573,9 @@ fn disconnect_while_generating_cancels_and_frees_the_slot() {
     endless(&fx);
     let mut raw = Raw::connect(fx.addr);
     raw.send(&raw_post(CHAT, &chat_body(BIG)));
-    until("generating", || generating(&fx));
+    fx.until("generating", || generating(&fx));
     drop(raw);
-    until("cancelled", || fx.backend.generations()[0].is_cancelled());
+    fx.until("cancelled", || fx.backend.generations()[0].is_cancelled());
     assert_closed_once(&fx);
     fx.backend.set_script(tokens(&["Hi"], true));
     assert_eq!(chat(&fx, "").status, 200);
@@ -604,12 +590,12 @@ fn disconnect_while_queued_leaves_the_queue_and_the_next_request_runs() {
     endless(&fx);
     let mut first = Raw::connect(fx.addr);
     first.send(&raw_post(CHAT, &chat_body(BIG)));
-    until("generating", || generating(&fx));
+    fx.until("generating", || generating(&fx));
     let mut second = Raw::connect(fx.addr);
     second.send(&raw_post(CHAT, &chat_body(BIG)));
-    until("queued", || fx.server.admission().counts().waiting == 1);
+    fx.until("queued", || fx.server.admission().counts().waiting == 1);
     drop(second);
-    until("left the queue", || fx.server.admission().counts().waiting == 0);
+    fx.until("left the queue", || fx.server.admission().counts().waiting == 0);
     assert_eq!(fx.backend.generations().len(), 1, "the queued request must never start");
     fx.backend.set_script(tokens(&["Hi"], true));
     drop(first);
@@ -626,12 +612,12 @@ fn time_limit_while_generating_is_a_503() {
     endless(&fx);
     let mut raw = Raw::connect(fx.addr);
     raw.send(&raw_post(CHAT, &chat_body(BIG)));
-    until("generating", || generating(&fx));
+    fx.until("generating", || generating(&fx));
     // The limit passes while the generation runs, however long the machine took to start it.
     clock.advance(LIMIT);
     let seen = raw.read_until(r#""code":"timeout""#);
     assert!(seen.starts_with("HTTP/1.1 503"), "{seen}");
-    until("cancelled", || {
+    fx.until("cancelled", || {
         fx.backend.generations().first().is_some_and(|g| g.is_cancelled())
     });
     drop(raw);
@@ -650,10 +636,10 @@ fn time_limit_while_queued_is_a_503() {
     endless(&fx);
     let mut first = Raw::connect(fx.addr);
     first.send(&raw_post(CHAT, &chat_body(BIG)));
-    until("generating", || generating(&fx));
+    fx.until("generating", || generating(&fx));
     let mut second = Raw::connect(fx.addr);
     second.send(&raw_post(CHAT, &chat_body(BIG)));
-    until("queued", || fx.server.admission().counts().waiting == 1);
+    fx.until("queued", || fx.server.admission().counts().waiting == 1);
     clock.advance(LIMIT);
     let seen = second.read_until(r#""code":"timeout""#);
     assert!(seen.starts_with("HTTP/1.1 503"), "{seen}");
@@ -673,10 +659,10 @@ fn full_queue_is_refused() {
     endless(&fx);
     let mut first = Raw::connect(fx.addr);
     first.send(&raw_post(CHAT, &chat_body(BIG)));
-    until("generating", || generating(&fx));
+    fx.until("generating", || generating(&fx));
     let mut second = Raw::connect(fx.addr);
     second.send(&raw_post(CHAT, &chat_body(BIG)));
-    until("queued", || fx.server.admission().counts().waiting == 1);
+    fx.until("queued", || fx.server.admission().counts().waiting == 1);
     let response = chat(&fx, BIG);
     assert_eq!(response.status, 503, "{}", text(&response));
     assert!(
@@ -696,7 +682,7 @@ fn a_forced_stop_interrupts_a_running_generation() {
     endless(&fx);
     let mut raw = Raw::connect(fx.addr);
     raw.send(&raw_post(CHAT, &chat_body(BIG)));
-    until("generating", || generating(&fx));
+    fx.until("generating", || generating(&fx));
     fx.stop_now();
     // The connection is killed before the answer is written: the client sees no complete reply.
     let seen = raw.read_to_close().expect("the connection was not closed");
@@ -716,14 +702,14 @@ fn a_client_leaving_as_its_request_starts_still_cancels_the_generation() {
     assert!(fx.backend.open_is_held(HANG_GUARD), "the open never started");
     drop(raw);
     // The owner has heard the client leave (the request is recorded as cancelled) before the open returns.
-    until("the owner heard the client leave", || {
+    fx.until("the owner heard the client leave", || {
         fx.server
             .metrics()
             .render(MODEL_ID, 4096, &fx.backend.engine_report(), 0)
             .contains(r#"outcome="cancelled"}"#)
     });
     fx.backend.release_open();
-    until("the generation was cancelled", || {
+    fx.until("the generation was cancelled", || {
         fx.backend.generations().first().is_some_and(|g| g.is_cancelled())
     });
     assert_closed_once(&fx);

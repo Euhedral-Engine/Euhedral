@@ -11,15 +11,16 @@ mod common;
 use std::fs::{create_dir, write};
 use std::io::{BufRead, BufReader, Read};
 use std::mem::take;
-use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio, id};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::thread::{scope as scope_threads, sleep, spawn as spawn_thread};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread::{scope as scope_threads, spawn as spawn_thread};
+use std::time::Duration;
 
-use common::{HANG_GUARD, chat, exchange, gauge, status, try_exchange, until};
+use common::{HANG_GUARD, chat, closed_by_server, idle_connection, started_stream, status, try_exchange};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_euhedral-server");
 
@@ -120,18 +121,21 @@ fn spawn_with(arguments: &[&str], stdout: Stdio) -> Server {
     }
 }
 
-// Polled on purpose: a real process exits on its own clock, `Child` offers no wait with a bound, and `limit` is only a
-// hang guard.
-/// The exit code of the child, waiting at most `limit`.
+/// The exit code of the child. A watchdog kills a child that outlasts `limit`, which the wait then reports as a hang.
 fn exit_code(server: &mut Server, limit: Duration) -> i32 {
-    let deadline = Instant::now() + limit;
-    loop {
-        if let Some(status) = server.child.try_wait().expect("a status") {
-            return status.code().expect("an exit code");
+    let (exited, watched) = channel::<()>();
+    let pid = server.child.id();
+    let watchdog = spawn_thread(move || {
+        if watched.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+            Command::new("kill").arg("-KILL").arg(pid.to_string()).status().ok();
         }
-        assert!(Instant::now() < deadline, "the process never exited, in {limit:?}");
-        sleep(Duration::from_millis(10));
-    }
+    });
+    let status = server.child.wait().expect("a status");
+    drop(exited);
+    watchdog.join().expect("the watchdog");
+    status
+        .code()
+        .unwrap_or_else(|| panic!("the process never exited, in {limit:?}: it was killed"))
 }
 
 fn stderr_of(server: &mut Server) -> String {
@@ -268,13 +272,12 @@ fn a_second_signal_ends_the_process_at_once_with_the_code_of_the_signal() {
     let directory = tempfile::tempdir().expect("a directory");
     // A generation that never ends keeps the stop waiting for the whole shutdown timeout.
     let (mut server, addr) = serving(directory.path(), "hung", "1h");
-    spawn_thread(move || exchange(addr, "POST", "/v1/chat/completions", Some(&chat(true, 10))));
-    until("the request to run", || {
-        gauge(addr, "euhedral_generations_active") == Some(1.0)
-    });
+    let _running = started_stream(addr, &chat(true, 10));
+    let idle = idle_connection(addr);
     signal(&server, "TERM");
-    // The server stopped accepting: the first signal was taken, and the stop is waiting for the generation.
-    until("the listener to close", || TcpStream::connect(addr).is_err());
+    // The server closes its idle connections as the stop begins: the first signal was taken, and the stop is waiting
+    // for the generation.
+    assert!(closed_by_server(idle), "the stop did not begin");
     assert!(
         server.child.try_wait().expect("a status").is_none(),
         "the stop ended by itself"
@@ -288,21 +291,16 @@ fn a_second_signal_ends_the_process_at_once_with_the_code_of_the_signal() {
 fn a_stop_by_signal_that_the_requests_outlast_is_forced_at_the_shutdown_timeout() {
     let directory = tempfile::tempdir().expect("a directory");
     let (mut server, addr) = serving(directory.path(), "hung", "1s");
-    let running = spawn_thread(move || try_exchange(addr, "POST", "/v1/chat/completions", Some(&chat(true, 10))));
-    until("the request to run", || {
-        gauge(addr, "euhedral_generations_active") == Some(1.0)
-    });
+    let mut running = started_stream(addr, &chat(true, 10));
+    // Whether this request is queued or refused by the stop that follows, it gets no reply.
     let queued = spawn_thread(move || try_exchange(addr, "POST", "/v1/chat/completions", Some(&chat(false, 10))));
-    until("the request to wait", || {
-        gauge(addr, "euhedral_generations_queued") == Some(1.0)
-    });
     signal(&server, "TERM");
     assert_eq!(exit_code(&mut server, HANG_GUARD), 143);
     // The connections were killed at the timeout: the queued request got no reply, and the running stream never ended.
     assert!(queued.join().expect("a client").is_err());
-    if let Ok(partial) = running.join().expect("a client") {
-        assert!(!partial.contains("[DONE]"), "{partial}");
-    }
+    let mut rest = String::new();
+    running.read_to_string(&mut rest).ok();
+    assert!(!rest.contains("[DONE]"), "{rest}");
 }
 
 /// RustEE logs through its own `log` dependency: the record only arrives when the whole build links one copy of the crate,

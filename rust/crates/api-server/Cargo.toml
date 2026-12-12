@@ -29,6 +29,7 @@ sha2.workspace = true
 crc32fast.workspace = true
 euhedral-graph = { workspace = true, features = ["testing"] }
 euhedral-inference-edrl = { path = "../edrl" }
+euhedral-inference-engine = { path = "../engine", features = ["test-oracles"] }
 serde_json.workspace = true
 tempfile.workspace = true
 euhedral-inference-api-server = { path = ".", features = ["test-support"] }

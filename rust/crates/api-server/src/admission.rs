@@ -30,6 +30,8 @@ use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
 use std::mem::take;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -43,6 +45,8 @@ use euhedral_inference_api_protocol::ApiError;
 use crate::backend::Backend;
 use crate::frames::once_or_refused;
 use crate::limits::Limits;
+#[cfg(any(test, feature = "test-support"))]
+use crate::signal::Signal;
 use crate::timers::Timers;
 
 /// Turns one drive runs before it hands the rest to a new frame, so that a producer that never stops cannot hold a
@@ -143,7 +147,7 @@ enum Command {
     },
     Release(u64),
     Cancel(u64),
-    Drain(Continuation),
+    Drain(Continuation, Instant),
     Force(Continuation),
     /// A timer fired.
     Sweep,
@@ -188,6 +192,8 @@ struct Stopping {
     /// The continuations were sent: every request in flight has ended.
     done: bool,
     continuations: Vec<Continuation>,
+    /// When the drain began: a request that arrived by then is still admitted while draining.
+    since: Option<Instant>,
 }
 
 /// The state the claim guards.
@@ -217,8 +223,8 @@ impl Owner {
                 }
                 Command::Release(id) => self.running.retain(|running| running.id != id),
                 Command::Cancel(id) => self.cancel(id, effects),
-                Command::Drain(continuation) => self.stop(Mode::Draining, continuation, effects),
-                Command::Force(continuation) => self.stop(Mode::Forced, continuation, effects),
+                Command::Drain(continuation, at) => self.stop(Mode::Draining, Some(at), continuation, effects),
+                Command::Force(continuation) => self.stop(Mode::Forced, None, continuation, effects),
                 Command::Sweep => self.armed = None,
             }
         }
@@ -236,7 +242,12 @@ impl Owner {
         Queued { id, entry, arrived }: Queued,
         effects: &mut Vec<Effect>,
     ) {
-        if self.stopping.mode != Mode::Open {
+        let admitted = match self.stopping.mode {
+            Mode::Open => true,
+            Mode::Draining => self.stopping.since.is_some_and(|since| arrived < since),
+            Mode::Forced => false,
+        };
+        if !admitted {
             return effects.push(Effect::Refuse(entry, ApiError::shutting_down()));
         }
         if self.running.len() < max_active && self.waiting.is_empty() {
@@ -274,7 +285,7 @@ impl Owner {
     }
 
     /// Moves the stop to `mode` (never back), and keeps `continuation` for the moment every request in flight has ended.
-    fn stop(&mut self, mode: Mode, continuation: Continuation, effects: &mut Vec<Effect>) {
+    fn stop(&mut self, mode: Mode, at: Option<Instant>, continuation: Continuation, effects: &mut Vec<Effect>) {
         if self.stopping.done {
             effects.push(Effect::Stopped(vec![continuation]));
             return;
@@ -282,6 +293,7 @@ impl Owner {
         self.stopping.continuations.push(continuation);
         if self.stopping.mode == Mode::Open {
             self.stopping.mode = Mode::Draining;
+            self.stopping.since = at;
         }
         if mode == Mode::Forced && self.stopping.mode != Mode::Forced {
             self.stopping.mode = Mode::Forced;
@@ -380,6 +392,9 @@ struct Shared {
     active: AtomicUsize,
     waiting: AtomicUsize,
     me: Weak<Shared>,
+    /// Told when a turn left new counts.
+    #[cfg(any(test, feature = "test-support"))]
+    signal: OnceLock<Arc<Signal>>,
 }
 
 impl Shared {
@@ -431,6 +446,10 @@ impl Shared {
             );
             self.active.store(claim.running.len(), Ordering::Release);
             self.waiting.store(claim.waiting.len(), Ordering::Release);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(signal) = self.signal.get() {
+                signal.record_queue(claim.running.len(), claim.waiting.len());
+            }
             // The claim goes back before `pending` is loaded and before anyone is told.
             claim.release_seq_cst();
             // An effect that panics (a refused frame runs an entry's work in place) must not lose the others.
@@ -542,6 +561,7 @@ impl Admission {
                 mode: Mode::Open,
                 done: false,
                 continuations: Vec::new(),
+                since: None,
             },
             armed: None,
         };
@@ -561,6 +581,8 @@ impl Admission {
             active: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
             me: me.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            signal: OnceLock::new(),
         });
         Admission { shared }
     }
@@ -591,12 +613,14 @@ impl Admission {
         self.shared.post(Command::Cancel(handle.0));
     }
 
-    /// Drains admission. From now on every offer is refused with [`ApiError::shutting_down`]; the requests in flight,
-    /// the waiting ones included, finish. `then` runs, on a worker, once none is left (at once when none is, or when
+    /// Drains admission. From now on an offer is refused with [`ApiError::shutting_down`] unless its request arrived
+    /// before this call (the transport accepted it before the stop and it is still being planned); the requests in
+    /// flight, the waiting ones included, finish. `then` runs, on a worker, once none is left (at once when none is, or when
     /// the stop already finished). Nothing interrupts a request: the caller forces the stop with
     /// [`force`](Admission::force) when it wants the requests cut.
     pub fn drain(&self, then: impl FnOnce() + Send + 'static) {
-        self.shared.post(Command::Drain(Box::new(then)));
+        let at = self.now();
+        self.shared.post(Command::Drain(Box::new(then), at));
     }
 
     /// Forces admission to stop: every offer is refused with [`ApiError::shutting_down`], the waiting entries are
@@ -604,6 +628,12 @@ impl Admission {
     /// worker, once every slot is free (at once when none is held, or when the stop already finished).
     pub fn force(&self, then: impl FnOnce() + Send + 'static) {
         self.shared.post(Command::Force(Box::new(then)));
+    }
+
+    /// Records the counts in `signal` and notifies it each time a turn left new [`counts`](Admission::counts); the first signal given is kept.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn notify_on(&self, signal: Arc<Signal>) {
+        drop(self.shared.signal.set(signal));
     }
 
     /// How many entries run and wait, as the last turn left them.

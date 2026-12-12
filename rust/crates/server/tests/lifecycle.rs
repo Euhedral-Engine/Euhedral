@@ -18,13 +18,13 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::spawn;
 use std::time::{Duration, Instant};
 
-use common::{HANG_GUARD, chat, closed_by_server, exchange, gauge, idle_connection, status, try_exchange, until};
+use common::{HANG_GUARD, chat, closed_by_server, exchange, idle_connection, status, try_exchange, until};
 use euhedral_inference_api_server::Generation;
 use euhedral_inference_api_server::scripted::{MODEL_ID, Script};
 use euhedral_inference_server::exit_codes::{EXIT_SIGINT, EXIT_SIGTERM, EXIT_START_FAILED};
 use euhedral_inference_server::scripted::{start, start_scripted};
 use euhedral_inference_server::{Close, StartError, defaults, limits, load_settings, serve};
-use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 
 const CHAT: &str = "/v1/chat/completions";
 
@@ -118,8 +118,8 @@ fn a_stop_that_a_hung_generation_outlasts_is_forced_at_the_timeout() {
                             .send(("running", try_exchange(addr, "POST", CHAT, Some(&chat(true, 3000)))))
                             .ok()
                     });
-                    until("the first request to run", || {
-                        gauge(addr, "euhedral_generations_active") == Some(1.0)
+                    until("the first request to run", backend.signal(), || {
+                        backend.signal().queue().0 == 1
                     });
                     let queued = clients.clone();
                     spawn(move || {
@@ -127,8 +127,8 @@ fn a_stop_that_a_hung_generation_outlasts_is_forced_at_the_timeout() {
                             .send(("queued", try_exchange(addr, "POST", CHAT, Some(&chat(false, 3000)))))
                             .ok()
                     });
-                    until("the second request to wait", || {
-                        gauge(addr, "euhedral_generations_queued") == Some(1.0)
+                    until("the second request to wait", backend.signal(), || {
+                        backend.signal().queue().1 == 1
                     });
                     EXIT_SIGTERM
                 },
@@ -259,6 +259,12 @@ fn the_limits_and_defaults_come_from_the_settings() {
     settings.server.requests.max_body_size = ByteSize(2048);
     settings.server.requests.timeout = Duration::from_secs(300);
     settings.server.requests.default_max_tokens = 99;
+    let capped = {
+        let mut capped = settings.clone();
+        capped.server.requests.max_stream_buffer = Auto::Value(ByteSize(64 * 1024));
+        limits(&capped)
+    };
+    assert_eq!(capped.max_stream_tx_bytes, Some(64 * 1024));
     let limits = limits(&settings);
     assert_eq!(limits.max_body_bytes, 2048);
     assert_eq!(limits.max_queued, 1);
@@ -291,10 +297,11 @@ fn a_bad_file_lists_every_problem_on_its_own_line() {
 #[test]
 fn a_graceful_close_of_the_backend_carries_the_one_deadline_of_the_settings() {
     let mut settings = settings();
-    settings.server.shutdown_timeout = Duration::from_secs(7);
+    settings.server.shutdown_timeout = FOR_EVER;
     let given = Rc::new(Cell::new(None));
     let seen = given.clone();
-    let before = Instant::now();
+    let requested = Rc::new(Cell::new(None));
+    let asked = requested.clone();
     let code = serve(
         &settings,
         move |settings| {
@@ -306,14 +313,26 @@ fn a_graceful_close_of_the_backend_carries_the_one_deadline_of_the_settings() {
             });
             Ok(started)
         },
-        |_| EXIT_SIGTERM,
+        move |_| {
+            asked.set(Some(Instant::now()));
+            EXIT_SIGTERM
+        },
     );
-    let after = Instant::now();
     assert_eq!(code, EXIT_SIGTERM);
     let Some(Close::Graceful(deadline)) = given.get() else {
         panic!("the backend was not closed gracefully: {:?}", given.get());
     };
-    assert!(deadline >= before + Duration::from_secs(7) && deadline <= after + Duration::from_secs(7));
+    // The deadline is the stop request plus the one timeout: neither before it, nor another timeout after it (the
+    // timeout is an hour, so that no host is slow enough to tell the two apart by the time the stop took).
+    let requested = requested.get().expect("the stop was requested");
+    assert!(
+        deadline >= requested + FOR_EVER,
+        "the deadline is shorter than the timeout"
+    );
+    assert!(
+        deadline < requested + 2 * FOR_EVER,
+        "the deadline is longer than the timeout"
+    );
 }
 
 #[test]
@@ -337,25 +356,25 @@ fn running_and_queued_requests_finish_before_the_timeout() {
                             .send(("running", Ok(exchange(addr, "POST", CHAT, Some(&chat(true, 20))))))
                             .ok()
                     });
-                    until("the first request to run", || {
-                        gauge(addr, "euhedral_generations_active") == Some(1.0)
+                    until("the first request to run", backend.signal(), || {
+                        backend.signal().queue().0 == 1
                     });
-                    // What the queued request will get once it runs.
-                    backend.set_script(Script::hello());
-                    until("the first token", || {
+                    until("the first token", backend.signal(), || {
                         backend
                             .generations()
                             .first()
                             .is_some_and(|generation| generation.emit_held("tok0 "))
                     });
+                    // What the queued request will get once it runs: the running generation holds its script already.
+                    backend.set_script(Script::hello());
                     let queued = clients.clone();
                     spawn(move || {
                         queued
                             .send(("queued", Ok(exchange(addr, "POST", CHAT, Some(&chat(false, 20))))))
                             .ok()
                     });
-                    until("the second request to wait", || {
-                        gauge(addr, "euhedral_generations_queued") == Some(1.0)
+                    until("the second request to wait", backend.signal(), || {
+                        backend.signal().queue().1 == 1
                     });
                     // The running generation ends on its own, once the stop has begun: the stop closes the idle
                     // connection.

@@ -161,6 +161,9 @@ pub struct RequestSettings {
     pub max_body_size: ByteSize,
     /// Longest a request may run.
     pub timeout: Duration,
+    /// Most bytes of a streamed reply the server holds unsent for one client; a client whose stream fills it is
+    /// dropped. `auto` is no cap.
+    pub max_stream_buffer: Auto<ByteSize>,
 }
 
 impl Default for RequestSettings {
@@ -170,6 +173,7 @@ impl Default for RequestSettings {
             max_queued: 16,
             max_body_size: ByteSize::mib(1),
             timeout: Duration::from_secs(30 * 60),
+            max_stream_buffer: Auto::Auto,
         }
     }
 }

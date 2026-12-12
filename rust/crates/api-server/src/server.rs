@@ -95,6 +95,10 @@ pub fn start_on(lattice: &Arc<ControlPlaneLattice>, config: ApiConfig, listener:
         .defaults
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    config
+        .limits
+        .validate()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let local_addr = listener.local_addr()?;
     let sink = Arc::new(QueueIngestSink::new());
     let attach = |result: Result<_, _>| result.map(|_| ()).map_err(|e| io::Error::other(format!("{e:?}")));
@@ -127,6 +131,11 @@ pub fn start_on(lattice: &Arc<ControlPlaneLattice>, config: ApiConfig, listener:
         config.backend.engine_report().speculative_depth,
         Metrics::wall_clock_ms(),
     ));
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(signal) = config.backend.observer() {
+        admission.notify_on(signal.clone());
+        metrics.notify_on(signal);
+    }
     let planner = match Planner::new(config.backend.clone(), config.defaults, sink.clone()) {
         Ok(planner) => planner,
         Err(error) => {

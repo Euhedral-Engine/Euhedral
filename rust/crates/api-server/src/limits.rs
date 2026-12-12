@@ -47,9 +47,14 @@ pub struct Limits {
     pub request_limit: Duration,
     /// The most bytes of a streamed reply the transport holds unsent for one client. `None`: no cap, and only the
     /// client's own flow control limits what a stream queues. With a cap, a client whose stream fills it is dropped:
-    /// its generation is cancelled and its stream reset. A cap of zero is refused when the server starts.
+    /// its generation is cancelled and its stream reset. A cap below [`MIN_STREAM_TX_BYTES`] is refused when the
+    /// server starts; one event larger than the cap drops its stream.
     pub max_stream_tx_bytes: Option<usize>,
 }
+
+/// The least cap on a stream's unsent bytes: room for an event's envelope and an ordinary piece of text, so that a
+/// client that reads is never dropped for one event.
+pub const MIN_STREAM_TX_BYTES: usize = 16 * 1024;
 
 impl Default for Limits {
     fn default() -> Limits {
@@ -71,6 +76,16 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Refuses the limits the server cannot honor: a stream cap below [`MIN_STREAM_TX_BYTES`].
+    pub fn validate(&self) -> Result<(), String> {
+        match self.max_stream_tx_bytes {
+            Some(cap) if cap < MIN_STREAM_TX_BYTES => Err(format!(
+                "max_stream_tx_bytes is {cap}, below the least a stream holds for one event, {MIN_STREAM_TX_BYTES} bytes"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// The transport's body limit: the largest body the transport reads, which the router answers with the JSON 413
     /// when it is over `max_body_bytes`.
     pub(crate) fn transport_body_bytes(&self) -> usize {
@@ -110,5 +125,36 @@ impl Limits {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capped(cap: Option<usize>) -> Limits {
+        Limits {
+            max_stream_tx_bytes: cap,
+            ..Limits::default()
+        }
+    }
+
+    #[test]
+    fn a_cap_below_one_event_is_refused_naming_the_value_and_the_minimum() {
+        let error = capped(Some(MIN_STREAM_TX_BYTES - 1)).validate().expect_err("a refusal");
+        assert!(error.contains(&(MIN_STREAM_TX_BYTES - 1).to_string()), "{error}");
+        assert!(error.contains(&MIN_STREAM_TX_BYTES.to_string()), "{error}");
+    }
+
+    #[test]
+    fn no_cap_and_a_cap_of_one_event_or_more_are_accepted() {
+        assert_eq!(capped(None).validate(), Ok(()));
+        assert_eq!(capped(Some(MIN_STREAM_TX_BYTES)).validate(), Ok(()));
+    }
+
+    #[test]
+    fn the_cap_reaches_the_transport_as_it_was_given() {
+        assert_eq!(capped(None).transport().max_stream_tx_bytes, None);
+        assert_eq!(capped(Some(1 << 20)).transport().max_stream_tx_bytes, Some(1 << 20));
     }
 }

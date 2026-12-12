@@ -307,6 +307,22 @@ fn limits_and_formats() {
         0
     );
     assert_eq!(
+        load(&format!("{MODEL}server:\n  requests:\n    max-stream-buffer: 64KiB\n"))
+            .unwrap()
+            .server
+            .requests
+            .max_stream_buffer,
+        Auto::Value(ByteSize(64 * 1024))
+    );
+    assert_eq!(
+        load(&format!("{MODEL}server:\n  requests:\n    max-stream-buffer: auto\n"))
+            .unwrap()
+            .server
+            .requests
+            .max_stream_buffer,
+        Auto::Auto
+    );
+    assert_eq!(
         load(&format!("{MODEL}prefix-cache:\n  size: 0\n"))
             .unwrap()
             .prefix_cache

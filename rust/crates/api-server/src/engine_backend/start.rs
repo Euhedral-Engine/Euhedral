@@ -596,14 +596,26 @@ impl EngineHost {
         }
     }
 
-    /// Stops the engine within `window`: the backend admits nothing more, then the lattice closes and the device
-    /// memory is freed. What it could not finish in the window is reported (and not waited for): the error says what
-    /// stays. Call it on the thread that started the engine, after the server has stopped and no generation runs.
+    /// Stops the engine within `window`: the backend admits nothing more, then the layers close from the top down, every
+    /// wait ending at the window and what has not ended by then forced, and the device memory is freed. The memory is
+    /// kept, and the error says why, only when the device may still be using it. Call it on the thread that started the
+    /// engine, after the server has stopped and no generation runs.
     pub fn shutdown(self, window: Duration) -> Result<(), StartError> {
         self.backend.close();
         match self.held {
             Held::Dense { owner, runtime } => owner.shutdown_within(runtime, window).map_err(StartError::from),
             Held::Flash { owner, runtime } => FlashRuntime::shutdown(runtime, owner, window).map_err(StartError::from),
+        }
+    }
+
+    /// Stops the engine at once, from the bottom up: the lattice closes, then each layer drops what it holds, and the
+    /// device memory is freed unless the device may still be using it (the error says why). Call it as
+    /// [`shutdown`](EngineHost::shutdown) is called.
+    pub fn shutdown_forced(self) -> Result<(), StartError> {
+        self.backend.close();
+        match self.held {
+            Held::Dense { owner, runtime } => owner.shutdown_forced(runtime).map_err(StartError::from),
+            Held::Flash { owner, runtime } => FlashRuntime::shutdown_forced(runtime, owner).map_err(StartError::from),
         }
     }
 }
@@ -818,7 +830,7 @@ mod tests {
     fn a_start_dropped_without_waiting_is_abandoned() {
         let ready = Handoff::new();
         drop(DensePending {
-            owner: Some(RuntimeOwner::idle()),
+            owner: Some(RuntimeOwner::idle_for_tests()),
             ready: Arc::clone(&ready),
         });
         // An arrival after the drop finds the start abandoned and is released by its sender, once.

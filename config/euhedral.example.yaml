@@ -35,6 +35,7 @@ server:
     max-queued: 16                            # optional, default 16: requests waiting for the engine before new ones are refused (0 rejects any request that would wait)
     max-body-size: 1MiB                       # optional, default 1MiB: largest request body
     timeout: 30m                              # optional, default 30m: longest a request may run
+    max-stream-buffer: auto                   # optional, default auto (no cap): most bytes of a streamed reply held unsent for one client; a client whose stream fills it is dropped
 
 context:
   max-tokens: 32768                           # optional, default 32768: longest context of one sequence

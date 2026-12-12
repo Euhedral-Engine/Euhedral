@@ -127,8 +127,6 @@ struct Shared {
     epoch: Instant,
     inbox: Producer<Command, Multi>,
     parked: Parked,
-    /// The stream was opened: a client that half-closed its side still reads it.
-    stream_open: AtomicBool,
     owner: ClaimCell<Owner>,
     /// A command was posted that no turn has taken yet.
     pending: AtomicBool,
@@ -233,9 +231,10 @@ impl Shared {
         self.post(Command::ClientGone);
     }
 
-    /// The client half-closed its side: a request that was not answered by a stream is not wanted any more.
+    /// The client half-closed its side: a request that is not answered by a stream is not wanted any more. A streaming
+    /// request keeps its stream, queued or running.
     fn peer_eof(&self) {
-        if !self.stream_open.load(Ordering::Acquire) {
+        if !self.planned.request.stream {
             self.client_gone();
         }
     }
@@ -246,7 +245,6 @@ impl Shared {
         let Some(mut responder) = self.parked.take() else {
             return Err(());
         };
-        self.stream_open.store(true, Ordering::Release);
         Ok(responder.open_stream(head()).ok().map(|sender| {
             self.timer.opened();
             Streamer::new(sender, Encoder::new(&self.planned, self.backend.model_id()))
@@ -545,7 +543,7 @@ impl Conclusion {
         } = self;
         let ended_ns = shared.nanos();
         let surface = shared.surface;
-        let (reply, completed) = match verdict {
+        let (reply, mut completed) = match verdict {
             Verdict::Silent => (None, None),
             Verdict::Streamed(done) => (None, Some(Record::Answered(done))),
             Verdict::Error { error, outcome, log } => (
@@ -573,7 +571,9 @@ impl Conclusion {
                 Some(Record::Failed(error, ..)) => Some(error),
                 _ => None,
             };
-            guarded(|| streamer.end(error));
+            let mut delivered = true;
+            guarded(|| delivered = streamer.end(error));
+            completed = recorded_after_end(completed, delivered);
         } else if let (Some(mut responder), Some(reply)) = (responder, reply) {
             guarded(|| {
                 shared.timer.finish(reply.head.status);
@@ -600,6 +600,17 @@ impl Conclusion {
 enum Record {
     Answered(Completed),
     Failed(ApiError, Outcome, Option<String>),
+}
+
+/// What is recorded once the stream ended: an answer whose stream was reset instead of completed (the client was
+/// dropped at the final flush) was not delivered, so it counts as a client that left; anything else is as it was.
+fn recorded_after_end(completed: Option<Record>, delivered: bool) -> Option<Record> {
+    match completed {
+        Some(Record::Answered(_)) if !delivered => {
+            Some(Record::Failed(ApiError::client_closed(), Outcome::Cancelled, None))
+        }
+        other => other,
+    }
 }
 
 impl Shared {
@@ -772,7 +783,6 @@ impl Answerer {
             epoch: self.epoch,
             inbox,
             parked: parked.clone(),
-            stream_open: AtomicBool::new(false),
             owner: ClaimCell::new(Owner::new(consumer, parked.clone(), queued_ns, self.epoch)),
             pending: AtomicBool::new(false),
             cut: AtomicBool::new(false),
@@ -808,5 +818,54 @@ impl Answerer {
         }
         let handle = self.admission.offer_at(shared.clone(), arrived);
         shared.post(Command::Handle(handle));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answered() -> Option<Record> {
+        Some(Record::Answered(Completed {
+            parts: Vec::new(),
+            reason: FinishReason::End,
+            stop_sequence: None,
+            result: GenerationResult {
+                completion_tokens: 1,
+                stop_token_reached: true,
+                token_ids: Vec::new(),
+                reasoning_tokens: 0,
+                cached_prompt_tokens: 0,
+            },
+            streamed_calls: 0,
+        }))
+    }
+
+    #[test]
+    fn an_answer_whose_stream_was_completed_is_recorded_as_answered() {
+        assert!(matches!(
+            recorded_after_end(answered(), true),
+            Some(Record::Answered(_))
+        ));
+    }
+
+    #[test]
+    fn an_answer_whose_stream_was_reset_at_its_end_is_recorded_as_a_client_that_left() {
+        let Some(Record::Failed(error, outcome, log)) = recorded_after_end(answered(), false) else {
+            panic!("the answer was not recorded as a failure");
+        };
+        assert_eq!(error, ApiError::client_closed());
+        assert_eq!(outcome, Outcome::Cancelled);
+        assert_eq!(log, None);
+    }
+
+    #[test]
+    fn a_failure_or_nothing_is_recorded_as_it_was_whatever_became_of_the_stream() {
+        assert!(recorded_after_end(None, false).is_none());
+        let failed = Some(Record::Failed(ApiError::server_error(), Outcome::Failed, None));
+        assert!(matches!(
+            recorded_after_end(failed, false),
+            Some(Record::Failed(_, Outcome::Failed, None))
+        ));
     }
 }

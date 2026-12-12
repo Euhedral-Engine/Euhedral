@@ -14,13 +14,14 @@
 
 mod common;
 
+use std::io::ErrorKind;
 use std::sync::mpsc::channel;
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::thread::scope;
+use std::time::Duration;
 
-use common::{Fixture, HANG_GUARD, Raw, Request, once, text};
+use common::{Fixture, HANG_GUARD, Raw, Request, once, small_limits, text};
 use euhedral_inference_api_server::scripted::{MODEL_ID, Script};
-use euhedral_inference_api_server::{Generation, Limits};
+use euhedral_inference_api_server::{Generation, Limits, MIN_STREAM_TX_BYTES};
 use euhedral_net::{AlpnPreference, Method};
 
 const CHAT: &str = "/v1/chat/completions";
@@ -28,14 +29,6 @@ const MESSAGES: &str = "/v1/messages";
 const RESPONSES: &str = "/v1/responses";
 const BIG: &str = r#","max_tokens":100000000"#;
 const LIMIT: Duration = Duration::from_millis(500);
-
-fn until(what: &str, mut ready: impl FnMut() -> bool) {
-    let end = Instant::now() + HANG_GUARD;
-    while !ready() {
-        assert!(Instant::now() < end, "never happened: {what}");
-        sleep(Duration::from_millis(1));
-    }
-}
 
 fn limits() -> Limits {
     let mut limits = common::small_limits();
@@ -156,7 +149,7 @@ fn a_generation_that_outlives_the_read_limit_after_its_request_ended_is_not_abor
     fx.backend.set_script(Script::Hung);
     let mut raw = Raw::connect(fx.addr);
     raw.send(&raw_post(CHAT, &body(CHAT, "")));
-    until("launched", || {
+    fx.until("launched", || {
         fx.backend.generations().first().is_some_and(|g| g.started().is_some())
     });
     // The request was read in full long ago, by the limit's clock.
@@ -180,25 +173,93 @@ fn a_peer_that_closes_its_half_cancels_its_running_and_its_queued_unary_requests
     fx.backend.set_script(Script::Endless);
     let mut running = Raw::connect(fx.addr);
     running.send(&raw_post(CHAT, &body(CHAT, BIG)));
-    until("the first generation emits", || {
+    fx.until("the first generation emits", || {
         fx.backend.generations().first().is_some_and(|g| g.emitted() > 0)
     });
     let mut queued = Raw::connect(fx.addr);
     queued.send(&raw_post(CHAT, &body(CHAT, BIG)));
-    until("the second request waits", || {
+    fx.until("the second request waits", || {
         fx.server.admission().counts().waiting == 1
     });
     queued.half_close();
-    until("the queued request left the queue", || {
+    fx.until("the queued request left the queue", || {
         fx.server.admission().counts().waiting == 0
     });
     assert_eq!(fx.backend.generations().len(), 1);
     running.half_close();
-    until("the running generation was cancelled", || {
+    fx.until("the running generation was cancelled", || {
         fx.backend.generations()[0].is_cancelled()
     });
-    until("the slot is free", || fx.server.admission().counts().active == 0);
+    fx.until("the slot is free", || fx.server.admission().counts().active == 0);
     fx.finish();
+}
+
+#[test]
+fn a_queued_streaming_request_that_half_closes_keeps_its_stream() {
+    let fx = Fixture::with(limits(), Some(2));
+    fx.backend.set_max_active(1);
+    fx.backend.set_script(Script::Hung);
+    let streaming = raw_post(CHAT, &body(CHAT, r#","stream":true"#));
+    let mut running = Raw::connect(fx.addr);
+    running.send(&streaming);
+    fx.until("the first generation launched", || {
+        fx.backend.generations().first().is_some_and(|g| g.started().is_some())
+    });
+    let mut queued = Raw::connect(fx.addr);
+    queued.send(&streaming);
+    fx.until("the second request waits", || {
+        fx.server.admission().counts().waiting == 1
+    });
+    queued.half_close();
+    // The first ends and the queued one starts, its client half-closed, and it still gets its whole stream.
+    assert!(fx.backend.generations()[0].finish_held_ok(0, true));
+    fx.until("the second generation launched", || {
+        fx.backend.generations().get(1).is_some_and(|g| g.started().is_some())
+    });
+    let second = fx.backend.generations()[1].clone();
+    assert!(!second.is_cancelled());
+    assert!(second.emit_held("Hi"));
+    assert!(second.finish_held_ok(1, true));
+    let seen = queued.read_until("0\r\n\r\n");
+    assert!(seen.contains("[DONE]") && seen.contains("Hi"), "{seen}");
+    assert!(!second.is_cancelled());
+    drop(running);
+    fx.finish();
+}
+
+#[test]
+fn a_graceful_stop_over_http2_waits_for_the_stream_in_flight_and_finishes_it() {
+    let fx = Fixture::with(limits(), Some(2));
+    fx.backend.set_script(Script::Hung);
+    let (stopped, reported) = channel();
+    let streamed = scope(|threads| {
+        let stream = threads
+            .spawn(|| fx.try_call_over(&post(CHAT, &body(CHAT, r#","stream":true"#)), AlpnPreference::Http2Only));
+        fx.until("launched", || {
+            fx.backend.generations().first().is_some_and(|g| g.started().is_some())
+        });
+        fx.server.stop(once(move || {
+            stopped.send(()).ok();
+        }));
+        // The stream was not cut and the stop waits for it.
+        assert!(reported.try_recv().is_err());
+        assert!(fx.backend.generations()[0].emit_held("Hi"));
+        assert!(fx.backend.generations()[0].finish_held_ok(1, true));
+        stream.join()
+    });
+    let answer = streamed
+        .expect("the client thread ended")
+        .expect("the stream was answered");
+    assert_eq!(answer.status, 200, "{}", text(&answer));
+    assert!(
+        text(&answer).contains("[DONE]") && text(&answer).contains("Hi"),
+        "{}",
+        text(&answer)
+    );
+    reported
+        .recv_timeout(HANG_GUARD)
+        .expect("the server did not report that it stopped");
+    fx.finish_after_stop();
 }
 
 #[test]
@@ -208,7 +269,7 @@ fn a_graceful_stop_finishes_the_stream_in_flight_and_refuses_new_requests() {
     let mut stream = Raw::connect(fx.addr);
     stream.send(&raw_post(CHAT, &body(CHAT, r#","stream":true"#)));
     stream.read_until("\r\n\r\n");
-    until("launched", || {
+    fx.until("launched", || {
         fx.backend.generations().first().is_some_and(|g| g.started().is_some())
     });
     let mut idle = Raw::connect(fx.addr);
@@ -234,4 +295,19 @@ fn a_graceful_stop_finishes_the_stream_in_flight_and_refuses_new_requests() {
         .recv_timeout(HANG_GUARD)
         .expect("the server did not report that it stopped");
     fx.finish_after_stop();
+}
+
+#[test]
+fn a_stream_cap_below_one_event_is_refused_at_start_and_the_error_names_the_value_and_the_minimum() {
+    let cap = MIN_STREAM_TX_BYTES - 1;
+    let error = Fixture::refused(Limits {
+        max_stream_tx_bytes: Some(cap),
+        ..small_limits()
+    });
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    let text = error.to_string();
+    assert!(
+        text.contains(&cap.to_string()) && text.contains(&MIN_STREAM_TX_BYTES.to_string()),
+        "{text}"
+    );
 }

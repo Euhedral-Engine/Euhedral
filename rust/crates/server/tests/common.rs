@@ -9,14 +9,14 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use euhedral_inference_api_server::scripted::MODEL_ID;
+use euhedral_inference_api_server::signal::Signal;
 
 /// The bound of a test that waits for something that never happens: a hang guard, not a speed limit. No test passes or
 /// fails on how fast the host ran it, so the bound is long enough that a loaded host never reaches it.
-pub const HANG_GUARD: Duration = Duration::from_secs(600);
+pub const HANG_GUARD: Duration = Duration::from_secs(120);
 
 /// The address a client connects to for a server that listens on `addr`: the loopback address where it listens on every
 /// address.
@@ -134,20 +134,30 @@ pub fn chat(stream: bool, max_tokens: u32) -> String {
     )
 }
 
-/// The value of the gauge `name` on the metrics page.
-pub fn gauge(addr: SocketAddr, name: &str) -> Option<f64> {
-    let page = exchange(addr, "GET", "/metrics", None);
-    page.lines()
-        .filter(|line| line.starts_with(name) && !line.starts_with('#'))
-        .find_map(|line| line.rsplit(' ').next()?.parse().ok())
+/// A streaming chat request sent over a connection that is returned once the server has sent the head of its answer:
+/// the generation was opened and the stream is running. The connection stays open for the caller to read on.
+pub fn started_stream(addr: SocketAddr, body: &str) -> TcpStream {
+    let mut stream = TcpStream::connect_timeout(&reach(addr), HANG_GUARD).expect("a connection");
+    stream.set_read_timeout(Some(HANG_GUARD)).expect("a read bound");
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).expect("the request");
+    let mut head = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        let count = stream
+            .read(&mut chunk)
+            .expect("the head of the answer, within the hang guard");
+        assert!(count > 0, "the server closed before it answered");
+        head.extend_from_slice(&chunk[..count]);
+    }
+    stream
 }
 
-/// Polls `check` until it holds: the server offers no event for what the tests wait on (a gauge, a closed listener),
-/// so the only bound is the hang guard.
-pub fn until(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + HANG_GUARD;
-    while !check() {
-        assert!(Instant::now() < deadline, "never happened: {what}");
-        sleep(Duration::from_millis(10));
-    }
+/// Blocks until `condition` holds, re-checked each time `signal` reports a change. Fails with `what` when it never
+/// does within the hang guard.
+pub fn until(what: &str, signal: &Signal, condition: impl FnMut() -> bool) {
+    assert!(signal.wait(HANG_GUARD, condition), "never happened: {what}");
 }

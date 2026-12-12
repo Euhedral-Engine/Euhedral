@@ -66,6 +66,7 @@ See [Docker deployment](DEPLOYMENT.md) for both formats and the cutover checks.
 | `server.requests.max-queued` | 16 | Requests waiting while every generation slot is busy; more are refused with 503. |
 | `server.requests.max-body-size` | 1MiB | Request body limit (413 beyond). |
 | `server.requests.timeout` | 30m | Per-request limit. |
+| `server.requests.max-stream-buffer` | auto | Most bytes of a streamed reply the server holds unsent for one client. A client whose stream fills it is dropped: its generation is cancelled and its stream reset. `auto` is no cap (the client's own flow control limits the stream). The server refuses to start with a value below 16KiB, and a single event larger than the value drops its stream. |
 
 The machine needs only the NVIDIA driver: each platform's server bundle (`euhedral-server-linux-x64`,
 `euhedral-server-windows-x64`) carries the CUDA runtime, NVRTC and the CUDA headers the kernels compile against.

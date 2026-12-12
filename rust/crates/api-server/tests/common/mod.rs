@@ -7,7 +7,7 @@
     reason = "test fixture: the test thread is not a lattice worker; it waits on a channel with a bound"
 )]
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::mem::take;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::slice::Iter;
@@ -47,7 +47,7 @@ pub fn once(work: impl FnOnce() + Send + 'static) -> FrameBox {
 
 /// The bound of a test that waits for something that never happens: a hang guard, not a speed limit. No test passes or
 /// fails on how fast the host ran it, so the bound is long enough that a loaded host never reaches it.
-pub const HANG_GUARD: Duration = Duration::from_secs(600);
+pub const HANG_GUARD: Duration = Duration::from_secs(120);
 
 /// A lattice on at most `cpus` of the CPUs this process may use (`None`: the default worker count).
 pub fn lattice(cpus: Option<usize>) -> Arc<ControlPlaneLattice> {
@@ -329,6 +329,24 @@ impl Fixture {
         (fixture, stepped)
     }
 
+    /// The error a server refuses to start with on `limits`.
+    pub fn refused(limits: Limits) -> io::Error {
+        let lattice = lattice(Some(2));
+        let backend = ScriptedBackend::on(&lattice);
+        let config = ApiConfig {
+            address: "127.0.0.1:0".parse().expect("an address"),
+            limits,
+            backend,
+            defaults: RequestDefaults::default(),
+            io: None,
+            clock: Clock::wall(),
+            created_at: CREATED,
+        };
+        let refusal = start(&lattice, config).expect_err("a refusal");
+        lattice.close();
+        refusal
+    }
+
     fn build(limits: Limits, cpus: Option<usize>, report: EngineReport, clock: Clock) -> Fixture {
         let lattice = lattice(cpus);
         let backend = ScriptedBackend::on(&lattice);
@@ -354,6 +372,16 @@ impl Fixture {
             client,
             io,
         }
+    }
+
+    /// Blocks until `condition` holds, re-checked each time the backend or admission reports a change. Fails with
+    /// `what` if it never does.
+    pub fn until(&self, what: &str, condition: impl FnMut() -> bool) {
+        assert!(
+            self.backend.signal().wait(HANG_GUARD, condition),
+            "never happened: {what}; admission {:?}",
+            self.server.admission().counts()
+        );
     }
 
     /// One request over HTTP/1.1, and the answer or the client's error.

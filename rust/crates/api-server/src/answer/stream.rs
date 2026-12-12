@@ -120,8 +120,9 @@ impl Streamer {
     }
 
     /// Ends the body: the waiting events, then the in-stream `error` if there is one, then the end of the stream. A
-    /// client that is gone, or that was dropped, gets the stream reset instead.
-    pub(super) fn end(mut self, error: Option<&ApiError>) {
+    /// client that is gone, or that was dropped, gets the stream reset instead. Returns whether the stream was
+    /// completed, `false` when it was reset.
+    pub(super) fn end(mut self, error: Option<&ApiError>) -> bool {
         let gone = error.is_some_and(|error| error.code == Some("client_closed"));
         if let Some(error) = error
             && !gone
@@ -130,8 +131,10 @@ impl Streamer {
         }
         if gone || !self.flush() {
             drop(self.sender.reset(ProtocolError::Canceled));
+            false
         } else {
             drop(self.sender.complete());
+            true
         }
     }
 }

@@ -23,6 +23,7 @@ use crate::backend::{
 };
 use crate::frames::once_or_refused;
 use crate::report::EngineReport;
+use crate::signal::Signal;
 
 /// The model id a scripted backend reports.
 pub const MODEL_ID: &str = "euhedral-test-model";
@@ -96,6 +97,7 @@ pub struct ScriptedBackend {
     reasoning_tokens: AtomicUsize,
     cached_prompt_tokens: AtomicUsize,
     prefill_quanta: AtomicUsize,
+    signal: Arc<Signal>,
 }
 
 /// How the grammar and schema checks of a scripted backend break.
@@ -144,6 +146,7 @@ impl ScriptedBackend {
             reasoning_tokens: AtomicUsize::new(0),
             cached_prompt_tokens: AtomicUsize::new(0),
             prefill_quanta: AtomicUsize::new(0),
+            signal: Arc::new(Signal::default()),
         })
     }
 
@@ -248,6 +251,12 @@ impl ScriptedBackend {
         self.generations.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The signal notified whenever a prompt was encoded or a generation opened, started, emitted, was cancelled or was
+    /// closed: wait on it for what a test needs to observe.
+    pub fn signal(&self) -> &Arc<Signal> {
+        &self.signal
+    }
+
     /// How many prompts were encoded.
     pub fn encoded(&self) -> usize {
         self.encoded.load(Ordering::Acquire)
@@ -277,6 +286,10 @@ impl ScriptedBackend {
 }
 
 impl Backend for ScriptedBackend {
+    fn observer(&self) -> Option<Arc<Signal>> {
+        Some(self.signal.clone())
+    }
+
     fn model_id(&self) -> &str {
         MODEL_ID
     }
@@ -299,6 +312,7 @@ impl Backend for ScriptedBackend {
 
     fn encode_prompt(&self, prompt: String, then: Next<Result<EncodedPrompt, BackendError>>) {
         self.encoded.fetch_add(1, Ordering::AcqRel);
+        self.signal.notify();
         if self.drop_continuations.load(Ordering::Acquire) {
             return;
         }
@@ -361,11 +375,13 @@ impl Backend for ScriptedBackend {
             emitted: AtomicUsize::new(0),
             close_count: AtomicUsize::new(0),
             started: Mutex::new(None),
+            signal: self.signal.clone(),
         });
         self.generations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(generation.clone());
+        self.signal.notify();
         Ok(generation)
     }
 }
@@ -389,6 +405,7 @@ pub struct ScriptedGeneration {
     close_count: AtomicUsize,
     /// The prompt text and the token budget `generate` was called with.
     started: Mutex<Option<(String, usize)>>,
+    signal: Arc<Signal>,
 }
 
 impl Debug for ScriptedGeneration {
@@ -419,6 +436,7 @@ impl ScriptedGeneration {
             Some(listener) => {
                 self.emitted.fetch_add(1, Ordering::AcqRel);
                 listener.text(text);
+                self.signal.notify();
                 true
             }
             None => false,
@@ -572,6 +590,7 @@ impl Run {
             generation.emitted.fetch_add(1, Ordering::AcqRel);
             self.index += 1;
             self.listener.text(&chunk);
+            generation.signal.notify();
         }
         drop(generation.sink.offer(once_or_refused(
             move |ran| if ran { self.step() } else { self.refuse() },
@@ -601,6 +620,7 @@ impl Run {
 impl Generation for ScriptedGeneration {
     fn generate(&self, prompt: EncodedPrompt, max_new_tokens: usize, listener: Box<dyn TextListener>) {
         *self.started.lock().unwrap_or_else(PoisonError::into_inner) = Some((prompt.text, max_new_tokens));
+        self.signal.notify();
         match &self.fault {
             Some(LaunchFault::Fail(reason)) => {
                 let mut listener = listener;
@@ -611,6 +631,7 @@ impl Generation for ScriptedGeneration {
         }
         if self.script == Script::Hung {
             *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(listener);
+            self.signal.notify();
             return;
         }
         // The step frames hold the generation until the last one.
@@ -636,6 +657,7 @@ impl Generation for ScriptedGeneration {
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.signal.notify();
     }
 
     fn is_cancelled(&self) -> bool {
@@ -644,5 +666,6 @@ impl Generation for ScriptedGeneration {
 
     fn close(&self) {
         self.close_count.fetch_add(1, Ordering::AcqRel);
+        self.signal.notify();
     }
 }

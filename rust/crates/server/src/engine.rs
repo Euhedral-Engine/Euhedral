@@ -87,13 +87,13 @@ fn started(host: EngineHost) -> Started {
         backend: host.backend(),
         io: host.runtime().map(|runtime| runtime.io().clone()),
         // The engine's shutdown closes the backend, then the lattice, and returns when the device memory is freed or
-        // the owner's deadline is spent, saying what it left. A forced close has no time left.
+        // the engine says why it was kept.
         shutdown: Box::new(move |close| {
-            let window = match close {
-                Close::Graceful(deadline) => deadline.saturating_duration_since(Instant::now()),
-                Close::Forced => Duration::ZERO,
-            };
-            host.shutdown(window).map_err(|error| error.to_string())
+            match close {
+                Close::Graceful(deadline) => host.shutdown(deadline.saturating_duration_since(Instant::now())),
+                Close::Forced => host.shutdown_forced(),
+            }
+            .map_err(|error| error.to_string())
         }),
     }
 }

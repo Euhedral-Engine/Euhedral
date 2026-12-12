@@ -12,8 +12,8 @@ mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{sleep, spawn, yield_now};
-use std::time::{Duration, Instant};
+use std::thread::spawn;
+use std::time::Duration;
 
 use common::{HANG_GUARD, Stepped, lattice, small_limits};
 use euhedral_core::control_plane::ControlPlaneLattice;
@@ -130,6 +130,7 @@ impl Rig {
         let clock = Stepped::new();
         let timers = Arc::new(Timers::attach(&lattice, clock.clock()).expect("the timers are attached"));
         let admission = Admission::new(backend.clone(), &limits, sink.clone(), timers.clone());
+        admission.notify_on(backend.signal().clone());
         let (sender, events) = channel();
         Rig {
             lattice,
@@ -180,13 +181,13 @@ impl Rig {
         events
     }
 
-    /// Waits until `condition` holds, for as long as the test may take.
+    /// Blocks until `condition` holds, re-checked after each turn of admission.
     fn until(&self, what: &str, condition: impl Fn(&Rig) -> bool) {
-        let end = Instant::now() + HANG_GUARD;
-        while !condition(self) {
-            assert!(Instant::now() < end, "never: {what}; {:?}", self.admission.counts());
-            sleep(Duration::from_millis(1));
-        }
+        assert!(
+            self.backend.signal().wait(HANG_GUARD, || condition(self)),
+            "never: {what}; {:?}",
+            self.admission.counts()
+        );
     }
 
     /// Waits until a turn left `active` entries running and `waiting` waiting.
@@ -569,6 +570,29 @@ fn drain_refuses_new_offers_and_completes_when_what_is_in_flight_ended() {
 }
 
 #[test]
+fn a_drain_admits_a_request_that_arrived_before_it_and_refuses_one_that_arrived_after() {
+    let rig = Rig::new(1, limits(4));
+    let arrived = rig.clock.now();
+    rig.clock.advance(Duration::from_millis(1));
+    let (done, drained) = channel();
+    rig.admission.drain(move || done.send(()).unwrap_or_default());
+    drained
+        .recv_timeout(HANG_GUARD)
+        .expect("the drain completed with nothing in flight");
+    let early = rig.probe(0);
+    rig.admission.offer_at(early.clone(), arrived);
+    assert_eq!(
+        rig.next(),
+        Event::Started(0),
+        "a request accepted before the drain is served"
+    );
+    rig.offer(1);
+    assert_eq!(rig.next(), Event::Refused(1, ApiError::shutting_down()));
+    early.finish();
+    rig.finish();
+}
+
+#[test]
 fn drain_with_nothing_in_flight_completes_at_once_and_a_second_drain_too() {
     let rig = Rig::new(1, limits(4));
     for _ in 0..2 {
@@ -672,7 +696,7 @@ impl Entry for Quick {
 
 /// Offers `threads * each` quick entries from as many threads, calling `meanwhile` once part of them is in.
 fn flood(rig: &Rig, threads: usize, each: usize, meanwhile: impl FnOnce()) -> Vec<Event> {
-    let offered = Arc::new(AtomicUsize::new(0));
+    let (offered, offers) = channel();
     let posters: Vec<_> = (0..threads)
         .map(|thread| {
             let admission = rig.admission.clone();
@@ -685,18 +709,15 @@ fn flood(rig: &Rig, threads: usize, each: usize, meanwhile: impl FnOnce()) -> Ve
                         name,
                         events: events.clone(),
                     }));
-                    offered.fetch_add(1, Ordering::AcqRel);
+                    offered.send(()).ok();
                 }
             })
         })
         .collect();
-    let began = Instant::now();
-    while offered.load(Ordering::Acquire) < threads * each / 4 {
-        assert!(
-            began.elapsed() < HANG_GUARD,
-            "a quarter of the entries were never offered"
-        );
-        yield_now();
+    for _ in 0..threads * each / 4 {
+        offers
+            .recv_timeout(HANG_GUARD)
+            .expect("a quarter of the entries were never offered");
     }
     meanwhile();
     for poster in posters {

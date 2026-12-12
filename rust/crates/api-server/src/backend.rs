@@ -17,6 +17,8 @@ use euhedral_inference_api_protocol::generation::GenerationRequest;
 
 use crate::endpoint::Endpoint;
 use crate::report::EngineReport;
+#[cfg(any(test, feature = "test-support"))]
+use crate::signal::Signal;
 
 /// The rest of a request, run with the outcome of one piece of work. It runs exactly once, on a worker, and must not
 /// wait; if the work cannot be offered to the lattice it runs with an error instead.
@@ -164,6 +166,12 @@ pub trait Backend: Send + Sync + 'static {
 
     /// The longest sequence in tokens, prompt plus completion.
     fn context_length(&self) -> usize;
+
+    /// The signal a test fixture backend offers for the server's admission and metrics to notify, when it has one.
+    #[cfg(any(test, feature = "test-support"))]
+    fn observer(&self) -> Option<Arc<Signal>> {
+        None
+    }
 
     /// How many generations may run at once: the sequences the engine holds. The service queues the rest.
     fn max_active_generations(&self) -> usize {

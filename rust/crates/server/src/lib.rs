@@ -12,7 +12,9 @@
 //!    included, run to their end. When the server reports it is empty before the deadline, it is released and the
 //!    backend closes gracefully ([`Close::Graceful`]) within what is left of the deadline.
 //! 3. When the deadline passes first, [`ApiServer::stop_now`] kills the connections and the backend closes by force
-//!    ([`Close::Forced`]), bottom up, and every generation ends. The server is released before the backend closes.
+//!    ([`Close::Forced`]), bottom up, and every generation ends. The server is released before the backend closes. The
+//!    kill waits for the transport's report for one more `server.shutdown-timeout`; a transport that does not report
+//!    in it is logged and the close goes on.
 //!
 //! This crate is a binary: its main thread may block, and does, only to wait for the stop request and for the server's
 //! report that it stopped. A packaged binary must be built with `-p euhedral-inference-server --bin euhedral-server`:
@@ -44,7 +46,7 @@ use euhedral_core::frames::FrameBox;
 use euhedral_graph::Clock;
 use euhedral_inference_api_server::{ApiConfig, Backend, Limits, RequestDefaults, start_on};
 use euhedral_inference_runtime::OnceFrame;
-use euhedral_inference_settings::{Settings, load};
+use euhedral_inference_settings::{Auto, Settings, load};
 use euhedral_io::AsyncIo;
 use socket2::{Domain, Socket, Type};
 
@@ -165,6 +167,10 @@ pub fn limits(settings: &Settings) -> Limits {
         max_body_bytes: usize::try_from(requests.max_body_size.bytes()).unwrap_or(usize::MAX),
         max_queued: usize::try_from(requests.max_queued).unwrap_or(usize::MAX),
         request_limit: requests.timeout,
+        max_stream_tx_bytes: match requests.max_stream_buffer {
+            Auto::Auto => None,
+            Auto::Value(size) => Some(usize::try_from(size.bytes()).unwrap_or(usize::MAX)),
+        },
         ..Limits::default()
     }
 }
@@ -301,8 +307,11 @@ pub fn serve(
             log::warn!("the requests in flight did not end within {timeout:?}: closing by force");
             let (killed, connections) = channel();
             server.stop_now(report(killed));
-            // The connections are killed before anything below closes; the generations are the backend's to end.
-            connections.recv().ok();
+            // The connections are killed before anything below closes; the generations are the backend's to end. The
+            // kill gets one more window of the same length: what does not report in it is left to the close below.
+            if connections.recv_timeout(timeout).is_err() {
+                log::warn!("the transport did not report that its connections were killed within {timeout:?}");
+            }
             server.release();
             stop_backend(shutdown, Close::Forced);
         }

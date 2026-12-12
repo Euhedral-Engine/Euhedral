@@ -512,6 +512,9 @@ fn leaves() -> Vec<Leaf> {
         fixed("server.requests.timeout", |s, t| {
             assign!(s.server.requests.timeout, duration(t, true))
         }),
+        optional("server.requests.max-stream-buffer", |s, t| {
+            assign!(s.server.requests.max_stream_buffer, auto_or(t, |t| size(t, 1)))
+        }),
         fixed("context.max-tokens", |s, t| {
             assign!(s.context.max_tokens, int(t, 1, COUNT_MAX))
         }),

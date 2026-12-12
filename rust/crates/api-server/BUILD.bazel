@@ -62,6 +62,7 @@ rust_test(
     crate_features = ["test-support"],
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/engine:euhedral_inference_engine",
         "//rust/crates/test-support:test_support",
         "@euhedral_crates//:crc32fast",
         "@euhedral_crates//:serde_json",
@@ -79,6 +80,7 @@ rust_doc_test(
     crate = ":euhedral_inference_api_server",
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/engine:euhedral_inference_engine",
         "//rust/crates/test-support:test_support",
         "@euhedral_crates//:crc32fast",
         "@euhedral_crates//:serde_json",
