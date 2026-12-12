@@ -23,10 +23,11 @@ use euhedral_graph::{
 };
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::{TensorTable, WeightFormat, WeightLayout};
-use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
-use euhedral_inference_engine::model::{LayerKind, ModelConfig, Residence, WeightRef, object_key};
 use euhedral_inference_engine::plan::{DECODE_MAX_ROWS, Formats, Plan, StageKind, View, WeightLookup};
-use euhedral_inference_engine::residency::planner::{ResidencyPlan, plan as residency};
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
+use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency};
+use euhedral_inference_model::weights::{Residence, WeightRef, object_key};
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{ModelSettings, Settings, TrellisKernelSettings};
@@ -35,7 +36,7 @@ mod common;
 
 use common::{config, dflash2_config, dflash2_table_without, rco_table, settings};
 
-use euhedral_inference_engine::model::{LayerIndex, Role};
+use euhedral_inference_model::weights::{LayerIndex, Role};
 
 struct Described(HashMap<(LayerIndex, Role), WeightRef>);
 

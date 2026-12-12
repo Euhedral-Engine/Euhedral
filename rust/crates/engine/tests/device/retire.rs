@@ -44,24 +44,27 @@ use euhedral_graph::{
     QuantumOutcome, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
     UnitGuard,
 };
+use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, KernelOps, LaneOps, PinnedPool, SubmitMode};
-use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
-use euhedral_inference_engine::kernels::kernel_sources;
-use euhedral_inference_engine::model::{LayerIndex, LayerKind, ModelConfig, Residence, Role, WeightRef, object_key};
 use euhedral_inference_engine::plan::{Formats, Plan, WeightLookup};
 use euhedral_inference_engine::quantum::Executor;
-use euhedral_inference_engine::residency::planner::plan as residency_plan;
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::SelectionPool;
 use euhedral_inference_engine::stages::{
     DenseQuantum, InputRecordRef, LaneTable, Placed, QuantumKind, StageLaunch, submit_on,
 };
-use euhedral_inference_engine::state::attention::AttentionScratch;
-use euhedral_inference_engine::state::gdn::GdnStates;
-use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
-use euhedral_inference_engine::state::released::ReleasedBuffers;
-use euhedral_inference_engine::state::{SequenceDevice, SequenceState};
-use euhedral_inference_engine::workspace::{Workspace, WorkspaceRows};
+use euhedral_inference_engine::state::SequenceState;
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
+use euhedral_inference_model::kernels::kernel_sources;
+use euhedral_inference_model::residency::planner::plan as residency_plan;
+use euhedral_inference_model::state::SequenceDevice;
+use euhedral_inference_model::state::attention::AttentionScratch;
+use euhedral_inference_model::state::gdn::GdnStates;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
+use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef, object_key};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::WorkspaceRows;
 use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{KvFormat, ModelSettings, Settings, TrellisKernelSettings};
 

@@ -30,8 +30,8 @@ use euhedral_inference_engine::generation::{
     ConstraintError, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
     TokenConstraint,
 };
-use euhedral_inference_engine::sampling::{SamplingConfig, TokenFilter};
 use euhedral_inference_engine::stages::QuantumKind;
+use euhedral_inference_model::sampling::{SamplingConfig, TokenFilter};
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{ModelSettings, Settings};
 

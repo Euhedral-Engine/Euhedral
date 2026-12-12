@@ -15,8 +15,8 @@ use euhedral_graph::{LaneId, LanePool};
 use euhedral_inference_cuda::lanes::{open_device, open_lane_set};
 use euhedral_inference_cuda::launch::load::load;
 use euhedral_inference_cuda::{CudaLibrary, DevicePtr, PinnedBuffer};
-use euhedral_inference_engine::kernels::kernel_sources;
 use euhedral_inference_engine::stages::LaneTable;
+use euhedral_inference_model::kernels::kernel_sources;
 use euhedral_inference_settings::{ModelSettings, Settings};
 
 /// The lanes of a test: `compute` lanes with ids from 0, then the owner's lane, which graphs are not

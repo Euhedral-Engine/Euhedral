@@ -45,26 +45,29 @@ use euhedral_gpu::{GraphStats, Ran};
 use euhedral_graph::{
     Completions, DEFAULT_RETRY_BACKSTOP, GraphRuntime, Lake, LanePool, Marker, QuantumOutcome, RetryCounts, UnitGuard,
 };
+use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DeviceBuffer, LaneOps, PinnedPool, SubmitMode};
-use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
-use euhedral_inference_engine::model::dflash2::Dflash2Config;
-use euhedral_inference_engine::model::{
-    LayerIndex, LayerKind, MTP_ATTENTION_PACK, ModelConfig, Residence, Role, WeightRef, object_key,
-};
 use euhedral_inference_engine::plan::{Formats, Plan, View, WeightLookup};
 use euhedral_inference_engine::quantum::{CaptureKey, Executor};
-use euhedral_inference_engine::residency::planner::{ResidencyPlan, nvfp4, plan as residency_plan};
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::{RowReadback, SelectedRows, SelectionPool};
 use euhedral_inference_engine::stages::{
     DenseQuantum, DraftSeed, DraftTokenWrite, InputRecordRef, LaneTable, QuantumKind, SequenceRefs,
 };
-use euhedral_inference_engine::state::attention::{AttentionScratch, DrafterBuffers};
-use euhedral_inference_engine::state::gdn::GdnStates;
-use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
-use euhedral_inference_engine::state::released::ReleasedBuffers;
-use euhedral_inference_engine::state::{ReserveEpochError, SequenceDevice, SequenceState};
-use euhedral_inference_engine::workspace::{BufferSlot, Workspace, WorkspaceRows};
+use euhedral_inference_engine::state::{ReserveEpochError, SequenceState};
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::dflash2::Dflash2Config;
+use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
+use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency_plan};
+use euhedral_inference_model::state::SequenceDevice;
+use euhedral_inference_model::state::attention::{AttentionScratch, DrafterBuffers};
+use euhedral_inference_model::state::gdn::GdnStates;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
+use euhedral_inference_model::weights::MTP_ATTENTION_PACK;
+use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef, object_key};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{KvFormat, ModelSettings, Settings, TrellisKernelSettings};

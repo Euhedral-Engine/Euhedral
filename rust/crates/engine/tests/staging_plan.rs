@@ -14,15 +14,17 @@ use std::sync::Arc;
 
 use euhedral_graph::{Completions, LaneId};
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, HostWeightsArena};
-use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
-use euhedral_inference_engine::model::{LayerIndex, ModelConfig, Residence, Role, WeightRef, Weights, object_key};
 use euhedral_inference_engine::plan::{
     DECODE_MAX_ROWS, Formats, Plan, PlanBuildError, StageKind, StagingRing, View, WeightLookup,
 };
 use euhedral_inference_engine::residency::disk::{DiskReader, ReadDone, ReadPort, ReadSpec};
-use euhedral_inference_engine::residency::offload::WindowGeometry;
-use euhedral_inference_engine::residency::planner::{ResidencyPlan, plan as residency};
+use euhedral_inference_engine::residency::weights::Weights;
 use euhedral_inference_engine::stages::transfer::DiskTier;
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
+use euhedral_inference_model::residency::offload::WindowGeometry;
+use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency};
+use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef, object_key};
 use euhedral_inference_settings::TrellisKernelSettings;
 
 mod common;

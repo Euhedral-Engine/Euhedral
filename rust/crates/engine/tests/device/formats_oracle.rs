@@ -17,7 +17,7 @@
 use crate::common;
 use crate::linear_gpu;
 
-use euhedral_inference_engine::formats::{LinearFormat, LinearMode, Nvfp4Linear, Q3Linear, TrellisLinear};
+use euhedral_inference_model::formats::{LinearFormat, LinearMode, Nvfp4Linear, Q3Linear, TrellisLinear};
 use linear_gpu::{Artifact, Random, Rig, activations, compressed_head, rig, synthetic_trellis, upload, values};
 
 const PLAIN: LinearMode = LinearMode {

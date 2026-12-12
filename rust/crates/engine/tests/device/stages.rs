@@ -42,12 +42,11 @@ use euhedral_graph::{
     Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, Lake, LaneId, LanePool, Marker,
     QuantumOutcome, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
+use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_cuda::{
     CudaError, CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, LaneOps, PinnedPool, SubmitMode,
 };
 use euhedral_inference_edrl::{LayerType, ModelMetadata, TensorDataType, WeightFormat, WeightLayout};
-use euhedral_inference_engine::formats::{LinearFormat, LinearMode, ScratchRegion, TokenEmbedding};
-use euhedral_inference_engine::model::{ModelConfig, Residence, WeightRef};
 use euhedral_inference_engine::stages::attention::{AttentionCausal, KvAppend, KvSource, QkNormRope};
 use euhedral_inference_engine::stages::elementwise::{ResidualAdd, Swiglu};
 use euhedral_inference_engine::stages::embed::Embed;
@@ -60,12 +59,17 @@ use euhedral_inference_engine::stages::{
     DenseQuantum, DraftSeed, DraftTokenWrite, InputRecordRef, LaneTable, Launch, QuantumError, QuantumKind,
     SequenceRefs,
 };
-use euhedral_inference_engine::state::attention::AttentionScratch;
-use euhedral_inference_engine::state::gdn::GdnStates;
-use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
-use euhedral_inference_engine::state::released::ReleasedBuffers;
-use euhedral_inference_engine::state::{KvView, SequenceDevice, SequenceState};
-use euhedral_inference_engine::workspace::{BufferSlot, Workspace, WorkspaceRows};
+use euhedral_inference_engine::state::SequenceState;
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::formats::{LinearFormat, LinearMode, ScratchRegion, TokenEmbedding};
+use euhedral_inference_model::state::SequenceDevice;
+use euhedral_inference_model::state::attention::AttentionScratch;
+use euhedral_inference_model::state::gdn::GdnStates;
+use euhedral_inference_model::state::kv::KvView;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
+use euhedral_inference_model::weights::{Residence, WeightRef};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{Auto, GdnPromptRecurrence, KvFormat, ModelSettings, Settings};

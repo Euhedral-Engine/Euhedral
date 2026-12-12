@@ -33,20 +33,21 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_gpu::cuda::CudaQueue;
 use euhedral_graph::{Completions, DEFAULT_RETRY_BACKSTOP, GraphRuntime, Lake, LaneId, RetryCounts, UnitGuard};
+use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, LaneOps, PinnedBuffer, PinnedPool};
 use euhedral_inference_engine::generation::Spawn;
-use euhedral_inference_engine::model::{LayerKind, ModelConfig};
 use euhedral_inference_engine::prefix::{
     CacheSpec, CheckpointLayout, Copier, PrefixCacheHandle, SequenceAddresses, Submit, open_prefix_cache,
 };
 use euhedral_inference_engine::stages::SequenceRefs;
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::SelectionPool;
-use euhedral_inference_engine::state::attention::AttentionScratch;
-use euhedral_inference_engine::state::gdn::GdnStates;
-use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
-use euhedral_inference_engine::state::released::ReleasedBuffers;
-use euhedral_inference_engine::state::{SequenceDevice, SequenceId, SequenceState};
+use euhedral_inference_engine::state::SequenceState;
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::state::attention::AttentionScratch;
+use euhedral_inference_model::state::gdn::GdnStates;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
+use euhedral_inference_model::state::{SequenceDevice, SequenceId};
 use euhedral_inference_runtime::lattice_config;
 use euhedral_inference_settings::{ByteSize, KvFormat, ModelSettings, PrefixCacheSettings, Settings};
 use typed::Typed;

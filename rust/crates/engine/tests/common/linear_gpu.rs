@@ -30,8 +30,8 @@ use euhedral_inference_edrl::{
     Header, ReadPlan, Region, TensorDataType, TensorTable, TokenizerFooter, TrellisCompanions, WeightFormat,
     WeightLayout, content_end,
 };
-use euhedral_inference_engine::formats::{LinearFormat, LinearMode, ScratchRegion};
-use euhedral_inference_engine::model::{Residence, TrellisParts, WeightRef};
+use euhedral_inference_model::formats::{LinearFormat, LinearMode, ScratchRegion};
+use euhedral_inference_model::weights::{Residence, TrellisParts, WeightRef};
 
 use crate::typed::Typed;
 
