@@ -32,7 +32,7 @@ use super::ple::PleRows;
 use super::quantum::{FlashQuantum, Scoring};
 use super::startup::FlashModel;
 use super::step::{Buckets, FlashStep};
-use crate::generation::Address;
+use crate::generation::{Address, CancelHandle};
 use crate::runtime::Core;
 use crate::stages::sampling::{RowReadback, Selection};
 use crate::stages::{Outcome, conclude};
@@ -228,10 +228,10 @@ impl DeviceStepper {
         self.attention_layers
     }
 
-    /// Builds the quantum of `step` and starts it. The owner lane's one submission reserves the cache rows (after
+    /// Builds the quantum of `step` for the request `cancel` ends, and starts it. The owner lane's one submission reserves the cache rows (after
     /// zeroing the state of a request's first chunk), uploads the input record and frees the buffers the caches let go
     /// of.
-    fn launch(&mut self, step: &Step) -> Result<(), String> {
+    fn launch(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String> {
         let rows = u32::try_from(step.tokens.len()).map_err(|_| "a chunk of too many rows".to_owned())?;
         let bucket = self.buckets.bucket_for(rows).map_err(|error| error.to_string())?;
         let layout = self
@@ -277,6 +277,7 @@ impl DeviceStepper {
                     mode,
                     config,
                     core.lane_table().clone(),
+                    cancel.clone(),
                 )
                 .map_err(|error| error.to_string())?;
                 quantum.prepare(&core.pool, lane).map_err(|error| error.to_string())?;
@@ -316,9 +317,9 @@ fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Retired {
 }
 
 impl Stepper for DeviceStepper {
-    fn begin(&mut self, step: &Step) -> Result<(), String> {
+    fn begin(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String> {
         self.flight = None;
-        self.launch(step)
+        self.launch(step, cancel)
     }
 
     fn selected(&self) -> Option<u32> {

@@ -11,7 +11,7 @@
 //! copies from and to the staging memory have retired.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use euhedral_graph::StageError;
 use euhedral_inference_cuda::{CudaError, PinnedBuffer, PinnedPool, PooledPinned};
@@ -25,7 +25,6 @@ use euhedral_inference_runtime::Handoff;
 /// The experts of one planned block and the leases of those that arrived.
 #[derive(Debug)]
 pub struct BlockPlan {
-    cancel: Arc<AtomicBool>,
     rows: AtomicU32,
     pairs: AtomicU32,
     active: AtomicU32,
@@ -42,7 +41,6 @@ impl BlockPlan {
     pub fn new(max_active: u32) -> Self {
         let width = max_active as usize;
         Self {
-            cancel: Arc::new(AtomicBool::new(false)),
             rows: AtomicU32::new(0),
             pairs: AtomicU32::new(0),
             active: AtomicU32::new(0),
@@ -126,11 +124,6 @@ impl BlockPlan {
                     .saturating_sub(first),
             )
         })
-    }
-
-    /// The flag a request is cancelled by when the quantum has no flag of its own for it; it is never set.
-    pub fn spare_cancel(&self) -> &Arc<AtomicBool> {
-        &self.cancel
     }
 
     /// Stores the lease of the `index`-th active expert for its expert stage. A lease that cannot be stored (no such

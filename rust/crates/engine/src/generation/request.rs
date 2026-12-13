@@ -80,6 +80,11 @@ impl CancelHandle {
         self.flag.store(true, Ordering::Relaxed);
     }
 
+    /// The flag the cancel sets, for work that ends a request's own steps when it is set.
+    pub(crate) fn flag(&self) -> &Arc<AtomicBool> {
+        &self.flag
+    }
+
     /// Whether a cancel was requested (it stays so after the generation ended).
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Relaxed)

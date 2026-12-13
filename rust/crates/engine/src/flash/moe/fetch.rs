@@ -74,7 +74,7 @@ impl<Q: MoeHost> Stage<Q> for MoeFetch {
                 }
             })
         };
-        let cancel = quantum.cancel_flag().unwrap_or_else(|| Arc::clone(plan.spare_cancel()));
+        let cancel = quantum.cancel_flag();
         let id = ExpertId {
             bank: self.layer.bank(),
             expert,

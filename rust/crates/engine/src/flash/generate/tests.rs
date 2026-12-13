@@ -35,7 +35,7 @@ struct Fake {
 }
 
 impl Stepper for Fake {
-    fn begin(&mut self, step: &Step) -> Result<(), String> {
+    fn begin(&mut self, step: &Step, _cancel: &CancelHandle) -> Result<(), String> {
         let mut device = self.device.lock().unwrap();
         if let Some(why) = device.refuse_begin.clone() {
             return Err(why);
@@ -480,6 +480,26 @@ fn a_cancel_ends_the_request_at_the_next_boundary() {
     // The quantum in flight finished; no further one began.
     assert_eq!(rig.begun().len(), 1);
     let told = rig.told();
+    assert_eq!(told[told.len() - 1], "finished Cancelled 0");
+}
+
+#[test]
+fn a_quantum_of_a_request_cancelled_in_flight_is_discarded_and_gives_no_token() {
+    let mut rig = rig(8, 64);
+    rig.select(7);
+    let cancel = CancelHandle::default();
+    assert!(rig.owner.begin(request(&rig, &[1], 3, &[]), cancel.clone()).is_ok());
+    cancel.cancel();
+    rig.retire(&[10]);
+    let device = rig.device.lock().unwrap();
+    assert_eq!(device.discarded, 1);
+    assert!(
+        device.committed.is_empty(),
+        "the rows of a cancelled quantum are not kept"
+    );
+    drop(device);
+    let told = rig.told();
+    assert!(!told.iter().any(|line| line.starts_with("token")), "{told:?}");
     assert_eq!(told[told.len() - 1], "finished Cancelled 0");
 }
 

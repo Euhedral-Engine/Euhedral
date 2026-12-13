@@ -50,9 +50,10 @@ pub struct Step {
 
 /// The device side of one sequence, as the owner uses it.
 pub trait Stepper: Send + 'static {
-    /// Starts the quantum of `step` at the sequence's position. Its retirement is posted as [`Message::Retired`]
+    /// Starts the quantum of `step` at the sequence's position, for the request `cancel` ends: once it is cancelled the
+    /// quantum's experts are neither fetched nor run, so its rows are not valid. Its retirement is posted as [`Message::Retired`]
     /// (also when it failed); a refusal here means nothing was started and nothing will be posted.
-    fn begin(&mut self, step: &Step) -> Result<(), String>;
+    fn begin(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String>;
     /// The token the retired quantum's argmax chose; `None` when no logit could be selected.
     fn selected(&self) -> Option<u32>;
     /// The BF16 bytes of the retired quantum's logits row.
@@ -323,7 +324,7 @@ impl<S: Stepper> FlashOwner<S> {
             prefill,
             admitted: Instant::now(),
         });
-        if let Err(why) = self.stepper.begin(&step) {
+        if let Err(why) = self.stepper.begin(&step, &run.cancel) {
             if let Some(run) = self.run.as_mut() {
                 run.flight = None;
             }
@@ -339,6 +340,11 @@ impl<S: Stepper> FlashOwner<S> {
             Ok(context) => context,
             Err(why) => return self.fail(why),
         };
+        // A cancelled request's experts were skipped from some step on: the rows are not valid and are not kept.
+        if run.cancel.is_cancelled() {
+            self.stepper.discard();
+            return self.end(FinishReason::Cancelled);
+        }
         if let Err(why) = self.stepper.commit(&next_context) {
             return self.fail(format!("the quantum's rows were not committed: {why}"));
         }

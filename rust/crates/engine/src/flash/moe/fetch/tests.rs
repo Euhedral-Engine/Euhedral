@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use euhedral_graph::testing::{FakeTimeline, GateEvent, StageHarness};
 
@@ -56,7 +56,7 @@ fn a_fetch_past_the_experts_of_the_block_completes_without_a_request() {
 fn a_fetch_of_a_stopped_quantum_asks_for_nothing() {
     let rig = rig(Source::default());
     let host = host(block());
-    host.stopped.store(true, Ordering::Relaxed);
+    host.cancel.store(true, Ordering::Relaxed);
     assert_eq!(pass(&rig, 0, &host), (true, false));
     assert_eq!(rig.source.pending(), 0);
 }
@@ -153,19 +153,25 @@ fn a_cancelled_arrival_releases_the_stage_without_a_lease() {
 }
 
 #[test]
-fn a_request_carries_the_flag_of_the_quantums_segment_when_it_has_one_and_the_blocks_otherwise() {
+fn a_request_carries_the_cancel_flag_of_the_quantum() {
     let rig = rig(Source::default());
-    let mut host = host(block());
-    let own = Arc::new(AtomicBool::new(false));
-    host.cancel = Some(Arc::clone(&own));
+    let host = host(block());
     pass(&rig, 0, &host);
-    assert!(Arc::ptr_eq(&rig.source.take(1).unwrap().cancel, &own));
-    host.cancel = None;
-    pass(&rig, 1, &host);
-    assert!(Arc::ptr_eq(
-        &rig.source.take(3).unwrap().cancel,
-        host.plan.as_ref().unwrap().spare_cancel()
-    ));
+    assert!(Arc::ptr_eq(&rig.source.take(1).unwrap().cancel, &host.cancel));
+}
+
+#[test]
+fn a_cancelled_flash_request_fetches_no_further_experts() {
+    let rig = rig(Source::default());
+    let host = host(block());
+    assert_eq!(pass(&rig, 0, &host), (false, true));
+    host.cancel.store(true, Ordering::Relaxed);
+    assert_eq!(pass(&rig, 1, &host), (true, false));
+    assert_eq!(
+        rig.source.pending(),
+        1,
+        "only the expert asked for before the cancel is pending"
+    );
 }
 
 #[test]
