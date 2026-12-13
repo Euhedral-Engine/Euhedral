@@ -55,6 +55,10 @@ pub struct Package {
     pub edition: String,
     /// The features the package is built with in the one world (sorted).
     pub features: Vec<String>,
+    /// Every feature the manifest declares (sorted), the values of `cfg(feature = ...)` in its sources.
+    pub declared_features: Vec<String>,
+    /// Whether the package has its own `clippy.toml`, the no-wait rules that Cargo applies to it.
+    pub no_wait: bool,
     pub lib: Option<Target>,
     pub bins: Vec<Target>,
     pub tests: Vec<Target>,
@@ -65,9 +69,18 @@ pub struct Package {
     pub test_modules: BTreeMap<String, Vec<String>>,
 }
 
+/// The `[workspace.lints]` tables: lint name and level, sorted by name.
+#[derive(Debug, Default)]
+pub struct Lints {
+    pub rust: Vec<(String, String)>,
+    pub clippy: Vec<(String, String)>,
+}
+
 #[derive(Debug)]
 pub struct Workspace {
     pub packages: Vec<Package>,
+    /// The lints every member takes with `[lints] workspace = true`.
+    pub lints: Lints,
 }
 
 impl Package {
@@ -239,6 +252,8 @@ pub fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
             version: text(package, "version")?.to_owned(),
             edition: text(package, "edition")?.to_owned(),
             features: features.remove(&name).unwrap_or_default().into_iter().collect(),
+            declared_features: declared_features(package),
+            no_wait: root.join(&dir).join("clippy.toml").is_file(),
             dir: dir.clone(),
             name,
             lib,
@@ -248,7 +263,54 @@ pub fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
         });
     }
     packages.sort_by(|a, b| a.dir.cmp(&b.dir));
-    Ok(Workspace { packages })
+    let manifest = root.join("rust/Cargo.toml");
+    let manifest = fs::read_to_string(&manifest).map_err(|error| format!("read {}: {error}", manifest.display()))?;
+    Ok(Workspace {
+        packages,
+        lints: workspace_lints(&manifest)?,
+    })
+}
+
+/// The features the package's manifest declares, sorted.
+fn declared_features(package: &Value) -> Vec<String> {
+    let mut names: Vec<String> = package
+        .get("features")
+        .and_then(Value::as_object)
+        .map(|features| features.keys().cloned().collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The `[workspace.lints.rust]` and `[workspace.lints.clippy]` tables of a manifest. Each entry must be `name = "level"`;
+/// any other form is refused.
+pub fn workspace_lints(manifest: &str) -> Result<Lints, String> {
+    let mut lints = Lints::default();
+    let mut section: Option<bool> = None;
+    for line in manifest
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        if line.starts_with('[') {
+            section = match line {
+                "[workspace.lints.rust]" => Some(true),
+                "[workspace.lints.clippy]" => Some(false),
+                _ => None,
+            };
+            continue;
+        }
+        let Some(is_rust) = section else { continue };
+        let level = line
+            .split_once('=')
+            .and_then(|(name, level)| Some((name.trim(), level.trim().strip_prefix('"')?.strip_suffix('"')?)))
+            .ok_or_else(|| format!("workspace lints: `{line}` is not `name = \"level\"`"))?;
+        let table = if is_rust { &mut lints.rust } else { &mut lints.clippy };
+        table.push((level.0.to_owned(), level.1.to_owned()));
+    }
+    lints.rust.sort();
+    lints.clippy.sort();
+    Ok(lints)
 }
 
 /// The includes that leave a package, and the sibling files each test names with `mod`.

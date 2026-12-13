@@ -42,7 +42,9 @@ bazel_dep(name = "rules_rust", version = "0.75.0")
 # moves when rules_rust is bumped, so this one has another name and from_cargo is pointed at it.
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
+    allocator_library = "@rules_rust//rust/private/cc:empty",
     edition = "2024",
+    extra_target_triples = ["aarch64-unknown-linux-gnu"],
     versions = ["1.99.1"],
 )
 use_repo(rust, "rust_toolchains")

@@ -114,8 +114,10 @@ fn generate(root: &Path, output: &Path) -> Result<(), String> {
             "--rust-edition",
             "2024",
             "--formatter",
-            "prettyplease",
+            "rustfmt",
+            "--rustfmt-configuration-file",
         ])
+        .arg(root.join("rust/rustfmt.toml"))
         .args(["--dynamic-loading", LIBRARY_STRUCT, "--dynamic-link-require-all"])
         .args(allowlist)
         .args(["--no-doc-comments", "--no-layout-tests"])

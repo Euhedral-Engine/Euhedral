@@ -1,6 +1,8 @@
-//! The unit test targets of a generated package file carry the `tests/unit` modules as compile data.
+//! The unit test targets of a generated package file carry the `tests/unit` modules as compile data; the device test
+//! targets carry the `gpu` and `external` tags; every target takes the workspace's lints.
 
 use super::*;
+use crate::model::workspace_lints;
 
 const UNIT_MODULES: &str = "\"tests/unit/**/*.rs\"";
 
@@ -18,6 +20,8 @@ fn package(lib: bool, bins: &[&str]) -> Package {
         version: "0.1.0".to_owned(),
         edition: "2024".to_owned(),
         features: Vec::new(),
+        declared_features: Vec::new(),
+        no_wait: true,
         lib: lib.then(|| target("sample", "src/lib.rs")),
         bins: bins.iter().map(|name| target(name, "src/main.rs")).collect(),
         tests: Vec::new(),
@@ -29,7 +33,10 @@ fn package(lib: bool, bins: &[&str]) -> Package {
 
 /// The text of the rule named `name` in the generated file of `package`.
 fn rule(package: Package, name: &str) -> Result<String, String> {
-    let workspace = Workspace { packages: Vec::new() };
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: Lints::default(),
+    };
     let file = package_file(&workspace, &package, &[])?;
     let needle = format!("name = \"{name}\"");
     file.split("\n)\n")
@@ -76,5 +83,77 @@ fn linux_dependency_is_selected_on_linux_and_android_only() -> Result<(), String
     assert!(text.contains("\"@platforms//os:android\": ["), "{text}");
     assert!(text.contains("\"//conditions:default\": []"), "{text}");
     assert!(!text.contains("@platforms//os:windows"), "{text}");
+    Ok(())
+}
+
+fn with_tests(name: &str, tests: &[&str]) -> Package {
+    let mut sample = package(true, &[]);
+    sample.name = name.to_owned();
+    sample.tests = tests
+        .iter()
+        .map(|test| target(test, &format!("tests/{test}.rs")))
+        .collect();
+    sample
+}
+
+#[test]
+fn device_test_carries_the_gpu_and_external_tags() -> Result<(), String> {
+    let text = rule(with_tests("euhedral-inference-cuda", &["gpu", "other"]), "gpu_test")?;
+    assert!(
+        text.contains("tags = [\n        \"gpu\",\n        \"external\",\n    ]"),
+        "{text}"
+    );
+    let host = rule(with_tests("euhedral-inference-cuda", &["gpu", "other"]), "other_test")?;
+    assert!(!host.contains("\"gpu\""), "{host}");
+    Ok(())
+}
+
+#[test]
+fn mixed_test_keeps_its_host_target_and_gains_a_device_one() -> Result<(), String> {
+    let sample = || with_tests("euhedral-inference-engine", &["staging_plan"]);
+    let host = rule(sample(), "staging_plan_test")?;
+    assert!(!host.contains("\"gpu\""), "{host}");
+    let device = rule(sample(), "staging_plan_device_test")?;
+    assert!(device.contains("\"gpu\","), "{device}");
+    assert!(device.contains("\"external\","), "{device}");
+    Ok(())
+}
+
+#[test]
+fn every_target_takes_the_workspace_lints() -> Result<(), String> {
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: workspace_lints(
+            "[workspace.lints.clippy]\nunwrap_used = \"warn\"\n[workspace.lints.rust]\nunsafe_code = \"deny\"\n",
+        )?,
+    };
+    let file = package_file(&workspace, &package(true, &[]), &[])?;
+    assert!(file.contains("\"unwrap_used\": \"warn\""), "{file}");
+    assert!(file.contains("\"unsafe_code\": \"deny\""), "{file}");
+    assert_eq!(file.matches("lint_config = \":lints\"").count(), 2, "{file}");
+    Ok(())
+}
+
+#[test]
+fn lint_that_is_not_a_plain_level_is_refused() {
+    let Err(error) = workspace_lints("[workspace.lints.rust]\nx = { level = \"warn\", priority = -1 }\n") else {
+        panic!("a lint table the model cannot express is refused");
+    };
+    assert!(error.contains("priority"), "{error}");
+}
+
+#[test]
+fn package_without_its_own_clippy_configuration_allows_the_no_wait_lints() -> Result<(), String> {
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: Lints::default(),
+    };
+    let mut sample = package(true, &[]);
+    sample.no_wait = false;
+    let text = package_file(&workspace, &sample, &[])?;
+    assert!(text.contains("\"disallowed_methods\": \"allow\""), "{text}");
+    assert!(text.contains("\"disallowed_types\": \"allow\""), "{text}");
+    let strict = package_file(&workspace, &package(true, &[]), &[])?;
+    assert!(!strict.contains("disallowed"), "{strict}");
     Ok(())
 }

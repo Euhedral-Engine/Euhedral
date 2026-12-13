@@ -34,7 +34,6 @@ pub mod shapes;
 pub mod types;
 
 /// The generated declarations of the C ABI (`cargo xtask bindings` rewrites this file).
-#[rustfmt::skip]
 #[allow(
     unsafe_op_in_unsafe_fn,
     missing_debug_implementations,

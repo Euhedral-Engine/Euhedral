@@ -22,10 +22,21 @@ Settings are looked up in this order: `EUHEDRAL_TEST_<KEY>` in the environment (
 `EUHEDRAL_TEST_QWEN_RCO_ARTIFACT`), then `~/.config/euhedral/test.properties` (or the file named by
 `EUHEDRAL_TEST_CONFIG`), then `gradle.properties` in the Gradle user home (`~/.gradle/gradle.properties`), kept as a fallback for existing setups. The native library is named by `euhedral.cuda.library` (`EUHEDRAL_TEST_CUDA_LIBRARY`), normally the `libeuhedral_cuda.so` that `cargo xtask native` builds under `build/native/linux-x64/lib/`.
 
-CI builds the device tests once and runs them in groups with `scripts/ci-device.py` (`pack` writes the archive,
-`run GROUP` runs one group, `check` fails unless every ignored test is in exactly one group). The groups keep the tests
-that load a model together, so an artifact loads once per group, and keep the Flash-Next groups apart, because their
-whole-model tests pin host memory sized from what the cgroup has left.
+The device tests are Bazel targets tagged `gpu` (and `external`), and CI runs them with `bazel test --config=gpu`,
+which runs the `#[ignore]`d tests optimised, with debug assertions and overflow checks on, and prints the output of
+each. The settings above reach them through the environment of the command (`EUHEDRAL_TEST_CUDA_LIBRARY`,
+`EUHEDRAL_NVRTC` as the path of `libnvrtc.so.13`, `LD_LIBRARY_PATH`, `EUHEDRAL_TEST_QWEN_RCO_ARTIFACT`,
+`EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES`): the home directory is not visible to a Bazel test.
+
+```bash
+bazel test --config=gpu //rust/crates/engine:device_test --test_arg=cancel::
+```
+
+CI runs the groups with `scripts/ci-device.py` (`run GROUP` runs one group and fails when a test skipped, except the
+tests whose artifact is not on the machine, which the script lists; `check` fails unless every module of the engine's
+device binary is in exactly one group). The groups keep the tests that load a model together, so an artifact loads
+once per group, and keep the Flash-Next groups apart, because their whole-model tests pin host memory sized from what
+the cgroup has left.
 
 Stop any serving container before running a device test.
 

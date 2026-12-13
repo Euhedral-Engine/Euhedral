@@ -177,7 +177,12 @@ class FailFastTest(unittest.TestCase):
 
     def test_every_job_ends_by_cancelling_the_run_when_it_fails(self):
         jobs = jobs_of((ROOT / ".gitea/workflows/ci.yaml").read_text())
-        reusable = [name for name, lines in jobs.items() if any(line.startswith("    uses: ") for line in lines)]
+        # A reusable workflow has no step of ours, and a job on a Bazel label gets no token: a `-failed` job cancels for both.
+        reusable = [
+            name
+            for name, lines in jobs.items()
+            if any(line.startswith("    uses: ") or re.fullmatch(r"    runs-on: arbiter-(docker|gpu)-bazel", line) for line in lines)
+        ]
         self.assertTrue(reusable, "the Bazel jobs are reusable workflows")
         for name, lines in jobs.items():
             if name in self.AGGREGATES or name in reusable:
