@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use checkpoint_support::World;
 use euhedral_inference_edrl::tiny::{DRAFTER_PROJECTION, PROJECTIONS, TOKENIZER, TinyArtifact};
-use euhedral_inference_edrl::{ArtifactGuard, GuardError, TableReplacement, compose_tables};
+use euhedral_inference_edrl::{ArtifactGuard, GuardError, TableReplacement, TensorTable, compose_tables};
 use euhedral_inference_edrl::{MAX_DRAFT_DEPTH, TokenizerTexts};
 use euhedral_inference_quantization::assemble::{
     ArtifactFile, AssembleError, Done, Request, SourceSet, View, run, view, write,
@@ -454,9 +454,7 @@ fn the_written_artifact_holds_the_objects_the_composite_of_the_same_choice_resol
         }],
     )
     .unwrap();
-    let names = |table: &euhedral_inference_edrl::TensorTable| -> Vec<String> {
-        table.entries().iter().map(|e| e.name().to_owned()).collect()
-    };
+    let names = |table: &TensorTable| -> Vec<String> { table.entries().iter().map(|e| e.name().to_owned()).collect() };
     assert_eq!(names(written.table()), names(&composed.table));
     for entry in composed.table.entries() {
         let name = entry.name();
