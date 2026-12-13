@@ -65,6 +65,8 @@ pub struct Package {
     pub deps: Vec<Dep>,
     /// Files outside the package that its sources include (`include_str!`), by path from the repository root.
     pub outside: Vec<String>,
+    /// For each test, the files outside the package that only its root file includes: no other target carries them.
+    pub test_only: BTreeMap<String, Vec<String>>,
     /// For each test, the sibling test files it declares with `mod` (`tests/common.rs` for `mod common;`).
     pub test_modules: BTreeMap<String, Vec<String>>,
 }
@@ -245,9 +247,10 @@ pub fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
         deps.dedup();
         tests.sort_by(|a, b| a.name.cmp(&b.name));
         bins.sort_by(|a, b| a.name.cmp(&b.name));
-        let (outside, test_modules) = scan_package(root, &dir, &tests)?;
+        let (outside, test_only, test_modules) = scan_package(root, &dir, &tests)?;
         packages.push(Package {
             outside,
+            test_only,
             test_modules,
             version: text(package, "version")?.to_owned(),
             edition: text(package, "edition")?.to_owned(),
@@ -313,25 +316,54 @@ pub fn workspace_lints(manifest: &str) -> Result<Lints, String> {
     Ok(lints)
 }
 
-/// The includes that leave a package, and the sibling files each test names with `mod`.
-type Scanned = (Vec<String>, BTreeMap<String, Vec<String>>);
+/// The includes that leave a package, those that only one test's root file makes, and the sibling files each test names
+/// with `mod`.
+type Scanned = (
+    Vec<String>,
+    BTreeMap<String, Vec<String>>,
+    BTreeMap<String, Vec<String>>,
+);
 
 /// Reads the package's sources for the includes that leave it and the `mod` lines of its tests.
 fn scan_package(root: &Path, dir: &str, tests: &[Target]) -> Result<Scanned, String> {
     let package_dir = root.join(dir);
     let mut outside = BTreeSet::new();
+    let mut by_test_root: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut elsewhere = BTreeSet::new();
     for file in rust_files(&package_dir)? {
         let text = fs::read_to_string(&file).map_err(|error| format!("read {}: {error}", file.display()))?;
+        let root_of = tests.iter().find(|test| package_dir.join(&test.root) == file);
         for literal in includes(&text) {
             let target = normalize(&file.parent().unwrap_or(&package_dir).join(&literal));
             if !target.starts_with(&package_dir) {
                 let relative = target
                     .strip_prefix(root)
                     .map_err(|_| format!("{} leaves the repository", file.display()))?;
-                outside.insert(slashes(&relative.to_string_lossy()));
+                let relative = slashes(&relative.to_string_lossy());
+                match root_of {
+                    Some(test) => by_test_root
+                        .entry(test.name.clone())
+                        .or_default()
+                        .insert(relative.clone()),
+                    None => elsewhere.insert(relative.clone()),
+                };
+                outside.insert(relative);
             }
         }
     }
+    let test_only: BTreeMap<String, Vec<String>> = by_test_root
+        .into_iter()
+        .map(|(test, files)| {
+            (
+                test,
+                files
+                    .into_iter()
+                    .filter(|file| !elsewhere.contains(file))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .filter(|(_, files)| !files.is_empty())
+        .collect();
     let mut modules_of = BTreeMap::new();
     for test in tests {
         let file = package_dir.join(&test.root);
@@ -345,7 +377,7 @@ fn scan_package(root: &Path, dir: &str, tests: &[Target]) -> Result<Scanned, Str
             modules_of.insert(test.name.clone(), siblings);
         }
     }
-    Ok((outside.into_iter().collect(), modules_of))
+    Ok((outside.into_iter().collect(), test_only, modules_of))
 }
 
 fn dir_abs(manifest: &str) -> &str {

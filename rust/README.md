@@ -13,8 +13,10 @@ The rules are enforced by the compiler toolchain, not by review. Each is checked
 - **lint**: `[workspace.lints]` in `Cargo.toml`, inherited by every crate through `[lints] workspace = true`.
 - **layer check**: `scripts/check-layers.sh` reads `cargo metadata` (no build). `--self-test` plants a violation of each
   kind and fails unless the check catches it. The layer rules count normal, build and dev
-  dependencies; the denied-crate, YAML, signal and cuda external-crate rules count normal and build dependencies only. Every rule covers every target section. The crate table at the top of the script is the single place the layers are written down; a crate
-  that is not in it fails the check until it is placed.
+  dependencies; the denied-crate, YAML, signal and cuda external-crate rules count normal and build dependencies only. Every rule covers every target section. A crate
+  that is not in the table at the top of the script fails the check until it is placed. `tools/bazel-gen/tests/layering.rs`
+  (`layering_test`) holds the same layer table and enforces it from the manifests under Bazel, with `[features]` entries
+  (`dep/feature`) counted as edges too; a change to the layers is made in both.
 
 | Rule | Enforced by |
 | --- | --- |

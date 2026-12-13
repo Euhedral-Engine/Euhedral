@@ -75,6 +75,72 @@ rust_test(
 )
 
 rust_test(
+    name = "layering_test",
+    compile_data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ) + [
+        "//rust:Cargo.toml",
+        "//rust/crates/api-protocol:Cargo.toml",
+        "//rust/crates/api-server:Cargo.toml",
+        "//rust/crates/bench:Cargo.toml",
+        "//rust/crates/cuda:Cargo.toml",
+        "//rust/crates/edrl:Cargo.toml",
+        "//rust/crates/engine:Cargo.toml",
+        "//rust/crates/eval:Cargo.toml",
+        "//rust/crates/host-gemv:Cargo.toml",
+        "//rust/crates/hub-deps:Cargo.toml",
+        "//rust/crates/model:Cargo.toml",
+        "//rust/crates/quantization:Cargo.toml",
+        "//rust/crates/quantize:Cargo.toml",
+        "//rust/crates/runtime:Cargo.toml",
+        "//rust/crates/server:Cargo.toml",
+        "//rust/crates/settings:Cargo.toml",
+        "//rust/crates/test-support:Cargo.toml",
+        "//rust/crates/tokenizer:Cargo.toml",
+        "//rust/xtask:Cargo.toml",
+    ],
+    crate_name = "layering",
+    crate_root = "tests/layering.rs",
+    data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ) + [
+        ":bazel-gen",
+    ],
+    deps = [
+        "@e//:serde_json",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_BIN_EXE_bazel-gen": "$(rootpath :bazel-gen)",
+        "CARGO_MANIFEST_DIR": "rust/tools/bazel-gen",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/layering.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "layout_test",
     compile_data = glob(
         [

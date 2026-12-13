@@ -320,9 +320,19 @@ fn rust_file(workspace: &Workspace) -> String {
     let mut out = format!(
         "{GENERATED}\nload(\"@bazel_skylib//rules:copy_file.bzl\", \"copy_file\")\n\n# The files crate_universe reads, the ones the layout test checks, and the setting of the rustfmt aspect.\nexports_files([\n    \"BUILD.bazel\",\n    \"Cargo.lock\",\n    \"cargo-bazel-lock.json\",\n    \"Cargo.toml\",\n    \"rust-toolchain.toml\",\n    \"rustfmt.toml\",\n])\n"
     );
+    // A file that every package exports is not exported a second time.
+    const EXPORTED: [&str; 6] = [
+        "BUILD.bazel",
+        "Cargo.lock",
+        "cargo-bazel-lock.json",
+        "Cargo.toml",
+        "rust-toolchain.toml",
+        "rustfmt.toml",
+    ];
     let shared: Vec<String> = shared_files(workspace)
         .into_iter()
         .filter_map(|path| path.strip_prefix("rust/"))
+        .filter(|path| !EXPORTED.contains(path))
         .map(str::to_owned)
         .collect();
     if !shared.is_empty() {
@@ -403,11 +413,21 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         entries.sort();
         Value::Map(entries)
     };
-    let outside_labels: Vec<String> = package
-        .outside
-        .iter()
-        .map(|path| outside_label(workspace, path))
-        .collect();
+    // The labels of the files a target includes from outside the package: those its package includes, less the ones that
+    // only the root file of another test includes.
+    let outside_labels = |test: Option<&str>| -> Vec<String> {
+        package
+            .outside
+            .iter()
+            .filter(|path| {
+                !package
+                    .test_only
+                    .iter()
+                    .any(|(owner, files)| Some(owner.as_str()) != test && files.contains(path))
+            })
+            .map(|path| outside_label(workspace, path))
+            .collect()
+    };
     let data_files = glob(
         &["tests/**", "src/**", "Cargo.toml", "README.md"],
         &["tests/**/*.rs", "src/**/*.rs"],
@@ -436,7 +456,10 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
             .set("srcs", glob(&["src/**/*.rs"], &[], false))
             .set(
                 "compile_data",
-                plus(glob(&["README.md", "src/**"], &["src/**/*.rs"], true), &outside_labels),
+                plus(
+                    glob(&["README.md", "src/**"], &["src/**/*.rs"], true),
+                    &outside_labels(None),
+                ),
             )
             .list("visibility", vec!["//visibility:public".to_owned()]);
         if let Some(found) = deps(None, &normal) {
@@ -552,7 +575,7 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
                 .set("srcs", test_sources(package, test))
                 .set(
                     "compile_data",
-                    plus(Value::Raw(data_files_text.clone()), &outside_labels),
+                    plus(Value::Raw(data_files_text.clone()), &outside_labels(Some(&test.name))),
                 )
                 .set("rustc_env", runtime_env(extra));
             if layout {

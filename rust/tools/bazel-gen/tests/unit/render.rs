@@ -27,6 +27,7 @@ fn package(lib: bool, bins: &[&str]) -> Package {
         tests: Vec::new(),
         deps: Vec::new(),
         outside: Vec::new(),
+        test_only: BTreeMap::new(),
         test_modules: BTreeMap::new(),
     }
 }
@@ -175,5 +176,28 @@ fn package_without_its_own_clippy_configuration_allows_the_no_wait_lints() -> Re
     assert!(text.contains("\"disallowed_types\": \"allow\""), "{text}");
     let strict = package_file(&workspace, &package(true, &[]), &[])?;
     assert!(!strict.contains("disallowed"), "{strict}");
+    Ok(())
+}
+
+#[test]
+fn a_file_only_one_test_root_includes_is_carried_by_that_test_alone() -> Result<(), String> {
+    let sample = || {
+        let mut sample = with_tests("sample", &["first", "second"]);
+        sample.outside = vec!["rust/shared.txt".to_owned(), "rust/private.txt".to_owned()];
+        sample.test_only = BTreeMap::from([("first".to_owned(), vec!["rust/private.txt".to_owned()])]);
+        sample
+    };
+    let first = rule(sample(), "first_test")?;
+    assert!(first.contains("private.txt") && first.contains("shared.txt"), "{first}");
+    let second = rule(sample(), "second_test")?;
+    assert!(
+        second.contains("shared.txt") && !second.contains("private.txt"),
+        "{second}"
+    );
+    let library = rule(sample(), "sample")?;
+    assert!(
+        library.contains("shared.txt") && !library.contains("private.txt"),
+        "{library}"
+    );
     Ok(())
 }
