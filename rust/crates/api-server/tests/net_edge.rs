@@ -194,6 +194,42 @@ fn a_peer_that_closes_its_half_cancels_its_running_and_its_queued_unary_requests
 }
 
 #[test]
+fn a_queued_streaming_request_that_half_closes_keeps_its_stream() {
+    let fx = Fixture::with(limits(), Some(2));
+    fx.backend.set_max_active(1);
+    fx.backend.set_script(Script::Hung);
+    let streaming = raw_post(CHAT, &body(CHAT, r#","stream":true"#));
+    let mut running = Raw::connect(fx.addr);
+    running.send(&streaming);
+    fx.until("the first generation launched", || {
+        fx.backend.generations().first().is_some_and(|g| g.started().is_some())
+    });
+    let mut queued = Raw::connect(fx.addr);
+    queued.send(&streaming);
+    fx.until("the second request waits", || {
+        fx.server.admission().counts().waiting == 1
+    });
+    queued.half_close();
+    fx.until("the server acted on the half close", || {
+        fx.backend.signal().peer_eofs() == 1
+    });
+    // The first ends and the queued one starts, its client half-closed, and it still gets its whole stream.
+    assert!(fx.backend.generations()[0].finish_held_ok(0, true));
+    fx.until("the second generation launched", || {
+        fx.backend.generations().get(1).is_some_and(|g| g.started().is_some())
+    });
+    let second = fx.backend.generations()[1].clone();
+    assert!(!second.is_cancelled());
+    assert!(second.emit_held("Hi"));
+    assert!(second.finish_held_ok(1, true));
+    let seen = queued.read_until("0\r\n\r\n");
+    assert!(seen.contains("[DONE]") && seen.contains("Hi"), "{seen}");
+    assert!(!second.is_cancelled());
+    drop(running);
+    fx.finish();
+}
+
+#[test]
 fn a_graceful_stop_finishes_the_stream_in_flight_and_refuses_new_requests() {
     let fx = Fixture::with(limits(), Some(2));
     fx.backend.set_script(Script::Hung);

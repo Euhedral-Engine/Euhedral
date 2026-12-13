@@ -8,7 +8,9 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
 
 use common::{HANG_GUARD, lattice};
 use euhedral_inference_api_server::scripted::{COMPLETION_ID_BASE, PROMPT_ID_BASE, Script, ScriptedBackend};
@@ -107,6 +109,46 @@ fn the_budget_ends_a_generation_without_a_stop_token() {
         }
     };
     assert_eq!((result.completion_tokens, result.stop_token_reached), (2, false));
+    backend.release();
+    lattice.close();
+}
+
+#[test]
+fn a_hung_generation_holds_its_listener_by_the_time_it_says_it_started() {
+    let lattice = lattice(Some(2));
+    let backend = ScriptedBackend::on(&lattice);
+    backend.set_script(Script::Hung);
+    let generation = backend
+        .open_generation(GenerationConfig::greedy(1), OutputSpec::text())
+        .expect("a generation");
+    let scripted = Arc::downgrade(&backend.generations()[0]);
+    // At the first change that shows the start, before any waiter wakes, the test emits into the held listener.
+    let (emitted, emitted_at_start) = channel();
+    let emitted = Mutex::new(emitted);
+    let fired = AtomicBool::new(false);
+    let hooked = backend.signal().on_notify(move || {
+        let Some(scripted) = scripted.upgrade() else {
+            return;
+        };
+        if scripted.started().is_some() && !fired.swap(true, Ordering::AcqRel) {
+            emitted.lock().expect("the sender").send(scripted.emit_held("Hi")).ok();
+        }
+    });
+    assert!(hooked, "the signal had a hook already");
+    let (tx, rx) = channel();
+    generation.generate(prompt("Hi"), 4, Box::new(Collect(tx)));
+    assert!(
+        emitted_at_start
+            .recv_timeout(HANG_GUARD)
+            .expect("the start was never published"),
+        "the generation said it started before it held its listener"
+    );
+    assert!(matches!(rx.recv_timeout(HANG_GUARD).expect("the text"), Event::Text(text) if text == "Hi"));
+    assert!(backend.generations()[0].finish_held_ok(1, true));
+    assert!(matches!(
+        rx.recv_timeout(HANG_GUARD).expect("the end"),
+        Event::Done(Ok(_))
+    ));
     backend.release();
     lattice.close();
 }

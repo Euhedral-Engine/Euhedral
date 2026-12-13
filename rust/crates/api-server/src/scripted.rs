@@ -619,24 +619,27 @@ impl Run {
 
 impl Generation for ScriptedGeneration {
     fn generate(&self, prompt: EncodedPrompt, max_new_tokens: usize, listener: Box<dyn TextListener>) {
+        // A hung generation holds its listener before it says it started, so a waiter that saw the start can use it.
+        let listener = if self.fault.is_none() && self.script == Script::Hung {
+            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(listener);
+            None
+        } else {
+            Some(listener)
+        };
         *self.started.lock().unwrap_or_else(PoisonError::into_inner) = Some((prompt.text, max_new_tokens));
         self.signal.notify();
+        let Some(mut listener) = listener else {
+            return;
+        };
         match &self.fault {
             Some(LaunchFault::Fail(reason)) => {
-                let mut listener = listener;
                 return listener.finished(Err(BackendError::Failed(reason.clone())));
             }
             Some(LaunchFault::Panic) => panic!("the scripted generation panics when launched"),
             None => {}
         }
-        if self.script == Script::Hung {
-            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(listener);
-            self.signal.notify();
-            return;
-        }
         // The step frames hold the generation until the last one.
         let Some(generation) = self.me.upgrade() else {
-            let mut listener = listener;
             return listener.finished(Err(refused()));
         };
         let run = Run {

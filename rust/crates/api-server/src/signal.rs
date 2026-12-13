@@ -6,24 +6,49 @@
     reason = "test fixture: a test thread blocks on a condition variable, with a hang deadline"
 )]
 
+use std::fmt::{self, Debug, Formatter};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+/// Runs on the notifying thread at each change.
+type Hook = Box<dyn Fn() + Send + Sync>;
+
 /// Wakes the threads that wait for a change. Cheap to share: every holder notifies and waits on the same state.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Signal {
     changes: Mutex<u64>,
     changed: Condvar,
     active: AtomicUsize,
     waiting: AtomicUsize,
+    peer_eofs: AtomicUsize,
+    hook: OnceLock<Hook>,
+}
+
+impl Debug for Signal {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        out.debug_struct("Signal")
+            .field("queue", &self.queue())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Signal {
-    /// Tells every waiter that something changed. The change must be visible to a `condition` before this is called.
+    /// Tells every waiter that something changed, after the hook ran. The change must be visible to a `condition`
+    /// before this is called.
     pub fn notify(&self) {
+        if let Some(hook) = self.hook.get() {
+            hook();
+        }
         *self.changes.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         self.changed.notify_all();
+    }
+
+    /// Runs `hook` on the notifying thread at each change from now on, before the waiters wake: a test sees the state
+    /// at the very moment it was published, and acts in it. The hook may notify again, which runs it again on the same
+    /// thread. `false` when a hook was set already; it stays.
+    pub fn on_notify(&self, hook: impl Fn() + Send + Sync + 'static) -> bool {
+        self.hook.set(Box::new(hook)).is_ok()
     }
 
     /// Stores how many generations run and how many requests wait for a slot, then notifies.
@@ -39,6 +64,17 @@ impl Signal {
             self.active.load(Ordering::Acquire),
             self.waiting.load(Ordering::Acquire),
         )
+    }
+
+    /// Counts a client's half close that its answer acted on (ended the request or kept its stream), then notifies.
+    pub fn record_peer_eof(&self) {
+        self.peer_eofs.fetch_add(1, Ordering::AcqRel);
+        self.notify();
+    }
+
+    /// How many half closes the answers acted on.
+    pub fn peer_eofs(&self) -> usize {
+        self.peer_eofs.load(Ordering::Acquire)
     }
 
     /// Blocks until `condition` holds, re-checking it after each change. The condition runs without the signal's lock
