@@ -16,6 +16,7 @@ mod common;
 
 use std::io::ErrorKind;
 use std::sync::mpsc::channel;
+use std::thread::scope;
 use std::time::Duration;
 
 use common::{Fixture, HANG_GUARD, Raw, Request, once, small_limits, text};
@@ -227,6 +228,41 @@ fn a_queued_streaming_request_that_half_closes_keeps_its_stream() {
     assert!(!second.is_cancelled());
     drop(running);
     fx.finish();
+}
+
+#[test]
+fn a_graceful_stop_over_http2_waits_for_the_stream_in_flight_and_finishes_it() {
+    let fx = Fixture::with(limits(), Some(2));
+    fx.backend.set_script(Script::Hung);
+    let (stopped, reported) = channel();
+    let streamed = scope(|threads| {
+        let stream = threads
+            .spawn(|| fx.try_call_over(&post(CHAT, &body(CHAT, r#","stream":true"#)), AlpnPreference::Http2Only));
+        fx.until("launched", || {
+            fx.backend.generations().first().is_some_and(|g| g.started().is_some())
+        });
+        fx.server.stop(once(move || {
+            stopped.send(()).ok();
+        }));
+        // The stream was not cut and the stop waits for it.
+        assert!(reported.try_recv().is_err());
+        assert!(fx.backend.generations()[0].emit_held("Hi"));
+        assert!(fx.backend.generations()[0].finish_held_ok(1, true));
+        stream.join()
+    });
+    let answer = streamed
+        .expect("the client thread ended")
+        .expect("the stream was answered");
+    assert_eq!(answer.status, 200, "{}", text(&answer));
+    assert!(
+        text(&answer).contains("[DONE]") && text(&answer).contains("Hi"),
+        "{}",
+        text(&answer)
+    );
+    reported
+        .recv_timeout(HANG_GUARD)
+        .expect("the server did not report that it stopped");
+    fx.finish_after_stop();
 }
 
 #[test]
