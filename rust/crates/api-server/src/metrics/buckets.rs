@@ -2,7 +2,7 @@
 
 /// Upper bounds of the duration histograms in nanoseconds: ten milliseconds up to ten minutes in steps of a third of a
 /// power of four, ending at the largest bound (`600.0` seconds). A longer duration counts only in the `+Inf` bucket.
-pub const DURATION_BOUNDS_NS: [u64; 73] = [
+pub(super) const DURATION_BOUNDS_NS: [u64; 73] = [
     10_000_000,
     11_184_809,
     12_582_910,
@@ -79,7 +79,7 @@ pub const DURATION_BOUNDS_NS: [u64; 73] = [
 ];
 
 /// Upper bounds of the tokens-per-second histograms: one up to one hundred thousand.
-pub const RATE_BOUNDS: [f64; 71] = [
+pub(super) const RATE_BOUNDS: [f64; 71] = [
     1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 21.0, 26.0, 31.0, 36.0, 41.0,
     46.0, 51.0, 56.0, 64.0, 85.0, 106.0, 127.0, 148.0, 169.0, 190.0, 211.0, 232.0, 256.0, 341.0, 426.0, 511.0, 596.0,
     681.0, 766.0, 851.0, 936.0, 1024.0, 1365.0, 1706.0, 2047.0, 2388.0, 2729.0, 3070.0, 3411.0, 3752.0, 4096.0, 5461.0,

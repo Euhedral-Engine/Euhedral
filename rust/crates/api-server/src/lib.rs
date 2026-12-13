@@ -5,6 +5,8 @@
 //! Nothing here owns a thread or waits: the server is frames on the caller's lattice, and the backend's work is
 //! reported through continuations and listeners.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 pub mod admission;
 pub mod answer;
 pub mod backend;
