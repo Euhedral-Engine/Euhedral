@@ -579,7 +579,10 @@ fn a_force_interrupts_a_request_admitted_after_the_drain_reported() {
     drained
         .recv_timeout(HANG_GUARD)
         .expect("the drain completed with nothing in flight");
-    let (late, _) = rig.offer(0);
+    // The probe keeps its slot when interrupted: one that releases inside `interrupt` ends the force on a worker while
+    // the test thread reads the event, so "slot held" would be a race.
+    let late = rig.probe_with(0, OnInterrupt::Ignore);
+    rig.admission.offer(late.clone());
     assert_eq!(rig.next(), Event::Started(0), "the late request was not admitted");
     let (force_done, forced) = channel();
     rig.admission.force(move || force_done.send(()).unwrap_or_default());
