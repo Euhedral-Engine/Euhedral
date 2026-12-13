@@ -379,12 +379,6 @@ impl Part {
         self
     }
 
-    /// The part's logits rows are copied to `readback`, and the host selects.
-    pub fn reading_rows(mut self, readback: Arc<RowReadback>) -> Self {
-        self.row_readback = Some(readback);
-        self
-    }
-
     /// The part's rows read their token ids from the step's tokens from `slot` on ([`DenseQuantum::reading_draft_tokens`]).
     pub fn reading_draft_tokens(mut self, slot: usize) -> Result<Self, QuantumError> {
         let end = slot + self.tokens.len();

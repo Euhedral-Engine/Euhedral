@@ -1375,12 +1375,6 @@ impl EngineRuntime {
         &self.core.pool
     }
 
-    /// The buffers the sequence's caches gave up when their last holder let go. The engine's own generation frees
-    /// them in stream order on each turn of a sequence's owner.
-    pub fn released_buffers(&self) -> &Arc<ReleasedBuffers> {
-        &self.core.released
-    }
-
     /// The asynchronous file I/O.
     pub fn io(&self) -> &Arc<AsyncIo> {
         &self.core.io
