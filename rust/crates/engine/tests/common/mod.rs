@@ -13,9 +13,10 @@
 )]
 #![allow(clippy::print_stdout, reason = "the log counts the engine loads")]
 
+use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
@@ -630,6 +631,12 @@ fn retire((_, closer): (String, Closer), before: &str) {
         mark_unfreed(&format!("the engine the test {before} left: {error}"));
         panic!("the engine the test {before} left shuts down clean: {error}")
     });
+}
+
+/// The directory a test writes its scratch files in: the one Bazel gives the test (`TEST_TMPDIR`), else Cargo's, which
+/// is on the work drive.
+pub fn scratch_directory() -> PathBuf {
+    env::var_os("TEST_TMPDIR").map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from)
 }
 
 /// Takes the card for a test that starts its own engine (a shutdown, a fault, a failed start), or that needs the card

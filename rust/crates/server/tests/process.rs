@@ -10,6 +10,7 @@ mod common;
 
 use std::fs::{create_dir, write};
 use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
 use std::mem::take;
 use std::net::{Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -20,7 +21,9 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread::{scope as scope_threads, spawn as spawn_thread};
 use std::time::Duration;
 
-use common::{HANG_GUARD, chat, closed_by_server, idle_connection, started_stream, status, try_exchange};
+use common::{HANG_GUARD, status, try_exchange};
+#[cfg(unix)]
+use common::{chat, closed_by_server, idle_connection, started_stream};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_euhedral-server");
 
@@ -104,8 +107,12 @@ fn spawn_with(arguments: &[&str], stdout: Stdio) -> Server {
     // Winsock cannot start without the system root, so a cleared
     // environment on Windows still carries it.
     #[cfg(windows)]
-    if let Some(root) = std::env::var_os("SYSTEMROOT") {
-        command.env("SYSTEMROOT", root);
+    {
+        use std::env::var_os;
+
+        if let Some(root) = var_os("SYSTEMROOT") {
+            command.env("SYSTEMROOT", root);
+        }
     }
     let mut child = command
         .stdin(Stdio::null())

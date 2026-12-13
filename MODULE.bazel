@@ -41,8 +41,12 @@ bazel_dep(name = "rules_rust", version = "0.75.0")
 # file. host_tools is the cargo that crate_universe splices with: rules_rust declares its own at its own version, which
 # moves when rules_rust is bumped, so this one has another name and from_cargo is pointed at it.
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+# The allocator library of the toolchain is the empty one: its default is C++ that needs a C++ toolchain of the target,
+# which the aarch64 platform build (rust/BUILD.bazel, `linux_aarch64`) has none of, and no target here links through cc.
 rust.toolchain(
+    allocator_library = "@rules_rust//rust/private/cc:empty",
     edition = "2024",
+    extra_target_triples = ["aarch64-unknown-linux-gnu"],
     versions = ["1.99.1"],
 )
 use_repo(rust, "rust_toolchains")
@@ -59,9 +63,13 @@ register_toolchains("@rust_toolchains//:all")
 # crate_universe reads the workspace's Cargo.toml and Cargo.lock (the RustEE crates are git dependencies pinned there);
 # Cargo owns Cargo.lock; cargo-bazel-lock.json is crate_universe's own lock, shipped so that a module taking this one needs
 # no resolution. Regenerate it after Cargo.lock or a manifest changes: `CARGO_BAZEL_REPIN=1 bazel build //rust/...`.
+#
+# The hub's name is short because it is part of the path of every crate's files, twice, under the build script's runfiles
+# tree, and the Windows compiler opens no path of 260 characters or more: with `euhedral_crates` the header
+# `arch/jitterentropy-base-windows.h` of aws-lc-sys was 262 characters long, with `e` the longest is 257.
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
 crate.from_cargo(
-    name = "euhedral_crates",
+    name = "e",
     cargo_lockfile = "//rust:Cargo.lock",
     lockfile = "//rust:cargo-bazel-lock.json",
     host_tools = "@euhedral_host_tools",
@@ -71,9 +79,9 @@ crate.from_cargo(
         "x86_64-pc-windows-msvc",
     ],
 )
-use_repo(crate, "euhedral_crates")
+use_repo(crate, "e")
 
 # RustEE's build files name their third-party crates as @crates//:X. Pointing that hub at this one makes the whole build link one
 # copy of each crate (one `log`, so RustEE's records reach the server's logger). The hub exposes only direct dependencies of a
 # workspace member: crates/hub-deps lists the ones RustEE names that nothing else here depends on directly.
-override_repo(crate, crates = "euhedral_crates")
+override_repo(crate, crates = "e")

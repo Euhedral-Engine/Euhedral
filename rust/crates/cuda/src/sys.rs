@@ -6,48 +6,26 @@ pub const EUHEDRAL_CUDA_FORMAT_MISMATCH: i32 = -3;
 pub const EUHEDRAL_CUDA_ROUTE_UNAVAILABLE: i32 = -5;
 pub struct EuhedralCuda {
     __library: ::libloading::Library,
-    pub euhedral_cuda_set_include_directory: unsafe extern "C" fn(
-        path: *const ::std::os::raw::c_char,
-    ) -> ::std::os::raw::c_int,
-    pub euhedral_cuda_malloc: unsafe extern "C" fn(
-        byte_size: u64,
-    ) -> *mut ::std::os::raw::c_void,
-    pub euhedral_cuda_free: unsafe extern "C" fn(
-        address: *mut ::std::os::raw::c_void,
-    ) -> ::std::os::raw::c_int,
-    pub euhedral_cuda_malloc_async: unsafe extern "C" fn(
-        byte_size: u64,
-    ) -> *mut ::std::os::raw::c_void,
-    pub euhedral_cuda_free_async: unsafe extern "C" fn(
-        address: *mut ::std::os::raw::c_void,
-    ) -> ::std::os::raw::c_int,
-    pub euhedral_cuda_host_malloc: unsafe extern "C" fn(
-        byte_size: u64,
-    ) -> *mut ::std::os::raw::c_void,
-    pub euhedral_cuda_host_free: unsafe extern "C" fn(
-        address: *mut ::std::os::raw::c_void,
-    ) -> ::std::os::raw::c_int,
-    pub euhedral_cuda_host_weights_malloc: unsafe extern "C" fn(
-        byte_size: u64,
-    ) -> *mut ::std::os::raw::c_void,
-    pub euhedral_cuda_host_weights_free: unsafe extern "C" fn(
-        address: *mut ::std::os::raw::c_void,
-    ) -> ::std::os::raw::c_int,
+    pub euhedral_cuda_set_include_directory:
+        unsafe extern "C" fn(path: *const ::std::os::raw::c_char) -> ::std::os::raw::c_int,
+    pub euhedral_cuda_malloc: unsafe extern "C" fn(byte_size: u64) -> *mut ::std::os::raw::c_void,
+    pub euhedral_cuda_free: unsafe extern "C" fn(address: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int,
+    pub euhedral_cuda_malloc_async: unsafe extern "C" fn(byte_size: u64) -> *mut ::std::os::raw::c_void,
+    pub euhedral_cuda_free_async: unsafe extern "C" fn(address: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int,
+    pub euhedral_cuda_host_malloc: unsafe extern "C" fn(byte_size: u64) -> *mut ::std::os::raw::c_void,
+    pub euhedral_cuda_host_free: unsafe extern "C" fn(address: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int,
+    pub euhedral_cuda_host_weights_malloc: unsafe extern "C" fn(byte_size: u64) -> *mut ::std::os::raw::c_void,
+    pub euhedral_cuda_host_weights_free:
+        unsafe extern "C" fn(address: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int,
     pub euhedral_cuda_host_weights_device_pointer: unsafe extern "C" fn(
         host_address: *const ::std::os::raw::c_void,
         device_address: *mut u64,
     ) -> ::std::os::raw::c_int,
-    pub euhedral_cuda_device_memory_info: unsafe extern "C" fn(
-        free_byte_size: *mut u64,
-        total_byte_size: *mut u64,
-    ) -> ::std::os::raw::c_int,
-    pub euhedral_cuda_multiprocessor_count: unsafe extern "C" fn(
-        count: *mut i32,
-    ) -> ::std::os::raw::c_int,
-    pub euhedral_cuda_compute_capability: unsafe extern "C" fn(
-        major: *mut i32,
-        minor: *mut i32,
-    ) -> ::std::os::raw::c_int,
+    pub euhedral_cuda_device_memory_info:
+        unsafe extern "C" fn(free_byte_size: *mut u64, total_byte_size: *mut u64) -> ::std::os::raw::c_int,
+    pub euhedral_cuda_multiprocessor_count: unsafe extern "C" fn(count: *mut i32) -> ::std::os::raw::c_int,
+    pub euhedral_cuda_compute_capability:
+        unsafe extern "C" fn(major: *mut i32, minor: *mut i32) -> ::std::os::raw::c_int,
     pub euhedral_cuda_copy_host_to_device: unsafe extern "C" fn(
         device_address: *mut ::std::os::raw::c_void,
         host_address: *const ::std::os::raw::c_void,
@@ -58,31 +36,21 @@ pub struct EuhedralCuda {
         device_address: *const ::std::os::raw::c_void,
         byte_size: u64,
     ) -> ::std::os::raw::c_int,
-    pub euhedral_cuda_select_exact_numerics: unsafe extern "C" fn(
-        exact: ::std::os::raw::c_int,
-    ) -> ::std::os::raw::c_int,
+    pub euhedral_cuda_select_exact_numerics:
+        unsafe extern "C" fn(exact: ::std::os::raw::c_int) -> ::std::os::raw::c_int,
     pub euhedral_cuda_nvfp4_native_available: unsafe extern "C" fn() -> ::std::os::raw::c_int,
-    pub euhedral_cuda_nvfp4_native_scratch_bytes: unsafe extern "C" fn(
-        rows: u32,
-        in_features: u32,
-        out_features: u32,
-    ) -> u64,
+    pub euhedral_cuda_nvfp4_native_scratch_bytes:
+        unsafe extern "C" fn(rows: u32, in_features: u32, out_features: u32) -> u64,
     pub euhedral_cuda_q3_mx_available: unsafe extern "C" fn() -> ::std::os::raw::c_int,
     pub euhedral_cuda_synchronize: unsafe extern "C" fn() -> ::std::os::raw::c_int,
-    pub euhedral_cuda_stream_select: unsafe extern "C" fn(
-        stream: u64,
-    ) -> ::std::os::raw::c_int,
+    pub euhedral_cuda_stream_select: unsafe extern "C" fn(stream: u64) -> ::std::os::raw::c_int,
     pub euhedral_cuda_stream_clear: unsafe extern "C" fn(),
-    pub euhedral_cuda_qwen4_kernel_name: unsafe extern "C" fn(
-        index: ::std::os::raw::c_int,
-    ) -> *const ::std::os::raw::c_char,
+    pub euhedral_cuda_qwen4_kernel_name:
+        unsafe extern "C" fn(index: ::std::os::raw::c_int) -> *const ::std::os::raw::c_char,
     pub euhedral_cuda_linear_kernel_count: unsafe extern "C" fn() -> ::std::os::raw::c_int,
-    pub euhedral_cuda_linear_kernel_name: unsafe extern "C" fn(
-        index: ::std::os::raw::c_int,
-    ) -> *const ::std::os::raw::c_char,
-    pub euhedral_cuda_linear_kernel_available: unsafe extern "C" fn(
-        kernel: i32,
-    ) -> ::std::os::raw::c_int,
+    pub euhedral_cuda_linear_kernel_name:
+        unsafe extern "C" fn(index: ::std::os::raw::c_int) -> *const ::std::os::raw::c_char,
+    pub euhedral_cuda_linear_kernel_available: unsafe extern "C" fn(kernel: i32) -> ::std::os::raw::c_int,
 }
 impl EuhedralCuda {
     pub unsafe fn new<P>(path: P) -> Result<Self, ::libloading::Error>
@@ -100,46 +68,26 @@ impl EuhedralCuda {
         let euhedral_cuda_set_include_directory = __library
             .get(b"euhedral_cuda_set_include_directory\0")
             .map(|sym| *sym)?;
-        let euhedral_cuda_malloc = __library
-            .get(b"euhedral_cuda_malloc\0")
-            .map(|sym| *sym)?;
+        let euhedral_cuda_malloc = __library.get(b"euhedral_cuda_malloc\0").map(|sym| *sym)?;
         let euhedral_cuda_free = __library.get(b"euhedral_cuda_free\0").map(|sym| *sym)?;
-        let euhedral_cuda_malloc_async = __library
-            .get(b"euhedral_cuda_malloc_async\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_free_async = __library
-            .get(b"euhedral_cuda_free_async\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_host_malloc = __library
-            .get(b"euhedral_cuda_host_malloc\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_host_free = __library
-            .get(b"euhedral_cuda_host_free\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_host_weights_malloc = __library
-            .get(b"euhedral_cuda_host_weights_malloc\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_host_weights_free = __library
-            .get(b"euhedral_cuda_host_weights_free\0")
-            .map(|sym| *sym)?;
+        let euhedral_cuda_malloc_async = __library.get(b"euhedral_cuda_malloc_async\0").map(|sym| *sym)?;
+        let euhedral_cuda_free_async = __library.get(b"euhedral_cuda_free_async\0").map(|sym| *sym)?;
+        let euhedral_cuda_host_malloc = __library.get(b"euhedral_cuda_host_malloc\0").map(|sym| *sym)?;
+        let euhedral_cuda_host_free = __library.get(b"euhedral_cuda_host_free\0").map(|sym| *sym)?;
+        let euhedral_cuda_host_weights_malloc =
+            __library.get(b"euhedral_cuda_host_weights_malloc\0").map(|sym| *sym)?;
+        let euhedral_cuda_host_weights_free = __library.get(b"euhedral_cuda_host_weights_free\0").map(|sym| *sym)?;
         let euhedral_cuda_host_weights_device_pointer = __library
             .get(b"euhedral_cuda_host_weights_device_pointer\0")
             .map(|sym| *sym)?;
-        let euhedral_cuda_device_memory_info = __library
-            .get(b"euhedral_cuda_device_memory_info\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_multiprocessor_count = __library
-            .get(b"euhedral_cuda_multiprocessor_count\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_compute_capability = __library
-            .get(b"euhedral_cuda_compute_capability\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_copy_host_to_device = __library
-            .get(b"euhedral_cuda_copy_host_to_device\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_copy_device_to_host = __library
-            .get(b"euhedral_cuda_copy_device_to_host\0")
-            .map(|sym| *sym)?;
+        let euhedral_cuda_device_memory_info = __library.get(b"euhedral_cuda_device_memory_info\0").map(|sym| *sym)?;
+        let euhedral_cuda_multiprocessor_count =
+            __library.get(b"euhedral_cuda_multiprocessor_count\0").map(|sym| *sym)?;
+        let euhedral_cuda_compute_capability = __library.get(b"euhedral_cuda_compute_capability\0").map(|sym| *sym)?;
+        let euhedral_cuda_copy_host_to_device =
+            __library.get(b"euhedral_cuda_copy_host_to_device\0").map(|sym| *sym)?;
+        let euhedral_cuda_copy_device_to_host =
+            __library.get(b"euhedral_cuda_copy_device_to_host\0").map(|sym| *sym)?;
         let euhedral_cuda_select_exact_numerics = __library
             .get(b"euhedral_cuda_select_exact_numerics\0")
             .map(|sym| *sym)?;
@@ -149,27 +97,14 @@ impl EuhedralCuda {
         let euhedral_cuda_nvfp4_native_scratch_bytes = __library
             .get(b"euhedral_cuda_nvfp4_native_scratch_bytes\0")
             .map(|sym| *sym)?;
-        let euhedral_cuda_q3_mx_available = __library
-            .get(b"euhedral_cuda_q3_mx_available\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_synchronize = __library
-            .get(b"euhedral_cuda_synchronize\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_stream_select = __library
-            .get(b"euhedral_cuda_stream_select\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_stream_clear = __library
-            .get(b"euhedral_cuda_stream_clear\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_qwen4_kernel_name = __library
-            .get(b"euhedral_cuda_qwen4_kernel_name\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_linear_kernel_count = __library
-            .get(b"euhedral_cuda_linear_kernel_count\0")
-            .map(|sym| *sym)?;
-        let euhedral_cuda_linear_kernel_name = __library
-            .get(b"euhedral_cuda_linear_kernel_name\0")
-            .map(|sym| *sym)?;
+        let euhedral_cuda_q3_mx_available = __library.get(b"euhedral_cuda_q3_mx_available\0").map(|sym| *sym)?;
+        let euhedral_cuda_synchronize = __library.get(b"euhedral_cuda_synchronize\0").map(|sym| *sym)?;
+        let euhedral_cuda_stream_select = __library.get(b"euhedral_cuda_stream_select\0").map(|sym| *sym)?;
+        let euhedral_cuda_stream_clear = __library.get(b"euhedral_cuda_stream_clear\0").map(|sym| *sym)?;
+        let euhedral_cuda_qwen4_kernel_name = __library.get(b"euhedral_cuda_qwen4_kernel_name\0").map(|sym| *sym)?;
+        let euhedral_cuda_linear_kernel_count =
+            __library.get(b"euhedral_cuda_linear_kernel_count\0").map(|sym| *sym)?;
+        let euhedral_cuda_linear_kernel_name = __library.get(b"euhedral_cuda_linear_kernel_name\0").map(|sym| *sym)?;
         let euhedral_cuda_linear_kernel_available = __library
             .get(b"euhedral_cuda_linear_kernel_available\0")
             .map(|sym| *sym)?;
@@ -209,46 +144,25 @@ impl EuhedralCuda {
     ) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_set_include_directory)(path)
     }
-    pub unsafe fn euhedral_cuda_malloc(
-        &self,
-        byte_size: u64,
-    ) -> *mut ::std::os::raw::c_void {
+    pub unsafe fn euhedral_cuda_malloc(&self, byte_size: u64) -> *mut ::std::os::raw::c_void {
         (self.euhedral_cuda_malloc)(byte_size)
     }
-    pub unsafe fn euhedral_cuda_free(
-        &self,
-        address: *mut ::std::os::raw::c_void,
-    ) -> ::std::os::raw::c_int {
+    pub unsafe fn euhedral_cuda_free(&self, address: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_free)(address)
     }
-    pub unsafe fn euhedral_cuda_malloc_async(
-        &self,
-        byte_size: u64,
-    ) -> *mut ::std::os::raw::c_void {
+    pub unsafe fn euhedral_cuda_malloc_async(&self, byte_size: u64) -> *mut ::std::os::raw::c_void {
         (self.euhedral_cuda_malloc_async)(byte_size)
     }
-    pub unsafe fn euhedral_cuda_free_async(
-        &self,
-        address: *mut ::std::os::raw::c_void,
-    ) -> ::std::os::raw::c_int {
+    pub unsafe fn euhedral_cuda_free_async(&self, address: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_free_async)(address)
     }
-    pub unsafe fn euhedral_cuda_host_malloc(
-        &self,
-        byte_size: u64,
-    ) -> *mut ::std::os::raw::c_void {
+    pub unsafe fn euhedral_cuda_host_malloc(&self, byte_size: u64) -> *mut ::std::os::raw::c_void {
         (self.euhedral_cuda_host_malloc)(byte_size)
     }
-    pub unsafe fn euhedral_cuda_host_free(
-        &self,
-        address: *mut ::std::os::raw::c_void,
-    ) -> ::std::os::raw::c_int {
+    pub unsafe fn euhedral_cuda_host_free(&self, address: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_host_free)(address)
     }
-    pub unsafe fn euhedral_cuda_host_weights_malloc(
-        &self,
-        byte_size: u64,
-    ) -> *mut ::std::os::raw::c_void {
+    pub unsafe fn euhedral_cuda_host_weights_malloc(&self, byte_size: u64) -> *mut ::std::os::raw::c_void {
         (self.euhedral_cuda_host_weights_malloc)(byte_size)
     }
     pub unsafe fn euhedral_cuda_host_weights_free(
@@ -271,17 +185,10 @@ impl EuhedralCuda {
     ) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_device_memory_info)(free_byte_size, total_byte_size)
     }
-    pub unsafe fn euhedral_cuda_multiprocessor_count(
-        &self,
-        count: *mut i32,
-    ) -> ::std::os::raw::c_int {
+    pub unsafe fn euhedral_cuda_multiprocessor_count(&self, count: *mut i32) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_multiprocessor_count)(count)
     }
-    pub unsafe fn euhedral_cuda_compute_capability(
-        &self,
-        major: *mut i32,
-        minor: *mut i32,
-    ) -> ::std::os::raw::c_int {
+    pub unsafe fn euhedral_cuda_compute_capability(&self, major: *mut i32, minor: *mut i32) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_compute_capability)(major, minor)
     }
     pub unsafe fn euhedral_cuda_copy_host_to_device(
@@ -300,10 +207,7 @@ impl EuhedralCuda {
     ) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_copy_device_to_host)(host_address, device_address, byte_size)
     }
-    pub unsafe fn euhedral_cuda_select_exact_numerics(
-        &self,
-        exact: ::std::os::raw::c_int,
-    ) -> ::std::os::raw::c_int {
+    pub unsafe fn euhedral_cuda_select_exact_numerics(&self, exact: ::std::os::raw::c_int) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_select_exact_numerics)(exact)
     }
     pub unsafe fn euhedral_cuda_nvfp4_native_available(&self) -> ::std::os::raw::c_int {
@@ -323,10 +227,7 @@ impl EuhedralCuda {
     pub unsafe fn euhedral_cuda_synchronize(&self) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_synchronize)()
     }
-    pub unsafe fn euhedral_cuda_stream_select(
-        &self,
-        stream: u64,
-    ) -> ::std::os::raw::c_int {
+    pub unsafe fn euhedral_cuda_stream_select(&self, stream: u64) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_stream_select)(stream)
     }
     pub unsafe fn euhedral_cuda_stream_clear(&self) {
@@ -347,10 +248,7 @@ impl EuhedralCuda {
     ) -> *const ::std::os::raw::c_char {
         (self.euhedral_cuda_linear_kernel_name)(index)
     }
-    pub unsafe fn euhedral_cuda_linear_kernel_available(
-        &self,
-        kernel: i32,
-    ) -> ::std::os::raw::c_int {
+    pub unsafe fn euhedral_cuda_linear_kernel_available(&self, kernel: i32) -> ::std::os::raw::c_int {
         (self.euhedral_cuda_linear_kernel_available)(kernel)
     }
 }

@@ -205,7 +205,7 @@ fn a_composite_reads_each_object_from_its_own_file_and_generates_the_bases_token
     let _card = common::card();
     let (_, _, entries) = index(&machine.artifact);
     let objects = projections(&entries, 8);
-    let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("composite-weights");
+    let scratch = common::scratch_directory().join("composite-weights");
     fs::create_dir_all(&scratch).unwrap();
     let source = scratch.join("source.edrl");
     write_source(&machine.artifact, &source, &objects, false);
