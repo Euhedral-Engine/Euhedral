@@ -17,6 +17,8 @@
 //! Every check of the format is made on the bytes as they are. All integers are big-endian, except the payloads: the trellis `.segments`
 //! companion holds little-endian `int32` values (see [`TrellisCompanions`]).
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 mod composite;
 mod error;
 mod family;
