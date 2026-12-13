@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The layer check: dependencies between the workspace's crates point one way, a few external crates are confined to
-# the crates that own them, and the no-wait clippy rules apply to every library crate.
+# the crates that own them, the no-wait clippy rules apply to every library crate, and no source file defines an
+# inline test module (its tests live in the crate's tests/unit folder, included with `#[path]`).
 #
 #   scripts/check-layers.sh              check the workspace (exit 1 on a violation)
 #   scripts/check-layers.sh --self-test  check the workspace, and prove the check fails on planted violations
@@ -20,6 +21,8 @@ fi
 python3 -I - "$@" "$metadata" <<'PY'
 import copy
 import fnmatch
+import glob
+import re
 import json
 import os
 import sys
@@ -192,6 +195,94 @@ def check(meta, clippy_texts):
     return errors
 
 
+SOURCE_GLOBS = ("crates/*/src/**/*.rs", "xtask/src/**/*.rs", "tools/*/src/**/*.rs")
+# An item line that opens an inline module body (`mod name {`), not a file module (`mod name;`).
+# A module body after its attributes: `mod name {` (not `mod name;`), optionally with a visibility.
+MOD_BODY = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+
+
+def test_only_cfg(attr):
+    """Whether an attribute's text (between `#[` and its closing `]`) is a test-only cfg: `cfg(test)`, or
+    `cfg(all(...))` with `test` as one of its arguments. Spaces are ignored. `cfg(any(test, ...))` is not
+    test-only: that module also builds without tests."""
+    s = re.sub(r"\s+", "", attr)
+    if s == "cfg(test)":
+        return True
+    if s.startswith("cfg(all(") and s.endswith("))"):
+        parts, part, depth = [], "", 0
+        for ch in s[len("cfg(all("):-2]:
+            if ch == "," and depth == 0:
+                parts.append(part)
+                part = ""
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            part += ch
+        parts.append(part)
+        return "test" in parts
+    return False
+
+
+def attribute_end(text, start):
+    """The index just past the `]` that closes the attribute whose `#` is at `start`, or None."""
+    depth = 0
+    for i in range(start + 1, len(text)):
+        if text[i] == "[":
+            depth += 1
+        elif text[i] == "]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
+def inline_test_modules(text):
+    """(line number, text) of each inline module body under a test-only cfg attribute. The attributes may share
+    a line with the module, and may span lines; a block is read to the item it decorates."""
+    found = []
+    seen = set()
+    for m in re.finditer(r"#\[", text):
+        pos, test_only = m.start(), False
+        while True:
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if not text.startswith("#[", pos):
+                break
+            end = attribute_end(text, pos)
+            if end is None:
+                break
+            test_only = test_only or test_only_cfg(text[pos + 2:end - 1])
+            pos = end
+        if not test_only or pos in seen:
+            continue
+        seen.add(pos)
+        body = MOD_BODY.match(text, pos)
+        if body:
+            found.append((text.count("\n", 0, pos) + 1, body.group(0)))
+    return found
+
+
+def check_sources(sources):
+    """sources: path -> text. Refuses an inline test module, which the crate keeps in its tests folder instead."""
+    errors = []
+    for path in sorted(sources):
+        for line, text in inline_test_modules(sources[path]):
+            errors.append(f"{path}:{line}: an inline test module ({text}) under #[cfg(test)]: move its body to the "
+                          f"crate's tests/unit folder and include it with `#[cfg(test)] #[path = \"...\"] mod name;`")
+    return errors
+
+
+def read_sources():
+    found = {}
+    for pattern in SOURCE_GLOBS:
+        for path in glob.glob(pattern, recursive=True):
+            with open(path, encoding="utf-8") as f:
+                found[path] = f.read()
+    return found
+
+
 def clippy_for(meta):
     texts = {"__canonical__": open(CANONICAL).read()}
     for p in meta["packages"]:
@@ -297,6 +388,37 @@ def self_test(meta, texts):
     cases.append(("a crate missing from the table", unplaced, dict(texts), "is not in the layer table"))
 
     ok = True
+    # The source rule: an inline test module is refused, at its line; a file module include is accepted.
+    inline = "#[cfg(test)]\n#[allow(\n    clippy::expect_used,\n    reason = \"a test\"\n)]\nmod tests {\n    #[test]\n    fn planted() {}\n}\n"
+    for description, planted_text, expected in (
+        ("an inline test module", "pub fn f() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn planted() {}\n}\n", "crates/x/src/planted.rs:4: an inline test module"),
+        ("an inline test module after a multi-line attribute", inline, "crates/x/src/planted.rs:6: an inline test module"),
+    ):
+        found = check_sources({"crates/x/src/planted.rs": planted_text})
+        if not any(expected in e for e in found):
+            print(f"self-test: NOT caught: {description} (expected {expected!r}, got {found})", file=sys.stderr)
+            ok = False
+    accepted = "#[cfg(test)]\n#[path = \"../tests/unit/planted.rs\"]\nmod tests;\n"
+    if check_sources({"crates/x/src/planted.rs": accepted}):
+        print("self-test: a #[path] test include was refused", file=sys.stderr)
+        ok = False
+    # The forms of a test-only cfg, on one line or spread over lines, are refused at the module's line; a cfg that
+    # also builds without tests is allowed.
+    for description, planted_text, expected in (
+        ("an attribute and module on one line", "#[cfg(test)] mod tests {\n    fn planted() {}\n}\n", "planted.rs:1: an inline test module"),
+        ("a visibility on the one-line form", "#[cfg(test)] pub(crate) mod fake {\n}\n", "planted.rs:1: an inline test module"),
+        ("cfg(all(test, ...))", "#[cfg(all(test, feature = \"x\"))]\nmod tests {\n}\n", "planted.rs:2: an inline test module"),
+        ("cfg with spaces inside the brackets", "#[ cfg( test ) ]\nmod tests {\n}\n", "planted.rs:2: an inline test module"),
+    ):
+        found = check_sources({"crates/x/src/planted.rs": planted_text})
+        if not any(expected in e for e in found):
+            print(f"self-test: NOT caught: {description} (expected {expected!r}, got {found})", file=sys.stderr)
+            ok = False
+    allowed = "#[cfg(any(test, debug_assertions))]\nmod counts {\n}\n"
+    if check_sources({"crates/x/src/planted.rs": allowed}):
+        print("self-test: a cfg that also builds without tests was refused", file=sys.stderr)
+        ok = False
+
     for description, planted, planted_texts, phrase in cases:
         found = check(planted, planted_texts)
         if not any(phrase in e for e in found):
@@ -325,7 +447,7 @@ def self_test(meta, texts):
 
 meta = json.loads(sys.argv[-1])
 texts = clippy_for(meta)
-errors = check(meta, texts)
+errors = check(meta, texts) + check_sources(read_sources())
 for e in errors:
     print("layer check:", e, file=sys.stderr)
 
