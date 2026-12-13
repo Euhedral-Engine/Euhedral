@@ -115,8 +115,8 @@ jobs:
           # The device jobs also depend on the Bazel files, the test settings of .bazelrc and the script that runs the groups.
           native_paths=(
             ':(glob)native/**' ':(glob)mise.toml' ':(glob)rust/**' ':(glob).gitea/workflows/ci.yaml'
-            ':(glob)MODULE.bazel' ':(glob)MODULE.bazel.lock' ':(glob).bazelrc' ':(glob).bazelversion' ':(glob)BUILD.bazel'
-            ':(glob)scripts/ci-device.py'
+            ':(glob)MODULE.bazel' ':(glob)MODULE.bazel.lock' ':(glob).bazelrc' ':(glob).bazelversion' ':(glob).bazelignore'
+            ':(glob)BUILD.bazel' ':(glob)bazel/**' ':(glob)scripts/ci-device.py'
           )
 
           # The Bazel gate: the workspace, the Bazel files, and the GitHub workflow the Windows leg runs.
@@ -246,8 +246,9 @@ jobs:
         run: |
           eval "$(mise env -s bash)"
           scripts/check-layers.sh --self-test
-      # A build of the server alone, which does not turn on the engine's test-only features that the workspace build does
-      # (and Bazel's, which takes the workspace's features).
+      # A build of the server alone, which does not turn on the engine's test-only features that the workspace build does.
+      # No Bazel target can check that: Bazel builds each crate with the features the whole workspace resolves to (the
+      # engine library with `test-oracles`, which the dev-dependencies of the API server turn on).
       - name: Check the server crates alone
         working-directory: rust
         run: |
@@ -299,7 +300,7 @@ jobs:
   # Every location comes from the Actions variables below; the jobs write none.
   # EUHEDRAL_NVRTC_DIR (the directory holding libnvrtc) is required. The optional ones are passed to the tests only when set;
   # a test whose artifact is missing fails the job, except the ones `ALLOWED_SKIPS` of the script names:
-  #   EUHEDRAL_TEST_QWEN_RCO_ARTIFACT              the model artifact
+  #   EUHEDRAL_TEST_QWEN_RCO_ARTIFACT              the model artifact (the dflash2 artifact is looked for beside it)
   #   EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES    the directory with the CUDA math libraries
   # The card holds one engine of the model at a time per process; the arbiter runs groups side by side when their asks fit.
   device-native:
@@ -423,8 +424,15 @@ jobs:
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
           export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
           export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name}" ] || unset "$name"
+          # The dflash2 artifact is beside the RCO one.
+          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
+            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
+          fi
+          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
+          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
+          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
+            [ -n "${!name:-}" ] || unset "$name"
           done
           python3 scripts/ci-device.py run kernels
       # The server is shut down last, so the caches are collected and the lease released.
@@ -495,8 +503,15 @@ jobs:
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
           export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
           export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name}" ] || unset "$name"
+          # The dflash2 artifact is beside the RCO one.
+          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
+            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
+          fi
+          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
+          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
+          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
+            [ -n "${!name:-}" ] || unset "$name"
           done
           python3 scripts/ci-device.py run servers
       # The server is shut down last, so the caches are collected and the lease released.
@@ -567,8 +582,15 @@ jobs:
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
           export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
           export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name}" ] || unset "$name"
+          # The dflash2 artifact is beside the RCO one.
+          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
+            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
+          fi
+          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
+          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
+          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
+            [ -n "${!name:-}" ] || unset "$name"
           done
           python3 scripts/ci-device.py run engine-rig
       # The server is shut down last, so the caches are collected and the lease released.
@@ -639,8 +661,15 @@ jobs:
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
           export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
           export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name}" ] || unset "$name"
+          # The dflash2 artifact is beside the RCO one.
+          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
+            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
+          fi
+          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
+          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
+          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
+            [ -n "${!name:-}" ] || unset "$name"
           done
           python3 scripts/ci-device.py run engine-small
       # The server is shut down last, so the caches are collected and the lease released.
@@ -711,8 +740,15 @@ jobs:
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
           export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
           export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name}" ] || unset "$name"
+          # The dflash2 artifact is beside the RCO one.
+          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
+            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
+          fi
+          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
+          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
+          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
+            [ -n "${!name:-}" ] || unset "$name"
           done
           python3 scripts/ci-device.py run engine-big
       # The server is shut down last, so the caches are collected and the lease released.
@@ -732,11 +768,89 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.gitea/actions/fail-fast
 
+  # The engine binary, the tests that load the dflash2 artifact (and, in the cut-invariance one, the RCO artifact too).
+  device-engine-dflash2:
+    name: device-engine-dflash2
+    needs: [changes, device-native, device-build]
+    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
+    runs-on: arbiter-gpu-bazel
+    container:
+      image: local/ci-bazel:latest
+    env:
+      # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
+      # Measured: 17.5 GB on the card, 14.6 GB of host memory, 567 s.
+      ARBITER_ARGS: "--gpu shared:18 --mem 16G --no-learned-cap"
+      ARBITER_EST: "800"
+      # Bazel plans its actions within the ask; the build of the targets is a cache hit of `device-build`.
+      BAZEL_FLAGS: "--local_resources=memory=14336"
+    steps:
+      - name: Copy the runner's checkout
+        run: cp -a /checkout/. .
+      - name: Restore the native library
+        uses: actions/cache/restore@v4
+        with:
+          path: build/native/linux-x64
+          key: device-native-${{ github.sha }}
+          fail-on-cache-miss: true
+      # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
+      - name: Memory limits
+        run: |
+          grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
+          group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
+          while [ "${#group}" -ge 14 ]; do
+            echo "== $group"
+            for file in memory.max memory.current; do
+              echo "$file: $(cat "$group/$file" 2>&1)"
+            done
+            grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
+            group="${group%/*}"
+          done
+      # `scripts/ci-device.py` stops at the first failing target and fails a run in which a test skipped, but the ones
+      # whose artifact is not on this machine (its ALLOWED_SKIPS).
+      - name: Device tests
+        env:
+          EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
+          EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
+          EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
+        run: |
+          set -euo pipefail
+          test -n "$EUHEDRAL_NVRTC_DIR"
+          export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
+          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
+          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          # The dflash2 artifact is beside the RCO one.
+          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
+            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
+          fi
+          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
+          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
+          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
+            [ -n "${!name:-}" ] || unset "$name"
+          done
+          python3 scripts/ci-device.py run engine-dflash2
+      # The server is shut down last, so the caches are collected and the lease released.
+      - name: Shut down Bazel
+        if: always()
+        run: bazel shutdown
+
+  device-engine-dflash2-failed:
+    name: device-engine-dflash2-failed
+    needs: device-engine-dflash2
+    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-engine-dflash2.result == 'failure'
+    runs-on: arbiter-docker
+    env:
+      ARBITER_ARGS: "--mem 1G"
+      ARBITER_EST: "60"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.gitea/actions/fail-fast
+
   # The one check to require: the groups above all passed. A group that did not run (an earlier job failed, or it was
   # cancelled) is a failure here, not a pass; only a run that touched no native path skips everything.
   device:
     name: device
-    needs: [changes, device-native, device-build, device-kernels, device-servers, device-engine-rig, device-engine-small, device-engine-big]
+    needs: [changes, device-native, device-build, device-kernels, device-servers, device-engine-rig, device-engine-small, device-engine-big, device-engine-dflash2]
     if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land'))
     runs-on: arbiter-docker
     steps:
@@ -748,7 +862,7 @@ jobs:
           NATIVE: ${{ needs.changes.outputs.native }}
           RESULTS: >-
             ${{ needs.device-native.result }} ${{ needs.device-build.result }} ${{ needs.device-kernels.result }} ${{ needs.device-servers.result }}
-            ${{ needs.device-engine-rig.result }} ${{ needs.device-engine-small.result }} ${{ needs.device-engine-big.result }}
+            ${{ needs.device-engine-rig.result }} ${{ needs.device-engine-small.result }} ${{ needs.device-engine-big.result }} ${{ needs.device-engine-dflash2.result }}
         run: |
           test "$CHANGES" = success
           if test "$NATIVE" != true; then

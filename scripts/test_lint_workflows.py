@@ -196,6 +196,21 @@ class FailFastTest(unittest.TestCase):
             self.assertIsNotNone(watcher, f"{name} is a reusable workflow: it needs a {name}-failed job")
             self.assertIn(f"    needs: {name}", watcher)
 
+    def test_a_failed_job_runs_when_the_job_it_guards_fails(self):
+        # A job that needs a failed one is skipped unless its `if:` has `always()`, and it cancels only on a failure.
+        jobs = jobs_of((ROOT / ".gitea/workflows/ci.yaml").read_text())
+        for name, lines in jobs.items():
+            if not name.endswith("-failed"):
+                continue
+            guarded = name.removesuffix("-failed")
+            condition = [line for line in lines if line.startswith("    if: ")]
+            self.assertEqual(len(condition), 1, f"{name} has one `if:`")
+            self.assertRegex(condition[0], r"^    if: always\(\) && ", f"{name}: the `if:` starts with always()")
+            self.assertTrue(
+                condition[0].endswith(f"&& needs.{guarded}.result == 'failure'"),
+                f"{name}: the `if:` ends by testing that {guarded} failed",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

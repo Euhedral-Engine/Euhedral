@@ -28,6 +28,8 @@ test:gpu --test_env=EUHEDRAL_TEST_CUDA_LIBRARY
 test:gpu --test_env=EUHEDRAL_NVRTC
 test:gpu --test_env=LD_LIBRARY_PATH
 test:gpu --test_env=EUHEDRAL_TEST_QWEN_RCO_ARTIFACT
+test:gpu --test_env=EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT
+test:gpu --test_env=EUHEDRAL_TEST_KERNEL_CACHE
 test:gpu --test_env=EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES
 # The device profile: optimised, because the host side of a generation is slow otherwise, with the assertions and the
 # overflow checks of a debug build.

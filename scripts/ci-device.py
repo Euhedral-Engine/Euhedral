@@ -36,9 +36,11 @@ RIG_MODULES = [
 ]
 SMALL_ENGINE_MODULES = ["constraint", "hidden", "reserve", "sampled_mtp"]
 BIG_ENGINE_MODULES = [
-    "cancel", "capture_fault", "composite", "cut_invariance", "dflash2", "generation", "loader", "mtp", "prefix_dflash2",
-    "prefix_mtp", "prefix_restore",
+    "cancel", "capture_fault", "composite", "generation", "loader", "mtp", "prefix_mtp", "prefix_restore",
 ]
+# The modules that load the dflash2 artifact (the second model on the card, beside which `cut_invariance` also loads the
+# RCO one).
+DFLASH2_ENGINE_MODULES = ["cut_invariance", "dflash2", "prefix_dflash2"]
 
 GROUPS = {
     "kernels": [
@@ -60,17 +62,18 @@ GROUPS = {
     ],
     "engine-small": [(ENGINE_DEVICE, SMALL_ENGINE_MODULES)],
     "engine-big": [(ENGINE_DEVICE, BIG_ENGINE_MODULES)],
+    "engine-dflash2": [(ENGINE_DEVICE, DFLASH2_ENGINE_MODULES)],
 }
 
-# A test that prints `skipped:` did not run. These lines are expected: the artifact of the dflash2 tests is not on the
-# machines of CI, and two measurements run only when the variable that selects them is set.
+# A test that prints `skipped:` (or `skipped,` after what it skipped) did not run. These lines are expected: two
+# measurements run only when the variable that selects them is set.
 ALLOWED_SKIPS = (
-    "euhedral.qwen.dflash2-artifact",
     "EUHEDRAL_HIDDEN_SEQUENCES",
     "EUHEDRAL_RATES_SEQUENCES",
 )
 
-SKIPPED = re.compile(r"skipped: .*")
+SKIPPED = re.compile(r"skipped[:,] .*")
+STARTED = re.compile(r"\btest (\w+)::")
 PASSED = re.compile(r"test result: \w+\. (\d+) passed")
 
 
@@ -95,14 +98,19 @@ def filters(modules, every_module):
     return [f"--test_arg={name}::" for name in modules] + [f"--test_arg=--skip={other}::" for other in skips]
 
 
-def problems(output):
-    """Why the output of one `bazel test` run of one target is not a pass, one line each (empty when it is)."""
+def problems(output, modules=None):
+    """Why the output of one `bazel test` run of one target is not a pass, one line each (empty when it is). With
+    `modules`, each of them must have started a test: a filter that matches nothing passes with the tests of the others."""
     found = []
     for line in sorted({match.group(0) for match in SKIPPED.finditer(output)}):
         if not any(allowed in line for allowed in ALLOWED_SKIPS):
             found.append(f"a test skipped, and device tests must run: {line}")
     if sum(int(count) for count in PASSED.findall(output)) == 0:
         found.append("the target ran no test")
+    started = set(STARTED.findall(output))
+    for module in modules or []:
+        if module not in started:
+            found.append(f"the module {module} ran no test")
     return found
 
 
@@ -128,7 +136,7 @@ def run_target(label, modules):
         print(f"{count:4} {line}", flush=True)
     if status != 0:
         sys.exit(f"ci-device.py: {label} failed (bazel exit {status})")
-    found = problems(output)
+    found = problems(output, modules)
     if found:
         sys.exit("\n".join(f"ci-device.py: {label}: {why}" for why in found))
 
@@ -142,7 +150,7 @@ def run(group):
 
 def check():
     claimed = {}
-    for name in ("engine-rig", "engine-small", "engine-big"):
+    for name in ("engine-rig", "engine-small", "engine-big", "engine-dflash2"):
         for _, modules in GROUPS[name]:
             for module in modules or []:
                 if module in claimed:

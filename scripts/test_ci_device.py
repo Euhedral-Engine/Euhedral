@@ -22,9 +22,22 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("euhedral.qwen.rco-artifact", found[0])
 
-    def test_a_skip_of_the_missing_dflash2_artifact_is_allowed(self):
-        output = "test dflash2::a ... skipped: euhedral.qwen.dflash2-artifact names no file\n" + PASS
+    def test_a_skip_of_a_measurement_that_was_not_selected_is_allowed(self):
+        output = "test hidden::a ... skipped: set EUHEDRAL_HIDDEN_SEQUENCES to the number of requests\n" + PASS
         self.assertEqual(ci_device.problems(output), [])
+
+    def test_a_skip_of_the_dflash2_artifact_is_a_problem(self):
+        output = "skipped: euhedral.qwen.dflash2-artifact names no file\n" + PASS
+        self.assertEqual(len(ci_device.problems(output)), 1)
+
+    def test_a_skip_with_a_comma_is_a_problem(self):
+        output = "with the module cache: skipped, set euhedral.kernel.cache to a directory for it\n" + PASS
+        self.assertEqual(len(ci_device.problems(output)), 1)
+
+    def test_a_module_that_started_no_test_is_a_problem_though_another_module_passed(self):
+        output = "test cancel::a ... \n" + PASS
+        self.assertEqual(ci_device.problems(output, ["cancel", "mtp"]), ["the module mtp ran no test"])
+        self.assertEqual(ci_device.problems(output, ["cancel"]), [])
 
     def test_a_run_that_ran_no_test_is_a_problem(self):
         self.assertEqual(ci_device.problems("test result: ok. 0 passed; 0 failed; 4 ignored\n"), ["the target ran no test"])

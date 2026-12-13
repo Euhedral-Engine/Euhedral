@@ -120,6 +120,16 @@ fn mixed_test_keeps_its_host_target_and_gains_a_device_one() -> Result<(), Strin
 }
 
 #[test]
+fn device_table_entry_that_is_not_a_test_of_the_workspace_is_refused() {
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: Lints::default(),
+    };
+    let refusal = files(&workspace).err().unwrap_or_default();
+    assert!(refusal.contains("is not a test of the workspace"), "{refusal}");
+}
+
+#[test]
 fn every_target_takes_the_workspace_lints() -> Result<(), String> {
     let workspace = Workspace {
         packages: Vec::new(),
