@@ -46,7 +46,7 @@ rust_library(
     crate_name = "test_support",
     crate_root = "src/lib.rs",
     deps = [
-        "@ec//:java-properties",
+        "@e//:java-properties",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -70,7 +70,7 @@ rust_test(
     ),
     crate = ":test_support",
     deps = [
-        "@ec//:tempfile",
+        "@e//:tempfile",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -82,6 +82,6 @@ rust_doc_test(
     name = "doc_test",
     crate = ":test_support",
     deps = [
-        "@ec//:tempfile",
+        "@e//:tempfile",
     ],
 )

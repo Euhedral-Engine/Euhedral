@@ -40,7 +40,7 @@ rust_binary(
     crate_root = "src/main.rs",
     data = ["@rules_rust//cargo:current_cargo_toolchain"],
     deps = [
-        "@ec//:serde_json",
+        "@e//:serde_json",
     ],
     edition = "2024",
     env = {
@@ -147,7 +147,7 @@ rust_test(
         "@rules_rust//cargo:current_cargo_toolchain",
     ],
     deps = [
-        "@ec//:serde_json",
+        "@e//:serde_json",
     ],
     edition = "2024",
     env = {

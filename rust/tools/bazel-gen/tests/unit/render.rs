@@ -74,7 +74,7 @@ fn library_target_does_not_take_the_unit_modules_as_data() -> Result<(), String>
 fn linux_dependency_is_selected_on_linux_and_android_only() -> Result<(), String> {
     let mut sample = package(true, &[]);
     sample.deps.push(Dep {
-        label: "@ec//:io-uring".to_owned(),
+        label: "@e//:io-uring".to_owned(),
         applies: Applies::Linux,
         dev: false,
     });

@@ -66,10 +66,10 @@ register_toolchains("@rust_toolchains//:all")
 #
 # The hub's name is short because it is part of the path of every crate's files, twice, under the build script's runfiles
 # tree, and the Windows compiler opens no path of 260 characters or more: with `euhedral_crates` the header
-# `arch/jitterentropy-base-windows.h` of aws-lc-sys was 262 characters long, with `ec` it is 238.
+# `arch/jitterentropy-base-windows.h` of aws-lc-sys was 262 characters long, with `e` the longest is 257.
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
 crate.from_cargo(
-    name = "ec",
+    name = "e",
     cargo_lockfile = "//rust:Cargo.lock",
     lockfile = "//rust:cargo-bazel-lock.json",
     host_tools = "@euhedral_host_tools",
@@ -79,9 +79,9 @@ crate.from_cargo(
         "x86_64-pc-windows-msvc",
     ],
 )
-use_repo(crate, "ec")
+use_repo(crate, "e")
 
 # RustEE's build files name their third-party crates as @crates//:X. Pointing that hub at this one makes the whole build link one
 # copy of each crate (one `log`, so RustEE's records reach the server's logger). The hub exposes only direct dependencies of a
 # workspace member: crates/hub-deps lists the ones RustEE names that nothing else here depends on directly.
-override_repo(crate, crates = "ec")
+override_repo(crate, crates = "e")
