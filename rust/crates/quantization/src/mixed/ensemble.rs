@@ -10,7 +10,7 @@ use super::search_state::Measured;
 use euhedral_inference_runtime::java_random::Random;
 
 /// The prior perturbation of the members.
-pub const PERTURB: f64 = 0.3;
+pub(super) const PERTURB: f64 = 0.3;
 
 /// The fit of one member: the bootstrap resample it is fitted to, as indices into the measured candidates, and its
 /// seed. Every resample and seed is drawn in member order before any member is fitted, so the members are the same

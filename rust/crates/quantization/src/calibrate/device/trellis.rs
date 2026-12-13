@@ -823,7 +823,7 @@ fn written_layer(
 
 /// The device calls of a trellis run's heads: the output head and the draft head are the GPTQ ones, rounded with the
 /// run's recipe into the heads directory; the MTP block and the closing files are the trellis writer's.
-pub struct TrellisDeviceHeads {
+pub(super) struct TrellisDeviceHeads {
     heads: DeviceHeads,
     inner: Arc<Inner>,
 }
