@@ -11,15 +11,15 @@ publish = false
 # every one pinned to the same `rev`.
 [workspace.dependencies]
 crc32fast = "1.5"
-euhedral-core = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "a6506e25939b6dc333b982f4bff149f8d72ff03b" }
-euhedral-data-structures = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "a6506e25939b6dc333b982f4bff149f8d72ff03b" }
-euhedral-gpu = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "a6506e25939b6dc333b982f4bff149f8d72ff03b", default-features = false }
-euhedral-graph = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "a6506e25939b6dc333b982f4bff149f8d72ff03b", default-features = false }
-euhedral-hardware-utils = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "a6506e25939b6dc333b982f4bff149f8d72ff03b" }
-euhedral-io = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "a6506e25939b6dc333b982f4bff149f8d72ff03b" }
-euhedral-memory = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "a6506e25939b6dc333b982f4bff149f8d72ff03b", default-features = false }
-euhedral-hashing = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "a6506e25939b6dc333b982f4bff149f8d72ff03b" }
-euhedral-net = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "a6506e25939b6dc333b982f4bff149f8d72ff03b", default-features = false, features = ["http2"] }
+euhedral-core = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082" }
+euhedral-data-structures = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082" }
+euhedral-gpu = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082", default-features = false }
+euhedral-graph = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082", default-features = false }
+euhedral-hardware-utils = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082" }
+euhedral-io = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082" }
+euhedral-memory = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082", default-features = false }
+euhedral-hashing = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082" }
+euhedral-net = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082", default-features = false, features = ["http2"] }
 java-properties = "2"
 libloading = "0.8"
 lzma-rs = "0.3"

@@ -2,9 +2,9 @@
 
 use super::*;
 
-const COMMIT: &str = "a6506e25939b6dc333b982f4bff149f8d72ff03b";
+const COMMIT: &str = "71567853c6738918359bc7234509a7d047153082";
 const OTHER_COMMIT: &str = "2d11a4aff4064a2b8c1e9f0d3b7a5c6e8f9012ab";
-const VERSION: &str = "0.0.0-20261212164555+a6506e25939b";
+const VERSION: &str = "0.0.0-20261213011556+71567853c673";
 
 fn cargo(rev: &str) -> String {
     format!(
