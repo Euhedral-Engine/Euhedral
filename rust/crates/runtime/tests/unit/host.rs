@@ -13,13 +13,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::{ControlPlaneLattice, UtilizationListener, UtilizationSource};
 use euhedral_core::frames::FrameBox;
 use euhedral_hardware_utils::affinity;
-use euhedral_hardware_utils::monitor::{HardwareUtilization, HardwareUtilizationParts, MonitorError};
-use euhedral_hardware_utils::topology::TopologyMapper;
-use euhedral_hardware_utils::topology::source::{CoreKind, LogicalCpu, TopologyInput, normalize};
-use euhedral_hardware_utils::util::CpuSet;
 use euhedral_inference_settings::{CpuList, ModelSettings};
 
 use super::*;
@@ -27,12 +22,6 @@ use crate::Handoff;
 
 /// The longest a test waits for work that must finish; a miss means the work never happened.
 const HANG: Duration = Duration::from_secs(60);
-
-/// The frames a test offers at once so that their seeds spread them over every partition.
-const FOLLOW_UPS: usize = 16;
-
-/// The frames a test offers one at a time to a partition, each a chance for its worker to find it empty.
-const EMPTY_VISITS: usize = 16;
 
 /// A deadline no test reaches.
 fn far() -> Instant {
@@ -64,67 +53,88 @@ fn one_worker() -> HostRuntime {
     HostRuntime::start(&settings, AsyncIoOptions::default(), drop_letter).expect("the runtime starts on one CPU")
 }
 
-/// The utilization a lattice in a test follows: fixed, never published again.
-struct FixedUtilization(Arc<HardwareUtilization>);
+/// What the tests on two workers use; Windows has no test that does.
+#[cfg(unix)]
+mod pair {
+    use euhedral_core::control_plane::{ControlPlaneLattice, UtilizationListener, UtilizationSource};
+    use euhedral_hardware_utils::monitor::{HardwareUtilization, HardwareUtilizationParts, MonitorError};
+    use euhedral_hardware_utils::topology::TopologyMapper;
+    use euhedral_hardware_utils::topology::source::{CoreKind, LogicalCpu, TopologyInput, normalize};
+    use euhedral_hardware_utils::util::CpuSet;
 
-impl UtilizationSource for FixedUtilization {
-    fn utilization(&self) -> Option<Arc<HardwareUtilization>> {
-        Some(Arc::clone(&self.0))
+    use super::*;
+
+    /// The frames a test offers at once so that their seeds spread them over every partition.
+    pub(super) const FOLLOW_UPS: usize = 16;
+
+    /// The frames a test offers one at a time to a partition, each a chance for its worker to find it empty.
+    pub(super) const EMPTY_VISITS: usize = 16;
+
+    /// The utilization a lattice in a test follows: fixed, never published again.
+    struct FixedUtilization(Arc<HardwareUtilization>);
+
+    impl UtilizationSource for FixedUtilization {
+        fn utilization(&self) -> Option<Arc<HardwareUtilization>> {
+            Some(Arc::clone(&self.0))
+        }
+
+        fn subscribe(&self, _listener: UtilizationListener) {}
+
+        fn start(&self) -> Result<(), MonitorError> {
+            Ok(())
+        }
+
+        fn close(&self) {}
     }
 
-    fn subscribe(&self, _listener: UtilizationListener) {}
-
-    fn start(&self) -> Result<(), MonitorError> {
-        Ok(())
+    /// A runtime with two partitions on two workers, each taking one frame at a time. The lattice sees the first two CPUs
+    /// this process may run on as two cores of one socket, whatever the host's topology, so it starts a worker on each
+    /// even when the host's two are SMT siblings.
+    pub(super) fn two_workers() -> HostRuntime {
+        let cpus = affinity::base_mask().iter().take(2).collect::<Vec<_>>();
+        assert_eq!(cpus.len(), 2, "the test needs two CPUs this process may run on");
+        let topology = normalize(TopologyInput {
+            provider: "fallback".to_string(),
+            cpus: cpus
+                .iter()
+                .map(|&cpu| LogicalCpu {
+                    id: cpu,
+                    socket_key: "fallback:package:0".to_string(),
+                    die_key: "fallback:die:0".to_string(),
+                    core_key: format!("fallback:core:{cpu:08x}"),
+                    kind: CoreKind::Unknown,
+                })
+                .collect(),
+            caches: Vec::new(),
+        })
+        .expect("two cores of one socket are a valid topology");
+        let allowed = cpus.iter().copied().collect::<CpuSet>();
+        let utilization = HardwareUtilization::new(HardwareUtilizationParts {
+            quota_cpus: cpus.len() as f64,
+            global_effective_cpus: allowed.clone(),
+            ..Default::default()
+        });
+        let mut settings = settings();
+        settings.host.max_batch_size = Auto::Value(1);
+        settings.host.task_parallelism = 2;
+        let lattice = ControlPlaneLattice::with_source(
+            lattice_config(&settings),
+            Arc::new(TopologyMapper::with_topology(topology, &allowed)),
+            Arc::new(FixedUtilization(Arc::new(utilization))),
+        );
+        let runtime = HostRuntime::on_lattice(lattice, &settings, AsyncIoOptions::default(), drop_letter)
+            .expect("the runtime starts on two cores");
+        assert_eq!(
+            runtime.lattice().active_workers(),
+            2,
+            "the lattice started a worker on each of the two cores"
+        );
+        runtime
     }
-
-    fn close(&self) {}
 }
 
-/// A runtime with two partitions on two workers, each taking one frame at a time. The lattice sees the first two CPUs
-/// this process may run on as two cores of one socket, whatever the host's topology, so it starts a worker on each
-/// even when the host's two are SMT siblings.
-fn two_workers() -> HostRuntime {
-    let cpus = affinity::base_mask().iter().take(2).collect::<Vec<_>>();
-    assert_eq!(cpus.len(), 2, "the test needs two CPUs this process may run on");
-    let topology = normalize(TopologyInput {
-        provider: "fallback".to_string(),
-        cpus: cpus
-            .iter()
-            .map(|&cpu| LogicalCpu {
-                id: cpu,
-                socket_key: "fallback:package:0".to_string(),
-                die_key: "fallback:die:0".to_string(),
-                core_key: format!("fallback:core:{cpu:08x}"),
-                kind: CoreKind::Unknown,
-            })
-            .collect(),
-        caches: Vec::new(),
-    })
-    .expect("two cores of one socket are a valid topology");
-    let allowed = cpus.iter().copied().collect::<CpuSet>();
-    let utilization = HardwareUtilization::new(HardwareUtilizationParts {
-        quota_cpus: cpus.len() as f64,
-        global_effective_cpus: allowed.clone(),
-        ..Default::default()
-    });
-    let mut settings = settings();
-    settings.host.max_batch_size = Auto::Value(1);
-    settings.host.task_parallelism = 2;
-    let lattice = ControlPlaneLattice::with_source(
-        lattice_config(&settings),
-        Arc::new(TopologyMapper::with_topology(topology, &allowed)),
-        Arc::new(FixedUtilization(Arc::new(utilization))),
-    );
-    let runtime = HostRuntime::on_lattice(lattice, &settings, AsyncIoOptions::default(), drop_letter)
-        .expect("the runtime starts on two cores");
-    assert_eq!(
-        runtime.lattice().active_workers(),
-        2,
-        "the lattice started a worker on each of the two cores"
-    );
-    runtime
-}
+#[cfg(unix)]
+use pair::{EMPTY_VISITS, FOLLOW_UPS, two_workers};
 
 #[test]
 fn start_refuses_zero_task_parallelism_naming_the_value() {

@@ -46,7 +46,7 @@ rust_library(
     crate_name = "euhedral_inference_settings",
     crate_root = "src/lib.rs",
     deps = [
-        "@euhedral_crates//:serde_yaml_ng",
+        "@ec//:serde_yaml_ng",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -70,7 +70,7 @@ rust_test(
     ),
     crate = ":euhedral_inference_settings",
     deps = [
-        "@euhedral_crates//:tempfile",
+        "@ec//:tempfile",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -82,7 +82,7 @@ rust_doc_test(
     name = "doc_test",
     crate = ":euhedral_inference_settings",
     deps = [
-        "@euhedral_crates//:tempfile",
+        "@ec//:tempfile",
     ],
 )
 
@@ -112,8 +112,8 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_settings",
-        "@euhedral_crates//:serde_yaml_ng",
-        "@euhedral_crates//:tempfile",
+        "@ec//:serde_yaml_ng",
+        "@ec//:tempfile",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -159,8 +159,8 @@ rust_test(
     ],
     deps = [
         ":euhedral_inference_settings",
-        "@euhedral_crates//:serde_yaml_ng",
-        "@euhedral_crates//:tempfile",
+        "@ec//:serde_yaml_ng",
+        "@ec//:tempfile",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -204,8 +204,8 @@ rust_test(
     ),
     deps = [
         ":euhedral_inference_settings",
-        "@euhedral_crates//:serde_yaml_ng",
-        "@euhedral_crates//:tempfile",
+        "@ec//:serde_yaml_ng",
+        "@ec//:tempfile",
     ],
     edition = "2024",
     lint_config = ":lints",

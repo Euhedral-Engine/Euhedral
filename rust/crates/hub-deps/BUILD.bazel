@@ -46,25 +46,25 @@ rust_library(
     crate_name = "euhedral_inference_hub_deps",
     crate_root = "src/lib.rs",
     deps = [
-        "@euhedral_crates//:aws-lc-rs",
-        "@euhedral_crates//:bytes",
-        "@euhedral_crates//:libc",
-        "@euhedral_crates//:log",
-        "@euhedral_crates//:quinn-proto",
-        "@euhedral_crates//:rustls",
-        "@euhedral_crates//:rustls-pki-types",
-        "@euhedral_crates//:rustls-webpki",
+        "@ec//:aws-lc-rs",
+        "@ec//:bytes",
+        "@ec//:libc",
+        "@ec//:log",
+        "@ec//:quinn-proto",
+        "@ec//:rustls",
+        "@ec//:rustls-pki-types",
+        "@ec//:rustls-webpki",
     ] + select({
         "@platforms//os:linux": [
-            "@euhedral_crates//:io-uring",
+            "@ec//:io-uring",
         ],
         "@platforms//os:android": [
-            "@euhedral_crates//:io-uring",
+            "@ec//:io-uring",
         ],
         "//conditions:default": [],
     }) + select({
         "@platforms//os:windows": [
-            "@euhedral_crates//:windows-sys",
+            "@ec//:windows-sys",
         ],
         "//conditions:default": [],
     }),

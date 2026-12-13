@@ -47,9 +47,9 @@ rust_library(
     crate_root = "src/lib.rs",
     deps = [
         "//rust/crates/tokenizer:euhedral_inference_tokenizer",
-        "@euhedral_crates//:llguidance",
-        "@euhedral_crates//:thiserror",
-        "@euhedral_crates//:toktrie",
+        "@ec//:llguidance",
+        "@ec//:thiserror",
+        "@ec//:toktrie",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -75,8 +75,8 @@ rust_test(
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/test-support:test_support",
-        "@euhedral_crates//:crc32fast",
-        "@euhedral_crates//:serde_json",
+        "@ec//:crc32fast",
+        "@ec//:serde_json",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -90,7 +90,7 @@ rust_doc_test(
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/test-support:test_support",
-        "@euhedral_crates//:crc32fast",
-        "@euhedral_crates//:serde_json",
+        "@ec//:crc32fast",
+        "@ec//:serde_json",
     ],
 )

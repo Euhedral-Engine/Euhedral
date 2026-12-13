@@ -75,7 +75,7 @@ rust_test(
     ),
     crate = ":euhedral_inference_runtime",
     deps = [
-        "@euhedral_crates//:tempfile",
+        "@ec//:tempfile",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -87,6 +87,6 @@ rust_doc_test(
     name = "doc_test",
     crate = ":euhedral_inference_runtime",
     deps = [
-        "@euhedral_crates//:tempfile",
+        "@ec//:tempfile",
     ],
 )

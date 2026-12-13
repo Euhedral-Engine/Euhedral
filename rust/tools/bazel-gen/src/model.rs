@@ -32,7 +32,7 @@ pub fn applies(target: Option<&str>) -> Result<Applies, String> {
 /// One dependency edge of a package.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Dep {
-    /// The Bazel label: `//rust/crates/x:y` for a member, `@euhedral_rustee//...` for a RustEE crate, `@euhedral_crates//:name` for anything else.
+    /// The Bazel label: `//rust/crates/x:y` for a member, `@euhedral_rustee//...` for a RustEE crate, `@ec//:name` for anything else.
     pub label: String,
     pub applies: Applies,
     pub dev: bool,
@@ -237,7 +237,7 @@ pub fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
                     "{name}: {dep_name} is a RustEE crate with no known Bazel target (see rustee_label)"
                 ));
             } else {
-                format!("@euhedral_crates//:{dep_name}")
+                format!("@ec//:{dep_name}")
             };
             deps.push(Dep { label, applies, dev });
         }
