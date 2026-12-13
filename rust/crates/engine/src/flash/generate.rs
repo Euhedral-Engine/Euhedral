@@ -1,12 +1,13 @@
-//! The owner of a Flash-Next sequence's generation: it cuts the prompt
-//! into chunks, starts one quantum at a time through a [`Stepper`], and on each retirement commits the quantum's rows (a cancelled request's are dropped instead),
-//! selects the next token (on the device for a greedy request without a constraint, on the host otherwise, through
-//! [`TokenSampler`] and [`TokenConstraint`] as the dense path does) and reports it to the listener.
+//! The owner of a Flash-Next sequence's generation: it cuts the prompt into chunks, starts one quantum at a time
+//! through a [`Stepper`], and on each retirement commits the quantum's rows (a cancelled request's are dropped
+//! instead), selects the next token (on the device for a greedy request without a constraint, on the host otherwise,
+//! through [`TokenSampler`] and [`TokenConstraint`] as the dense path does) and reports it to the listener.
 //!
 //! Role: the owner is the only holder of the request. It runs inside a [`Mailbox`](crate::generation::Mailbox): the
-//! retirement of a quantum is posted as a [`Message`] and the owner's turn takes it in. Call sequence: [`FlashOwner::begin`]
-//! admits a request and starts its first quantum; each [`Message::Retired`] commits that quantum (or discards it, when the request was cancelled) and starts the
-//! next until the request ends, when its outcome waits in [`Turn::take_finished`] to be told once the claim is free.
+//! retirement of a quantum is posted as a [`Message`] and the owner's turn takes it in. Call sequence:
+//! [`FlashOwner::begin`] admits a request and starts its first quantum; each [`Message::Retired`] commits that quantum
+//! (or discards it, when the request was cancelled) and starts the next until the request ends, when its outcome waits
+//! in [`Turn::take_finished`] to be told once the claim is free.
 //!
 //! One quantum is in flight at a time: the next chunk, and the token the decode feeds, depend on the one before it.
 //! Each chunk of a prompt is its own quantum, started at the
