@@ -411,8 +411,8 @@ jobs:
             grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
             group="${group%/*}"
           done
-      # `scripts/ci-device.py` stops at the first failing target and fails a run in which a test skipped, but the ones
-      # whose artifact is not on this machine (its ALLOWED_SKIPS).
+      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
+      # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
@@ -429,7 +429,7 @@ jobs:
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
           fi
           # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
           mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
           for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
             [ -n "${!name:-}" ] || unset "$name"
@@ -490,8 +490,8 @@ jobs:
             grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
             group="${group%/*}"
           done
-      # `scripts/ci-device.py` stops at the first failing target and fails a run in which a test skipped, but the ones
-      # whose artifact is not on this machine (its ALLOWED_SKIPS).
+      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
+      # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
@@ -508,7 +508,7 @@ jobs:
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
           fi
           # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
           mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
           for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
             [ -n "${!name:-}" ] || unset "$name"
@@ -569,8 +569,8 @@ jobs:
             grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
             group="${group%/*}"
           done
-      # `scripts/ci-device.py` stops at the first failing target and fails a run in which a test skipped, but the ones
-      # whose artifact is not on this machine (its ALLOWED_SKIPS).
+      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
+      # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
@@ -587,7 +587,7 @@ jobs:
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
           fi
           # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
           mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
           for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
             [ -n "${!name:-}" ] || unset "$name"
@@ -648,8 +648,8 @@ jobs:
             grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
             group="${group%/*}"
           done
-      # `scripts/ci-device.py` stops at the first failing target and fails a run in which a test skipped, but the ones
-      # whose artifact is not on this machine (its ALLOWED_SKIPS).
+      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
+      # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
@@ -666,7 +666,7 @@ jobs:
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
           fi
           # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
           mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
           for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
             [ -n "${!name:-}" ] || unset "$name"
@@ -699,8 +699,8 @@ jobs:
       image: local/ci-bazel:latest
     env:
       # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
-      # Measured: 22.1 GB on the card, 23.4 GB of host memory, 53 model loads, 582 s; the disk-tier and forced-row
-      # tests added since take it to about 700 s, so the hold leaves room above that.
+      # Measured before the dflash2 modules moved to `device-engine-draft`: 22.1 GB on the card, 23.4 GB of host memory,
+      # 582 s; the disk-tier and forced-row tests added since take it to about 700 s, so the hold leaves room above that.
       ARBITER_ARGS: "--gpu shared:22.5 --mem 28G --no-learned-cap"
       ARBITER_EST: "1000"
       # Bazel plans its actions within the ask; the build of the targets is a cache hit of `device-build`.
@@ -727,8 +727,8 @@ jobs:
             grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
             group="${group%/*}"
           done
-      # `scripts/ci-device.py` stops at the first failing target and fails a run in which a test skipped, but the ones
-      # whose artifact is not on this machine (its ALLOWED_SKIPS).
+      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
+      # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
@@ -745,7 +745,7 @@ jobs:
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
           fi
           # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
           mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
           for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
             [ -n "${!name:-}" ] || unset "$name"
@@ -805,8 +805,8 @@ jobs:
             grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
             group="${group%/*}"
           done
-      # `scripts/ci-device.py` stops at the first failing target and fails a run in which a test skipped, but the ones
-      # whose artifact is not on this machine (its ALLOWED_SKIPS).
+      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
+      # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
@@ -823,7 +823,7 @@ jobs:
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
           fi
           # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$RUNNER_TEMP/kernel-cache"
+          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
           mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
           for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
             [ -n "${!name:-}" ] || unset "$name"
