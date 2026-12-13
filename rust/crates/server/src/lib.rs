@@ -316,10 +316,14 @@ pub fn serve(
             server.stop_now(report(killed));
             // The connections are killed, and the requests in flight interrupted, before anything below closes. The
             // wait has no bound of its own: the transport reports the kill once the operations it had pending are
-            // reaped (euhedral-net's `stop_now_and_verify` and
-            // `step_clock_stop_policy_escalates_hung_stream_at_exact_drain_limit` prove it), and a transport that held
-            // its report forever would hold the process here. A report dropped unrun reads as a disconnect: admission
-            // was forced all the same, and the server, whose transport may still use what it opened, is not released.
+            // reaped, and a transport that held its report forever would hold the process here. A send cancelled on a
+            // peer that reads nothing ends once (euhedral-io's
+            // `a_cancelled_send_to_a_peer_with_full_buffers_ends_once_and_a_limited_one_times_out`), the escalation
+            // closes a stalled stream at once (euhedral-net's
+            // `escalate_now_closes_stalled_stream_tx_budget_clears_credits_and_wakes_on_writable`), and the whole stop
+            // ends at the timeout (`a_stop_that_a_hung_generation_outlasts_is_forced_at_the_timeout`). A report dropped
+            // unrun reads as a disconnect: admission was forced all the same, and the server, whose transport may still
+            // use what it opened, is not released.
             if connections.recv().is_ok() {
                 server.release();
             } else {
