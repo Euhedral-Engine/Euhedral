@@ -11,6 +11,8 @@
 //! and are called only from the binary's main thread, which only starts requests and waits for them, as the engine's own
 //! tests do.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 pub mod artifact;
 pub mod config;
 pub mod cpus;
