@@ -154,7 +154,7 @@ class LintWorkflowsTest(unittest.TestCase):
 def jobs_of(text):
     """The job blocks of a workflow, by name, found by indentation (no YAML parser is installed on the runner)."""
     _, _, body = text.partition("\njobs:\n")
-    parts = re.split(r"^  ([a-z][a-z-]*):\n", body, flags=re.MULTILINE)
+    parts = re.split(r"^  ([A-Za-z_][A-Za-z0-9_-]*):\n", body, flags=re.MULTILINE)
     return {parts[i]: parts[i + 1].rstrip("\n").split("\n") for i in range(1, len(parts), 2)}
 
 
@@ -197,8 +197,19 @@ class FailFastTest(unittest.TestCase):
             self.assertIn(f"    needs: {name}", watcher)
 
     def test_a_failed_job_runs_when_the_job_it_guards_fails(self):
+        self.check_failed_guards((ROOT / ".gitea/workflows/ci.yaml").read_text())
+
+    def test_a_job_name_with_a_digit_has_its_guard_checked(self):
+        guard = "name: x\njobs:\n  device2:\n    uses: ./.gitea/workflows/device.yaml\n  device2-failed:\n    needs: device2\n"
+        good = guard + "    if: always() && needs.device2.result == 'failure'\n    runs-on: arbiter-docker\n"
+        self.assertEqual(set(jobs_of(good)), {"device2", "device2-failed"})
+        self.check_failed_guards(good)
+        with self.assertRaises(AssertionError):
+            self.check_failed_guards(guard + "    if: needs.device2.result == 'failure'\n    runs-on: arbiter-docker\n")
+
+    def check_failed_guards(self, text):
         # A job that needs a failed one is skipped unless its `if:` has `always()`, and it cancels only on a failure.
-        jobs = jobs_of((ROOT / ".gitea/workflows/ci.yaml").read_text())
+        jobs = jobs_of(text)
         for name, lines in jobs.items():
             if not name.endswith("-failed"):
                 continue
