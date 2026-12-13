@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 
 use thiserror::Error;
 
-use crate::java_random::Random;
+use euhedral_inference_runtime::java_random::Random;
 
 /// Rows of draft-head logits computed at a time.
 pub const HEAD_ROWS: u32 = 128;

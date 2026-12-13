@@ -52,7 +52,6 @@ See [Docker deployment](DEPLOYMENT.md) for both formats and the cutover checks.
 | `host.task-parallelism` | 8 | Ingest sinks of each pool of ready host work: more spread the contention of the workers that publish and take frames. |
 | `host.max-batch-size` | auto | Most frames a lattice worker takes from its cache at once (auto is the runtime's default). `1` or `2` makes the workers poll their caches one frame at a time, so other workers can steal what waits behind a heavy frame. |
 | `host.copy-chunk-bytes` | 16MiB | The most bytes one read and write of a file copy moves; the quantization tools copy an artifact's content in pieces this size (`package-tokenizer --out`). An in-place `package-tokenizer` cuts the artifact back to its content before it writes the tokenizer section: a run that fails after the cut leaves the artifact without a section, and running the command again writes it. |
-| `host.idle-release` | 1s | Idle time before the workers stop polling an idle pool of work; `0` never releases them. |
 | `kernels.graphs.captures-per-view` | 0 | CUDA graphs a sequence keeps for each of decode, verification and draft, counted together (the cache holds this many times the number of views and releases the graph used least recently, of any view, when it is full); The default `0` captures nothing and every quantum runs stage by stage; a positive value turns captures on (8 is a usual choice). |
 | `kernels.compile.stack` | 256MiB | Stack of the thread that compiles a kernel module at load; the compiler recurses deeply on the largest modules. Applies when the Rust engine loads its kernels through RustEE, which it does not do yet. |
 | `kernels.rms-norm-decode-slices` | auto | Slices of the output pass of a one-row RMS norm (a decode step). `auto` is 40 on every card, the value chosen with the sliced kernel; 1 to 65535, and the output is the same for any count, so try other values on another card. |
@@ -62,11 +61,12 @@ See [Docker deployment](DEPLOYMENT.md) for both formats and the cutover checks.
 | `kernels.gdn-chunked-warps` | 4 | Warps per block of the chunked recurrence: 1, 2, 4 or 8. It changes where the work runs, never a result, so try other values on another card. Used only when the prompt recurrence is `chunked`. |
 | `kernels.trellis.*` | 512, auto, 64, 128 | Trellis kernel thresholds ([TRELLIS.md](quantization/TRELLIS.md#speed)): `tensor-core-max-tokens`, `target-blocks` (auto = 8 per streaming multiprocessor), `whole-k-min-tokens`, `wide-block-min-tokens`. |
 | `server.host` | `"::"` | The IP address to listen on, only that address; `::` is every interface (both families where the host has IPv6, else IPv4), `127.0.0.1` accepts local connections only. Quote `::` in YAML (`host: "::"`): unquoted it is a parse error. An IPv4-mapped address (`::ffff:127.0.0.1`) is read as the IPv4 address. The container health check connects to the host (127.0.0.1 for `::` and `0.0.0.0`). A value that is not an IP address stops the server at start. |
-| `server.shutdown-timeout` | 10s | How long closing the engine waits for its workers to stop. |
+| `server.shutdown-timeout` | 10s | How long a stop lets the requests in flight finish and the engine close, counted from the stop request. After it the remaining connections are killed and the engine closes by force. |
 | `server.requests.default-max-tokens` | 4096 | Completion length when a request sets none. |
 | `server.requests.max-queued` | 16 | Requests waiting while every generation slot is busy; more are refused with 503. |
 | `server.requests.max-body-size` | 1MiB | Request body limit (413 beyond). |
 | `server.requests.timeout` | 30m | Per-request limit. |
+| `server.requests.max-stream-buffer` | auto | Most bytes of a streamed reply the server holds unsent for one client. A client whose stream fills it is dropped: its generation is cancelled and its stream reset. `auto` is no cap (the client's own flow control limits the stream). The server refuses to start with a value below 16KiB, and a single event larger than the value drops its stream. |
 
 The machine needs only the NVIDIA driver: each platform's server bundle (`euhedral-server-linux-x64`,
 `euhedral-server-windows-x64`) carries the CUDA runtime, NVRTC and the CUDA headers the kernels compile against.

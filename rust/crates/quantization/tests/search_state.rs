@@ -14,60 +14,59 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::DummyFrame;
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
-use euhedral_inference_engine::{Handoff, lattice_config};
 use euhedral_inference_quantization::mixed::{
     Allocation, Measured, Progress, QuantOption, SearchError, SearchState, SearchThen,
 };
 use euhedral_inference_quantization::resume::{HEADER, Header, ResumeError, ResumeFile, Then as ResumeThen};
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::{ModelSettings, Settings};
-use euhedral_io::AsyncIo;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 
 /// The longest a test waits for a call that must finish.
 const LONGEST: Duration = Duration::from_secs(60);
 
 struct World {
-    lattice: Arc<ControlPlaneLattice>,
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
 }
 
 impl World {
     fn start() -> World {
         let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-        let io = AsyncIo::open().expect("the asynchronous I/O opens");
-        lattice
-            .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-            .expect("the lattice takes the I/O");
-        let host = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        World { lattice, io, host }
+        let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame));
+        let host = Arc::new(host.expect("the host runtime starts"));
+        World {
+            io: Arc::clone(host.io()),
+            host,
+        }
     }
 
     fn open(&self, path: &Path, fingerprint: &str, seed: i64, free: u64) -> Result<SearchState, SearchError> {
-        call(|then| SearchState::open(&self.io, &self.host, path, fingerprint, seed, free, then))
+        call(|then| SearchState::open(&self.io, path, fingerprint, seed, free, then))
     }
 
     fn read(&self, path: &Path) -> Result<Vec<Measured>, SearchError> {
-        call(|then| SearchState::read(&self.io, &self.host, path, then))
+        call(|then| SearchState::read(&self.io, path, then))
     }
 
+    /// Closes the host runtime gracefully and returns once the close has reached the lattice, so every frame
+    /// admitted before it, and whatever it counted, is done.
     fn finish(self) {
-        self.host.complete_gracefully();
-        self.io.complete();
-        self.lattice.close();
+        let closed = Handoff::new();
+        let sender = Arc::clone(&closed);
+        assert!(
+            self.host.on_complete(Box::new(move || sender.send(()))).is_ok(),
+            "the first registration is taken"
+        );
+        self.host.close_gracefully(Instant::now() + LONGEST);
+        closed
+            .wait(LONGEST)
+            .expect("the host runtime's close never reached the lattice");
     }
 }
 
@@ -77,7 +76,7 @@ fn call<T: Send + 'static>(start: impl FnOnce(SearchThen<T>) -> Result<(), Searc
     let sender = Arc::clone(&handoff);
     start(Box::new(move |result| {
         sender.send(result);
-        Box::new(DummyFrame::INSTANCE)
+        DummyFrame::boxed()
     }))?;
     handoff.wait(LONGEST).expect("the continuation never ran")
 }
@@ -176,13 +175,13 @@ fn file_call<T: Send + 'static>(
     let sender = Arc::clone(&handoff);
     start(Box::new(move |result| {
         sender.send(result);
-        Box::new(DummyFrame::INSTANCE)
+        DummyFrame::boxed()
     }))?;
     handoff.wait(LONGEST).expect("the continuation never ran")
 }
 
 fn open_file(world: &World, path: &Path) -> ResumeFile {
-    file_call(|then| ResumeFile::open(&world.io, &world.host, path, then)).unwrap()
+    file_call(|then| ResumeFile::open(&world.io, path, then)).unwrap()
 }
 
 /// Bytes of a record that never reached the header are not kept, and the next record is written over them.

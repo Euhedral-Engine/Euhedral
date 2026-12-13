@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/api-protocol", "crates/api-server", "crates/bench", "crates/cuda", "crates/edrl", "crates/engine", "crates/host-gemv", "crates/hub-deps", "crates/quantization", "crates/quantize", "crates/server", "crates/settings", "crates/test-support", "crates/tokenizer", "tools/bazel-gen", "xtask"]
+members = ["crates/api-protocol", "crates/api-server", "crates/bench", "crates/cuda", "crates/edrl", "crates/engine", "crates/eval", "crates/host-gemv", "crates/hub-deps", "crates/model", "crates/quantization", "crates/quantize", "crates/runtime", "crates/server", "crates/settings", "crates/test-support", "crates/tokenizer", "tools/bazel-gen", "xtask"]
 resolver = "3"
 
 [workspace.package]
@@ -11,15 +11,15 @@ publish = false
 # every one pinned to the same `rev`.
 [workspace.dependencies]
 crc32fast = "1.5"
-euhedral-core = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "c10b3c34ba5c5cd7f7f070111d83071a61a29f75" }
-euhedral-data-structures = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "c10b3c34ba5c5cd7f7f070111d83071a61a29f75" }
-euhedral-gpu = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "c10b3c34ba5c5cd7f7f070111d83071a61a29f75", default-features = false }
-euhedral-graph = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "c10b3c34ba5c5cd7f7f070111d83071a61a29f75", default-features = false }
-euhedral-hardware-utils = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "c10b3c34ba5c5cd7f7f070111d83071a61a29f75" }
-euhedral-io = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "c10b3c34ba5c5cd7f7f070111d83071a61a29f75" }
-euhedral-memory = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "c10b3c34ba5c5cd7f7f070111d83071a61a29f75", default-features = false }
-euhedral-hashing = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "c10b3c34ba5c5cd7f7f070111d83071a61a29f75" }
-euhedral-net = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "c10b3c34ba5c5cd7f7f070111d83071a61a29f75" }
+euhedral-core = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082" }
+euhedral-data-structures = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082" }
+euhedral-gpu = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082", default-features = false }
+euhedral-graph = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082", default-features = false }
+euhedral-hardware-utils = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082" }
+euhedral-io = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082" }
+euhedral-memory = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082", default-features = false }
+euhedral-hashing = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082" }
+euhedral-net = { git = "https://github.com/Euhedral-Engine/RustEE.git", rev = "71567853c6738918359bc7234509a7d047153082", default-features = false, features = ["http2"] }
 java-properties = "2"
 libloading = "0.8"
 lzma-rs = "0.3"
@@ -53,11 +53,3 @@ print_stdout = "warn"
 todo = "warn"
 undocumented_unsafe_blocks = "warn"
 unwrap_used = "warn"
-
-# The device tests run optimised, because the host side of a generation (tokenizing, sampling, planning, the lattice)
-# is slow unoptimised, with the assertions and the overflow checks of a debug build still on. Only `--profile device`
-# selects it.
-[profile.device]
-inherits = "release"
-debug-assertions = true
-overflow-checks = true

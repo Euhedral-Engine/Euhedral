@@ -17,19 +17,18 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
-use euhedral_graph::{
-    EdgeKind, ExternalEdge, GraphError, GraphRuntime, LaneId, QuantumOutcome, Stage, StageGraph, StageId,
-};
+use euhedral_graph::{EdgeKind, ExternalEdge, GraphError, LaneId, QuantumOutcome, Stage, StageGraph, StageId};
 use euhedral_inference_edrl::FlashConfig;
 use smallvec::SmallVec;
 use thiserror::Error;
 
+use crate::runtime::{Drains, GraphSeat};
+
 use super::FlashError;
 use super::plan::{DensePlan, NodeKind};
+use crate::flash::quantum::FlashQuantum;
 use crate::quantum::{Dependency, Predecessor, Started, external_edges, no_slot_readers};
-use crate::stages::Quantum;
 
 const OP: &str = "step";
 
@@ -142,19 +141,19 @@ pub fn dependencies(after: &[Predecessor<'_>]) -> SmallVec<[Dependency; 16]> {
     external_edges(&[], after)
 }
 
-/// The stage whose marker covers a quantum's device work: the last node of `plan`. A plan holds at most
-/// [`MAX_NODES`](super::plan::MAX_NODES) nodes ([`DensePlan`] refuses more), so the index fits a stage id.
+/// The stage whose marker covers a quantum's device work: the last node of `plan`; refused for a plan of no node.
 pub fn sink_of(plan: &DensePlan) -> Result<StageId, FlashError> {
-    let last = plan.nodes().len() - 1;
-    u16::try_from(last)
+    plan.nodes()
+        .len()
+        .checked_sub(1)
         .map(StageId)
-        .map_err(|_| FlashError::refused(OP, format!("a plan of {} nodes", last + 1)))
+        .ok_or_else(|| FlashError::refused(OP, "a plan of no node".to_string()))
 }
 
 /// What builds the RustEE stage of a node.
 pub trait NodeStages {
     /// The stage of the node `kind` in the plan of `bucket` rows.
-    fn stage(&self, bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<Quantum>>, FlashError>;
+    fn stage(&self, bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<FlashQuantum>>, FlashError>;
 }
 
 /// The stages of `plan`, one for each node in node order: the order of the graph's stage ids.
@@ -162,7 +161,7 @@ pub fn stages_of(
     plan: &DensePlan,
     bucket: u32,
     source: &dyn NodeStages,
-) -> Result<Vec<Arc<dyn Stage<Quantum>>>, FlashError> {
+) -> Result<Vec<Arc<dyn Stage<FlashQuantum>>>, FlashError> {
     plan.nodes()
         .iter()
         .map(|node| source.stage(bucket, node.kind))
@@ -181,7 +180,7 @@ pub enum StepError {
 /// The graph of one bucket and the stage that ends it.
 struct BucketGraph {
     bucket: u32,
-    graph: Arc<StageGraph<Quantum>>,
+    graph: Arc<StageGraph<FlashQuantum>>,
     sink: StageId,
 }
 
@@ -203,26 +202,33 @@ impl fmt::Debug for BucketGraph {
 }
 
 impl FlashStep {
-    /// The graph of every bucket of `buckets` for `config`, its device stages on lane `home`, run on `runtime`.
+    /// The graph of every bucket of `buckets` for `config`, its device stages on lane `home`, run on `seat`.
     /// `retire` receives each quantum, with its outcome, once its device work has completed.
     pub fn new(
         config: &FlashConfig,
         buckets: Buckets,
-        runtime: &GraphRuntime,
+        seat: &GraphSeat,
         home: LaneId,
         source: &dyn NodeStages,
-        retire: impl Fn(Quantum, QuantumOutcome) + Send + Sync + 'static,
+        retire: impl Fn(FlashQuantum, QuantumOutcome) + Send + Sync + 'static,
     ) -> Result<Self, StepError> {
-        let retire: Arc<dyn Fn(Quantum, QuantumOutcome) + Send + Sync> = Arc::new(retire);
+        let retire: Arc<dyn Fn(FlashQuantum, QuantumOutcome) + Send + Sync> = Arc::new(retire);
         let mut graphs = Vec::new();
         for bucket in buckets.sizes() {
             let plan = buckets.plan(config, bucket)?;
-            let spec = plan.spec(home)?;
+            let mut spec = plan.spec(home)?;
+            // The graph's one compute lane is `home`, where every stage runs.
+            seat.fit(&mut spec, usize::from(home.0)..usize::from(home.0) + 1);
             let stages = stages_of(&plan, bucket, source)?;
             let again = Arc::clone(&retire);
-            let graph = StageGraph::new(spec, stages, runtime.clone(), move |quantum, outcome| {
-                again(quantum, outcome)
-            })?;
+            let graph = StageGraph::new(
+                spec,
+                stages,
+                seat.runtime.clone(),
+                &seat.lattice,
+                seat.partitions,
+                move |quantum, outcome| again(quantum, outcome),
+            )?;
             graphs.push(BucketGraph {
                 bucket,
                 graph,
@@ -232,9 +238,17 @@ impl FlashStep {
         Ok(Self { buckets, graphs })
     }
 
+    /// Every stage graph of the step, to be drained by the teardown.
+    pub(crate) fn layers(&self) -> Vec<Arc<dyn Drains>> {
+        self.graphs
+            .iter()
+            .map(|entry| Arc::clone(&entry.graph) as Arc<dyn Drains>)
+            .collect()
+    }
+
     /// Starts `quantum`, whose input record the owner has prepared, on the graph of its bucket, behind `after` (the
     /// quantum before it on the workspace, until it retires).
-    pub fn start(&self, quantum: Quantum, kill: Arc<AtomicBool>, after: &[&Started]) -> Result<Started, StepError> {
+    pub fn start(&self, quantum: FlashQuantum, after: &[&Started]) -> Result<Started, StepError> {
         let index = self.buckets.index_for(quantum.rows())?;
         let entry = self
             .graphs
@@ -255,7 +269,11 @@ impl FlashStep {
             to_stage: edge.to_stage,
             kind: EdgeKind::Submission,
         });
-        let reference = entry.graph.start(quantum, kill, external);
+        // The graph has one compute lane, the step's home, so no hash has a lane to pick.
+        let reference = entry
+            .graph
+            .start(quantum, external, None)
+            .map_err(|refused| refused.error)?;
         Ok(Started {
             serial,
             reference,

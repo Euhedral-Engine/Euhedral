@@ -97,7 +97,7 @@ fn whole_units(count: i64) -> Result<usize, MixedError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::java_random::Random;
+    use euhedral_inference_runtime::java_random::Random;
 
     fn below(random: &mut Random, bound: i32) -> i32 {
         random.next_int_bounded(bound).unwrap()

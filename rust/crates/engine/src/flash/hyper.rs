@@ -8,10 +8,11 @@
 
 use euhedral_inference_cuda::DevicePtr;
 
-use super::buffers::{Carver, bf16_bytes};
+use super::FlashError;
 use super::ops;
-use super::sequence::{Op, OpList};
-use super::{FlashError, Weight};
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{Carver, bf16_bytes};
+use euhedral_inference_model::flash::sequence::{Op, OpList};
 
 /// The size of a hyper-connection: its streams, their width and the rank of the low-rank mix.
 #[derive(Clone, Copy, Debug, PartialEq)]

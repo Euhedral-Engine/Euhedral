@@ -11,7 +11,7 @@ use std::thread::available_parallelism;
 use super::buckets::{DURATION_BOUNDS_NS, RATE_BOUNDS};
 use super::{APPLICATION, Api, ConstraintFailure, Durations, FinishReason, Metrics, Outcome, Rates};
 use super::{http, process};
-use crate::backend::{EngineReport, PrefixCacheReport};
+use crate::report::{EngineReport, PrefixCacheReport};
 
 /// The content type of the text, as the route answers it.
 pub const CONTENT_TYPE: &str = "text/plain;version=0.0.4;charset=utf-8";

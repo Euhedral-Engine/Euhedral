@@ -15,16 +15,16 @@ use std::time::Duration;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaStream};
 use euhedral_gpu::{Gpu, GpuError, Stream, StreamOptions};
-use euhedral_graph::DeviceQueue;
-use euhedral_inference_cuda::launch::Modes;
+use euhedral_graph::Timeline;
+use euhedral_inference_cuda::lanes::open_device;
 use euhedral_inference_cuda::launch::load::{KernelTable, load};
 use euhedral_inference_cuda::launch::ops::RusteeOps;
+use euhedral_inference_cuda::types::Modes;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, KernelOps};
-use euhedral_inference_engine::formats::{LinearFormat, LinearMode, Nvfp4Linear, ScratchRegion, TrellisLinear};
-use euhedral_inference_engine::kernels::kernel_sources;
-use euhedral_inference_engine::model::{Residence, TrellisParts, WeightRef};
-use euhedral_inference_engine::residency::planner::MAX_AUTO_PREFILL_CHUNK_TOKENS;
-use euhedral_inference_engine::runtime::open_device;
+use euhedral_inference_model::formats::{LinearFormat, LinearMode, Nvfp4Linear, ScratchRegion, TrellisLinear};
+use euhedral_inference_model::kernels::kernel_sources;
+use euhedral_inference_model::residency::planner::MAX_AUTO_PREFILL_CHUNK_TOKENS;
+use euhedral_inference_model::weights::{Residence, TrellisParts, WeightRef};
 use euhedral_inference_quantization::assemble::{ObjectBytes, SourceSet, TrellisBytes, read_object};
 use euhedral_inference_quantization::mixed::{Bench, MixedError, QuantOption, Shape, hide_launches, launch_mode};
 use euhedral_inference_settings::{Auto, Settings};
@@ -49,7 +49,7 @@ fn failed(what: &str, error: impl Display) -> MixedError {
 
 /// Reads the object `name` of `option`'s source through `io`, from a thread that is not one of the lattice's workers,
 /// and returns when it was read.
-pub fn fetch(
+pub(super) fn fetch(
     io: &Arc<AsyncIo>,
     sources: &SourceSet,
     option: QuantOption,
@@ -94,13 +94,13 @@ struct Operands {
 }
 
 /// The card, its kernels and the stream the launches run on.
-pub struct DeviceBench<'a> {
+pub(super) struct DeviceBench<'a> {
     sources: &'a SourceSet,
     io: Arc<AsyncIo>,
     library: Arc<CudaLibrary>,
     table: Arc<KernelTable>,
     stream: CudaStream,
-    queue: Arc<dyn DeviceQueue>,
+    queue: Arc<dyn Timeline>,
     trellis: TrellisLinear,
     nvfp4: Nvfp4Linear,
     gate: [DeviceBuffer; 2],
@@ -111,7 +111,7 @@ pub struct DeviceBench<'a> {
 
 impl<'a> DeviceBench<'a> {
     /// Opens the card `library` bound and loads the kernels the engine loads there under `settings`.
-    pub fn open(
+    pub(super) fn open(
         library: &Arc<CudaLibrary>,
         settings: &Settings,
         sources: &'a SourceSet,

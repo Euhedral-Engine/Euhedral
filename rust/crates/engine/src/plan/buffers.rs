@@ -1,7 +1,7 @@
 //! The storages a stage reads and writes, which the plan orders (the instruction's input and output
 //! buffers, and the expansion scratch).
 
-use crate::workspace::BufferSlot;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// What one stage touches: the workspace slots it reads and writes, and the scratch region it writes, if it takes one.
 /// The input record (`TokenIds`) is not tracked: the quantum's preparation writes it before any stage runs.

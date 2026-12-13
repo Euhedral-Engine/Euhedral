@@ -19,10 +19,9 @@ use std::sync::Arc;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{Gpu, StreamOptions};
-use euhedral_graph::{Completions, Lake};
 use euhedral_inference_cuda::math::MathLibraries;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, LaneOps, PinnedPool};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_io::AsyncIo;
 
 use super::heads::{Context, DeviceHeads, free, lane, on_main, read_tensors, upload_part};
@@ -38,6 +37,7 @@ use crate::calibrate::plan::round_order;
 use crate::calibrate::rounding::{Services, claims_for};
 use crate::calibrate::schedule::{Schedule, Settled};
 use crate::calibrate::trellis_plan::{RowCopy, held_bytes, lanes_that_fit, row_copies, written};
+use crate::chain_pool;
 use crate::checkpoint::objects::Qwen38Objects;
 use crate::exl3::linears::{MTP_LINEARS, layer, placements};
 use crate::exl3::{
@@ -100,7 +100,7 @@ pub(super) struct Opening<'a> {
     pub capacity: u64,
     pub settings: &'a Settings,
     pub io: &'a Arc<AsyncIo>,
-    pub host: &'a Arc<Lake>,
+    pub host: &'a Arc<HostRuntime>,
 }
 
 /// The distinct steps the model rounds, as the device sizes them: `(n, k, bits)` and whether a Hessian is used.
@@ -192,8 +192,8 @@ fn width_of(
 }
 
 /// Opens the trellis lanes and the writer. The lane pool stays open for the lanes' life: the queues hold it weakly.
-/// Returns the run's state and the completions that deliver its lanes' retirements.
-pub(super) fn open(opening: Opening<'_>, run: &TrellisRun) -> Result<(Trellis, Arc<Completions>), CalibrateError> {
+/// Returns the run's state; its lanes' retirements are delivered by a pool added to the host's lattice.
+pub(super) fn open(opening: Opening<'_>, run: &TrellisRun) -> Result<Trellis, CalibrateError> {
     let Opening {
         gpu,
         math,
@@ -216,7 +216,8 @@ pub(super) fn open(opening: Opening<'_>, run: &TrellisRun) -> Result<(Trellis, A
     let (pool, streams) = gpu
         .open_lanes(&named, StreamOptions::default())
         .map_err(|error| CalibrateError::failed("the trellis lanes", error))?;
-    let completions = Completions::new(&pool);
+    let chains = chain_pool(host, gpu, &pool, count)
+        .map_err(|error| CalibrateError::failed("the trellis retirements", error))?;
     let trellis_settings = TrellisSettings {
         viterbi_scratch_bytes: run.viterbi_scratch_bytes,
     };
@@ -229,7 +230,7 @@ pub(super) fn open(opening: Opening<'_>, run: &TrellisRun) -> Result<(Trellis, A
             handles,
             Arc::clone(&kernels),
             memory,
-            Arc::clone(&completions),
+            Arc::clone(&chains),
             trellis_settings,
         )
         .map_err(|error| CalibrateError::failed("a trellis lane", error))?;
@@ -254,7 +255,6 @@ pub(super) fn open(opening: Opening<'_>, run: &TrellisRun) -> Result<(Trellis, A
     }
     let writer = Exl3Writer::new(
         Arc::clone(io),
-        Arc::clone(host),
         Qwen38Objects::new(Arc::clone(objects.store()), objects.config.clone()),
         &run.source,
         &settings.out,
@@ -279,7 +279,7 @@ pub(super) fn open(opening: Opening<'_>, run: &TrellisRun) -> Result<(Trellis, A
     };
     trellis.lanes.send(lanes);
     trellis.writer.send(writer);
-    Ok((trellis, completions))
+    Ok(trellis)
 }
 
 fn trellis_of(inner: &Inner) -> Result<&Trellis, CalibrateError> {
@@ -823,7 +823,7 @@ fn written_layer(
 
 /// The device calls of a trellis run's heads: the output head and the draft head are the GPTQ ones, rounded with the
 /// run's recipe into the heads directory; the MTP block and the closing files are the trellis writer's.
-pub struct TrellisDeviceHeads {
+pub(super) struct TrellisDeviceHeads {
     heads: DeviceHeads,
     inner: Arc<Inner>,
 }

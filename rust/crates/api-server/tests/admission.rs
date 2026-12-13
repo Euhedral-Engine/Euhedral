@@ -12,17 +12,17 @@ mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{sleep, spawn, yield_now};
-use std::time::{Duration, Instant};
+use std::thread::spawn;
+use std::time::Duration;
 
-use common::{Fixture, HANG_GUARD, ManualClock, lattice, small_limits};
+use common::{HANG_GUARD, Stepped, lattice, small_limits};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_inference_api_protocol::ApiError;
 use euhedral_inference_api_server::scripted::{Script, ScriptedBackend};
 use euhedral_inference_api_server::{
     Admission, Backend, BackendError, EncodedPrompt, Entry, Generation, GenerationConfig, GenerationResult, Handle,
-    Interruption, Limits, OutputSpec, Slot, TextListener, once,
+    Interruption, Limits, OutputSpec, Slot, TextListener, Timers,
 };
 
 /// The ways a test gives a limit time to pass.
@@ -42,8 +42,6 @@ enum OnInterrupt {
     Release,
     /// Keeps its slot, as a generation that never stops does.
     Ignore,
-    /// Keeps its slot until it is told to give up.
-    ReleaseWhenAbandoned,
 }
 
 /// An entry that reports and holds its slot until the test says so.
@@ -97,8 +95,7 @@ impl Entry for Probe {
         self.events.send(Event::Interrupted(self.name, why)).ok();
         match self.on_interrupt {
             OnInterrupt::Release => self.finish(),
-            OnInterrupt::ReleaseWhenAbandoned if why == Interruption::Abandoned => self.finish(),
-            OnInterrupt::ReleaseWhenAbandoned | OnInterrupt::Ignore => {}
+            OnInterrupt::Ignore => {}
         }
     }
 }
@@ -107,7 +104,8 @@ struct Rig {
     lattice: Arc<ControlPlaneLattice>,
     backend: Arc<ScriptedBackend>,
     sink: Arc<QueueIngestSink>,
-    clock: Arc<ManualClock>,
+    clock: Arc<Stepped>,
+    timers: Arc<Timers>,
     admission: Admission,
     events: Receiver<Event>,
     sender: Sender<Event>,
@@ -129,15 +127,17 @@ impl Rig {
         backend.set_max_active(max_active);
         let sink = Arc::new(QueueIngestSink::new());
         lattice.add_upstream(sink.delegate()).expect("the sink is attached");
-        let clock = ManualClock::new();
-        clock.attach(&lattice);
-        let admission = Admission::with_clock(backend.clone(), &limits, sink.clone(), clock.clone());
+        let clock = Stepped::new();
+        let timers = Arc::new(Timers::attach(&lattice, clock.clock()).expect("the timers are attached"));
+        let admission = Admission::new(backend.clone(), &limits, sink.clone(), timers.clone());
+        admission.notify_on(backend.signal().clone());
         let (sender, events) = channel();
         Rig {
             lattice,
             backend,
             sink,
             clock,
+            timers,
             admission,
             events,
             sender,
@@ -181,13 +181,13 @@ impl Rig {
         events
     }
 
-    /// Waits until `condition` holds, for as long as the test may take.
+    /// Blocks until `condition` holds, re-checked after each turn of admission.
     fn until(&self, what: &str, condition: impl Fn(&Rig) -> bool) {
-        let end = Instant::now() + HANG_GUARD;
-        while !condition(self) {
-            assert!(Instant::now() < end, "never: {what}; {:?}", self.admission.counts());
-            sleep(Duration::from_millis(1));
-        }
+        assert!(
+            self.backend.signal().wait(HANG_GUARD, || condition(self)),
+            "never: {what}; {:?}",
+            self.admission.counts()
+        );
     }
 
     /// Waits until a turn left `active` entries running and `waiting` waiting.
@@ -197,17 +197,10 @@ impl Rig {
         });
     }
 
-    /// Waits until the earliest timer armed is the one for `after` on the clock.
-    fn until_armed_for(&self, after: Duration) {
-        self.until("the timer to be armed for the deadline", |rig| {
-            rig.clock.next_deadline() == Some(rig.clock.at_offset(after))
-        });
-    }
-
     /// Closes the lattice, which carries out every frame published before, and asserts that no event was left over:
     /// what the test did not expect to happen, did not.
     fn finish(self) {
-        self.clock.complete();
+        self.timers.complete();
         self.sink.complete_gracefully();
         self.backend.release();
         self.lattice.close();
@@ -314,7 +307,6 @@ fn a_request_that_waits_longer_than_the_request_limit_is_refused_with_the_timeou
     assert_eq!(rig.next(), Event::Started(0));
     rig.until_counts(1, 1);
     // The timer is armed for the request limit from the arrival, and the limit passes when the clock reaches it.
-    rig.until_armed_for(LIMIT);
     rig.clock.advance(LIMIT);
     // The running one is interrupted too, and the waiting one is refused: both limits are the same instant.
     let mut seen = [rig.next(), rig.next()];
@@ -345,7 +337,6 @@ fn a_running_request_over_the_request_limit_is_interrupted_once_and_frees_its_sl
     );
     rig.offer(0);
     assert_eq!(rig.next(), Event::Started(0));
-    rig.until_armed_for(LIMIT);
     rig.clock.advance(LIMIT);
     assert_eq!(rig.next(), Event::Interrupted(0, Interruption::TimedOut));
     rig.offer(1);
@@ -366,7 +357,6 @@ fn the_queue_limit_refuses_a_waiting_request_and_leaves_a_running_one_alone() {
     rig.offer(1);
     assert_eq!(rig.next(), Event::Started(0));
     rig.until_counts(1, 1);
-    rig.until_armed_for(LIMIT);
     rig.clock.advance(LIMIT);
     assert_eq!(rig.next(), Event::Refused(1, ApiError::timeout()));
     // The running request is left alone: the limit that passed is the queue's, and the request limit is far off.
@@ -404,14 +394,14 @@ fn a_cancelled_running_request_is_interrupted_and_its_slot_goes_to_the_next() {
 }
 
 #[test]
-fn stop_refuses_the_waiting_interrupts_the_running_and_completes_when_they_end() {
+fn force_refuses_the_waiting_interrupts_the_running_and_completes_when_they_end() {
     let rig = Rig::new(1, limits(4));
     rig.offer(0);
     rig.offer(1);
     rig.offer(2);
     assert_eq!(rig.next(), Event::Started(0));
     let (done, stopped) = channel();
-    rig.admission.stop(move || done.send(()).unwrap_or_default());
+    rig.admission.force(move || done.send(()).unwrap_or_default());
     let mut seen = vec![rig.next(), rig.next(), rig.next()];
     seen.sort_by_key(|event| match event {
         Event::Refused(name, _) | Event::Started(name) | Event::Interrupted(name, _) => *name,
@@ -433,44 +423,13 @@ fn stop_refuses_the_waiting_interrupts_the_running_and_completes_when_they_end()
 }
 
 #[test]
-fn stop_with_nothing_running_completes_at_once_and_a_second_stop_too() {
+fn force_with_nothing_running_completes_at_once_and_a_second_force_too() {
     let rig = Rig::new(1, limits(4));
     for _ in 0..2 {
         let (done, stopped) = channel();
-        rig.admission.stop(move || done.send(()).unwrap_or_default());
+        rig.admission.force(move || done.send(()).unwrap_or_default());
         stopped.recv_timeout(HANG_GUARD).expect("the stop completed");
     }
-    rig.finish();
-}
-
-#[test]
-fn stop_with_a_generation_that_never_ends_completes_at_the_shutdown_limit() {
-    let rig = Rig::new(
-        1,
-        Limits {
-            shutdown_limit: LIMIT,
-            ..limits(4)
-        },
-    );
-    let stubborn = rig.probe_with(0, OnInterrupt::Ignore);
-    rig.admission.offer(stubborn.clone());
-    assert_eq!(rig.next(), Event::Started(0));
-    let (done, stopped) = channel();
-    rig.admission.stop(move || done.send(()).unwrap_or_default());
-    assert_eq!(rig.next(), Event::Interrupted(0, Interruption::Shutdown));
-    // The clock has not moved, so the limit has not passed: the generation still holds its slot and the stop waits.
-    rig.until_armed_for(LIMIT);
-    assert_eq!(
-        stopped.try_recv(),
-        Err(TryRecvError::Empty),
-        "the stop completed before the limit"
-    );
-    rig.clock.advance(LIMIT);
-    stopped
-        .recv_timeout(HANG_GUARD)
-        .expect("the stop completed at the limit");
-    assert_eq!(rig.next(), Event::Interrupted(0, Interruption::Abandoned));
-    stubborn.finish();
     rig.finish();
 }
 
@@ -549,7 +508,7 @@ impl Entry for Generating {
 }
 
 #[test]
-fn stop_interrupts_running_generations_and_completes_when_they_ended() {
+fn force_interrupts_running_generations_and_completes_when_they_ended() {
     let rig = Rig::new(2, limits(4));
     rig.backend.set_script(Script::Endless);
     let (ended, ends) = channel();
@@ -569,7 +528,7 @@ fn stop_interrupts_running_generations_and_completes_when_they_ended() {
     }
     assert_eq!(rig.admission.counts().waiting, 1);
     let (done, stopped) = channel();
-    rig.admission.stop(move || done.send(()).unwrap_or_default());
+    rig.admission.force(move || done.send(()).unwrap_or_default());
     stopped.recv_timeout(HANG_GUARD).expect("the stop completed");
     for _ in 0..2 {
         let result = ends.recv_timeout(HANG_GUARD).expect("a generation ended");
@@ -582,207 +541,120 @@ fn stop_interrupts_running_generations_and_completes_when_they_ended() {
     rig.finish();
 }
 
-fn standalone(name: usize, events: &Sender<Event>, on_interrupt: OnInterrupt) -> Arc<Probe> {
-    Arc::new(Probe {
-        name,
-        events: events.clone(),
-        slot: Mutex::new(None),
-        on_interrupt,
-        running: Arc::new(AtomicUsize::new(0)),
-        most: Arc::new(AtomicUsize::new(0)),
-        from_start: false,
-    })
+#[test]
+fn drain_admits_offers_and_completes_when_what_is_in_flight_ended() {
+    let rig = Rig::new(1, limits(4));
+    let (first, _) = rig.offer(0);
+    let (second, _) = rig.offer(1);
+    assert_eq!(rig.next(), Event::Started(0));
+    let (done, drained) = channel();
+    rig.admission.drain(move || done.send(()).unwrap_or_default());
+    // The request the transport accepted before the stop is offered after it: it waits its turn like the others.
+    let (third, _) = rig.offer(2);
+    // Nothing is interrupted: the running entry holds its slot and the waiting ones are still to start.
+    assert_eq!(
+        drained.try_recv(),
+        Err(TryRecvError::Empty),
+        "the drain ended with a slot held"
+    );
+    first.finish();
+    assert_eq!(rig.next(), Event::Started(1));
+    second.finish();
+    assert_eq!(rig.next(), Event::Started(2));
+    assert_eq!(
+        drained.try_recv(),
+        Err(TryRecvError::Empty),
+        "the drain ended with a slot held"
+    );
+    third.finish();
+    drained.recv_timeout(HANG_GUARD).expect("the drain completed");
+    rig.finish();
 }
 
 #[test]
-fn a_stop_with_nothing_in_flight_stops_admission_at_once() {
-    let fixture = Fixture::start();
-    let (events, seen) = channel();
-    fixture
-        .server
-        .admission()
-        .offer(standalone(0, &events, OnInterrupt::Release));
-    fixture
-        .server
-        .admission()
-        .offer(standalone(1, &events, OnInterrupt::Release));
-    assert_eq!(seen.recv_timeout(HANG_GUARD).expect("an event"), Event::Started(0));
-    fixture.stop();
-    let mut after = [
-        seen.recv_timeout(HANG_GUARD).expect("an event"),
-        seen.recv_timeout(HANG_GUARD).expect("an event"),
-    ];
-    after.sort_by_key(|event| matches!(event, Event::Refused(..)));
+fn a_force_interrupts_a_request_admitted_after_the_drain_reported() {
+    let rig = Rig::new(1, limits(4));
+    let (done, drained) = channel();
+    rig.admission.drain(move || done.send(()).unwrap_or_default());
+    drained
+        .recv_timeout(HANG_GUARD)
+        .expect("the drain completed with nothing in flight");
+    // The probe keeps its slot when interrupted: one that releases inside `interrupt` ends the force on a worker while
+    // the test thread reads the event, so "slot held" would be a race.
+    let late = rig.probe_with(0, OnInterrupt::Ignore);
+    rig.admission.offer(late.clone());
+    assert_eq!(rig.next(), Event::Started(0), "the late request was not admitted");
+    let (force_done, forced) = channel();
+    rig.admission.force(move || force_done.send(()).unwrap_or_default());
+    assert_eq!(rig.next(), Event::Interrupted(0, Interruption::Shutdown));
     assert_eq!(
-        after,
+        forced.try_recv(),
+        Err(TryRecvError::Empty),
+        "the force reported with a slot held"
+    );
+    late.finish();
+    forced.recv_timeout(HANG_GUARD).expect("the force completed");
+    rig.finish();
+}
+
+#[test]
+fn drain_with_nothing_in_flight_completes_at_once_and_a_second_drain_too() {
+    let rig = Rig::new(1, limits(4));
+    for _ in 0..2 {
+        let (done, drained) = channel();
+        rig.admission.drain(move || done.send(()).unwrap_or_default());
+        drained.recv_timeout(HANG_GUARD).expect("the drain completed");
+    }
+    rig.finish();
+}
+
+#[test]
+fn a_force_after_a_drain_cuts_what_the_drain_waits_for() {
+    let rig = Rig::new(1, limits(4));
+    rig.offer(0);
+    rig.offer(1);
+    assert_eq!(rig.next(), Event::Started(0));
+    let (drain_done, drained) = channel();
+    let (force_done, forced) = channel();
+    rig.admission.drain(move || drain_done.send(()).unwrap_or_default());
+    assert_eq!(
+        drained.try_recv(),
+        Err(TryRecvError::Empty),
+        "the drain ended with a slot held"
+    );
+    rig.admission.force(move || force_done.send(()).unwrap_or_default());
+    let mut seen = [rig.next(), rig.next()];
+    seen.sort_by_key(|event| matches!(event, Event::Refused(..)));
+    assert_eq!(
+        seen,
         [
             Event::Interrupted(0, Interruption::Shutdown),
             Event::Refused(1, ApiError::shutting_down())
         ]
     );
-    fixture.finish_after_stop();
-}
-
-/// Stops a server whose drain limit is `drain` with two entries in admission (one runs, one waits) and checks that
-/// admission stopped once and the stop was reported once.
-fn stop_with_drain_limit(drain: Duration) {
-    let fixture = Fixture::with(
-        Limits {
-            drain_limit: drain,
-            ..small_limits()
-        },
-        Some(2),
-    );
-    let (events, seen) = channel();
-    fixture
-        .server
-        .admission()
-        .offer(standalone(0, &events, OnInterrupt::Release));
-    fixture
-        .server
-        .admission()
-        .offer(standalone(1, &events, OnInterrupt::Release));
-    assert_eq!(seen.recv_timeout(HANG_GUARD).expect("an event"), Event::Started(0));
-    let reports = Arc::new(AtomicUsize::new(0));
-    let (tx, stopped) = channel();
-    let counted = reports.clone();
-    fixture.server.stop(once(move || {
-        counted.fetch_add(1, Ordering::AcqRel);
-        tx.send(()).unwrap_or_default();
-    }));
-    let mut after = [
-        seen.recv_timeout(HANG_GUARD).expect("an event"),
-        seen.recv_timeout(HANG_GUARD).expect("an event"),
-    ];
-    after.sort_by_key(|event| matches!(event, Event::Refused(..)));
-    assert_eq!(after[0], Event::Interrupted(0, Interruption::Shutdown));
-    assert_eq!(after[1], Event::Refused(1, ApiError::shutting_down()));
-    stopped.recv_timeout(HANG_GUARD).expect("the server stopped");
-    // The lattice closes after every frame published before ran: what was reported or told twice has been by then.
-    fixture.finish_after_stop();
-    assert_eq!(
-        reports.load(Ordering::Acquire),
-        1,
-        "the stop was reported more than once"
-    );
-    let told: Vec<_> = seen.try_iter().collect();
-    assert!(told.is_empty(), "an entry was told twice: {told:?}");
-}
-
-#[test]
-fn a_drain_limit_that_has_passed_when_the_transport_stops_still_stops_admission_once() {
-    stop_with_drain_limit(Duration::ZERO);
-}
-
-#[test]
-fn a_drain_limit_that_is_short_races_the_transport_and_stops_admission_once() {
-    stop_with_drain_limit(Duration::from_millis(1));
-}
-
-#[test]
-fn a_drain_limit_too_long_to_count_leaves_the_stop_to_the_transport() {
-    stop_with_drain_limit(Duration::MAX);
-}
-
-#[test]
-fn a_generation_that_never_ends_does_not_keep_the_server_from_stopping() {
-    let limit = Duration::from_millis(200);
-    let fixture = Fixture::with(
-        Limits {
-            shutdown_limit: limit,
-            ..small_limits()
-        },
-        Some(2),
-    );
-    let (events, seen) = channel();
-    let stubborn = standalone(0, &events, OnInterrupt::ReleaseWhenAbandoned);
-    fixture.server.admission().offer(stubborn);
-    assert_eq!(seen.recv_timeout(HANG_GUARD).expect("an event"), Event::Started(0));
-    // `stop` returns once the server reported the stop: it does, whatever the generation does.
-    fixture.stop();
-    assert_eq!(
-        seen.recv_timeout(HANG_GUARD).expect("an event"),
-        Event::Interrupted(0, Interruption::Shutdown)
-    );
-    assert_eq!(
-        seen.recv_timeout(HANG_GUARD).expect("an event"),
-        Event::Interrupted(0, Interruption::Abandoned)
-    );
-    fixture.finish_after_stop();
-}
-
-#[test]
-fn at_the_shutdown_limit_a_running_entry_is_told_to_give_up_once() {
-    let rig = Rig::new(
-        1,
-        Limits {
-            shutdown_limit: LIMIT,
-            ..limits(4)
-        },
-    );
-    let stubborn = rig.probe_with(0, OnInterrupt::ReleaseWhenAbandoned);
-    rig.admission.offer(stubborn);
-    assert_eq!(rig.next(), Event::Started(0));
-    let (done, stopped) = channel();
-    rig.admission.stop(move || done.send(()).unwrap_or_default());
-    assert_eq!(rig.next(), Event::Interrupted(0, Interruption::Shutdown));
-    rig.until_armed_for(LIMIT);
-    rig.clock.advance(LIMIT);
-    assert_eq!(rig.next(), Event::Interrupted(0, Interruption::Abandoned));
-    stopped.recv_timeout(HANG_GUARD).expect("the stop completed");
-    rig.until_counts(0, 0);
+    drained.recv_timeout(HANG_GUARD).expect("the drain completed");
+    forced.recv_timeout(HANG_GUARD).expect("the force completed");
     rig.finish();
 }
 
 #[test]
-fn a_shutdown_limit_too_long_to_count_is_never_reached() {
-    let rig = Rig::new(
-        1,
-        Limits {
-            shutdown_limit: Duration::MAX,
-            ..limits(4)
-        },
-    );
-    let first = rig.probe_with(0, OnInterrupt::Ignore);
-    rig.admission.offer(first.clone());
+fn a_force_waits_for_a_generation_that_ignores_it_and_completes_when_its_slot_is_free() {
+    let rig = Rig::new(1, limits(4));
+    let stubborn = rig.probe_with(0, OnInterrupt::Ignore);
+    rig.admission.offer(stubborn.clone());
     assert_eq!(rig.next(), Event::Started(0));
-    let (done, stopped) = channel();
-    rig.admission.stop(move || done.send(()).unwrap_or_default());
+    let (done, forced) = channel();
+    rig.admission.force(move || done.send(()).unwrap_or_default());
     assert_eq!(rig.next(), Event::Interrupted(0, Interruption::Shutdown));
     assert_eq!(
-        stopped.try_recv(),
+        forced.try_recv(),
         Err(TryRecvError::Empty),
-        "the stop completed with a slot held"
+        "the force completed with a slot held"
     );
-    first.finish();
-    stopped
+    stubborn.finish();
+    forced
         .recv_timeout(HANG_GUARD)
-        .expect("the stop completed once the slot was free");
-    rig.finish();
-}
-
-#[test]
-fn a_second_stop_while_the_first_waits_completes_with_it() {
-    let rig = Rig::new(
-        1,
-        Limits {
-            shutdown_limit: LIMIT,
-            ..limits(4)
-        },
-    );
-    rig.admission
-        .offer(rig.probe_with(0, OnInterrupt::ReleaseWhenAbandoned));
-    assert_eq!(rig.next(), Event::Started(0));
-    let (first_done, first) = channel();
-    let (second_done, second) = channel();
-    rig.admission.stop(move || first_done.send(()).unwrap_or_default());
-    rig.admission.stop(move || second_done.send(()).unwrap_or_default());
-    assert_eq!(rig.next(), Event::Interrupted(0, Interruption::Shutdown));
-    rig.until_armed_for(LIMIT);
-    rig.clock.advance(LIMIT);
-    first.recv_timeout(HANG_GUARD).expect("the first stop completed");
-    second.recv_timeout(HANG_GUARD).expect("the second stop completed");
-    assert_eq!(rig.next(), Event::Interrupted(0, Interruption::Abandoned));
+        .expect("the force completed once the slot was free");
     rig.finish();
 }
 
@@ -797,7 +669,6 @@ fn a_timer_armed_for_a_request_that_ended_fires_without_effect() {
     );
     let (first, _) = rig.offer(0);
     assert_eq!(rig.next(), Event::Started(0));
-    rig.until_armed_for(LIMIT);
     first.finish();
     rig.until_counts(0, 0);
     // The timer for the first request fires here and finds nothing due: no event follows, which the end of the test
@@ -830,7 +701,7 @@ impl Entry for Quick {
 
 /// Offers `threads * each` quick entries from as many threads, calling `meanwhile` once part of them is in.
 fn flood(rig: &Rig, threads: usize, each: usize, meanwhile: impl FnOnce()) -> Vec<Event> {
-    let offered = Arc::new(AtomicUsize::new(0));
+    let (offered, offers) = channel();
     let posters: Vec<_> = (0..threads)
         .map(|thread| {
             let admission = rig.admission.clone();
@@ -843,18 +714,15 @@ fn flood(rig: &Rig, threads: usize, each: usize, meanwhile: impl FnOnce()) -> Ve
                         name,
                         events: events.clone(),
                     }));
-                    offered.fetch_add(1, Ordering::AcqRel);
+                    offered.send(()).ok();
                 }
             })
         })
         .collect();
-    let began = Instant::now();
-    while offered.load(Ordering::Acquire) < threads * each / 4 {
-        assert!(
-            began.elapsed() < HANG_GUARD,
-            "a quarter of the entries were never offered"
-        );
-        yield_now();
+    for _ in 0..threads * each / 4 {
+        offers
+            .recv_timeout(HANG_GUARD)
+            .expect("a quarter of the entries were never offered");
     }
     meanwhile();
     for poster in posters {
@@ -877,12 +745,12 @@ fn no_wake_up_is_lost_when_many_threads_offer_and_slots_free_at_once() {
 }
 
 #[test]
-fn a_stop_racing_concurrent_offers_gives_every_entry_a_start_or_a_refusal() {
+fn a_force_racing_concurrent_offers_gives_every_entry_a_start_or_a_refusal() {
     let rig = Rig::new(2, limits(1000));
     let (done, stopped) = channel();
     let admission = rig.admission.clone();
     let events = flood(&rig, 4, 200, move || {
-        admission.stop(move || done.send(()).unwrap_or_default());
+        admission.force(move || done.send(()).unwrap_or_default());
     });
     for (index, event) in events.iter().enumerate() {
         match event {
@@ -909,17 +777,15 @@ fn a_request_that_arrived_earlier_counts_its_limit_from_its_arrival() {
     );
     rig.offer(0);
     assert_eq!(rig.next(), Event::Started(0));
-    rig.until_armed_for(Duration::from_secs(6));
     let arrived = rig
         .clock
-        .at_offset(Duration::ZERO)
+        .now()
         .checked_sub(Duration::from_secs(5))
         .expect("an earlier instant");
     rig.admission.offer_at(rig.probe_with(1, OnInterrupt::Release), arrived);
     // The second request's limit ends one second from now, 6 s after its arrival; counted from the offer it would end
     // 6 s from now and the clock moving one second would refuse nobody.
     rig.until_counts(1, 1);
-    rig.until_armed_for(Duration::from_secs(1));
     rig.clock.advance(Duration::from_secs(1));
     assert_eq!(rig.next(), Event::Refused(1, ApiError::timeout()));
     rig.finish();
@@ -936,7 +802,7 @@ fn a_running_entry_may_count_its_limit_from_its_start() {
     );
     let arrived = rig
         .clock
-        .at_offset(Duration::ZERO)
+        .now()
         .checked_sub(Duration::from_secs(2))
         .expect("an earlier instant");
     let streaming = Arc::new(Probe {
@@ -951,7 +817,6 @@ fn a_running_entry_may_count_its_limit_from_its_start() {
     rig.admission.offer_at(streaming, arrived);
     assert_eq!(rig.next(), Event::Started(0));
     // Counted from the start, not from the arrival (which would be one second from now).
-    rig.until_armed_for(Duration::from_secs(3));
     rig.clock.advance(Duration::from_secs(3));
     assert_eq!(rig.next(), Event::Interrupted(0, Interruption::TimedOut));
     rig.finish();

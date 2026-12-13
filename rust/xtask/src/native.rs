@@ -508,7 +508,7 @@ fn file_hashes(root: &Path) -> Result<String, String> {
 }
 
 /// `cargo xtask native [--product <id>] [--force-download]`.
-pub fn run(arguments: &[&str]) -> Result<(), String> {
+pub(crate) fn run(arguments: &[&str]) -> Result<(), String> {
     let options = parse_options(arguments, true)?;
     let root = repository_root();
     let manifest = Manifest::load(&root)?;
@@ -546,7 +546,7 @@ pub fn run(arguments: &[&str]) -> Result<(), String> {
 }
 
 /// `cargo xtask native-verify [--product <id>]`.
-pub fn run_verify(arguments: &[&str]) -> Result<(), String> {
+pub(crate) fn run_verify(arguments: &[&str]) -> Result<(), String> {
     let options = parse_options(arguments, false)?;
     let root = repository_root();
     let manifest = Manifest::load(&root)?;

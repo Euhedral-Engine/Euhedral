@@ -4,10 +4,10 @@
 //! mutates. Frames with one id hash are ordered: they run in the order they were offered, on one CPU. Frames of
 //! different chains differ in their hash, so the chains spread over the CPUs.
 
-use std::fmt;
-
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
+use euhedral_core::frames::{FrameHeader, TypedFrame};
 use euhedral_hashing::hasher_api;
+
+use crate::tasks::EngineTask;
 
 /// What a frame of this engine does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,8 +24,6 @@ pub(crate) enum Kind {
     UploadCopy,
     /// One chain of the weight upload: its copy completions.
     UploadDone,
-    /// The owner of the engine's sequence: one turn of its work.
-    Owner,
     /// The arrival of a teacher-forced step's logits row.
     Logits,
     /// The selection of a sampled request's token from its logits row, on the host.
@@ -34,8 +32,6 @@ pub(crate) enum Kind {
     Reaped,
     /// The preparation of a constrained request's next mask, on the host, while the device computes the row it applies to.
     Prepare,
-    /// The prefix cache's copy jobs of one sequence: their stages and their completions, in the order they were admitted.
-    Copy,
     /// The completions of the reads of the disk window, one chain per slot.
     DiskRead,
     /// The completions of the copies out of the disk window, one chain per slot.
@@ -52,8 +48,6 @@ pub(crate) enum Kind {
     ExpertSubmit,
     /// The retirement of a routed expert's copy: its staging buffer is free and its load ends.
     ExpertRetire,
-    /// The turn of the routed-expert cache's owner: it applies the records posted to it.
-    ExpertOwner,
 }
 
 /// The id hash of a frame of `kind` on chain `chain`: distinct per kind and chain, mixed so that the chains spread
@@ -62,39 +56,32 @@ pub(crate) fn id_hash(kind: Kind, chain: usize) -> u64 {
     hasher_api::mix(((kind as u64) << 32) | chain as u64 | 1 << 63)
 }
 
-/// A frame that runs a closure once.
-pub(crate) struct Step {
-    header: FrameHeader,
-    work: Option<Box<dyn FnOnce() + Send>>,
+/// A frame of the engine's host work: a closure that runs once, after a marker of a lane when it has one.
+pub(crate) type Task = TypedFrame<EngineTask>;
+
+/// A task of `kind` on `chain` that runs `work` once, if it runs at all.
+pub(crate) fn step(kind: Kind, chain: usize, work: impl FnOnce() + Send + 'static) -> Task {
+    TypedFrame::new(FrameHeader::new(id_hash(kind, chain)), EngineTask::new(once(work)))
 }
 
-/// A frame of `kind` on `chain` that runs `work` once.
-pub(crate) fn step(kind: Kind, chain: usize, work: impl FnOnce() + Send + 'static) -> Box<dyn Frame> {
-    Box::new(Step {
-        header: FrameHeader::new(id_hash(kind, chain)),
-        work: Some(Box::new(work)),
-    })
+/// A task that keeps no order with any other: its routing hash comes from `seed`.
+pub(crate) fn unordered_step(seed: u64, work: impl FnOnce() + Send + 'static) -> Task {
+    let mut header = FrameHeader::new(0);
+    header.randomize_hash(seed);
+    TypedFrame::new(header, EngineTask::new(once(work)))
 }
 
-impl Frame for Step {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
+/// A task of `kind` on `chain` that calls `work` once with whether it ran: `false` when it ended without running (it was
+/// refused, or its pool ended while it was held).
+pub(crate) fn settled_step(kind: Kind, chain: usize, work: impl FnOnce(bool) + Send + 'static) -> Task {
+    TypedFrame::new(FrameHeader::new(id_hash(kind, chain)), EngineTask::new(work))
+}
 
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
-        if let Some(work) = self.work.take() {
+/// `work` as the closure of a task: it runs only when the task does.
+fn once(work: impl FnOnce() + Send + 'static) -> impl FnOnce(bool) + Send + 'static {
+    move |ran| {
+        if ran {
             work();
         }
-        Ok(())
-    }
-}
-
-impl fmt::Debug for Step {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Step").finish_non_exhaustive()
     }
 }

@@ -2,9 +2,9 @@
 //! object on the device.
 
 use euhedral_inference_edrl::TensorTable;
-use euhedral_inference_engine::error::PlanError;
-use euhedral_inference_engine::model::ModelConfig;
-use euhedral_inference_engine::residency::planner::{PlanInputs, plan_closest};
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::planner::{PlanInputs, plan_closest};
 use euhedral_inference_settings::{Auto, Settings};
 
 use super::allocation::Allocation;
@@ -112,7 +112,7 @@ mod tests {
     use crate::mixed::option::QuantOption;
 
     /// The tensor table of a 27B-class hybrid model, one row per object: name, shape, container ordinals, bytes.
-    const TABLE: &str = include_str!("../../../engine/tests/fixtures/rco_table.tsv");
+    const TABLE: &str = include_str!("../../../model/tests/fixtures/rco_table.tsv");
 
     fn dtype(ordinal: u32) -> TensorDataType {
         [

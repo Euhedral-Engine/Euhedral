@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 
 use checkpoint_support::{Spec, World, bf16, safetensors, write};
 use euhedral_core::generics::LatticeSource;
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_quantization::checkpoint::CheckpointError;
 use euhedral_inference_quantization::exl3::{Exl3Writer, Listing, MTP_FILE, closing_files, layer_file};
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::AsyncIo;
 use exl3_support::{
     ATTENTION, CONFIG, GDN, MTP, all_rates, layer_results, listing, miniature, miniature_with, mtp_results, names,
@@ -596,7 +596,7 @@ fn a_completion_frame_dropped_unrun_ends_the_call_once_with_the_writer() {
     frames.truncate(1);
     drop(frames);
     let (writer, result) = ended.take().expect("the call did not end when its frame was dropped");
-    assert_eq!(result.unwrap_err(), CheckpointError::LakeClosed.to_string());
+    assert_eq!(result.unwrap_err(), CheckpointError::Closed.to_string());
     assert!(names(&f.out).iter().all(|file| file != "lm_head.safetensors"));
     drop(writer);
     f.world.finish();

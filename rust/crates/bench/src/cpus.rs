@@ -11,7 +11,7 @@ use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::topology::Topology;
 use euhedral_inference_settings::{Auto, CpuList, Settings};
 
-use crate::config::ConfigError;
+use crate::error::ConfigError;
 
 /// A named selection of the configuration's `cpus`.
 #[derive(Clone, Debug, PartialEq, Eq)]

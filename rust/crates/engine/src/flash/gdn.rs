@@ -7,13 +7,15 @@
 
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::GdnConfig;
+use euhedral_inference_model::flash::gdn_state::FlashGdnState;
 
+use super::FlashError;
 use super::block::{BlockBody, BlockCall};
-use super::buffers::{Carver, bf16_bytes, f32_bytes};
-use super::linear::{Nvfp4Device, Nvfp4Weight};
 use super::ops;
-use super::sequence::{Op, OpList};
-use super::{FlashError, Weight};
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{Carver, bf16_bytes, f32_bytes};
+use euhedral_inference_model::flash::sequence::{Op, OpList};
+use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
 
 /// The kernel's key and value head width.
 const HEAD_DIM: u32 = 128;
@@ -164,24 +166,17 @@ pub struct GdnWeights {
     pub out: Nvfp4Weight,
 }
 
-/// A sequence's GDN state: the last `taps - 1` qkv rows and the recurrent matrices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GdnState {
-    pub conv_history: DevicePtr,
-    pub recurrent: DevicePtr,
-}
-
 /// The GDN block as the body of a layer.
 #[derive(Clone, Debug)]
 pub struct GdnBody {
     shape: GdnShape,
     weights: GdnWeights,
-    state: GdnState,
+    state: FlashGdnState,
     device: Nvfp4Device,
 }
 
 impl GdnBody {
-    pub fn new(shape: GdnShape, weights: GdnWeights, state: GdnState, device: Nvfp4Device) -> Self {
+    pub fn new(shape: GdnShape, weights: GdnWeights, state: FlashGdnState, device: Nvfp4Device) -> Self {
         Self {
             shape,
             weights,

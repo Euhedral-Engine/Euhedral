@@ -1,22 +1,22 @@
 //! The cache's public face: built from the plan's memory and the store, asked for experts, closed. Every call posts a
-//! record to the owner and returns; the owner is a source of the lattice (see `source`) and a worker applies the records.
+//! record to the owner and returns; the owner is a pool of the lattice (see `source`) and a worker applies the records.
 
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
 use euhedral_data_structures::queues::MpscQueue;
+use euhedral_graph::WorkPool;
 use euhedral_memory::SlotArena;
 
 use super::CacheError;
 use super::host::{CopyLane, DeviceSlots, Frames};
 use super::owner::{Listener, Message, Outcome, Owner, Parts, Reply, Request};
-use super::source::{Inbox, OwnerSource};
+use super::source::{Inbox, OwnerSource, TurnPool, TurnSpec};
 use super::stats::{CacheSnapshot, CacheStats};
-use crate::handoff::Handoff;
 use crate::residency::experts::{ExpertError, ExpertId, ExpertStore, RamTierShard};
+use euhedral_inference_runtime::Handoff;
 
 /// Slots in a chunk of the owner's record queue.
 const INBOX_CHUNK: usize = 64;
@@ -64,21 +64,18 @@ impl ExpertCache {
     /// A cache over `config`, attached to `lattice`: a worker of it applies the records posted, so there is no cache
     /// that nothing serves. Refuses what [`new`](ExpertCache::new) refuses, and a lattice that is closed.
     pub fn on_lattice(config: CacheConfig, lattice: &ControlPlaneLattice) -> Result<ExpertCache, CacheError> {
-        ExpertCache::new(config, |source| {
-            lattice
-                .add_upstream(source)
-                .map(drop)
-                .map_err(|error| error.to_string())
+        ExpertCache::new(config, |spec| {
+            WorkPool::attached(lattice, spec).map_err(|error| error.to_string())
         })
     }
 
-    /// A cache over `config`, whose owner `attach` hands to the lattice as one of its sources (`add_upstream`): the owner
-    /// does nothing until a worker visits it, so a cache that `attach` refuses is not built, and its error is returned.
-    /// Refuses a device slot smaller than the largest record, a staging free list larger than the staging memory, and no
-    /// device slot or no read.
-    pub fn new(
+    /// A cache over `config`, whose owner is served by the pool `build` makes of the spec it is given (a pool attached
+    /// to the lattice): the owner does nothing until a worker visits it, so a cache that `build` refuses is not built,
+    /// and its error is returned. Refuses a device slot smaller than the largest record, a staging free list larger than
+    /// the staging memory, and no device slot or no read.
+    pub(super) fn new(
         config: CacheConfig,
-        attach: impl FnOnce(Arc<dyn LatticeSource>) -> Result<(), String>,
+        build: impl FnOnce(TurnSpec) -> Result<TurnPool, String>,
     ) -> Result<ExpertCache, CacheError> {
         let CacheConfig {
             store,
@@ -106,8 +103,7 @@ impl ExpertCache {
             stats: Arc::clone(&stats),
         };
         let owner = Owner::new(records, Arc::clone(&inbox), parts)?;
-        let source = OwnerSource::new(inbox, owner);
-        attach(Arc::clone(&source) as Arc<dyn LatticeSource>).map_err(|why| CacheError::Attach { why })?;
+        let source = OwnerSource::new(inbox, owner, build).map_err(|why| CacheError::Attach { why })?;
         Ok(ExpertCache { source, store, stats })
     }
 

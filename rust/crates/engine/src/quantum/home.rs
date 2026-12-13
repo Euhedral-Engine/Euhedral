@@ -7,13 +7,22 @@
 
 use euhedral_hashing::hasher_api::hash_bytes_with_seed;
 
-/// The home lane of the quantum with `id` started at `clock` (a monotonic reading in nanoseconds), among
-/// `stage_lanes` stage lanes: the high half of the product of the xxHash64 of `id`, seeded with `clock`, and
-/// `stage_lanes`, which is uniform over `0..stage_lanes` without a division. The reading is an argument so the
-/// function is pure.
-pub fn home_of(id: u64, clock: u64, stage_lanes: usize) -> usize {
-    let hash = hash_bytes_with_seed(&id.to_le_bytes(), clock);
+/// The hash a quantum with `id` started at `clock` (a monotonic reading in nanoseconds) is homed by: the xxHash64 of
+/// `id`, seeded with `clock`. The reading is an argument so the function is pure.
+pub fn hash_of(id: u64, clock: u64) -> u64 {
+    hash_bytes_with_seed(&id.to_le_bytes(), clock)
+}
+
+/// The home lane `hash` ([`hash_of`]) picks among `stage_lanes` stage lanes: the high half of the product of the
+/// hash and `stage_lanes`, which is uniform over `0..stage_lanes` without a division. A stage graph started with the
+/// hash, whose compute lanes are exactly the stage lanes, picks the same lane.
+pub fn lane_of_hash(hash: u64, stage_lanes: usize) -> usize {
     ((u128::from(hash) * stage_lanes as u128) >> 64) as usize
+}
+
+/// The home lane of the quantum with `id` started at `clock`, among `stage_lanes` stage lanes.
+pub fn home_of(id: u64, clock: u64, stage_lanes: usize) -> usize {
+    lane_of_hash(hash_of(id, clock), stage_lanes)
 }
 
 /// The lane a stage with plan lane `offset` runs on for a quantum homed on `home`: `(home + offset)` modulo the

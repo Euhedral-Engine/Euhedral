@@ -32,42 +32,41 @@ use common::Card;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
 use std::mem;
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_gpu::cuda::CudaQueue;
 use euhedral_gpu::{GraphStats, Ran};
-use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, GraphRuntime, Lake, LanePool, Marker, QuantumOutcome, RetryCounts, UnitGuard,
-};
+use euhedral_graph::{LanePool, Marker, QuantumOutcome};
+use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DeviceBuffer, LaneOps, PinnedPool, SubmitMode};
-use euhedral_inference_engine::Handoff;
-use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
-use euhedral_inference_engine::lattice_config;
-use euhedral_inference_engine::model::dflash2::Dflash2Config;
-use euhedral_inference_engine::model::{
-    LayerIndex, LayerKind, MTP_ATTENTION_PACK, ModelConfig, Residence, Role, WeightRef, object_key,
-};
 use euhedral_inference_engine::plan::{Formats, Plan, View, WeightLookup};
 use euhedral_inference_engine::quantum::{CaptureKey, Executor};
-use euhedral_inference_engine::residency::planner::{ResidencyPlan, nvfp4, plan as residency_plan};
+use euhedral_inference_engine::runtime::GraphSeat;
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::{RowReadback, SelectedRows, SelectionPool};
 use euhedral_inference_engine::stages::{
-    DraftSeed, DraftTokenWrite, InputRecordRef, LaneTable, Quantum, QuantumKind, SequenceRefs,
+    DenseQuantum, DraftSeed, DraftTokenWrite, InputRecordRef, LaneTable, QuantumKind, SequenceRefs,
 };
-use euhedral_inference_engine::state::attention::{AttentionScratch, DrafterBuffers};
-use euhedral_inference_engine::state::gdn::GdnStates;
-use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
-use euhedral_inference_engine::state::released::ReleasedBuffers;
-use euhedral_inference_engine::state::{ReserveEpochError, SequenceDevice, SequenceState};
-use euhedral_inference_engine::workspace::{BufferSlot, Workspace, WorkspaceRows};
-use euhedral_inference_settings::{KvFormat, ModelSettings, Settings, TrellisKernelSettings};
+use euhedral_inference_engine::state::{ReserveEpochError, SequenceState};
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::dflash2::Dflash2Config;
+use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
+use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency_plan};
+use euhedral_inference_model::state::SequenceDevice;
+use euhedral_inference_model::state::attention::{AttentionScratch, DrafterBuffers};
+use euhedral_inference_model::state::gdn::GdnStates;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
+use euhedral_inference_model::weights::MTP_ATTENTION_PACK;
+use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef, object_key};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_settings::{KvFormat, TrellisKernelSettings};
 use linear_gpu::Artifact;
 
 /// Layers of the reduced model: the artifact's layers 0 to 3.
@@ -222,13 +221,11 @@ struct World {
     typed: Typed,
     table: LaneTable,
     pool: Arc<LanePool>,
-    runtime: GraphRuntime,
+    seat: GraphSeat,
     workspace: Arc<Workspace>,
     pinned: Arc<PinnedPool>,
     released: Arc<ReleasedBuffers>,
-    lattice: Arc<ControlPlaneLattice>,
-    lake: Arc<Lake>,
-    unit: Option<UnitGuard>,
+    host: Arc<HostRuntime>,
     /// The weights the plan addresses: freed before the card is let go.
     _model: Arc<Model>,
     /// The card, held until the world is gone: a capture in one thread fails when another thread of the process
@@ -257,24 +254,8 @@ impl World {
         let typed = Typed::plain(&library, width + 1, 8192);
         let table = typed.table.clone();
         let pool = Arc::clone(&typed.queues);
-        let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).unwrap();
-        let lake = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        let completions = Completions::new(&pool);
-        lattice
-            .add_upstream(Arc::clone(&completions) as Arc<dyn LatticeSource>)
-            .unwrap();
-        let runtime = GraphRuntime {
-            stages: Arc::clone(&lake) as Arc<dyn FrameSink>,
-            completions,
-            lanes: Arc::clone(&pool),
-            retries: Arc::new(RetryCounts::default()),
-            retry_backstop: DEFAULT_RETRY_BACKSTOP,
-        };
+        let host = typed::host();
+        let seat = typed.seat(&host);
         let nvfp4_native = residency
             .device
             .iter()
@@ -292,7 +273,6 @@ impl World {
             residency.decode_scratch_bytes,
         ];
         let workspace = Arc::new(Workspace::allocate(&library, &config, residency.rows, &regions).unwrap());
-        let unit = lake.admit().unwrap();
         Some(World {
             _model: model,
             pinned: PinnedPool::new(&library, 64 << 20),
@@ -304,19 +284,15 @@ impl World {
             typed,
             table,
             pool,
-            runtime,
+            seat,
             workspace,
-            lattice,
-            lake,
-            unit: Some(unit),
+            host,
             _card: card,
         })
     }
 
-    fn close(mut self) {
-        drop(self.unit.take());
-        self.lake.complete_gracefully();
-        self.lattice.close();
+    fn close(self) {
+        self.host.close();
         self.typed.sync();
     }
 
@@ -390,7 +366,7 @@ impl World {
 }
 
 /// A retired quantum and how it ended.
-type Retired = (Quantum, QuantumOutcome);
+type Retired = (DenseQuantum, QuantumOutcome);
 
 /// The longest a device test waits for one retirement; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
@@ -443,7 +419,7 @@ fn token(position: u64) -> u32 {
 
 /// A quantum built for a step, with what the owner keeps until it retires.
 struct Built {
-    quantum: Quantum,
+    quantum: DenseQuantum,
     step: Step,
     start: u64,
     drafting: bool,
@@ -479,7 +455,7 @@ impl Run {
         let again = Arc::clone(&steps);
         let executor = Executor::new(
             Arc::clone(&world.plan),
-            &world.runtime,
+            &world.seat,
             world.plan.fan_out_width(),
             Arc::clone(&world.typed.gpu),
             captures,
@@ -576,7 +552,7 @@ impl Run {
             prompt: kind == QuantumKind::Prefill,
         };
         let tokens: Vec<u32> = (0..rows as u64).map(|row| token(start + row)).collect();
-        let mut quantum = Quantum::new(
+        let mut quantum = DenseQuantum::new(
             kind,
             rows,
             InputRecordRef::new(start),
@@ -720,6 +696,7 @@ impl Run {
     /// Ends the run: the sequence closes with no quantum in flight, and its graphs go with the executor.
     fn close(self, world: &World) {
         let Run { sequence, executor, .. } = self;
+        executor.drain_graphs();
         executor.clear_graphs();
         drop(executor);
         sequence.close().unwrap();
@@ -1122,7 +1099,7 @@ impl Light {
         rows: usize,
         start: u64,
         row_exact_mode: bool,
-    ) -> Quantum {
+    ) -> DenseQuantum {
         let quantum = self.bare_quantum(sequence, KvSource::Base, kind, rows, start, row_exact_mode);
         quantum.with_selection_lease(sequence.selections.acquire().unwrap())
     }
@@ -1151,7 +1128,7 @@ impl Light {
         rows: usize,
         start: u64,
         row_exact_mode: bool,
-    ) -> Quantum {
+    ) -> DenseQuantum {
         self.bare_quantum_in(&self.workspace, sequence, source, kind, rows, start, row_exact_mode)
     }
 
@@ -1166,7 +1143,7 @@ impl Light {
         rows: usize,
         start: u64,
         row_exact_mode: bool,
-    ) -> Quantum {
+    ) -> DenseQuantum {
         let mut retained = KvRetained::default();
         let cache = match source {
             KvSource::Base => &mut sequence.kv,
@@ -1174,7 +1151,7 @@ impl Light {
         };
         self.on_lane(|lane| cache.reserve(lane, &self.pinned, start, rows as u64, &mut retained));
         cache.appended(rows as u64).unwrap();
-        Quantum::new(
+        DenseQuantum::new(
             kind,
             rows,
             InputRecordRef::new(start),

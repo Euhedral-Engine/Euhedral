@@ -9,8 +9,8 @@ use thiserror::Error;
 
 use super::constraint::TokenConstraint;
 use super::listener::GenerationListener;
-use crate::sampling::SamplingConfig;
 use crate::stages::QuantumKind;
+use euhedral_inference_model::sampling::SamplingConfig;
 
 /// Whether the generation drafts tokens with the artifact's draft layer and verifies them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

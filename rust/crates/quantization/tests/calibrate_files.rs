@@ -13,26 +13,22 @@
 )]
 
 use std::fs;
-use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::DummyFrame;
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
-use euhedral_inference_engine::lattice_config;
 use euhedral_inference_quantization::calibrate::CalibrateError;
 use euhedral_inference_quantization::calibrate::files::{
-    Region, StatesFile, read_states, resume, save, write_checkpoint,
+    Region, Saved, StatesFile, read_states, resume, save, save_opened, write_checkpoint,
 };
 use euhedral_inference_quantization::calibrate::manifest::{Ledger, Manifest, inspect};
-use euhedral_inference_quantization::resume::{HEADER, Header, ResumeError, Then};
-use euhedral_inference_settings::{ModelSettings, Settings};
-use euhedral_io::AsyncIo;
+use euhedral_inference_quantization::resume::{HEADER, Header, ResumeError, ResumeFile, Then};
+use euhedral_inference_runtime::{Handoff, HostRuntime};
+use euhedral_inference_settings::{Auto, CpuList, ModelSettings, Settings};
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 
 const HANG: Duration = Duration::from_secs(10);
 
@@ -302,47 +298,85 @@ fn states_the_file_holds_too_few_bytes_of_fail_the_read() {
 // ---- save, on a real lattice ----
 
 struct World {
-    lattice: Arc<ControlPlaneLattice>,
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
 }
 
 impl World {
     fn start() -> World {
-        let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-        let io = AsyncIo::open().expect("the asynchronous I/O opens");
-        lattice
-            .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-            .expect("the lattice takes the I/O");
-        let host = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        World { lattice, io, host }
+        let mut settings = Settings::with_model(ModelSettings::default());
+        // Two workers: a test host does not need a lattice worker per core, and starting and closing one does.
+        settings.host.cpus = Auto::Value(CpuList::parse("0-1").unwrap());
+        let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame));
+        let host = Arc::new(host.expect("the host runtime starts"));
+        World {
+            io: Arc::clone(host.io()),
+            host,
+        }
     }
 
     fn save(&self, path: &Path, bytes: Vec<u8>) -> Result<(), CalibrateError> {
         let (sender, receiver) = channel();
         save(
             &self.io,
-            &self.host,
             path.to_path_buf(),
             bytes,
             Box::new(move |result| {
                 sender.send(result).unwrap();
-                Box::new(DummyFrame::INSTANCE)
+                DummyFrame::boxed()
             }),
         );
         receiver.recv_timeout(HANG).expect("the save never ended")
     }
 
+    /// Closes the host runtime gracefully and returns once the close has reached the lattice, so every frame
+    /// admitted before it, and whatever it counted, is done.
     fn finish(self) {
-        self.host.complete_gracefully();
-        self.io.complete();
-        self.lattice.close();
+        let closed = Handoff::new();
+        let sender = Arc::clone(&closed);
+        assert!(
+            self.host.on_complete(Box::new(move || sender.send(()))).is_ok(),
+            "the first registration is taken"
+        );
+        self.host.close_gracefully(Instant::now() + HANG);
+        closed
+            .wait(HANG)
+            .expect("the host runtime's close never reached the lattice");
     }
+}
+
+#[test]
+fn a_save_whose_write_finishes_before_the_open_continuation_returns_still_seals() {
+    let world = World::start();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("kept");
+    let temporary = directory.path().join("kept.tmp");
+    let ended = Handoff::<Result<(), CalibrateError>>::new();
+    let finish = Arc::new(Handoff::<Saved>::empty());
+    let sender = Arc::clone(&ended);
+    finish.send(Box::new(move |result| {
+        sender.send(result);
+        DummyFrame::boxed()
+    }));
+    let (target, waiting) = (path.clone(), Arc::clone(&ended));
+    let opened = ResumeFile::open(
+        &world.io,
+        &temporary,
+        Box::new(move |opened| {
+            let frame = save_opened(opened.unwrap(), target, vec![9; 3000], &finish);
+            // The continuation returns only once the save has ended: the write has finished before it returns.
+            let result = waiting
+                .wait(HANG)
+                .expect("the save never ended while the open continuation was still running");
+            waiting.send(result);
+            frame
+        }),
+    );
+    assert!(opened.is_ok(), "the open starts");
+    let result = ended.wait(HANG).expect("the save never ended");
+    assert!(result.is_ok(), "the save failed: {result:?}");
+    assert_eq!(fs::read(&path).unwrap(), vec![9; 3000]);
+    world.finish();
 }
 
 #[test]

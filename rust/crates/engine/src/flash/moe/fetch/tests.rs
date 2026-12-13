@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use euhedral_graph::testing::{FakeDevice, GateEvent, StageHarness};
+use euhedral_graph::testing::{FakeTimeline, GateEvent, StageHarness};
 
 use super::*;
 use crate::flash::moe::block::BlockPlan;
@@ -25,7 +25,7 @@ struct Rig {
 fn rig(source: Source) -> Rig {
     let source = Arc::new(source);
     let layer = Arc::new(layer(source.clone(), true));
-    let (lanes, _) = FakeDevice::pool(&["lane"]);
+    let (lanes, _) = FakeTimeline::pool(&["lane"]);
     Rig {
         stages: (0..8).map(|index| MoeFetch::new(layer.clone(), index)).collect(),
         harness: StageHarness::new(lanes),

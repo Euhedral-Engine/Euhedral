@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 use serde::{Deserialize, Serialize};
 
 use super::CalibrateError;

@@ -4,9 +4,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use euhedral_graph::{Marker, Sequencer, Ticket};
 use euhedral_inference_cuda::PinnedBuffer;
@@ -18,9 +18,8 @@ use super::{
     PrefixCacheHandle, PrefixCacheStats, Resolve, RestoreError, Speculation, Submit,
 };
 use crate::generation::Spawn;
-use crate::handoff::Handoff;
 use crate::stages::Retirement;
-use crate::state::SequenceId;
+use euhedral_inference_model::state::SequenceId;
 
 pub(super) const FORMAT: KvFormat = KvFormat::Nvfp4;
 pub(super) const CHUNK: u32 = 512;
@@ -174,6 +173,11 @@ impl Rig {
     }
 
     pub(super) fn with(slots: u32, piece_bytes: u64) -> Rig {
+        Rig::with_spawn(slots, piece_bytes, inline())
+    }
+
+    /// A rig whose cache hands its work to a worker through `spawn`.
+    pub(super) fn with_spawn(slots: u32, piece_bytes: u64, spawn: Spawn) -> Rig {
         let layout = CheckpointLayout::new(&compact(), FORMAT).expect("a layout");
         let arena = arena(slots, layout.slot_bytes());
         let host = Arc::new(Host {
@@ -190,7 +194,7 @@ impl Rig {
                 piece_bytes,
                 first_serial: 1 << 40,
             },
-            inline(),
+            spawn,
         )
         .expect("opens");
         Rig {
@@ -480,7 +484,7 @@ fn a_closed_cache_stores_and_restores_nothing() {
     rig.run_all(&source);
     answer(&first);
     let hit = rig.lookup(&prompt, None).expect("hit");
-    assert!(rig.cache.close(Duration::from_secs(5)));
+    assert!(rig.cache.close(Duration::ZERO));
     assert!(rig.lookup(&prompt, None).is_none());
     let captured = rig.capture(&source, &prompt, rig.cache.root(), CHUNK, None);
     assert_eq!(answer(&captured), rig.cache.root());
@@ -746,8 +750,12 @@ fn the_next_checkpoint_is_the_first_wanted_position_whatever_the_chunk() {
         "the interval and the last granule boundary coincide"
     );
     assert_eq!(walk(257), [256]);
-    assert_eq!(walk(256), [], "a prompt of one granule has no checkpoint");
-    assert_eq!(walk(100), []);
+    assert_eq!(
+        walk(256),
+        Vec::<u32>::new(),
+        "a prompt of one granule has no checkpoint"
+    );
+    assert_eq!(walk(100), Vec::<u32>::new());
     assert_eq!(
         rig.cache.next_checkpoint(1024, 2000),
         Some(1792),
@@ -1112,56 +1120,76 @@ fn a_group_that_fails_fails_the_job_at_the_last_group() {
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
 #[test]
-fn closing_waits_for_a_copy_in_flight_and_then_frees_the_cache() {
-    let rig = Rig::new(64);
+fn closing_while_the_lattice_runs_waits_for_a_copy_that_ends_within_the_bound_and_publishes_it() {
+    // The hand-off that carries the close's shut tells the copier once the cache has taken it, so the copy ends while
+    // the close waits for it, not before.
+    let armed = Arc::new(AtomicBool::new(false));
+    let (shut, taken) = mpsc::channel();
+    let hook = Arc::clone(&armed);
+    let rig = Rig::with_spawn(
+        64,
+        1 << 20,
+        Box::new(move |work| {
+            work();
+            if hook.swap(false, Ordering::SeqCst) {
+                let _ = shut.send(());
+            }
+            true
+        }),
+    );
     let source = Device::new(FORMAT, 1024);
     let captured = rig.capture(&source, &tokens(0, 600), rig.cache.root(), 512, None);
     let mut job = rig.next_job();
-    let ended = AtomicBool::new(false);
     let closed = thread::scope(|scope| {
-        scope.spawn(|| {
-            // A cache that has taken the shutdown no longer counts a lookup: the copy is still in flight then.
-            let deadline = Instant::now() + HANG_GUARD;
-            loop {
-                let before = rig.stats().lookups;
-                let told = Arc::new(Handoff::new());
-                let answer = Arc::clone(&told);
-                rig.cache.lookup(tokens(0, 8).into(), None, move |_| answer.send(()));
-                told.wait(HANG_GUARD).expect("the lookup was never answered");
-                if rig.stats().lookups == before {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "the cache never took the shutdown");
-                thread::yield_now();
-            }
-            ended.store(true, Ordering::SeqCst);
+        scope.spawn(move || {
+            taken
+                .recv_timeout(HANG_GUARD)
+                .expect("the cache never took the close's shut");
             job.finish(Ended::Done);
         });
-        let closed = rig.cache.close(HANG_GUARD);
-        assert!(
-            ended.load(Ordering::SeqCst),
-            "the shutdown returned while the copy was in flight"
-        );
-        closed
+        armed.store(true, Ordering::SeqCst);
+        rig.cache.close(HANG_GUARD)
     });
-    assert!(closed, "the copy ended inside the bound");
+    assert!(closed, "a copy that ended within the bound was reported in flight");
     assert_ne!(
         answer(&captured),
         rig.cache.root(),
-        "the copy in flight was published, not abandoned"
+        "the copy that ended within the bound was abandoned, not published"
     );
+    assert_eq!(rig.stats().failed, 0, "the copy that ended within the bound was failed");
 }
 
 #[test]
-fn closing_abandons_a_copy_that_does_not_end_within_the_bound() {
+fn closing_abandons_a_copy_in_flight_at_once_and_says_so() {
     let rig = Rig::new(64);
     let source = Device::new(FORMAT, 1024);
     let captured = rig.capture(&source, &tokens(0, 600), rig.cache.root(), 512, None);
     let job = rig.next_job();
-    assert!(!rig.cache.close(Duration::from_millis(50)));
+    assert!(
+        !rig.cache.close(Duration::ZERO),
+        "a close with a copy in flight said nothing was"
+    );
     assert_eq!(answer(&captured), rig.cache.root(), "the pending capture was failed");
     assert_eq!(rig.stats().failed, 1);
     drop(job);
+}
+
+#[test]
+fn closing_an_idle_cache_whose_hand_offs_no_worker_runs_frees_it_without_waiting() {
+    // The lattice is closed: it takes the mailbox's hand-offs and never runs them. A close that waited for one would
+    // not return before its bound and would report a copy in flight.
+    let rig = Rig::with_spawn(
+        64,
+        1 << 20,
+        Box::new(|work| {
+            drop(work);
+            true
+        }),
+    );
+    assert!(
+        rig.cache.close(Duration::ZERO),
+        "an idle cache was reported busy at its close"
+    );
 }
 
 type Order = Arc<Sequencer<Arc<Ticket<Retirement>>>>;

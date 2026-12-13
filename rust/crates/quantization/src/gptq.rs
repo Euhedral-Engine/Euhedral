@@ -2,7 +2,7 @@
 //! with error feedback, for Q3, Q4 and Q5 over groups of 64, NVFP4 and NVFP4 with an SD4 table.
 //!
 //! Each of the three steps is a chain of frames on one lane. A stage submits work and ends in a readback; the
-//! retirement of that work, delivered by the lane's [`Completions`], runs the next stage, which reads what came back.
+//! retirement of that work, delivered by the lane's [`ChainPool`], runs the next stage, which reads what came back.
 //! Nothing waits on the device inside a frame. The lane's stream and cuBLAS and cuSOLVER handles travel with the
 //! chain from one frame to the next and come back with the result in [`Finished`], together with the scratch memory.
 //! Nothing in a frame frees device memory with a call that waits: see [`memory`](crate::memory).
@@ -21,12 +21,11 @@ use std::sync::Arc;
 
 use euhedral_gpu::cuda::{CudaKernel, CudaModule, CudaStream};
 use euhedral_gpu::{Args, Dim3, GpuError, LaneEnqueue, LaneStream, Launch, Stream};
-use euhedral_graph::Completions;
 use euhedral_inference_cuda::math::{Fill, LaneHandles, MathMode, Matrix, Operation, Product, check_info};
 use euhedral_inference_cuda::{CudaError, DevicePtr, PinnedPool};
 use thiserror::Error;
 
-use crate::chain::{self, ChainError, Next, Parts, Unsettled};
+use crate::chain::{self, ChainError, ChainPool, Next, Parts, Unsettled};
 use crate::gptq::format::{
     BLOCK, E2M1_MAX, Format, FormatError, Nvfp4Search, SEARCH_BELOW, column_order, damped_diagonal, dead_columns,
     group_of_places, positions,
@@ -147,7 +146,7 @@ pub struct LaneParts {
     handles: LaneHandles,
     kernels: Arc<GptqKernels>,
     memory: LaneMemory,
-    completions: Arc<Completions>,
+    pool: Arc<ChainPool>,
     settings: GptqSettings,
     /// The state of chains whose retirement could not be armed, with work possibly still queued on the stream: kept
     /// until a later retirement is confirmed.
@@ -157,8 +156,8 @@ pub struct LaneParts {
 }
 
 impl Parts for LaneParts {
-    fn completions(&self) -> &Arc<Completions> {
-        &self.completions
+    fn pool(&self) -> &Arc<ChainPool> {
+        &self.pool
     }
 
     fn unsettled(&mut self) -> &mut Unsettled {
@@ -200,13 +199,13 @@ pub use crate::memory::DeviceRange;
 
 impl GptqLane {
     /// A lane from its stream, its handles (cuBLAS products run in full FP32, as the rounding needs), the memory it
-    /// works with and the completions that deliver its retirements.
+    /// works with and the pool that delivers its retirements.
     pub fn new(
         stream: CudaStream,
         mut handles: LaneHandles,
         kernels: Arc<GptqKernels>,
         memory: LaneMemory,
-        completions: Arc<Completions>,
+        pool: Arc<ChainPool>,
         settings: GptqSettings,
     ) -> Result<GptqLane, GptqError> {
         handles.set_math_mode(MathMode::Default)?;
@@ -216,7 +215,7 @@ impl GptqLane {
                 handles,
                 kernels,
                 memory,
-                completions,
+                pool,
                 settings,
                 unsettled: Unsettled::default(),
                 #[cfg(feature = "test-hooks")]
@@ -244,18 +243,10 @@ impl GptqLane {
         (self.stream, self.parts.handles, reclaimed)
     }
 
-    /// Arms a retirement on the stream that nobody collects, so the next chain's own cannot be armed and fails after it
-    /// enqueued its work. For tests of that path.
+    /// Makes the next chain fail to arm its retirement after it enqueued its work. For tests of that path.
     #[cfg(feature = "test-hooks")]
-    pub fn block_arming(&mut self) -> Result<(), GpuError> {
-        chain::block_arming(&mut self.stream)
-    }
-
-    /// Collects the retirement [`block_arming`](Self::block_arming) armed, once the stream has run up to it. Returns
-    /// false when it has not arrived yet.
-    #[cfg(feature = "test-hooks")]
-    pub fn unblock_arming(&mut self) -> bool {
-        chain::unblock_arming(&mut self.stream)
+    pub fn block_arming(&mut self) {
+        self.parts.unsettled.refuse_next_arming();
     }
 
     /// Sets a call made by [`into_parts`](Self::into_parts) just before it waits for the stream, when a failed chain's
@@ -328,7 +319,7 @@ type Done<T> = Box<dyn FnOnce(Finished<T>) + Send>;
 type Stage<S, T> = chain::Stage<LaneParts, S, T, GptqError>;
 type Step<S, T> = Next<LaneParts, S, T, GptqError>;
 
-/// Runs the first stage here, then each next one in the frame the lane's completions emit.
+/// Runs the first stage here, then each next one in the frame the lane's retirements arrive.
 fn start<S: Send + 'static, T: Send + 'static>(lane: GptqLane, state: S, done: Done<T>, first: Stage<S, T>) {
     let GptqLane { stream, parts } = lane;
     chain::start(

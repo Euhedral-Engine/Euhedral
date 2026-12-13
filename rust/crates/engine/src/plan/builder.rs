@@ -15,11 +15,10 @@ use euhedral_inference_cuda::{DevicePtr, HostWeightsArena};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 
 use super::PlanBuildError;
-use super::buffers::Access;
 use super::views::Variant;
-use crate::formats::{Bf16Linear, LinearFormat, TokenEmbedding};
-use crate::model::{LayerIndex, LayerKind, ModelConfig, MtpRole, NormKind, Role, WeightRef, Weights};
+use crate::plan::buffers::Access;
 use crate::residency::disk::DiskUse;
+use crate::residency::weights::Weights;
 use crate::stages::attention::{AttentionCausal, KvAppend, KvSource, QkNormRope};
 use crate::stages::drafter::{DrafterBody, DrafterContext, DrafterSelect, DrafterTap, DrafterWeights};
 use crate::stages::elementwise::{ResidualAdd, Swiglu};
@@ -30,8 +29,11 @@ use crate::stages::mtp::MtpStem;
 use crate::stages::norm::{NormRows, ResidualRmsNorm, RmsNormUnitOffset};
 use crate::stages::sampling::{Argmax, CopyRows, SelectedRows, SelectedToken};
 use crate::stages::transfer::{DiskTier, DiskTransfer, WeightTransfer};
-use crate::stages::{Launch, Quantum, StageLaunch};
-use crate::workspace::BufferSlot::{
+use crate::stages::{DenseQuantum, Launch, StageLaunch};
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::formats::{Bf16Linear, LinearFormat, TokenEmbedding};
+use euhedral_inference_model::weights::{LayerIndex, MtpRole, NormKind, Role, WeightRef};
+use euhedral_inference_model::workspace_layout::BufferSlot::{
     self, AttentionContext, AttentionQkNormalized, FfnDelta, FinalHiddenState, FinalNormalized, GateUp, GdnAlpha,
     GdnBeta, GdnChunkControl, GdnConvolved, GdnNormalized, GdnRecurrent, HiddenState, InputNormalized, Logits,
     MixerDelta, MixerHidden, MtpNormed, MtpPacked, PostMixerNormalized, QkProjected, Swiglu as SwigluSlot,
@@ -589,7 +591,7 @@ impl Make {
                 let stage = Arc::new(DiskTransfer::new(Arc::clone(&tier), &use_, use_index, destination));
                 Entry {
                     kind: self.kind(),
-                    stage: Arc::clone(&stage) as Arc<dyn Stage<Quantum>>,
+                    stage: Arc::clone(&stage) as Arc<dyn Stage<DenseQuantum>>,
                     launch: stage as Arc<dyn StageLaunch>,
                     own_stage: true,
                 }
@@ -613,7 +615,7 @@ impl Make {
 #[derive(Clone)]
 pub struct Entry {
     pub kind: StageKind,
-    pub stage: Arc<dyn Stage<Quantum>>,
+    pub stage: Arc<dyn Stage<DenseQuantum>>,
     pub launch: Arc<dyn StageLaunch>,
     /// Whether `stage` does more than run the launch (a stage with a gate of its own), so the plan keeps it.
     pub own_stage: bool,
@@ -630,12 +632,12 @@ impl fmt::Debug for Entry {
 
 fn entry<S>(kind: StageKind, stage: S) -> Entry
 where
-    S: Launch + Stage<Quantum> + 'static,
+    S: Launch + Stage<DenseQuantum> + 'static,
 {
     let stage = Arc::new(stage);
     Entry {
         kind,
-        stage: Arc::clone(&stage) as Arc<dyn Stage<Quantum>>,
+        stage: Arc::clone(&stage) as Arc<dyn Stage<DenseQuantum>>,
         launch: stage as Arc<dyn StageLaunch>,
         own_stage: false,
     }

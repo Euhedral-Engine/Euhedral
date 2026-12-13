@@ -16,13 +16,13 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_quantization::calibrate::head_state::{
     HeadState, at_pass_length, drop_resume_file, release_failed,
 };
 use euhedral_inference_quantization::calibrate::heads::{DraftHessian, Heads, run};
 use euhedral_inference_quantization::calibrate::manifest::{Ledger, Manifest, Part, RESUME_FILE};
 use euhedral_inference_quantization::calibrate::{CalibrateError, Then};
+use euhedral_inference_runtime::Handoff;
 
 const HANG: Duration = Duration::from_secs(20);
 

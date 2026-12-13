@@ -10,16 +10,20 @@ mod common;
 
 use std::fs::{create_dir, write};
 use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
 use std::mem::take;
-use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio, id};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::thread::{scope as scope_threads, sleep, spawn as spawn_thread};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread::{scope as scope_threads, spawn as spawn_thread};
+use std::time::Duration;
 
-use common::{HANG_GUARD, chat, exchange, gauge, status, try_exchange, until};
+use common::{HANG_GUARD, status, try_exchange};
+#[cfg(unix)]
+use common::{chat, closed_by_server, idle_connection, started_stream};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_euhedral-server");
 
@@ -103,8 +107,12 @@ fn spawn_with(arguments: &[&str], stdout: Stdio) -> Server {
     // Winsock cannot start without the system root, so a cleared
     // environment on Windows still carries it.
     #[cfg(windows)]
-    if let Some(root) = std::env::var_os("SYSTEMROOT") {
-        command.env("SYSTEMROOT", root);
+    {
+        use std::env::var_os;
+
+        if let Some(root) = var_os("SYSTEMROOT") {
+            command.env("SYSTEMROOT", root);
+        }
     }
     let mut child = command
         .stdin(Stdio::null())
@@ -120,18 +128,33 @@ fn spawn_with(arguments: &[&str], stdout: Stdio) -> Server {
     }
 }
 
-// Polled on purpose: a real process exits on its own clock, `Child` offers no wait with a bound, and `limit` is only a
-// hang guard.
-/// The exit code of the child, waiting at most `limit`.
+/// Ends the process `pid` at once. A `Child` cannot be killed while another thread waits on it, so the watchdog that
+/// bounds the wait goes through the system's own tool.
+fn kill_process(pid: u32) {
+    #[cfg(unix)]
+    let (tool, flag) = ("kill", "-KILL");
+    #[cfg(windows)]
+    let (tool, flag) = ("taskkill", "/F /PID");
+    let mut command = Command::new(tool);
+    command.args(flag.split(' ')).arg(pid.to_string());
+    command.status().ok();
+}
+
+/// The exit code of the child. A watchdog kills a child that outlasts `limit`, which the wait then reports as a hang.
 fn exit_code(server: &mut Server, limit: Duration) -> i32 {
-    let deadline = Instant::now() + limit;
-    loop {
-        if let Some(status) = server.child.try_wait().expect("a status") {
-            return status.code().expect("an exit code");
+    let (exited, watched) = channel::<()>();
+    let pid = server.child.id();
+    let watchdog = spawn_thread(move || {
+        if watched.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+            kill_process(pid);
         }
-        assert!(Instant::now() < deadline, "the process never exited, in {limit:?}");
-        sleep(Duration::from_millis(10));
-    }
+    });
+    let status = server.child.wait().expect("a status");
+    drop(exited);
+    watchdog.join().expect("the watchdog");
+    status
+        .code()
+        .unwrap_or_else(|| panic!("the process never exited, in {limit:?}: it was killed"))
 }
 
 fn stderr_of(server: &mut Server) -> String {
@@ -218,14 +241,13 @@ fn a_port_in_use_exits_with_one_and_names_the_port() {
     assert!(text.contains(&format!("Port {port} was already in use")), "{text}");
 }
 
-/// Starts a scripted server and waits until its log says that it listens. `windows` are the hidden arguments that
-/// shorten the stop's windows.
-fn serving(directory: &Path, script: &str, windows: &[&str]) -> (Server, SocketAddr) {
+/// Starts a scripted server and waits until its log says that it listens. `timeout` is the value of
+/// `server.shutdown-timeout`.
+fn serving(directory: &Path, script: &str, timeout: &str) -> (Server, SocketAddr) {
     let port = free_port();
-    let file = config(directory, port, "");
+    let file = config(directory, port, &format!("  shutdown-timeout: {timeout}\n"));
     let backend = format!("--scripted-backend={script}");
-    let mut arguments = vec!["--config", file.to_str().expect("a path"), &backend];
-    arguments.extend_from_slice(windows);
+    let arguments = vec!["--config", file.to_str().expect("a path"), &backend];
     let mut server = spawn_with(&arguments, Stdio::piped());
     assert!(
         server.await_listening(),
@@ -249,7 +271,7 @@ fn signal(server: &Server, name: &str) {
 #[test]
 fn sigterm_stops_a_serving_process_with_143() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (mut server, _) = serving(directory.path(), "hello", &[]);
+    let (mut server, _) = serving(directory.path(), "hello", "10s");
     signal(&server, "TERM");
     assert_eq!(exit_code(&mut server, HANG_GUARD), 143);
 }
@@ -258,7 +280,7 @@ fn sigterm_stops_a_serving_process_with_143() {
 #[test]
 fn sigint_stops_a_serving_process_with_130() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (mut server, _) = serving(directory.path(), "hello", &[]);
+    let (mut server, _) = serving(directory.path(), "hello", "10s");
     signal(&server, "INT");
     assert_eq!(exit_code(&mut server, HANG_GUARD), 130);
 }
@@ -268,18 +290,13 @@ fn sigint_stops_a_serving_process_with_130() {
 fn a_second_signal_ends_the_process_at_once_with_the_code_of_the_signal() {
     let directory = tempfile::tempdir().expect("a directory");
     // A generation that never ends keeps the stop waiting for the whole shutdown timeout.
-    let (mut server, addr) = serving(
-        directory.path(),
-        "hung",
-        &["--scripted-drain-ms=0", "--scripted-shutdown-ms=60000"],
-    );
-    spawn_thread(move || exchange(addr, "POST", "/v1/chat/completions", Some(&chat(true, 10))));
-    until("the request to run", || {
-        gauge(addr, "euhedral_generations_active") == Some(1.0)
-    });
+    let (mut server, addr) = serving(directory.path(), "hung", "1h");
+    let _running = started_stream(addr, &chat(true, 10));
+    let idle = idle_connection(addr);
     signal(&server, "TERM");
-    // The server stopped accepting: the first signal was taken, and the stop is waiting for the generation.
-    until("the listener to close", || TcpStream::connect(addr).is_err());
+    // The server closes its idle connections as the stop begins: the first signal was taken, and the stop is waiting
+    // for the generation.
+    assert!(closed_by_server(idle), "the stop did not begin");
     assert!(
         server.child.try_wait().expect("a status").is_none(),
         "the stop ended by itself"
@@ -290,28 +307,19 @@ fn a_second_signal_ends_the_process_at_once_with_the_code_of_the_signal() {
 
 #[cfg(unix)]
 #[test]
-fn a_stop_by_signal_interrupts_a_running_request_and_refuses_the_queued_one() {
+fn a_stop_by_signal_that_the_requests_outlast_is_forced_at_the_shutdown_timeout() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (mut server, addr) = serving(
-        directory.path(),
-        "hung",
-        &["--scripted-drain-ms=0", "--scripted-shutdown-ms=2000"],
-    );
-    let running = spawn_thread(move || exchange(addr, "POST", "/v1/chat/completions", Some(&chat(true, 10))));
-    until("the request to run", || {
-        gauge(addr, "euhedral_generations_active") == Some(1.0)
-    });
-    let queued = spawn_thread(move || exchange(addr, "POST", "/v1/chat/completions", Some(&chat(false, 10))));
-    until("the request to wait", || {
-        gauge(addr, "euhedral_generations_queued") == Some(1.0)
-    });
+    let (mut server, addr) = serving(directory.path(), "hung", "1s");
+    let mut running = started_stream(addr, &chat(true, 10));
+    // Queued, or still being planned when the stop begins: the stop admits it, and the forced close kills its connection.
+    let queued = spawn_thread(move || try_exchange(addr, "POST", "/v1/chat/completions", Some(&chat(false, 10))));
     signal(&server, "TERM");
     assert_eq!(exit_code(&mut server, HANG_GUARD), 143);
-    let queued = queued.join().expect("a client");
-    assert_eq!(status(&queued), 503, "{queued}");
-    assert!(queued.contains("shutting down"), "{queued}");
-    let running = running.join().expect("a client");
-    assert!(running.contains("interrupted by server shutdown"), "{running}");
+    // The connections were killed at the timeout: the queued request got no reply, and the running stream never ended.
+    assert!(queued.join().expect("a client").is_err());
+    let mut rest = String::new();
+    running.read_to_string(&mut rest).ok();
+    assert!(!rest.contains("[DONE]"), "{rest}");
 }
 
 /// RustEE logs through its own `log` dependency: the record only arrives when the whole build links one copy of the crate,
@@ -320,7 +328,7 @@ fn a_stop_by_signal_interrupts_a_running_request_and_refuses_the_queued_one() {
 #[test]
 fn the_log_carries_the_records_of_the_runtime_beside_the_servers() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (mut server, _) = serving(directory.path(), "hello", &[]);
+    let (mut server, _) = serving(directory.path(), "hello", "10s");
     signal(&server, "TERM");
     assert_eq!(exit_code(&mut server, HANG_GUARD), 143);
     let mut log = take(&mut server.announced);
@@ -341,7 +349,7 @@ fn the_log_carries_the_records_of_the_runtime_beside_the_servers() {
 #[test]
 fn a_stop_by_signal_still_ends_in_order_when_the_standard_output_is_closed() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (mut server, _) = serving(directory.path(), "hello", &[]);
+    let (mut server, _) = serving(directory.path(), "hello", "10s");
     // The reader goes away: from now on every line of the log fails to be written.
     drop(server.log.take());
     signal(&server, "TERM");
@@ -353,7 +361,7 @@ fn a_stop_by_signal_still_ends_in_order_when_the_standard_output_is_closed() {
 #[test]
 fn the_server_answers_on_both_loopback_addresses() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (_server, addr) = serving(directory.path(), "hello", &[]);
+    let (_server, addr) = serving(directory.path(), "hello", "10s");
     let v4 = try_exchange(addr, "GET", "/health", None).expect("an answer on 127.0.0.1");
     assert_eq!(status(&v4), 200, "{v4}");
     // A host without IPv6 cannot be asked.

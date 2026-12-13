@@ -26,16 +26,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Single};
+use euhedral_inference_model::config::POSITION_GRANULE;
 use euhedral_inference_settings::KvFormat;
 use euhedral_memory::SlotArena;
 
 use crate::generation::{Address, Mailbox, Spawn, Turn};
-use crate::handoff::Handoff;
 use crate::prefix::copy::{CopyJob, Direction, Ended, HostArena, Link, Piece, Resolve, cut};
-use crate::prefix::{
-    CheckpointLayout, Match, NodeId, POSITION_GRANULE, PrefixTree, ReserveError, SlotCopy, Speculation,
-};
-use crate::state::SequenceId;
+use crate::prefix::{CheckpointLayout, Match, NodeId, PrefixTree, ReserveError, SlotCopy, Speculation};
+use euhedral_inference_model::state::SequenceId;
+use euhedral_inference_runtime::Handoff;
 
 /// Slots in a chunk of the cache's inbox.
 const INBOX_CHUNK: usize = 16;
@@ -846,26 +845,30 @@ impl PrefixCacheHandle {
         });
     }
 
-    /// Shuts the cache: it stores and restores nothing from now on, and this waits (at most `bound`, from outside the
-    /// lattice) for the copy jobs in flight to end and be answered, then frees the cache. After `bound` the jobs left
-    /// are abandoned (failed and unpinned) and the arena stays allocated until the last of them is dropped. `false`
-    /// when it could not wait (called from inside a turn) or the bound passed.
+    /// Shuts the cache and frees it: it stores and restores nothing from now on. While the lattice runs, this waits at
+    /// most `bound` for the copy jobs in flight to end; then it decides from the cache's state now, which is all there is
+    /// once the lattice is closed (nothing can end a job then, so a caller past that point passes zero). The jobs still
+    /// in flight are abandoned (failed and unpinned) and the arena stays allocated until the last of them is dropped.
+    /// `true` when none was in flight; `false` when one was, when a worker held the cache at that moment, or when called
+    /// from inside a turn. For threads outside the lattice.
     pub fn close(&self, bound: Duration) -> bool {
         let Some(idle) = self.mailbox.stopping() else {
-            log::error!("the prefix cache cannot be waited for from inside a turn at shutdown");
+            log::error!("the prefix cache cannot be closed from inside a turn at shutdown");
             return false;
         };
-        let ended = idle.wait(bound).is_ok();
+        // The shut posted above runs here when no worker took it.
+        let ended = idle.wait(bound).is_ok() || self.mailbox.idle_now();
         if !ended {
             log::error!(
-                "the prefix cache's copy jobs did not end within {bound:?} of the shutdown: they are abandoned"
+                "the prefix cache had copy jobs in flight, or was busy, at its close: what is in flight is abandoned"
             );
             self.mailbox.defer(|cache| match cache {
                 Some(cache) => cache.abandon("the engine is shutting down"),
                 None => Vec::new(),
             });
         }
-        drop(self.mailbox.close());
+        // A worker that holds the cache takes it out when it lets go of it.
+        drop(self.mailbox.close_within(bound));
         ended
     }
 }

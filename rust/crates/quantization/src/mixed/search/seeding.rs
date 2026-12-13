@@ -6,7 +6,7 @@ use super::super::feasibility::Feasibility;
 use super::Search;
 use super::candidate::Candidate;
 use super::failure::SearchFailure;
-use crate::java_random::Random;
+use euhedral_inference_runtime::java_random::Random;
 
 /// Attempts at a random mix that fits before the search gives up on that draw.
 const MIX_ATTEMPTS: usize = 100;

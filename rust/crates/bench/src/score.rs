@@ -5,22 +5,21 @@
 //! the engine decodes one at a time are the rows its verification of up to 8 tokens produces (row-exact). Every row is scored on the CPU, in a frame of the `host` lake, against the reference record a read
 //! has fetched (the quantization library's `rows`): five values per step, in the order the `.values` file has them.
 
+use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::FinishReason;
+use euhedral_inference_eval::rows::{self, ReferenceRows, RowInput, RowTask, RunValues};
 use euhedral_inference_quantization::kld::{FLOOR, Reference, Row};
-use euhedral_inference_quantization::rows::{self, ReferenceRows, RowInput, RowTask, RunValues};
+use euhedral_inference_quantization::score::summary::{self, Shape};
+pub use euhedral_inference_quantization::score::summary::{FIELDS, percentile, standard_error};
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_io::OwnedFile;
 
 use crate::await_value;
-use crate::config::ConfigError;
-use crate::result::iso_instant;
-
-/// Values per step: the candidate's NLL of the forced token, the reference's, KL(reference || candidate), top-1
-/// agreement, and the difference in probability of the forced token.
-pub const FIELDS: usize = 5;
+use crate::error::ConfigError;
 
 /// A BF16 logit.
 fn logit(row: &[u8], token: usize) -> f64 {
@@ -122,10 +121,11 @@ pub fn check_tokens(reference: &Reference, vocabulary: usize) -> Result<(), Conf
     Ok(())
 }
 
-/// Scores every chunk of `reference` (whose records `file` holds) on `runtime`: a chunk is forced while the previous
+/// Scores every chunk of `reference` (whose records `file` holds, opened through `host`'s I/O) on `runtime`, the rows' scoring running in `host`: a chunk is forced while the previous
 /// one's last rows are still being scored. Waits for the runs: called by the binary's main thread only.
 pub fn score(
     runtime: &Arc<EngineRuntime>,
+    host: &Arc<HostRuntime>,
     reference: &Reference,
     file: &Arc<OwnedFile>,
 ) -> Result<Scored, ConfigError> {
@@ -152,6 +152,7 @@ pub fn score(
         });
         let (engine, scored) = rows::start(
             runtime,
+            host,
             reference.prefix(chunk).to_vec(),
             reference.forced(chunk).to_vec(),
             task,
@@ -194,31 +195,25 @@ pub fn values_bytes(values: &[Vec<f64>], steps: usize) -> Vec<u8> {
     bytes
 }
 
-/// The mean of `values[from..from + count]`.
-pub fn mean(values: &[f64], from: usize, count: usize) -> f64 {
-    values[from..from + count].iter().sum::<f64>() / count as f64
+/// Why a reference's summary could not be made.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SummaryError {
+    /// No chunk was scored.
+    #[error("{reference}: the summary could not be made: no chunk was scored")]
+    NoChunks { reference: String },
+    /// A chunk's values are not `steps * FIELDS` wide.
+    #[error("{reference}: the summary could not be made: chunk {chunk} holds {found} values, not {expected}")]
+    Width {
+        reference: String,
+        chunk: usize,
+        found: usize,
+        expected: usize,
+    },
 }
 
-/// Chunk-level over several chunks (tokens within a document are correlated), token-level over one.
-pub fn standard_error(per_chunk: &[f64], per_token: &[f64]) -> f64 {
-    let values = if per_chunk.len() > 1 { per_chunk } else { per_token };
-    let average = mean(values, 0, values.len());
-    let sum: f64 = values.iter().map(|value| (value - average) * (value - average)).sum();
-    (sum / (values.len() as f64 - 1.0)).sqrt() / (values.len() as f64).sqrt()
-}
-
-/// NumPy's default (linear) percentile of sorted values.
-pub fn percentile(sorted: &[f64], q: f64) -> f64 {
-    let position = q / 100.0 * (sorted.len() - 1) as f64;
-    let below = position.floor() as usize;
-    let above = (sorted.len() - 1).min(below + 1);
-    sorted[below] + (position - below as f64) * (sorted[above] - sorted[below])
-}
-
-/// The summary of one reference, in the scorer's text: a comment line, the chunk line, the column titles, the
-/// reference's own mean NLL and perplexity, and the artifact's row (mean NLL, perplexity, dNLL and its standard error, KL
-/// and its standard error, top-1 agreement, then the KL median, p95, p99 and maximum, the top-1 standard error, and the
-/// mean, RMS, p1 and p99 of the probability difference).
+/// The summary of one reference, in the scorer's text (the quantization library's `score::summary`): a comment line,
+/// the chunk line, the column titles, the reference's own mean NLL and perplexity, and the artifact's row. A refusal
+/// names the reference file and what was wrong with `values`.
 pub fn summary_lines(
     name: &str,
     reference_path: &str,
@@ -226,102 +221,39 @@ pub fn summary_lines(
     reference: &Reference,
     values: &[Vec<f64>],
     when: SystemTime,
-) -> String {
-    let chunks = values.len();
-    let steps = reference.records();
-    let n = chunks * steps;
-    let field = |index: usize| -> Vec<f64> {
-        values
-            .iter()
-            .flat_map(|chunk| (0..steps).map(move |step| chunk[FIELDS * step + index]))
-            .collect()
+) -> Result<String, SummaryError> {
+    let shape = Shape {
+        context: reference.context,
+        steps: reference.records(),
     };
-    let (nll, reference_nll, kl, agree, dp) = (field(0), field(1), field(2), field(3), field(4));
-    let difference: Vec<f64> = nll.iter().zip(&reference_nll).map(|(a, b)| a - b).collect();
-    let per_chunk = |data: &[f64]| -> Vec<f64> { (0..chunks).map(|c| mean(data, c * steps, steps)).collect() };
-    let chunk_difference: Vec<f64> = (0..chunks)
-        .map(|c| mean(&nll, c * steps, steps) - mean(&reference_nll, c * steps, steps))
-        .collect();
-    let (chunk_kl, chunk_agree) = (per_chunk(&kl), per_chunk(&agree));
-    let mut sorted_kl = kl.clone();
-    let mut sorted_dp = dp.clone();
-    sorted_kl.sort_by(f64::total_cmp);
-    sorted_dp.sort_by(f64::total_cmp);
-    let rms = (dp.iter().map(|value| value * value).sum::<f64>() / n as f64).sqrt();
-    let mean_nll = mean(&nll, 0, n);
-    let reference_mean = mean(&reference_nll, 0, n);
-    // The timestamp prints to the second.
-    let seconds = when.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-    let when = UNIX_EPOCH + Duration::from_secs(seconds);
-    let mut text = format!(
-        "# {name} {} artifact {artifact_path} reference {reference_path}\n",
-        iso_instant(when)
-    );
-    text += &format!(
-        "{chunks} chunk(s) of {}, {steps} forced tokens each (positions {}..{}); reference {reference_path}\n",
-        reference.context,
-        reference.context / 2 + 1,
-        reference.context - 1
-    );
-    text += &format!(
-        "{:<50} {:>9} {:>8} {:>9} {:>8} {:>11} {:>9} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}\n",
-        "report",
-        "mean NLL",
-        "ppl",
-        "dNLL",
-        "+-SE",
-        "KL(ref||c)",
-        "+-SE",
-        "top-1",
-        "KL med",
-        "KL p95",
-        "KL p99",
-        "KL max",
-        "top1 SE",
-        "dp mean",
-        "dp RMS",
-        "dp p1",
-        "dp p99"
-    );
-    text += &format!(
-        "{:<50} {:>9.5} {:>8.4}\n",
-        reference_path,
-        reference_mean,
-        reference_mean.exp()
-    );
-    text += &format!(
-        "{:<50} {:>9.5} {:>8.4} {:>+9.5} {:>8.5} {:>11.6} {:>9.6} {:>7.4} {:>8.5} {:>8.5} {:>8.5} {:>8.4} {:>8.5} {:>+8.5} {:>8.5} {:>+8.5} {:>+8.5}\n",
-        name,
-        mean_nll,
-        mean_nll.exp(),
-        mean(&difference, 0, n),
-        standard_error(&chunk_difference, &difference),
-        mean(&kl, 0, n),
-        standard_error(&chunk_kl, &kl),
-        mean(&agree, 0, n),
-        percentile(&sorted_kl, 50.0),
-        percentile(&sorted_kl, 95.0),
-        percentile(&sorted_kl, 99.0),
-        sorted_kl[n - 1],
-        standard_error(&chunk_agree, &agree),
-        mean(&dp, 0, n),
-        rms,
-        percentile(&sorted_dp, 1.0),
-        percentile(&sorted_dp, 99.0),
-    );
-    text
-}
-
-/// The pooled aggregates of a run: mean KL, top-1 agreement and mean dNLL, for reports that print them in one line.
-pub fn aggregates(values: &[Vec<f64>], steps: usize) -> (f64, f64, f64) {
-    let n = values.len() * steps;
-    let (mut kl, mut agree, mut difference) = (0.0, 0.0, 0.0);
-    for chunk in values {
-        for step in 0..steps {
-            kl += chunk[FIELDS * step + 2];
-            agree += chunk[FIELDS * step + 3];
-            difference += chunk[FIELDS * step] - chunk[FIELDS * step + 1];
+    let expected = shape.steps * FIELDS;
+    let refused = |reference: &str| {
+        if values.is_empty() || shape.steps == 0 {
+            return SummaryError::NoChunks {
+                reference: reference.to_owned(),
+            };
         }
-    }
-    (kl / n as f64, agree / n as f64, difference / n as f64)
+        let (chunk, found) = values
+            .iter()
+            .enumerate()
+            .map(|(chunk, row)| (chunk, row.len()))
+            .find(|(_, found)| *found != expected)
+            .unwrap_or((0, expected));
+        SummaryError::Width {
+            reference: reference.to_owned(),
+            chunk,
+            found,
+            expected,
+        }
+    };
+    let seconds = when.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    summary::lines(
+        name,
+        &summary::instant(seconds),
+        Path::new(reference_path),
+        Path::new(artifact_path),
+        shape,
+        values,
+    )
+    .ok_or_else(|| refused(reference_path))
 }

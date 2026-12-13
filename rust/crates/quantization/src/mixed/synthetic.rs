@@ -8,7 +8,7 @@ use super::error::MixedError;
 use super::option::QuantOption;
 use super::priors::Priors;
 use super::search_state::Measured;
-use crate::java_random::Random;
+use euhedral_inference_runtime::java_random::Random;
 
 /// The projection families of each layer, in the order a layer lists them.
 pub const FAMILIES: [&str; 4] = ["gdn/query_key", "attention/output", "mlp/gate_up", "mlp/down"];

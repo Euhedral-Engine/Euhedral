@@ -3,8 +3,9 @@
 //!
 //! The artifact comes from the `euhedral.qwen.rco-artifact` property and the library from `euhedral.cuda.library`
 //! (`EUHEDRAL_TEST_QWEN_RCO_ARTIFACT` and `EUHEDRAL_TEST_CUDA_LIBRARY` in the environment, in `~/.config/euhedral/test.properties`, or `gradle.properties`); a
-//! test skips with a message when either is absent. The corrupt copies of the artifact are sparse files under cargo's
-//! `CARGO_TARGET_TMPDIR` (inside the target directory, on the work drive), deleted afterwards.
+//! test skips with a message when either is absent. The corrupt copies of the artifact are sparse files under
+//! `common::scratch_directory` (Cargo's target temporary directory, or the test's `TEST_TMPDIR` under Bazel), deleted
+//! afterwards.
 
 #![allow(
     clippy::unwrap_used,
@@ -33,12 +34,15 @@ use std::time::Duration;
 
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr};
 use euhedral_inference_edrl::WeightFormat;
-use euhedral_inference_engine::error::{EngineError, PlanError};
-use euhedral_inference_engine::model::{LayerIndex, NormKind, Residence, Role};
+use euhedral_inference_engine::error::EngineError;
 use euhedral_inference_engine::residency::loader::pieces;
-use euhedral_inference_engine::residency::planner::{DEFAULT_RUNTIME_RESERVE_BYTES, Tier, nvfp4};
-use euhedral_inference_engine::workspace::BufferSlot;
 use euhedral_inference_engine::{EngineRuntime, RuntimeOwner};
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
+use euhedral_inference_model::residency::placement::Tier;
+use euhedral_inference_model::residency::planner::DEFAULT_RUNTIME_RESERVE_BYTES;
+use euhedral_inference_model::weights::{LayerIndex, NormKind, Residence, Role};
+use euhedral_inference_model::workspace_layout::BufferSlot;
 use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
@@ -302,8 +306,7 @@ impl Drop for Truncated {
 /// A copy of the artifact's header, metadata and table that ends at `bytes`: the file is sparse, so it costs a few
 /// hundred KiB on disk, and the table names payloads past its end.
 fn truncated_copy(artifact: &Path, bytes: u64) -> Truncated {
-    let copy =
-        Truncated(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("corrupt-artifact-{}.edrl", process::id())));
+    let copy = Truncated(common::scratch_directory().join(format!("corrupt-artifact-{}.edrl", process::id())));
     let header_bytes = read_file(artifact, 0, 48);
     let header = euhedral_inference_edrl::Header::parse(header_bytes.as_slice().try_into().unwrap()).unwrap();
     let mut out = File::create(&copy.0).unwrap();
@@ -463,8 +466,7 @@ fn a_plan_that_does_not_fit_fails_before_device_alloc() {
 fn sparse_copy(artifact: &Path) -> Truncated {
     use euhedral_inference_edrl::{Header, ReadPlan, Region, TensorTable, TokenizerFooter, content_end};
 
-    let copy =
-        Truncated(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sparse-artifact-{}.edrl", process::id())));
+    let copy = Truncated(common::scratch_directory().join(format!("sparse-artifact-{}.edrl", process::id())));
     let length = fs::metadata(artifact).unwrap().len();
     let probe = ReadPlan::probe(length).unwrap();
     let header_bytes = read_file(artifact, 0, 48);

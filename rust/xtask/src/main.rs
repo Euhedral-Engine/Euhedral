@@ -14,6 +14,7 @@
 //! `native/native-products.json` into `build/native/<id>`, and `cargo xtask native-verify [--product <id>]` checks the
 //! result (see [`native`]).
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
 // A build tool, not a library crate: it has no clippy.toml of the no-wait bans, and its output, its `expect` and its
 // exit are its interface.
 #![allow(
@@ -114,8 +115,10 @@ fn generate(root: &Path, output: &Path) -> Result<(), String> {
             "--rust-edition",
             "2024",
             "--formatter",
-            "prettyplease",
+            "rustfmt",
+            "--rustfmt-configuration-file",
         ])
+        .arg(root.join("rust/rustfmt.toml"))
         .args(["--dynamic-loading", LIBRARY_STRUCT, "--dynamic-link-require-all"])
         .args(allowlist)
         .args(["--no-doc-comments", "--no-layout-tests"])

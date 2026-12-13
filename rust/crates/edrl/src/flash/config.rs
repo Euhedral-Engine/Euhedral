@@ -5,17 +5,17 @@ use crate::flash::metadata::{FlashMetadata, MetadataReader, MetadataValue};
 pub const ARCHITECTURE: &str = "qwen4_exp";
 
 /// The most text layers the format counts.
-pub const MAX_LAYERS: u32 = 4096;
+pub(crate) const MAX_LAYERS: u32 = 4096;
 /// The most multi-token-prediction layers.
-pub const MAX_MTP_LAYERS: u32 = 64;
+pub(crate) const MAX_MTP_LAYERS: u32 = 64;
 /// The most layers that hold n-gram tables.
-pub const MAX_NGRAM_LAYERS: usize = 64;
+pub(crate) const MAX_NGRAM_LAYERS: usize = 64;
 /// The most shards one n-gram table splits into.
-pub const MAX_SPLIT_PARTS: u32 = 4096;
+pub(crate) const MAX_SPLIT_PARTS: u32 = 4096;
 /// The most routed experts per layer.
-pub const MAX_EXPERTS: u32 = 65536;
+pub(crate) const MAX_EXPERTS: u32 = 65536;
 /// The most heads or values per head a GDN layer may name: the conv channel count is derived from them.
-pub const MAX_GDN_DIMENSION: u32 = 1 << 20;
+pub(crate) const MAX_GDN_DIMENSION: u32 = 1 << 20;
 
 /// The token mixer of a layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

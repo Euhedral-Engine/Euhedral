@@ -11,13 +11,14 @@ name = "quantization"
 path = "src/main.rs"
 
 [dependencies]
-euhedral-core.workspace = true
 euhedral-gpu = { workspace = true, features = ["cuda"] }
 euhedral-graph.workspace = true
-euhedral-hashing.workspace = true
 euhedral-inference-cuda = { path = "../cuda" }
 euhedral-inference-engine = { path = "../engine" }
+euhedral-inference-eval = { path = "../eval" }
+euhedral-inference-model = { path = "../model" }
 euhedral-inference-quantization = { path = "../quantization" }
+euhedral-inference-runtime = { path = "../runtime" }
 euhedral-inference-settings = { path = "../settings" }
 euhedral-io.workspace = true
 

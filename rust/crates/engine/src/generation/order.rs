@@ -1,9 +1,12 @@
 //! The workspace's owner: the one place that decides what a quantum starts behind.
 //!
-//! The engine has one workspace, and its buffers are reused layer after layer inside a quantum, so the quanta of every
-//! sequence use it one at a time. A quantum therefore starts behind two quanta (two [`ExternalEdge`]s of the executor):
+//! A workspace's buffers are reused layer after layer inside a quantum, so the quanta that use one run one at a time.
+//! Each sequence uses one workspace slot, fixed when the owner is made, and everything below holds for each slot on its
+//! own: the sequences of different slots never wait for one another, and the passes form among the sequences of one
+//! slot. A quantum therefore starts behind two quanta (two [`ExternalEdge`]s of the executor):
 //!
-//! - **the last on the workspace**, whatever sequence it belongs to, so that no two quanta use the buffers at once;
+//! - **the last on the slot's workspace**, whatever sequence it belongs to, so that no two quanta use the buffers at
+//!   once;
 //! - **its own sequence's last**, the quantum before it in its chain, whose selection it takes as its token.
 //!
 //! With one sequence they are the same quantum and the edge set is the chain's: one edge, to the quantum before it.
@@ -13,7 +16,7 @@
 //! drives. With the claim free (always, with one active sequence) the start runs inline in the same turn; otherwise it
 //! is a deferred operation, which whoever next takes the claim runs, after the operations posted before it. Nothing
 //! waits. Admissions of one sequence are posted by one owner, serially, so they start in post order. No frame of this
-//! path is ordered in the lake: the frames that drive the mailbox are unordered (random routing hash), and the order
+//! path is ordered in the pool: the frames that drive the mailbox are unordered (random routing hash), and the order
 //! that matters is carried by the mailbox's operations queue and the owners' inboxes, which keep each poster's order.
 //! A hash shared by two sequences' frames would let one sequence's stalled head hold the other back.
 //!
@@ -46,12 +49,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Single};
 
 use super::mailbox::{Mailbox, Spawn, Turn};
-use crate::handoff::Handoff;
 use crate::pass_assembler::{PassAssembler, PassOffer, PassStatistics};
 use crate::prefix::CopyJob;
 use crate::quantum::{Executor, StartError, Started};
-use crate::stages::Quantum;
-use crate::state::SequenceId;
+use crate::stages::DenseQuantum;
+use euhedral_inference_model::state::SequenceId;
+use euhedral_inference_runtime::Handoff;
 
 /// What stands for "no quantum is gated on".
 const NONE: u64 = u64::MAX;
@@ -94,8 +97,8 @@ pub(crate) trait Launch: Send + Sync + 'static {
     fn batchable(&self, members: &[(SequenceId, &Self::Job)]) -> bool;
 
     /// Starts `members` (a sequence, the job it offered and the flag its request is cancelled by, each) as one job
-    /// behind each of `after`. `kill` stops the whole job: the pass sets it once every member is cancelled, never for
-    /// one.
+    /// behind each of `after`. `kill` cancels the whole job's reads of the disk window that have not begun: the pass sets it once every member is
+    /// cancelled, never for one. A started job runs to its end and is discarded.
     fn start_pass(
         &self,
         members: Vec<(SequenceId, Self::Job, Arc<AtomicBool>)>,
@@ -106,13 +109,13 @@ pub(crate) trait Launch: Send + Sync + 'static {
 
 /// What an [`Executor`] starts: a quantum, or one of the prefix cache's copy jobs.
 pub(crate) enum Job {
-    Quantum(Box<Quantum>),
+    DenseQuantum(Box<DenseQuantum>),
     Copy(CopyJob),
 }
 
-impl From<Quantum> for Job {
-    fn from(quantum: Quantum) -> Job {
-        Job::Quantum(Box::new(quantum))
+impl From<DenseQuantum> for Job {
+    fn from(quantum: DenseQuantum) -> Job {
+        Job::DenseQuantum(Box::new(quantum))
     }
 }
 
@@ -128,7 +131,7 @@ impl Launch for Executor {
 
     fn serial(job: &Job) -> u64 {
         match job {
-            Job::Quantum(quantum) => quantum.id(),
+            Job::DenseQuantum(quantum) => quantum.id(),
             Job::Copy(copy) => copy.serial(),
         }
     }
@@ -143,7 +146,7 @@ impl Launch for Executor {
 
     fn start(&self, job: Job, kill: Arc<AtomicBool>, after: &[&Started]) -> Result<Started, StartError> {
         match job {
-            Job::Quantum(quantum) => {
+            Job::DenseQuantum(quantum) => {
                 if let Some(segment) = quantum.unplaced() {
                     return Err(StartError::NoPlace {
                         serial: quantum.id(),
@@ -159,34 +162,34 @@ impl Launch for Executor {
                         segment: 0,
                     });
                 }
-                self.start_copy(copy, kill, after)
+                self.start_copy(copy, after)
             }
         }
     }
 
     fn rows(job: &Job) -> usize {
         match job {
-            Job::Quantum(quantum) => quantum.rows(),
+            Job::DenseQuantum(quantum) => quantum.rows(),
             Job::Copy(_) => 0,
         }
     }
 
     fn class(job: &Job) -> u64 {
         match job {
-            Job::Quantum(quantum) => quantum.pass_class(),
+            Job::DenseQuantum(quantum) => quantum.pass_class(),
             Job::Copy(_) => 0,
         }
     }
 
     fn batchable(&self, members: &[(SequenceId, &Job)]) -> bool {
-        let quanta: Option<Vec<(&Quantum, SequenceId)>> = members
+        let quanta: Option<Vec<(&DenseQuantum, SequenceId)>> = members
             .iter()
             .map(|(sequence, job)| match job {
-                Job::Quantum(quantum) => Some((&**quantum, *sequence)),
+                Job::DenseQuantum(quantum) => Some((&**quantum, *sequence)),
                 Job::Copy(_) => None,
             })
             .collect();
-        quanta.is_some_and(|quanta| Quantum::check_batch(&quanta).is_ok())
+        quanta.is_some_and(|quanta| DenseQuantum::check_batch(&quanta).is_ok())
     }
 
     fn start_pass(
@@ -198,7 +201,7 @@ impl Launch for Executor {
         let mut quanta = Vec::with_capacity(members.len());
         for (sequence, job, cancel) in members {
             match job {
-                Job::Quantum(quantum) => quanta.push((sequence, *quantum, cancel)),
+                Job::DenseQuantum(quantum) => quanta.push((sequence, *quantum, cancel)),
                 Job::Copy(_) => return Err(StartError::Batch("a copy job is not part of a pass".to_string())),
             }
         }
@@ -359,51 +362,75 @@ struct Held<S> {
 pub(crate) struct WorkspaceOwner<L: Launch> {
     inbox: Consumer<Message, Single>,
     replies: Arc<[Reply]>,
-    /// The last quantum on the workspace, while something may still start behind it.
-    last: Option<Held<L::Started>>,
+    /// The workspaces' order, by slot.
+    slots: Vec<Slot<L>>,
+    /// The `draining` of each slot, for the owners that tell a quantum retired.
+    gates: Arc<[AtomicU64]>,
+    /// The slot each sequence's quanta use.
+    slot_of: Arc<[usize]>,
     /// Each sequence's last quantum, while the sequence may admit another behind it.
     last_of: Vec<Option<L::Started>>,
-    /// The quantum whose retirement the workspace waits for (see the module documentation).
-    draining: Option<u64>,
-    /// `draining`, for the owners that tell it a quantum retired.
-    gate: Arc<AtomicU64>,
-    /// Admissions that wait for the gate, in post order.
-    waiting: VecDeque<Item<L>>,
     /// Each sequence's last job whose chain ended and whose retirement is not told yet: nothing of the sequence starts
     /// before it.
     ended: Vec<Option<u64>>,
     /// `ended`, for the owners that tell a job retired.
     ended_gate: Arc<[AtomicU64]>,
+    counters: Arc<Counters>,
+}
+
+/// The order of one workspace: what starts behind what on its buffers. The slots are independent of one another.
+struct Slot<L: Launch> {
+    /// The last quantum on the workspace, while something may still start behind it.
+    last: Option<Held<L::Started>>,
+    /// The quantum whose retirement the workspace waits for (see the module documentation).
+    draining: Option<u64>,
+    /// Admissions that wait for the gate, in post order.
+    waiting: VecDeque<Item<L>>,
     /// The verifications offered for a pass, and the rule that forms passes of them.
     assembler: PassAssembler<Offer<L>>,
     /// The passes in flight, by the number of the job each started.
     flights: Vec<(u64, Flight<L>)>,
-    counters: Arc<Counters>,
+}
+
+impl<L: Launch> Slot<L> {
+    fn new(caps: &PassCaps) -> Slot<L> {
+        Slot {
+            last: None,
+            draining: None,
+            waiting: VecDeque::new(),
+            assembler: PassAssembler::new(caps.rows, caps.parts),
+            flights: Vec::new(),
+        }
+    }
 }
 
 impl<L: Launch> WorkspaceOwner<L> {
     fn new(
         inbox: Consumer<Message, Single>,
         replies: Arc<[Reply]>,
-        gate: Arc<AtomicU64>,
+        gates: Arc<[AtomicU64]>,
+        slot_of: Arc<[usize]>,
         ended_gate: Arc<[AtomicU64]>,
-        caps: PassCaps,
+        caps: &PassCaps,
         counters: Arc<Counters>,
     ) -> WorkspaceOwner<L> {
         WorkspaceOwner {
-            assembler: PassAssembler::new(caps.rows, caps.parts),
-            flights: Vec::new(),
+            slots: gates.iter().map(|_| Slot::new(caps)).collect(),
+            gates,
+            slot_of,
             counters,
             inbox,
             ended: vec![None; replies.len()],
             ended_gate,
             last_of: (0..replies.len()).map(|_| None).collect(),
             replies,
-            last: None,
-            draining: None,
-            gate,
-            waiting: VecDeque::new(),
         }
+    }
+
+    /// The slot `sequence`'s quanta use: below the slot count, which [`Order::new`] checked, for each sequence it was
+    /// given.
+    fn slot(&self, sequence: SequenceId) -> usize {
+        self.slot_of[sequence.0]
     }
 
     /// Starts `job` of `sequence` behind the sequence's last quantum and, with `on_workspace`, the workspace's. `more`
@@ -429,8 +456,9 @@ impl<L: Launch> WorkspaceOwner<L> {
             more,
             pass: false,
         });
-        let started = if self.blocked(&item, &self.waiting) {
-            self.waiting.push_back(item);
+        let slot = self.slot(sequence);
+        let started = if self.blocked(&item, &self.slots[slot].waiting) {
+            self.slots[slot].waiting.push_back(item);
             Ok(())
         } else {
             self.run(item)
@@ -461,7 +489,8 @@ impl<L: Launch> WorkspaceOwner<L> {
             rows,
             class,
         };
-        let offered = self.assembler.offer(offer).map_err(|refusal| {
+        let slot = self.slot(sequence);
+        let offered = self.slots[slot].assembler.offer(offer).map_err(|refusal| {
             // The offer is gone, and so is the chain it ended: nothing starts behind the sequence's last job.
             self.release_now(sequence);
             StartError::Batch(refusal.to_string())
@@ -475,12 +504,13 @@ impl<L: Launch> WorkspaceOwner<L> {
     /// cancelled is stopped.
     pub(crate) fn leave(&mut self, sequence: SequenceId) {
         self.settle();
-        if let Some(offer) = self.assembler.leave(sequence) {
+        let slot = self.slot(sequence);
+        if let Some(offer) = self.slots[slot].assembler.leave(sequence) {
             let serial = L::serial(&offer.job);
             self.release_now(sequence);
             self.refuse(sequence, serial, StartError::Withdrawn);
         }
-        for (_, flight) in &self.flights {
+        for (_, flight) in &self.slots[slot].flights {
             flight.reevaluate();
         }
         self.advance();
@@ -493,33 +523,41 @@ impl<L: Launch> WorkspaceOwner<L> {
         self.advance();
     }
 
-    /// Whether a pass may start now: the workspace is not gated, nothing that starts behind the workspace waits, and
-    /// nothing of an offering sequence waits for its own earlier work.
-    fn pass_startable(&self) -> bool {
-        self.assembler.pending() > 0
-            && self.draining.is_none()
-            && !self.waiting.iter().any(Item::on_workspace)
-            && !self
+    /// Whether a pass may start in `slot` now: the workspace is not gated, nothing that starts behind the workspace
+    /// waits, and nothing of an offering sequence waits for its own earlier work.
+    fn pass_startable(&self, slot: usize) -> bool {
+        let slot = &self.slots[slot];
+        slot.assembler.pending() > 0
+            && slot.draining.is_none()
+            && !slot.waiting.iter().any(Item::on_workspace)
+            && !slot
                 .waiting
                 .iter()
-                .any(|item| self.assembler.has_pending(item.sequence()))
+                .any(|item| slot.assembler.has_pending(item.sequence()))
             && !self
                 .ended
                 .iter()
                 .enumerate()
-                .any(|(sequence, ended)| ended.is_some() && self.assembler.has_pending(SequenceId(sequence)))
+                .any(|(sequence, ended)| ended.is_some() && slot.assembler.has_pending(SequenceId(sequence)))
     }
 
-    /// Forms and starts passes while the rule and the workspace allow one. A pass that did not start owes no retirement,
-    /// and the next is asked for at once.
+    /// Forms and starts passes in every slot while the rule and the workspace allow one.
     fn advance(&mut self) {
-        while self.pass_startable() {
-            let Some(pass) = self.assembler.next_pass() else {
+        for slot in 0..self.slots.len() {
+            self.advance_slot(slot);
+        }
+    }
+
+    /// Forms and starts passes of `slot`. A pass that did not start owes no retirement, and the next is asked for at
+    /// once.
+    fn advance_slot(&mut self, slot: usize) {
+        while self.pass_startable(slot) {
+            let Some(pass) = self.slots[slot].assembler.next_pass() else {
                 return;
             };
-            let owed = self.start_pass(pass);
+            let owed = self.start_pass(slot, pass);
             // The count is always told: a pass that failed to start owes none, and `next_pass` would give nothing again.
-            let _ = self.assembler.admitted(owed);
+            let _ = self.slots[slot].assembler.admitted(owed);
             if owed > 0 {
                 return;
             }
@@ -528,14 +566,14 @@ impl<L: Launch> WorkspaceOwner<L> {
 
     /// Starts a pass and returns the retirements it owes: one for a pass that runs as one job, one for each of the
     /// members that run alone.
-    fn start_pass(&mut self, pass: Vec<Offer<L>>) -> usize {
+    fn start_pass(&mut self, slot: usize, pass: Vec<Offer<L>>) -> usize {
         let batched = pass.len() > 1 && {
             let members: Vec<(SequenceId, &L::Job)> = pass.iter().map(|offer| (offer.sequence, &offer.job)).collect();
             // A launcher that panics when asked cannot batch: the members run alone, each as it would without a pass.
             catch_unwind(AssertUnwindSafe(|| pass[0].launcher.batchable(&members))).unwrap_or(false)
         };
         if !batched {
-            return self.start_alone(pass);
+            return self.start_alone(slot, pass);
         }
         let rows = pass.iter().map(|offer| offer.rows).sum();
         let serials: Vec<(SequenceId, u64)> = pass
@@ -557,7 +595,7 @@ impl<L: Launch> WorkspaceOwner<L> {
         let edges = members
             .iter()
             .filter_map(|(sequence, _)| self.last_of.get(sequence.0).and_then(Option::as_ref))
-            .chain(self.last.as_ref().map(|held| &held.started));
+            .chain(self.slots[slot].last.as_ref().map(|held| &held.started));
         for started in edges {
             let serial = L::serial_of(started);
             if !seen.contains(&serial) {
@@ -578,7 +616,7 @@ impl<L: Launch> WorkspaceOwner<L> {
                         *own = None;
                     }
                 }
-                self.gate_on(serial);
+                self.gate_on(slot, serial);
                 self.counters.count(rows, members.len());
                 let flight = Flight {
                     members,
@@ -586,7 +624,7 @@ impl<L: Launch> WorkspaceOwner<L> {
                     launcher,
                 };
                 flight.reevaluate();
-                self.flights.push((serial, flight));
+                self.slots[slot].flights.push((serial, flight));
                 1
             }
             Err(error) => {
@@ -602,7 +640,7 @@ impl<L: Launch> WorkspaceOwner<L> {
 
     /// Runs the members of a pass one after the other, each as it would run with no pass: the first now, the others
     /// when the one before retired. Returns the retirements owed.
-    fn start_alone(&mut self, pass: Vec<Offer<L>>) -> usize {
+    fn start_alone(&mut self, slot: usize, pass: Vec<Offer<L>>) -> usize {
         let mut owed = 0;
         for offer in pass {
             let (sequence, serial) = (offer.sequence, L::serial(&offer.job));
@@ -615,8 +653,8 @@ impl<L: Launch> WorkspaceOwner<L> {
                 more: false,
                 pass: true,
             });
-            let queued = if self.blocked(&item, &self.waiting) {
-                self.waiting.push_back(item);
+            let queued = if self.blocked(&item, &self.slots[slot].waiting) {
+                self.slots[slot].waiting.push_back(item);
                 Ok(())
             } else {
                 self.run(item)
@@ -631,15 +669,17 @@ impl<L: Launch> WorkspaceOwner<L> {
 
     /// Pays the retirement a pass owed for `sequence`'s job that will never start.
     fn paid(&mut self, sequence: SequenceId) {
-        let _ = self.assembler.retired(&[sequence]);
+        let slot = self.slot(sequence);
+        let _ = self.slots[slot].assembler.retired(&[sequence]);
     }
 
     /// Ends `sequence`'s chain: nothing will start behind its last quantum, so its pins are dropped and it may retire.
     pub(crate) fn release(&mut self, sequence: SequenceId) {
         self.take_in();
         let item = Item::Release(sequence);
-        if self.blocked(&item, &self.waiting) {
-            self.waiting.push_back(item);
+        let slot = self.slot(sequence);
+        if self.blocked(&item, &self.slots[slot].waiting) {
+            self.slots[slot].waiting.push_back(item);
         } else {
             self.release_now(sequence);
         }
@@ -654,13 +694,14 @@ impl<L: Launch> WorkspaceOwner<L> {
         }
     }
 
-    /// Whether `item` has to wait: for the gate, or for an earlier item that waits and that it must start behind.
+    /// Whether `item` has to wait: for its slot's gate, or for an earlier item of the slot that waits and that it must
+    /// start behind (`earlier` is the slot's).
     fn blocked(&self, item: &Item<L>, earlier: &VecDeque<Item<L>>) -> bool {
         if matches!(item, Item::Start(_)) && self.ended.get(item.sequence().0).is_some_and(Option::is_some) {
             return true;
         }
         if item.on_workspace() {
-            self.draining.is_some() || earlier.iter().any(Item::on_workspace)
+            self.slots[self.slot(item.sequence())].draining.is_some() || earlier.iter().any(Item::on_workspace)
         } else {
             earlier.iter().any(|before| before.sequence() == item.sequence())
         }
@@ -690,8 +731,9 @@ impl<L: Launch> WorkspaceOwner<L> {
         } = start;
         let rows = L::rows(&job);
         let cancel = pass.then(|| Arc::clone(&kill));
+        let slot = self.slot(sequence);
         let own = self.last_of.get(sequence.0).and_then(Option::as_ref);
-        let shared = self
+        let shared = self.slots[slot]
             .last
             .as_ref()
             .filter(|_| on_workspace)
@@ -707,7 +749,7 @@ impl<L: Launch> WorkspaceOwner<L> {
             Ok(started) => {
                 if let Some(cancel) = cancel {
                     self.counters.count(rows, 1);
-                    self.flights.push((
+                    self.slots[slot].flights.push((
                         L::serial_of(&started),
                         Flight {
                             members: vec![(sequence, cancel)],
@@ -731,9 +773,10 @@ impl<L: Launch> WorkspaceOwner<L> {
         if sequence.0 >= self.last_of.len() {
             return;
         }
+        let slot = self.slot(sequence);
         if more {
             if on_workspace {
-                self.last = Some(Held {
+                self.slots[slot].last = Some(Held {
                     sequence,
                     started: started.clone(),
                 });
@@ -742,7 +785,7 @@ impl<L: Launch> WorkspaceOwner<L> {
             self.last_of[sequence.0] = Some(started);
         } else if on_workspace {
             self.mark_ended(sequence, L::serial_of(&started));
-            self.gate_on(L::serial_of(&started));
+            self.gate_on(slot, L::serial_of(&started));
             self.last_of[sequence.0] = None;
         } else {
             // Nothing is kept of it, and the workspace's last, if it is this sequence's, has nothing behind it either.
@@ -770,24 +813,25 @@ impl<L: Launch> WorkspaceOwner<L> {
         {
             self.mark_ended(sequence, serial);
         }
-        if let Some(serial) = self
+        let slot = self.slot(sequence);
+        if let Some(serial) = self.slots[slot]
             .last
             .as_ref()
             .filter(|held| held.sequence == sequence)
             .map(|held| L::serial_of(&held.started))
         {
-            self.gate_on(serial);
+            self.gate_on(slot, serial);
         }
         drop(own);
     }
 
-    /// Gates the workspace on the quantum `serial`, which is the workspace's last and is no longer kept. The gate is set
-    /// before the pin is dropped, so that the quantum cannot retire before it.
-    fn gate_on(&mut self, serial: u64) {
-        debug_assert!(self.draining.is_none(), "a gated workspace admits nothing");
-        self.draining = Some(serial);
-        self.gate.store(serial, Ordering::Release);
-        self.last = None;
+    /// Gates the workspace of `slot` on the quantum `serial`, which is the workspace's last and is no longer kept. The
+    /// gate is set before the pin is dropped, so that the quantum cannot retire before it.
+    fn gate_on(&mut self, slot: usize, serial: u64) {
+        debug_assert!(self.slots[slot].draining.is_none(), "a gated workspace admits nothing");
+        self.slots[slot].draining = Some(serial);
+        self.gates[slot].store(serial, Ordering::Release);
+        self.slots[slot].last = None;
     }
 
     fn take_in(&mut self) {
@@ -798,14 +842,16 @@ impl<L: Launch> WorkspaceOwner<L> {
 
     /// The job `serial` retired: what waited for it may start.
     fn retire(&mut self, serial: u64) {
-        if let Some(at) = self.flights.iter().position(|(started, _)| *started == serial) {
-            let (_, flight) = self.flights.swap_remove(at);
-            let members: Vec<SequenceId> = flight.members.iter().map(|(sequence, _)| *sequence).collect();
-            let _ = self.assembler.retired(&members);
-        }
-        if self.draining == Some(serial) {
-            self.draining = None;
-            self.gate.store(NONE, Ordering::Release);
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(at) = slot.flights.iter().position(|(started, _)| *started == serial) {
+                let (_, flight) = slot.flights.swap_remove(at);
+                let members: Vec<SequenceId> = flight.members.iter().map(|(sequence, _)| *sequence).collect();
+                let _ = slot.assembler.retired(&members);
+            }
+            if slot.draining == Some(serial) {
+                slot.draining = None;
+                self.gates[index].store(NONE, Ordering::Release);
+            }
         }
         for (sequence, ended) in self.ended.iter_mut().enumerate() {
             if *ended == Some(serial) {
@@ -815,13 +861,19 @@ impl<L: Launch> WorkspaceOwner<L> {
         }
     }
 
-    /// Starts what waited, in order, as far as the gate lets it.
+    /// Starts what waited, in order, as far as each slot's gate lets it.
     fn flush(&mut self) {
-        if self.waiting.is_empty() {
+        for slot in 0..self.slots.len() {
+            self.flush_slot(slot);
+        }
+    }
+
+    fn flush_slot(&mut self, slot: usize) {
+        if self.slots[slot].waiting.is_empty() {
             return;
         }
         let mut kept = VecDeque::new();
-        for item in mem::take(&mut self.waiting) {
+        for item in mem::take(&mut self.slots[slot].waiting) {
             if self.blocked(&item, &kept) {
                 kept.push_back(item);
                 continue;
@@ -834,7 +886,7 @@ impl<L: Launch> WorkspaceOwner<L> {
                 }
             }
         }
-        self.waiting = kept;
+        self.slots[slot].waiting = kept;
     }
 
     fn refuse(&self, sequence: SequenceId, serial: u64, error: StartError) {
@@ -858,20 +910,22 @@ impl<L: Launch> Turn for WorkspaceOwner<L> {
 
     /// Whoever waited for the workspace is told its quantum did not start.
     fn abandon(&mut self, _why: &str) -> Vec<Self::Finished> {
-        for item in mem::take(&mut self.waiting) {
-            if let Item::Start(start) = item {
-                let serial = L::serial(&start.job);
-                self.release_now(start.sequence);
-                self.refuse(start.sequence, serial, StartError::Closed);
-                if start.pass {
-                    self.paid(start.sequence);
+        for slot in 0..self.slots.len() {
+            for item in mem::take(&mut self.slots[slot].waiting) {
+                if let Item::Start(start) = item {
+                    let serial = L::serial(&start.job);
+                    self.release_now(start.sequence);
+                    self.refuse(start.sequence, serial, StartError::Closed);
+                    if start.pass {
+                        self.paid(start.sequence);
+                    }
                 }
             }
-        }
-        for offer in self.assembler.withdraw(|_| true) {
-            let serial = L::serial(&offer.job);
-            self.release_now(offer.sequence);
-            self.refuse(offer.sequence, serial, StartError::Closed);
+            for offer in self.slots[slot].assembler.withdraw(|_| true) {
+                let serial = L::serial(&offer.job);
+                self.release_now(offer.sequence);
+                self.refuse(offer.sequence, serial, StartError::Closed);
+            }
         }
         Vec::new()
     }
@@ -889,14 +943,19 @@ impl<L: Launch> Turn for WorkspaceOwner<L> {
     }
 
     fn idle(&self) -> bool {
-        self.waiting.is_empty() && self.assembler.pending() == 0
+        self.slots
+            .iter()
+            .all(|slot| slot.waiting.is_empty() && slot.assembler.pending() == 0)
     }
 }
 
 /// The workspace's owner, its mailbox, and what the sequences' owners use to reach it.
 pub(crate) struct Order<L: Launch> {
     mailbox: Arc<Mailbox<WorkspaceOwner<L>>>,
-    gate: Arc<AtomicU64>,
+    /// What each slot's workspace is gated on.
+    gates: Arc<[AtomicU64]>,
+    /// The slot each sequence's quanta use.
+    slot_of: Arc<[usize]>,
     /// Each sequence's last job that ended its chain and has not retired (see [`WorkspaceOwner`]).
     ended: Arc<[AtomicU64]>,
     replies: Arc<[Reply]>,
@@ -913,30 +972,55 @@ impl<L: Launch> Debug for Order<L> {
 
 impl<L: Launch> Order<L> {
     /// The owner for the sequences `replies` lead to (one for each, by sequence number), each with `records` input
-    /// records; `spawn` runs a frame on a worker.
-    pub(crate) fn new(replies: Vec<Reply>, records: usize, caps: PassCaps, spawn: Spawn) -> Order<L> {
+    /// records; `spawn` runs a frame on a worker. `slots` is the workspace slot each sequence uses (one for each, by
+    /// sequence number): the quanta of a slot start one behind another, and the slots do not wait for one another. A
+    /// sequence's slot never changes. The engine has `workspaces` workspaces, so a slot is below it. A `slots` of another
+    /// length than `replies`, and a slot that is not below `workspaces`, are refused.
+    pub(crate) fn new(
+        replies: Vec<Reply>,
+        slots: Vec<usize>,
+        workspaces: usize,
+        records: usize,
+        caps: PassCaps,
+        spawn: Spawn,
+    ) -> Result<Order<L>, String> {
+        if slots.len() != replies.len() {
+            return Err(format!(
+                "{} workspace slots were given for {} sequences",
+                slots.len(),
+                replies.len()
+            ));
+        }
         let queue = MpscQueue::<Message>::new(INBOX_CHUNK);
         let (producer, inbox) = (queue.producer(), queue.consumer());
-        let gate = Arc::new(AtomicU64::new(NONE));
+        if let Some((sequence, slot)) = slots.iter().enumerate().find(|(_, slot)| **slot >= workspaces) {
+            return Err(format!(
+                "sequence {sequence} uses workspace slot {slot}, but the engine has {workspaces} workspaces"
+            ));
+        }
+        let gates: Arc<[AtomicU64]> = (0..workspaces).map(|_| AtomicU64::new(NONE)).collect();
+        let slot_of: Arc<[usize]> = slots.into();
         let replies: Arc<[Reply]> = replies.into();
         let ended: Arc<[AtomicU64]> = (0..replies.len()).map(|_| AtomicU64::new(NONE)).collect();
         let counters = Arc::new(Counters::default());
         let owner = WorkspaceOwner::new(
             inbox,
             Arc::clone(&replies),
-            Arc::clone(&gate),
+            Arc::clone(&gates),
+            Arc::clone(&slot_of),
             Arc::clone(&ended),
-            caps,
+            &caps,
             Arc::clone(&counters),
         );
-        Order {
+        Ok(Order {
             counters,
             mailbox: Arc::new(Mailbox::new(owner, producer, spawn)),
-            gate,
+            gates,
+            slot_of,
             ended,
             replies,
             records: records.max(1),
-        }
+        })
     }
 
     /// The input record of `sequence`'s quantum that takes record `local` of the sequence's own: the sequences' records
@@ -1047,14 +1131,19 @@ impl<L: Launch> Order<L> {
         self.mailbox.tell(move |owner| owner.forget(sequence));
     }
 
-    /// Tells the owner the job numbered `serial` of `sequence` retired; only the job the workspace is gated on, and the
+    /// Tells the owner the job numbered `serial` of `sequence` retired; only the job the sequence's workspace is gated on, and the
     /// sequence's own last that ended its chain, matter, and for any other this is two loads.
     pub(crate) fn retired(&self, sequence: SequenceId, serial: u64) {
         let own = self
             .ended
             .get(sequence.0)
             .is_some_and(|ended| ended.load(Ordering::Acquire) == serial);
-        if own || self.gate.load(Ordering::Acquire) == serial {
+        let gated = self
+            .slot_of
+            .get(sequence.0)
+            .and_then(|slot| self.gates.get(*slot))
+            .is_some_and(|gate| gate.load(Ordering::Acquire) == serial);
+        if own || gated {
             self.mailbox.post(Message::Retired(serial));
         }
     }
@@ -1083,7 +1172,7 @@ mod tests {
     const B: SequenceId = SequenceId(1);
 
     /// A started job: its number; a clone is another pin, counted while it lives.
-    struct Pin {
+    pub(super) struct Pin {
         serial: u64,
         pins: Arc<AtomicUsize>,
     }
@@ -1111,7 +1200,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Fake {
+    pub(super) struct Fake {
         /// For each start: the job, and the jobs it started behind.
         log: Mutex<Vec<(u64, Vec<u64>)>>,
         pins: Arc<AtomicUsize>,
@@ -1138,7 +1227,7 @@ mod tests {
     const PASS: u64 = 1_000_000;
 
     impl Fake {
-        fn starts(&self) -> Vec<(u64, Vec<u64>)> {
+        pub(super) fn starts(&self) -> Vec<(u64, Vec<u64>)> {
             self.log.lock().unwrap().clone()
         }
 
@@ -1208,13 +1297,13 @@ mod tests {
         }
     }
 
-    type Told = Arc<Mutex<Vec<(usize, u64, String)>>>;
+    pub(super) type Told = Arc<Mutex<Vec<(usize, u64, String)>>>;
 
-    fn owner_of(sequences: usize) -> (WorkspaceOwner<Fake>, Arc<Fake>, Told, Arc<AtomicU64>) {
+    fn owner_of(sequences: usize) -> (WorkspaceOwner<Fake>, Arc<Fake>, Told, Arc<[AtomicU64]>) {
         owner_with(sequences, PassCaps::new(64, 8).unwrap())
     }
 
-    fn owner_with(sequences: usize, caps: PassCaps) -> (WorkspaceOwner<Fake>, Arc<Fake>, Told, Arc<AtomicU64>) {
+    fn owner_with(sequences: usize, caps: PassCaps) -> (WorkspaceOwner<Fake>, Arc<Fake>, Told, Arc<[AtomicU64]>) {
         let told: Told = Arc::default();
         let replies = (0..sequences)
             .map(|sequence| {
@@ -1225,14 +1314,15 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let queue = MpscQueue::<Message>::new(INBOX_CHUNK);
-        let gate = Arc::new(AtomicU64::new(NONE));
+        let gate: Arc<[AtomicU64]> = Arc::new([AtomicU64::new(NONE)]);
         let ended: Arc<[AtomicU64]> = (0..sequences).map(|_| AtomicU64::new(NONE)).collect();
         let owner = WorkspaceOwner::new(
             queue.consumer(),
             replies.into(),
             Arc::clone(&gate),
+            vec![0; sequences].into(),
             ended,
-            caps,
+            &caps,
             Arc::default(),
         );
         // The queue's producing end is not needed: the tests tell the owner through `retire`.
@@ -1337,7 +1427,7 @@ mod tests {
         admit(&mut owner, &fake, B, 2, true, true).unwrap();
         // A's chain ends: its last, the workspace's last, is let go so that it can retire, and the workspace is gated.
         admit(&mut owner, &fake, A, 3, true, false).unwrap();
-        assert_eq!(gate.load(Ordering::Acquire), 3);
+        assert_eq!(gate[0].load(Ordering::Acquire), 3);
         // B's next, a job of B that uses only B's state (behind B's own), and a third of A's wait in post order.
         admit(&mut owner, &fake, B, 4, true, true).unwrap();
         admit(&mut owner, &fake, B, 5, false, true).unwrap();
@@ -1350,7 +1440,7 @@ mod tests {
             [(4, vec![2]), (5, vec![4]), (6, vec![4])],
             "in the order they were posted"
         );
-        assert_eq!(gate.load(Ordering::Acquire), NONE);
+        assert_eq!(gate[0].load(Ordering::Acquire), NONE);
     }
 
     #[test]
@@ -1360,7 +1450,7 @@ mod tests {
         assert_eq!(fake.alive(), 2);
         owner.release(A);
         assert_eq!(fake.alive(), 0, "nothing is pinned: the quantum can retire");
-        assert_eq!(gate.load(Ordering::Acquire), 1);
+        assert_eq!(gate[0].load(Ordering::Acquire), 1);
         admit(&mut owner, &fake, B, 2, true, true).unwrap();
         assert_eq!(
             fake.starts().len(),
@@ -1372,7 +1462,7 @@ mod tests {
         // A release of a sequence that is not the workspace's last gates nothing.
         admit(&mut owner, &fake, A, 3, true, true).unwrap();
         owner.release(B);
-        assert_eq!(gate.load(Ordering::Acquire), NONE);
+        assert_eq!(gate[0].load(Ordering::Acquire), NONE);
         // B's own last ended its chain, though, and B starts nothing before it retired.
         admit(&mut owner, &fake, B, 4, true, true).unwrap();
         assert_eq!(fake.starts().len(), 3);
@@ -1470,7 +1560,7 @@ mod tests {
         assert!(matches!(refused, Err(StartError::NoView(_))));
         assert_eq!(fake.alive(), 0, "nothing stays pinned for a chain that ends");
         assert_eq!(
-            gate.load(Ordering::Acquire),
+            gate[0].load(Ordering::Acquire),
             1,
             "the workspace waits for the quantum let go of"
         );
@@ -1486,7 +1576,7 @@ mod tests {
         admit(&mut owner, &fake, A, 1, true, true).unwrap();
         admit(&mut owner, &fake, A, 2, false, false).unwrap();
         assert_eq!(fake.alive(), 0);
-        assert_eq!(gate.load(Ordering::Acquire), 1);
+        assert_eq!(gate[0].load(Ordering::Acquire), 1);
     }
 
     #[test]
@@ -1529,10 +1619,13 @@ mod tests {
     fn the_gate_opens_through_the_owner_when_the_quantum_retires() {
         let order = Order::<Fake>::new(
             vec![Box::new(|_, _| {}), Box::new(|_, _| {})],
+            vec![0; 2],
+            1,
             2,
             PassCaps::new(64, 8).unwrap(),
             Box::new(|_| false),
-        );
+        )
+        .unwrap();
         let fake = Arc::new(Fake::default());
         order.admit(A, &fake, 1u64, Arc::default(), true, false).unwrap();
         order.admit(B, &fake, 2u64, Arc::default(), true, true).unwrap();
@@ -1549,7 +1642,15 @@ mod tests {
         let told: Told = Arc::default();
         let log = Arc::clone(&told);
         let reply: Reply = Box::new(move |serial, error| log.lock().unwrap().push((0, serial, error.to_string())));
-        let order = Order::<Fake>::new(vec![reply], 2, PassCaps::new(64, 8).unwrap(), Box::new(|_| false));
+        let order = Order::<Fake>::new(
+            vec![reply],
+            vec![0],
+            1,
+            2,
+            PassCaps::new(64, 8).unwrap(),
+            Box::new(|_| false),
+        )
+        .unwrap();
         let fake = Arc::new(Fake::default());
         assert!(order.close().is_some());
         // The refusal is the result of the call, so that the caller admits nothing behind it.
@@ -1563,10 +1664,13 @@ mod tests {
     fn admissions_through_the_mailbox_start_in_post_order() {
         let order = Order::<Fake>::new(
             vec![Box::new(|_, _| {}), Box::new(|_, _| {})],
+            vec![0; 2],
+            1,
             2,
             PassCaps::new(64, 8).unwrap(),
             Box::new(|_| false),
-        );
+        )
+        .unwrap();
         let fake = Arc::new(Fake::default());
         for job in 1u64..=6 {
             order
@@ -1588,10 +1692,13 @@ mod tests {
     fn the_records_of_the_sequences_never_overlap() {
         let order = Order::<Fake>::new(
             vec![Box::new(|_, _| {}), Box::new(|_, _| {}), Box::new(|_, _| {})],
+            vec![0; 3],
+            1,
             3,
             PassCaps::new(64, 8).unwrap(),
             Box::new(|_| false),
-        );
+        )
+        .unwrap();
         let mut seen = HashSet::new();
         for sequence in 0..3 {
             // However far a sequence counts its quanta, it stays inside its own range.
@@ -1621,7 +1728,7 @@ mod tests {
     }
 
     /// Two sequences' offers batched: A's step runs alone first, B's waits, and A's next step joins B's.
-    fn batched_pair() -> (WorkspaceOwner<Fake>, Arc<Fake>, Told, Arc<AtomicU64>) {
+    fn batched_pair() -> (WorkspaceOwner<Fake>, Arc<Fake>, Told, Arc<[AtomicU64]>) {
         let (mut owner, fake, told, gate) = owner_of(3);
         offer(&mut owner, &fake, A, job(1, 4)).unwrap();
         offer(&mut owner, &fake, B, job(2, 4)).unwrap();
@@ -1740,9 +1847,9 @@ mod tests {
     #[test]
     fn a_batch_gates_the_workspace_and_its_retirement_opens_it() {
         let (mut owner, _fake, _, gate) = batched_pair();
-        assert_eq!(gate.load(Ordering::Acquire), PASS + 2);
+        assert_eq!(gate[0].load(Ordering::Acquire), PASS + 2);
         retire(&mut owner, PASS + 2);
-        assert_eq!(gate.load(Ordering::Acquire), NONE);
+        assert_eq!(gate[0].load(Ordering::Acquire), NONE);
     }
 
     #[test]
@@ -1758,7 +1865,7 @@ mod tests {
         assert_eq!(fake.passes.lock().unwrap().len(), 1);
         assert_eq!(fake.passes.lock().unwrap()[0].0, vec![3, 4]);
         assert!(told.lock().unwrap().is_empty());
-        assert!(owner.assembler.has_pending(B));
+        assert!(owner.slots[0].assembler.has_pending(B));
         retire(&mut owner, PASS + 3);
         offer(&mut owner, &fake, C, class(5, 1)).unwrap();
         offer(&mut owner, &fake, A, class(6, 1)).unwrap();
@@ -1897,7 +2004,11 @@ mod tests {
         offer(&mut owner, &fake, A, job(1, 4)).unwrap();
         offer(&mut owner, &fake, B, job(2, 4)).unwrap();
         assert!(offer(&mut owner, &fake, B, job(3, 4)).is_err());
-        assert_eq!(owner.assembler.pending(), 1, "the refused offer left nothing behind");
+        assert_eq!(
+            owner.slots[0].assembler.pending(),
+            1,
+            "the refused offer left nothing behind"
+        );
     }
 
     #[test]
@@ -1911,3 +2022,7 @@ mod tests {
         assert!(owner.idle());
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/generation/order.rs"]
+mod slot_tests;

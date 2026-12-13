@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::state::SequenceId;
+use euhedral_inference_model::state::SequenceId;
 
 /// The idle sequences of an engine.
 #[derive(Debug)]

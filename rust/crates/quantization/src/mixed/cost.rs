@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use euhedral_inference_edrl::WeightFormat;
-use euhedral_inference_engine::formats::LinearMode;
+use euhedral_inference_model::formats::LinearMode;
 
 use super::cost_table::{CostTable, Key, Shape};
 use super::error::MixedError;

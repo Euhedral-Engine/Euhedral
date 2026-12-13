@@ -1,8 +1,8 @@
 use super::*;
-use crate::flash::Weight;
-use crate::flash::buffers::{ScratchSizes, StreamShape};
 use crate::flash::hyper::HyperShape;
-use crate::flash::sequence::{Op, lines};
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{ScratchSizes, StreamShape};
+use euhedral_inference_model::flash::sequence::{Op, lines};
 
 fn at(address: u64) -> DevicePtr {
     // SAFETY: the tests never dereference it.
@@ -235,67 +235,4 @@ fn the_chunk_a_caller_names_reaches_the_body_and_the_default_is_a_first_chunk_wi
 
 fn regions_output(stage: &BlockStage) -> DevicePtr {
     stage.regions.block_output
-}
-
-fn cache_stage(layer: Option<usize>) -> BlockStage {
-    let (hyper, regions) = regions();
-    let stage = BlockStage::new(hyper, site(true), site(true), Arc::new(Marked), regions).unwrap();
-    match layer {
-        Some(layer) => stage.with_kv_layer(layer),
-        None => stage,
-    }
-}
-
-#[test]
-fn a_stage_without_a_cache_layer_takes_any_quantum_as_the_default_chunk() {
-    let stage = cache_stage(None);
-    // A GDN layer's quantum may be a batch, with no view of the cache.
-    assert_eq!(stage.place(3, 70_000_000_000, None), Ok(ChunkAt::default()));
-}
-
-#[test]
-fn a_cache_layers_stage_gets_the_tables_of_its_layer_for_a_first_chunk() {
-    let stage = cache_stage(Some(3));
-    let tables = Some((Some(at(0xa000)), Some(at(0xb000))));
-    let expected = ChunkAt {
-        start: 0,
-        key_table: at(0xa000),
-        value_table: at(0xb000),
-        tail_slot: 0,
-    };
-    assert_eq!(stage.place(1, 0, tables), Ok(expected));
-}
-
-#[test]
-fn a_cache_layers_stage_refuses_what_it_cannot_place_naming_the_cause() {
-    let stage = cache_stage(Some(3));
-    let tables = Some((Some(at(0xa000)), Some(at(0xb000))));
-    let refused = |segments, start, tables| stage.place(segments, start, tables).unwrap_err();
-    assert!(refused(2, 0, tables).contains("2 segments"));
-    assert!(refused(1, 0, None).contains("no view of the cache"));
-    assert!(refused(1, 0, Some((None, Some(at(0xb000))))).contains("no K page table for layer 3"));
-    assert!(refused(1, 0, Some((Some(at(0xa000)), None))).contains("no V page table for layer 3"));
-    assert!(refused(1, 8, tables).contains("position 8"));
-    assert!(refused(1, 1 << 32, tables).contains("exceeds 32 bits"));
-}
-
-#[test]
-fn a_placed_quantum_gives_a_cache_layer_its_position_tail_slot_and_tables() {
-    let placement = ChunkPlacement::new(512, 1, vec![(at(0x1000), at(0x2000)), (at(0xa000), at(0xb000))]).unwrap();
-    assert_eq!(placement.start(), 512);
-    let expected = ChunkAt {
-        start: 512,
-        key_table: at(0xa000),
-        value_table: at(0xb000),
-        tail_slot: 1,
-    };
-    assert_eq!(placement.at(1), Ok(expected));
-}
-
-#[test]
-fn a_placement_refuses_a_missing_layer_and_a_third_tail_slot() {
-    let placement = ChunkPlacement::new(8, 0, vec![(at(0x1000), at(0x2000))]).unwrap();
-    assert!(placement.at(1).unwrap_err().contains("not layer 1"));
-    let refused = ChunkPlacement::new(8, 2, Vec::new()).unwrap_err();
-    assert!(refused.to_string().contains("not 2"));
 }

@@ -16,8 +16,12 @@ mod window;
 
 use std::array::from_fn;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::signal::Signal;
 use buckets::{DURATION_BOUNDS_NS, RATE_BOUNDS};
 
 pub use http::{RequestTimer, Uri, outcome};
@@ -269,6 +273,9 @@ pub struct Metrics {
     http: http::Table,
     /// The CPU window between scrapes.
     usage: process::UsageWindow,
+    /// Told when a request was recorded.
+    #[cfg(any(test, feature = "test-support"))]
+    signal: OnceLock<Arc<Signal>>,
 }
 
 impl Metrics {
@@ -303,7 +310,15 @@ impl Metrics {
             speculative_accepted_tokens: AtomicU64::new(0),
             http: http::Table::new(now_ms),
             usage: process::UsageWindow::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            signal: OnceLock::new(),
         }
+    }
+
+    /// Notifies `signal` each time a request is recorded; the first signal given is kept.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn notify_on(&self, signal: Arc<Signal>) {
+        drop(self.signal.set(signal));
     }
 
     /// The generations running and the requests waiting for a slot, as they are now.
@@ -322,6 +337,10 @@ impl Metrics {
     /// A request that ended, or was refused, with `outcome`.
     pub fn request(&self, api: Api, outcome: Outcome) {
         self.requests[api.index()][outcome.index()].fetch_add(1, Ordering::Relaxed);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(signal) = self.signal.get() {
+            signal.notify();
+        }
     }
 
     /// A request whose JSON schema or grammar could not be enforced.

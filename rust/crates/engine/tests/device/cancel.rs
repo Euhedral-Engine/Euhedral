@@ -27,13 +27,14 @@ use std::time::{Duration, Instant};
 use crate::common;
 
 use common::Card;
+use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
     Verification,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::stages::QuantumKind;
-use euhedral_inference_engine::{EngineRuntime, Handoff};
+use euhedral_inference_model::sampling::SamplingConfig;
+use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 
 /// The longest a device test waits for one hand-off; past it the test fails.
@@ -495,6 +496,26 @@ fn closing_the_engine_mid_decode_cancels_the_generation_and_frees_the_sequence()
 
     // The sequence's memory went with the rest: a second engine loads and generates in the same process (the card's
     // free memory is not compared, because the card is shared).
+    let (owner, runtime) = common::start_engine(&settings(&machine), &machine.library);
+    let again = run_with(&runtime, &prompt(40), Speculation::Off, Trigger::Never);
+    assert_eq!(again.outcome.reason, FinishReason::Length);
+    owner.shutdown(runtime).unwrap();
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_forced_close_of_an_idle_engine_frees_its_memory_and_reports_success() {
+    let Some(machine) = machine() else { return };
+    let _card = common::card();
+    let (owner, runtime) = common::start_engine(&settings(&machine), &machine.library);
+    let done = run_with(&runtime, &prompt(40), Speculation::Off, Trigger::Never);
+    assert_eq!(done.outcome.reason, FinishReason::Length);
+
+    owner
+        .shutdown_forced(runtime)
+        .expect("an idle engine's forced close frees its memory");
+
+    // The memory went: a second engine loads and generates in the same process.
     let (owner, runtime) = common::start_engine(&settings(&machine), &machine.library);
     let again = run_with(&runtime, &prompt(40), Speculation::Off, Trigger::Never);
     assert_eq!(again.outcome.reason, FinishReason::Length);

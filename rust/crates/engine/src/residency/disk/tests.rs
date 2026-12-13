@@ -13,12 +13,12 @@ use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
-use euhedral_graph::testing::{FakeDevice, GateEvent, StageHarness};
+use euhedral_graph::testing::{FakeTimeline, GateEvent, StageHarness};
 use euhedral_graph::{GateRef, Stage, StageCx, StageError, Submitted};
-use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ModelSettings, Settings};
 
 use super::*;
-use crate::runtime::lattice_config;
+use euhedral_inference_runtime::lattice_config;
 
 const BLOCK: u64 = HOST_ALIGNMENT;
 const FILE_BYTES: usize = 64 * 1024;
@@ -174,7 +174,7 @@ impl Rig {
 
     fn over(port: Arc<FakePort>, window: Arc<DiskWindow>, slots: usize) -> Rig {
         let reader = DiskReader::new(Arc::clone(&port) as Arc<dyn ReadPort>, geometry(slots), inline());
-        let (lanes, _) = FakeDevice::pool(&["lane"]);
+        let (lanes, _) = FakeTimeline::pool(&["lane"]);
         Rig {
             stage: Copy(reader.clone()),
             reader,
@@ -613,7 +613,7 @@ fn a_claim_after_the_abandoned_read_arrived_leaves_the_next_quantums_bytes() {
     rig.port.finish(0);
     rig.reader.abandon(1);
     rig.port.finish(0);
-    // Quantum 2's bytes are in; the late claim of quantum 1 must not drop them.
+    // DenseQuantum 2's bytes are in; the late claim of quantum 1 must not drop them.
     assert!(!rig.claim(0, 1));
     assert!(rig.claim(0, 2));
     assert_eq!(rig.payload(0, 0, 100), contents()[BLOCK as usize..][..100]);
@@ -628,7 +628,7 @@ fn a_stale_free_does_not_clear_another_quantums_filled_slot() {
     rig.reader.abandon(1);
     rig.port.finish(0);
     rig.port.finish(0);
-    // Quantum 2's read is in and unclaimed; a free naming quantum 1 changes nothing.
+    // DenseQuantum 2's read is in and unclaimed; a free naming quantum 1 changes nothing.
     rig.reader.slot_freed(0, 1);
     assert!(rig.claim(0, 2), "the stale free dropped the bytes");
     assert_eq!(rig.payload(0, 0, 100), contents()[BLOCK as usize..][..100]);
@@ -952,33 +952,4 @@ fn an_open_whose_direct_handle_is_refused_by_the_check_fails_and_is_not_read_buf
 fn a_missing_artifact_is_an_error() {
     let missing = Path::new("/nonexistent-disk-reader-test/artifact.bin");
     assert!(ArtifactFile::open(missing).is_err());
-}
-
-#[test]
-fn an_unset_read_piece_is_the_most_the_ring_allows() {
-    let piece = DiskReadPiece::from_setting(Auto::Auto).expect("auto is valid");
-    assert_eq!(piece.bytes(), MAX_PIECE);
-}
-
-#[test]
-fn a_stated_read_piece_of_whole_blocks_is_kept() {
-    let piece = DiskReadPiece::from_setting(Auto::Value(ByteSize::mib(8))).expect("8 MiB is whole blocks");
-    assert_eq!(piece.bytes(), 8 << 20);
-    let limit = DiskReadPiece::from_setting(Auto::Value(ByteSize(MAX_PIECE as u64))).expect("the limit");
-    assert_eq!(limit.bytes(), MAX_PIECE);
-}
-
-#[test]
-fn a_read_piece_that_is_zero_unaligned_or_over_the_limit_is_refused_naming_the_value() {
-    for bytes in [0, 1, BLOCK + 1, MAX_PIECE as u64 + BLOCK] {
-        let refusal = DiskReadPiece::from_setting(Auto::Value(ByteSize(bytes))).expect_err("refused");
-        assert!(refusal.contains(&format!("is {bytes} bytes")), "{refusal}");
-        assert!(refusal.contains(&MAX_PIECE.to_string()), "{refusal}");
-    }
-}
-
-#[test]
-fn a_read_piece_is_the_option_every_read_of_the_port_carries() {
-    let piece = DiskReadPiece::from_setting(Auto::Value(ByteSize(BLOCK))).expect("a block");
-    assert_eq!(piece.options().piece, Some(BLOCK as usize));
 }

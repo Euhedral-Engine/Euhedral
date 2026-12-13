@@ -11,7 +11,7 @@
 use crate::DevicePtr;
 use crate::launch::catalog::{Arguments, KernelId, Launch, find_const};
 pub use crate::launch::catalog::{TensorMapPlan, TensorMapSwizzle};
-use crate::launch::{Modes, PlanError};
+use crate::types::{Modes, PlanError};
 
 /// The most rows of the decode kernels.
 pub const DECODE_MAX_ROWS: u32 = 8;
@@ -28,12 +28,6 @@ pub const SKINNY_MAX_ROWS: u32 = 64;
 
 /// Output columns of a block of the skinny kernels.
 const SKINNY_COLUMNS: u64 = 64;
-
-/// The blocks the native library splits a skinny launch over K to reach, on a device of `sm_count` streaming
-/// multiprocessors: two per multiprocessor.
-pub const fn skinny_target_ctas(sm_count: u32) -> u64 {
-    2 * sm_count as u64
-}
 
 /// Dynamic shared bytes of a tile kernel.
 pub const NATIVE_SHARED_BYTES: u32 = 85040;
@@ -882,4 +876,5 @@ impl Nvfp4Route {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/launch/nvfp4.rs"]
 mod tests;

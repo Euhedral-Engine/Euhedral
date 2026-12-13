@@ -15,11 +15,11 @@ use std::sync::Arc;
 
 use euhedral_gpu::cuda::CudaLaneEnqueue;
 use euhedral_gpu::{Lane, LaneEnqueue};
-use euhedral_inference_cuda::launch::Modes;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::LaneHandles;
+use euhedral_inference_cuda::types::Modes;
 use euhedral_inference_cuda::{DeviceBuffer, KernelOps, LaneOps, PinnedBuffer, PinnedRange};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 
 use super::staging::{HeadMemory, PartReader, read_parts};
 use super::trellis::mtp_tensors;
@@ -52,12 +52,12 @@ const I32_BYTES: usize = 4;
 type State = HeadState<DeviceBuffer>;
 
 /// The device calls of the heads.
-pub struct DeviceHeads {
+pub(super) struct DeviceHeads {
     inner: Arc<Inner>,
 }
 
 impl DeviceHeads {
-    pub fn new(inner: Arc<Inner>) -> Self {
+    pub(super) fn new(inner: Arc<Inner>) -> Self {
         Self { inner }
     }
 
@@ -127,7 +127,11 @@ pub(super) fn on_main<K, T>(
             forget(keep);
             then(Err(CalibrateError::failed(what, error)));
         }
-        Ok((value, marker)) => after(inner, marker, move || then(Ok((value, keep)))),
+        Ok((value, marker)) => {
+            let cell = single(Box::new(then));
+            let done = Arc::clone(&cell);
+            after(inner, marker, &cell, move || end(&done, Ok((value, keep))));
+        }
     }
 }
 

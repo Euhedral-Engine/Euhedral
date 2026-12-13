@@ -4,11 +4,14 @@
 //! `euhedral-inference-quantization`. [`COMMANDS`] lists every command the tools have. Three commands are not part of
 //! this tool at all ([`Availability::Dropped`]) and exit with [`EXIT_NOT_AVAILABLE`].
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 mod allocate;
 mod assemble;
 mod calibrate;
 mod cost;
 mod export_drafter;
+mod flags_common;
 mod generate;
 mod package;
 mod reference;

@@ -17,24 +17,24 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::spawn;
 use std::time::{Duration, Instant};
 
-use common::{CREATED, HANG_GUARD, lattice, text};
+use common::{CREATED, Client, HANG_GUARD, Request, Response, lattice, once, text};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+use euhedral_graph::Clock;
 use euhedral_inference_api_server::backend::{
-    Backend, BackendError, EncodedPrompt, EngineReport, Generation, GenerationConfig, GenerationResult, OutputSpec,
-    TextListener,
+    Backend, BackendError, EncodedPrompt, Generation, GenerationConfig, GenerationResult, OutputSpec, TextListener,
 };
 use euhedral_inference_api_server::{
-    ApiConfig, Codec, Engine, EngineBackend, Limits, RequestDefaults, TextStream, once, start,
+    ApiConfig, Codec, Engine, EngineBackend, EngineReport, Limits, RequestDefaults, TextStream, start,
 };
 use euhedral_inference_engine::generation::{
     AdmissionError, CancelHandle, FinishReason, GenerationListener, GenerationOutcome,
     GenerationRequest as EngineRequest, QuantumEvent, Speculation, TokenConstraint,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::stages::QuantumKind;
-use euhedral_io::AsyncIo;
-use euhedral_net::{ClientConfig, Method, Request, Response, request};
+use euhedral_inference_model::sampling::SamplingConfig;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
+use euhedral_net::Method;
 
 const STOP: u32 = 1;
 const THINK_END: u32 = 2;
@@ -843,26 +843,24 @@ struct Served {
     server: euhedral_inference_api_server::ApiServer,
     addr: SocketAddr,
     io: Arc<AsyncIo>,
-    client: Arc<QueueIngestSink>,
+    client: Client,
 }
 
 impl Served {
     fn new(mode: Mode) -> Served {
         let rig = Rig::new(mode);
+        let io = AsyncIo::attached(&rig.lattice, AsyncIoOptions::default()).expect("an AsyncIo");
         let config = ApiConfig {
             address: "127.0.0.1:0".parse().expect("an address"),
             limits: Limits::default(),
             backend: rig.backend.clone(),
             defaults: RequestDefaults::default(),
-            io: None,
-            clock: None,
+            io: Some(io.clone()),
+            clock: Clock::wall(),
             created_at: CREATED,
         };
         let server = start(&rig.lattice, config).expect("a started server");
-        let io = AsyncIo::open().expect("an AsyncIo");
-        let client = Arc::new(QueueIngestSink::new());
-        rig.lattice.add_upstream(io.clone()).expect("io attached");
-        rig.lattice.add_upstream(client.delegate()).expect("client attached");
+        let client = Client::start(&rig.lattice, &io);
         let addr = server.local_addr();
         Served {
             rig,
@@ -875,51 +873,13 @@ impl Served {
 
     fn post(&self, target: &str, body: &str) -> Response {
         let post = Request::new(Method::Post, target)
-            .header("Host", "t")
             .header("Content-Type", "application/json")
             .with_body(body);
-        let (tx, rx) = channel();
-        let config = ClientConfig {
-            time_limit: Some(HANG_GUARD),
-            ..ClientConfig::default()
-        };
-        request(
-            &self.io,
-            &self.client,
-            self.addr,
-            &post,
-            config,
-            Box::new(move |outcome| {
-                drop(tx.send(outcome));
-                once(|| {})
-            }),
-        );
-        rx.recv_timeout(HANG_GUARD + Duration::from_secs(5))
-            .expect("the client reported")
-            .expect("an answer")
+        self.client.call(self.addr, &post)
     }
 
     fn get(&self, target: &str) -> Response {
-        let get = Request::new(Method::Get, target).header("Host", "t");
-        let (tx, rx) = channel();
-        let config = ClientConfig {
-            time_limit: Some(HANG_GUARD),
-            ..ClientConfig::default()
-        };
-        request(
-            &self.io,
-            &self.client,
-            self.addr,
-            &get,
-            config,
-            Box::new(move |outcome| {
-                drop(tx.send(outcome));
-                once(|| {})
-            }),
-        );
-        rx.recv_timeout(HANG_GUARD + Duration::from_secs(5))
-            .expect("the client reported")
-            .expect("an answer")
+        self.client.call(self.addr, &Request::new(Method::Get, target))
     }
 
     fn finish(self) {
@@ -929,7 +889,8 @@ impl Served {
         }));
         rx.recv_timeout(HANG_GUARD).expect("the server stopped");
         self.server.release();
-        self.client.complete_gracefully();
+        self.client.stop();
+        self.io.complete_gracefully();
         self.rig.finish();
     }
 }

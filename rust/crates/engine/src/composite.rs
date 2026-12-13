@@ -2,16 +2,20 @@
 //! artifact each, taken whole with their companions. The model is loaded from the composite table, each payload read
 //! from the file its entry belongs to, so a candidate mix of quantizations runs without a file written for it.
 
-use std::collections::{HashMap, HashSet};
-use std::iter;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use euhedral_inference_edrl::{TensorEntry, TensorTable, WeightFormat};
+use euhedral_inference_edrl::{
+    ComposedTable, TableReplacement, TensorEntry, TensorTable, WeightFormat, compose_tables,
+};
 
-use crate::error::{EngineError, PlanError};
-use crate::generation::MAX_VERIFIED;
-use crate::model::{Speculation, TRELLIS_COMPANIONS, companion_name, is_companion, trellis_logical};
-use crate::residency::planner::{Placement, Tier};
+use crate::error::EngineError;
+use euhedral_inference_model::config::MAX_VERIFIED;
+use euhedral_inference_model::config::Speculation;
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::placement::{Placement, Tier};
+use euhedral_inference_model::weights::is_companion;
+use euhedral_inference_model::weights::trellis_logical;
 
 /// The objects the choosable projections are named under.
 const CHOOSABLE_PREFIX: &str = "text/layers/";
@@ -49,28 +53,18 @@ impl Composite {
     }
 }
 
-/// The table of a composite and where each entry's payload is.
-#[derive(Debug)]
-pub(crate) struct Composed {
-    pub table: TensorTable,
-    /// For an entry taken from a replacement's source, the index of that replacement plus one. An entry from the base
-    /// has no mark.
-    pub source_of: HashMap<String, usize>,
-}
-
 fn invalid(why: String) -> EngineError {
     EngineError::Plan(PlanError::Inventory(why))
 }
 
-/// The input and output features of a quantized projection, whatever the format stores them as.
-fn features(entry: &TensorEntry) -> Option<(u64, u64)> {
+/// Whether `entry` stores a quantized linear object, in any of the quantized formats.
+fn is_quantized_linear(entry: &TensorEntry) -> bool {
     match (entry.format(), entry.shape()) {
-        (WeightFormat::Trellis, shape) => trellis_logical(shape),
-        (
-            WeightFormat::Nvfp4 | WeightFormat::Q3G64Fp16 | WeightFormat::Q4G64Fp16 | WeightFormat::Q5G64Fp16,
-            [rows, k],
-        ) => Some((*rows, *k)),
-        _ => None,
+        (WeightFormat::Trellis, shape) => trellis_logical(shape).is_some(),
+        (WeightFormat::Nvfp4 | WeightFormat::Q3G64Fp16 | WeightFormat::Q4G64Fp16 | WeightFormat::Q5G64Fp16, [_, _]) => {
+            true
+        }
+        _ => false,
     }
 }
 
@@ -131,67 +125,46 @@ pub(crate) fn refuse_replaced_on_disk(
 }
 
 /// The composite table: the base's entries in its order, each chosen object (with its companions) replaced by the
-/// source's, whose tables are `sources`, one per replacement.
+/// source's, whose tables are `sources`, one per replacement. Refuses an object that is not a quantized projection of
+/// `text/layers/`, and what [`compose_tables`] refuses.
 pub(crate) fn compose(
     base: &TensorTable,
     composite: &Composite,
     sources: &[TensorTable],
-) -> Result<Composed, EngineError> {
-    let mut chosen: HashMap<&str, usize> = HashMap::new();
-    for (index, replacement) in composite.replacements.iter().enumerate() {
+) -> Result<ComposedTable, EngineError> {
+    if sources.len() != composite.replacements.len() {
+        return Err(invalid(format!(
+            "{} source tables for {} replacements",
+            sources.len(),
+            composite.replacements.len()
+        )));
+    }
+    for (replacement, table) in composite.replacements.iter().zip(sources) {
         for name in &replacement.objects {
-            let name = name.as_str();
             if !name.starts_with(CHOOSABLE_PREFIX) || is_companion(name) {
                 return Err(invalid(format!(
                     "'{name}' is not a projection a composite can take from a source"
                 )));
             }
-            let Some(mine) = base.get(name) else {
-                return Err(invalid(format!("unknown object '{name}'")));
-            };
-            let Some(theirs) = sources[index].get(name) else {
-                return Err(invalid(format!(
-                    "{} has no object '{name}'",
-                    replacement.source.display()
-                )));
-            };
-            let (Some(want), Some(have)) = (features(mine), features(theirs)) else {
+            // An object either table lacks is refused by the merge.
+            if let (Some(mine), Some(theirs)) = (base.get(name), table.get(name))
+                && !(is_quantized_linear(mine) && is_quantized_linear(theirs))
+            {
                 return Err(invalid(format!("'{name}' is not a quantized linear object")));
-            };
-            if want != have {
-                return Err(invalid(format!(
-                    "'{name}' has {have:?} features in {} and {want:?} in the base",
-                    replacement.source.display()
-                )));
-            }
-            if chosen.insert(name, index).is_some() {
-                return Err(invalid(format!("'{name}' is taken from more than one source")));
             }
         }
     }
-    let replaced: HashSet<String> = chosen
-        .keys()
-        .flat_map(|name| TRELLIS_COMPANIONS.map(|suffix| companion_name(name, suffix)))
+    let replacements: Vec<TableReplacement<'_>> = composite
+        .replacements
+        .iter()
+        .zip(sources)
+        .map(|(replacement, table)| TableReplacement {
+            source: &replacement.source,
+            table,
+            objects: &replacement.objects,
+        })
         .collect();
-    let mut entries = Vec::with_capacity(base.len());
-    let mut source_of = HashMap::new();
-    for entry in base.entries() {
-        let name = entry.name();
-        if let Some(&index) = chosen.get(name) {
-            let table = &sources[index];
-            let taken = iter::once(name.to_string())
-                .chain(TRELLIS_COMPANIONS.map(|suffix| companion_name(name, suffix)))
-                .filter_map(|wanted| table.get(&wanted));
-            for taken in taken {
-                source_of.insert(taken.name().to_string(), index + 1);
-                entries.push(taken.clone());
-            }
-        } else if !replaced.contains(name) {
-            entries.push(entry.clone());
-        }
-    }
-    let table = TensorTable::from_entries(entries).map_err(|error| invalid(error.to_string()))?;
-    Ok(Composed { table, source_of })
+    compose_tables(base, &replacements).map_err(|error| invalid(error.to_string()))
 }
 
 #[cfg(test)]
@@ -199,7 +172,7 @@ mod tests {
     use euhedral_inference_edrl::{TensorDataType, WeightLayout};
 
     use super::*;
-    use crate::residency::planner::PlacementSource;
+    use euhedral_inference_model::residency::placement::PlacementSource;
 
     const OBJECT: &str = "text/layers/0/mlp/down";
     const OTHER: &str = "text/layers/1/mlp/down";
@@ -214,35 +187,6 @@ mod tests {
             offset,
             100,
         )
-    }
-
-    fn trellis(name: &str, offset: u64) -> [TensorEntry; 4] {
-        let companion = |suffix: &str, dtype, format| {
-            TensorEntry::new(
-                companion_name(name, suffix),
-                vec![1, 64],
-                dtype,
-                format,
-                WeightLayout::ContiguousLeV1,
-                offset + 10,
-                8,
-            )
-        };
-        [
-            // 128 input features, 64 output features.
-            TensorEntry::new(
-                name,
-                vec![8, 4, 48],
-                TensorDataType::Uint8,
-                WeightFormat::Trellis,
-                WeightLayout::TrellisTile16V1,
-                offset,
-                10,
-            ),
-            companion(".suh", TensorDataType::Fp16, WeightFormat::Fp16),
-            companion(".svh", TensorDataType::Fp16, WeightFormat::Fp16),
-            companion(".segments", TensorDataType::Int32, WeightFormat::I32),
-        ]
     }
 
     fn norm(offset: u64) -> TensorEntry {
@@ -271,112 +215,8 @@ mod tests {
         }
     }
 
-    fn names(composed: &Composed) -> Vec<&str> {
-        composed.table.entries().iter().map(TensorEntry::name).collect()
-    }
-
     fn refusal(base: &TensorTable, composite: &Composite, source: TensorTable) -> String {
         compose(base, composite, &[source]).unwrap_err().to_string()
-    }
-
-    #[test]
-    fn a_chosen_object_and_its_companions_come_from_the_source_in_the_base_order() {
-        let base = table([nvfp4(OBJECT, 4096), norm(8192), nvfp4(OTHER, 12288)]);
-        let source = table(trellis(OBJECT, 0).into_iter().chain([norm(900)]));
-        let composed = compose(&base, &take(&[OBJECT]), &[source]).unwrap();
-        assert_eq!(
-            names(&composed),
-            [
-                OBJECT,
-                "text/layers/0/mlp/down.suh",
-                "text/layers/0/mlp/down.svh",
-                "text/layers/0/mlp/down.segments",
-                "text/final_norm",
-                OTHER,
-            ]
-        );
-        let taken = composed.table.get(OBJECT).unwrap();
-        assert_eq!((taken.format(), taken.offset()), (WeightFormat::Trellis, 0));
-        assert_eq!(
-            composed.table.get("text/final_norm").unwrap().offset(),
-            8192,
-            "the base's norm stays"
-        );
-        assert_eq!(composed.table.get(OTHER).unwrap().offset(), 12288);
-        let mut marked: Vec<(&str, usize)> = composed
-            .source_of
-            .iter()
-            .map(|(name, index)| (name.as_str(), *index))
-            .collect();
-        marked.sort_unstable();
-        assert_eq!(
-            marked,
-            [
-                (OBJECT, 1),
-                ("text/layers/0/mlp/down.segments", 1),
-                ("text/layers/0/mlp/down.suh", 1),
-                ("text/layers/0/mlp/down.svh", 1),
-            ]
-        );
-    }
-
-    #[test]
-    fn the_companions_of_a_replaced_object_are_dropped_when_the_source_has_none() {
-        let base = table(trellis(OBJECT, 0).into_iter().chain([norm(8192)]));
-        let source = table([nvfp4(OBJECT, 4096)]);
-        let composed = compose(&base, &take(&[OBJECT]), &[source]).unwrap();
-        assert_eq!(names(&composed), [OBJECT, "text/final_norm"]);
-        assert_eq!(composed.table.get(OBJECT).unwrap().format(), WeightFormat::Nvfp4);
-    }
-
-    #[test]
-    fn each_source_marks_its_own_objects() {
-        let base = table([nvfp4(OBJECT, 4096), nvfp4(OTHER, 8192)]);
-        let composite = Composite {
-            replacements: vec![
-                Replacement {
-                    source: PathBuf::from("a.edrl"),
-                    objects: vec![OBJECT.to_string()],
-                },
-                Replacement {
-                    source: PathBuf::from("b.edrl"),
-                    objects: vec![OTHER.to_string()],
-                },
-            ],
-            draft_depth: None,
-        };
-        let composed = compose(
-            &base,
-            &composite,
-            &[table([nvfp4(OBJECT, 1)]), table([nvfp4(OTHER, 2)])],
-        )
-        .unwrap();
-        assert_eq!(composed.source_of.get(OBJECT), Some(&1));
-        assert_eq!(composed.source_of.get(OTHER), Some(&2));
-        assert_eq!(composed.table.get(OBJECT).unwrap().offset(), 1);
-        assert_eq!(composed.table.get(OTHER).unwrap().offset(), 2);
-    }
-
-    #[test]
-    fn an_object_the_base_keeps_is_left_unmarked() {
-        let base = table([nvfp4(OBJECT, 4096), nvfp4(OTHER, 8192)]);
-        let composed = compose(&base, &take(&[OBJECT]), &[table([nvfp4(OBJECT, 1)])]).unwrap();
-        assert!(!composed.source_of.contains_key(OTHER));
-    }
-
-    #[test]
-    fn a_source_with_other_features_is_refused_naming_the_object() {
-        let base = table([nvfp4(OBJECT, 4096)]);
-        let wide = TensorEntry::new(
-            OBJECT,
-            vec![64, 256],
-            TensorDataType::Uint8,
-            WeightFormat::Nvfp4,
-            WeightLayout::RowSplitK128V1,
-            0,
-            100,
-        );
-        assert!(refusal(&base, &take(&[OBJECT]), table([wide])).contains(OBJECT));
     }
 
     #[test]
@@ -397,19 +237,6 @@ mod tests {
         );
         let base = table([layer_norm.clone()]);
         assert!(refusal(&base, &take(&["text/layers/0/input_norm"]), table([layer_norm])).contains("not a quantized"));
-    }
-
-    #[test]
-    fn an_unknown_object_and_one_the_source_lacks_are_refused() {
-        let base = table([nvfp4(OBJECT, 4096)]);
-        assert!(refusal(&base, &take(&[OTHER]), table([nvfp4(OTHER, 0)])).contains("unknown object"));
-        assert!(refusal(&base, &take(&[OBJECT]), table([nvfp4(OTHER, 0)])).contains("source.edrl has no object"));
-    }
-
-    #[test]
-    fn an_object_named_twice_is_refused() {
-        let base = table([nvfp4(OBJECT, 4096)]);
-        assert!(refusal(&base, &take(&[OBJECT, OBJECT]), table([nvfp4(OBJECT, 0)])).contains("more than one"));
     }
 
     #[test]

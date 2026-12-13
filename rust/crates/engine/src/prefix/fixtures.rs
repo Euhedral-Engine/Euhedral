@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use crate::model::dflash2::Dflash2Config;
-use crate::model::{LayerKind, ModelConfig};
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::dflash2::Dflash2Config;
 use euhedral_memory::{LocationKind, LocationSpec, OwnerSpec, Planner, Priority, Scope, SlotArena};
 
 /// An arena of `count` slots of `slot_bytes`, addressed as offsets from 0, accounted on a host location.

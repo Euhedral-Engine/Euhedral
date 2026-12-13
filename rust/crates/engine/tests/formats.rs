@@ -11,18 +11,18 @@ mod formats {
     use std::sync::Arc;
 
     use euhedral_inference_cuda::DevicePtr;
-    use euhedral_inference_cuda::launch::Modes;
-    use euhedral_inference_cuda::launch::nvfp4::skinny_target_ctas;
+    use euhedral_inference_cuda::types::Modes;
+    use euhedral_inference_cuda::types::skinny_target_ctas;
     use euhedral_inference_edrl::{TensorDataType, WeightFormat, WeightLayout};
-    use euhedral_inference_engine::formats::{
+    use euhedral_inference_model::formats::{
         Launch, LinearMode, Nvfp4Linear, Nvfp4Route, ScratchRegion, TrellisLinear, TrellisOperands, TrellisShape,
         nvfp4_native_scratch_bytes,
     };
     /// The grid the portable linears assume: two blocks on each of 70 multiprocessors.
     const TARGET_CTAS: u64 = skinny_target_ctas(70);
 
-    use euhedral_inference_engine::model::{Residence, TrellisParts, WeightRef};
-    use euhedral_inference_engine::residency::scratch::splits;
+    use euhedral_inference_model::residency::scratch::splits;
+    use euhedral_inference_model::weights::{Residence, TrellisParts, WeightRef};
     use euhedral_inference_settings::{Auto, TrellisKernelSettings};
 
     /// A device address that is never dereferenced.
@@ -530,7 +530,7 @@ mod formats {
         let none = LinearMode::default();
         let native = Nvfp4Linear::with_native_route(true, 70);
         let portable = Nvfp4Linear::with_native_route(false, 70);
-        use euhedral_inference_engine::formats::LinearFormat;
+        use euhedral_inference_model::formats::LinearFormat;
         for rows in 1..=8usize {
             assert_eq!(native.scratch_bytes(&weight, rows, none), 0);
         }
@@ -546,7 +546,7 @@ mod formats {
 
     #[test]
     fn nvfp4_scratch_of_a_prompts_rows_is_the_native_routes_at_any_rows() {
-        use euhedral_inference_engine::formats::LinearFormat;
+        use euhedral_inference_model::formats::LinearFormat;
         let weight = nvfp4(5120, 17408, WeightLayout::RowSplitK128V1);
         let prompt = LinearMode {
             row_exact: false,
@@ -568,7 +568,7 @@ mod formats {
 
     #[test]
     fn nvfp4_scratch_covers_every_smaller_launch() {
-        use euhedral_inference_engine::formats::LinearFormat;
+        use euhedral_inference_model::formats::LinearFormat;
         // Every NVFP4 projection of the RCO artifact: the heads and the MTP layer.
         let shapes = [
             (248_320u64, 5120u64),
@@ -611,7 +611,7 @@ mod formats {
 
     #[test]
     fn a_trellis_weight_reports_its_scratch_from_its_shape() {
-        use euhedral_inference_engine::formats::LinearFormat;
+        use euhedral_inference_model::formats::LinearFormat;
         let weight = WeightRef {
             name: "text/layers/0/mlp/down".to_string(),
             shape: vec![1088, 320, 56],

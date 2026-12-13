@@ -8,10 +8,7 @@
 
 mod common;
 
-use std::thread::sleep;
-use std::time::{Duration, Instant};
-
-use common::{Fixture, HANG_GUARD, Raw, assert_json, headers, small_limits, text};
+use common::{Fixture, Raw, assert_json, headers, small_limits, text};
 use euhedral_inference_api_server::Generation;
 use euhedral_inference_api_server::Limits;
 use euhedral_inference_api_server::metrics::{Api, ConstraintFailure, Outcome};
@@ -85,15 +82,9 @@ fn the_queue_gauges_show_the_slots_in_use_and_the_requests_waiting() {
     first.send(&request);
     let mut second = Raw::connect(fixture.addr);
     second.send(&request);
-    let end = Instant::now() + HANG_GUARD;
-    while fixture.server.admission().counts() != (Counts { active: 1, waiting: 1 }) {
-        assert!(
-            Instant::now() < end,
-            "never reached the expected slots: {:?}",
-            fixture.server.admission().counts()
-        );
-        sleep(Duration::from_millis(5));
-    }
+    fixture.until("one request runs and one waits", || {
+        fixture.server.admission().counts() == (Counts { active: 1, waiting: 1 })
+    });
     let answer = fixture.get("/metrics");
     let text = text(&answer);
     let app = "application=\"euhedral-inference\"";
@@ -107,15 +98,9 @@ fn the_queue_gauges_show_the_slots_in_use_and_the_requests_waiting() {
     );
     drop(first);
     drop(second);
-    let end = Instant::now() + HANG_GUARD;
-    while fixture.server.admission().counts() != Counts::default() {
-        assert!(
-            Instant::now() < end,
-            "never reached the expected slots: {:?}",
-            fixture.server.admission().counts()
-        );
-        sleep(Duration::from_millis(5));
-    }
+    fixture.until("both slots free", || {
+        fixture.server.admission().counts() == Counts::default()
+    });
     fixture.finish();
 }
 
@@ -331,15 +316,9 @@ fn a_streamed_reply_is_timed_when_its_last_byte_is_written() {
     raw.send(&request);
     raw.read_until("[DONE]");
     let timed = "http_server_requests_seconds_count{";
-    let end = Instant::now() + HANG_GUARD;
-    let scrape = loop {
-        let scrape = text(&fixture.get("/metrics")).to_owned();
-        if scrape.contains("uri=\"/v1/chat/completions\"") {
-            break scrape;
-        }
-        assert!(Instant::now() < end, "the request was never counted: {scrape}");
-        sleep(Duration::from_millis(5));
-    };
+    // The stop returns once every connection has ended, so the request is counted by then.
+    fixture.stop();
+    let scrape = rendered(&fixture);
     assert!(scrape.contains(timed), "{scrape}");
     let chat = family(&scrape, "http_server_requests_seconds");
     let counted = chat
@@ -350,13 +329,19 @@ fn a_streamed_reply_is_timed_when_its_last_byte_is_written() {
         counted.contains("status=\"200\"") && counted.ends_with(" 1"),
         "{counted}"
     );
-    fixture.finish();
+    fixture.finish_after_stop();
+}
+
+/// What the registry exports now.
+fn rendered(fixture: &Fixture) -> String {
+    let mut scrape = fixture.server.metrics().render("m", 1, &EngineReport::default(), 0);
+    scrape.push_str(&fixture.server.metrics().render_platform(0));
+    scrape
 }
 
 /// A streaming chat request whose generation the test drives: the backend holds it after the launch, and the test
 /// gives it its one piece, `tok0`, once the launch has happened. An unthrottled generator would instead outrun a
-/// loaded host's write of the head and the client's reads, and the server would rightly cut the stream of a
-/// reader that falls behind (`Limits::max_held_bytes`), which is not what these tests look at.
+/// loaded host's write of the head and the client's reads, which is not what these tests look at.
 fn open_stream(fixture: &Fixture) -> Raw {
     fixture.backend.set_max_active(1);
     fixture.backend.set_context_length(1 << 30);
@@ -368,16 +353,13 @@ fn open_stream(fixture: &Fixture) -> Raw {
     );
     let mut raw = Raw::connect(fixture.addr);
     raw.send(&request);
-    let end = Instant::now() + HANG_GUARD;
-    while !fixture
-        .backend
-        .generations()
-        .first()
-        .is_some_and(|g| g.started().is_some())
-    {
-        assert!(Instant::now() < end, "the generation was never launched");
-        sleep(Duration::from_millis(5));
-    }
+    fixture.until("the generation was launched", || {
+        fixture
+            .backend
+            .generations()
+            .first()
+            .is_some_and(|g| g.started().is_some())
+    });
     assert!(
         fixture.backend.generations()[0].emit_held("tok0 "),
         "the launched generation holds its listener"
@@ -402,31 +384,22 @@ fn a_stream_cut_after_its_head_is_timed_once() {
     let fixture = Fixture::with(roomy_limits(), Some(2));
     let raw = open_stream(&fixture);
     drop(raw);
-    // The server learns that the client is gone when a write fails, so the generation keeps saying a piece until the
-    // cut cancels it; the test then ends it as a cancelled one ends, and the request ends with it.
-    let end = Instant::now() + HANG_GUARD;
-    while !fixture.backend.generations()[0].is_cancelled() {
-        assert!(Instant::now() < end, "the cut never cancelled the generation");
-        assert!(fixture.backend.generations()[0].emit_held("tok "));
-        sleep(Duration::from_millis(5));
+    // The server learns that the client is gone when a write fails, so the generation says more than the socket holds
+    // until the cut cancels it; the test then ends it as a cancelled one ends, and the request ends with it.
+    for _ in 0..200 {
+        assert!(fixture.backend.generations()[0].emit_held(&"a".repeat(64 << 10)));
     }
+    fixture.until("the cut cancelled the generation", || {
+        fixture.backend.generations()[0].is_cancelled()
+    });
     assert!(fixture.backend.generations()[0].finish_held_ok(1, false));
-    let end = Instant::now() + HANG_GUARD;
     let counted = format!(
         "http_server_requests_seconds_count{{{APP},error=\"none\",exception=\"none\",method=\"POST\",outcome=\"SUCCESS\",status=\"200\",uri=\"/v1/chat/completions\"}} 1\n"
     );
-    loop {
-        let scrape = text(&fixture.get("/metrics")).to_owned();
-        if scrape.contains(&counted) {
-            break;
-        }
-        assert!(Instant::now() < end, "the request was never counted: {scrape}");
-        sleep(Duration::from_millis(5));
-    }
-    // The stop returns once every connection has ended: nothing is left that could count the request again.
+    // The stop returns once every connection has ended: the request is counted, and nothing is left that could count
+    // it again.
     fixture.stop();
-    let mut last = fixture.server.metrics().render("m", 1, &EngineReport::default(), 0);
-    last.push_str(&fixture.server.metrics().render_platform(0));
+    let last = rendered(&fixture);
     assert!(last.contains(&counted), "{last}");
     fixture.finish_after_stop();
 }

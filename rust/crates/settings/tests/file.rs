@@ -118,7 +118,7 @@ fn file_must_be_a_mapping_and_must_exist() {
 #[test]
 fn values_parse() {
     let settings = load(&format!(
-        "{MODEL}context:\n  kv-cache-format: bf16\nmemory:\n  gpu-limit: 1GiB\n  host-limit: 0\n  runtime-reserve: 900MiB\n  runtime-headroom: 256MiB\nhost:\n  cpus: 2-5,8\n  idle-release: 0\n  max-batch-size: 2\n\
+        "{MODEL}context:\n  kv-cache-format: bf16\nmemory:\n  gpu-limit: 1GiB\n  host-limit: 0\n  runtime-reserve: 900MiB\n  runtime-headroom: 256MiB\nhost:\n  cpus: 2-5,8\n  max-batch-size: 2\n\
          server:\n  requests:\n    timeout: 90s\n    max-body-size: 2MiB\n"
     ))
     .unwrap();
@@ -131,10 +131,17 @@ fn values_parse() {
         settings.host.cpus.value().unwrap().ids().collect::<Vec<_>>(),
         [2, 3, 4, 5, 8]
     );
-    assert_eq!(settings.host.idle_release, Duration::ZERO);
     assert_eq!(settings.host.max_batch_size, Auto::Value(2));
     assert_eq!(settings.server.requests.timeout, Duration::from_secs(90));
     assert_eq!(settings.server.requests.max_body_size, ByteSize::mib(2));
+}
+
+#[test]
+fn the_idle_release_key_is_retired_as_settled() {
+    assert_eq!(
+        problems(&format!("{MODEL}host:\n  idle-release: 1s\n")),
+        ["host.idle-release is retired: removed: the setting is fixed"]
+    );
 }
 
 #[test]
@@ -298,6 +305,22 @@ fn limits_and_formats() {
             .requests
             .max_queued,
         0
+    );
+    assert_eq!(
+        load(&format!("{MODEL}server:\n  requests:\n    max-stream-buffer: 64KiB\n"))
+            .unwrap()
+            .server
+            .requests
+            .max_stream_buffer,
+        Auto::Value(ByteSize(64 * 1024))
+    );
+    assert_eq!(
+        load(&format!("{MODEL}server:\n  requests:\n    max-stream-buffer: auto\n"))
+            .unwrap()
+            .server
+            .requests
+            .max_stream_buffer,
+        Auto::Auto
     );
     assert_eq!(
         load(&format!("{MODEL}prefix-cache:\n  size: 0\n"))

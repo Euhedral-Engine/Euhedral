@@ -22,14 +22,15 @@ use euhedral_inference_api_protocol::generation::GenerationRequest;
 use euhedral_inference_engine::generation::{
     AdmissionError, CancelHandle, GenerationRequest as EngineRequest, ReasoningConstraint, Speculation, TokenConstraint,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
+use euhedral_inference_model::sampling::SamplingConfig;
 
 use crate::backend::{
-    Backend, BackendError, EncodedPrompt, EngineReport, Generation, GenerationConfig, Next, OutputSpec, TextListener,
+    Backend, BackendError, EncodedPrompt, Generation, GenerationConfig, Next, OutputSpec, TextListener,
 };
+use crate::endpoint::Endpoint;
 use crate::frames::once_or_refused;
-use crate::planning::Endpoint;
 use crate::refusals::sampling_problem;
+use crate::report::EngineReport;
 use grammar::Grammars;
 use relay::{Hand, Relay, Shape};
 pub use start::{EngineHost, EngineStarting, StartError, begin_start, start};

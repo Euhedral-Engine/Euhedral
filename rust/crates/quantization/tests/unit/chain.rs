@@ -1,0 +1,238 @@
+//! The chain's contract on the fake device: a stage runs only once the device retired the work before it, a chain
+//! holds an admission of the host while it is parked, and an arm that cannot be made parks the state in the lane.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use euhedral_core::ingest::DeadLetterReason;
+use euhedral_gpu::fake::{FakeGpu, FakeStream};
+use euhedral_gpu::{Gpu, GpuError, StreamOptions};
+use euhedral_inference_runtime::{Handoff, HostRuntime};
+use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_io::AsyncIoOptions;
+
+use super::{ChainError, ChainPool, Finished, Next, Parts, Stage, Unsettled, chain_pool, start, submit};
+
+const HANG: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+enum Failure {
+    Device,
+    Broken,
+}
+
+impl From<GpuError> for Failure {
+    fn from(_: GpuError) -> Self {
+        Failure::Device
+    }
+}
+
+impl ChainError for Failure {
+    fn broken(_: &str) -> Self {
+        Failure::Broken
+    }
+}
+
+struct LaneParts {
+    pool: Arc<ChainPool<FakeStream>>,
+    unsettled: Unsettled,
+}
+
+impl Parts<FakeStream> for LaneParts {
+    fn pool(&self) -> &Arc<ChainPool<FakeStream>> {
+        &self.pool
+    }
+
+    fn unsettled(&mut self) -> &mut Unsettled {
+        &mut self.unsettled
+    }
+}
+
+/// Counts how often it is dropped: what a chain's state owns.
+struct Probe(Arc<AtomicUsize>);
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+type Ended = (FakeStream, LaneParts, Result<u32, Failure>);
+
+struct Rig {
+    gpu: Arc<FakeGpu>,
+    host: Arc<HostRuntime>,
+    pool: Arc<ChainPool<FakeStream>>,
+    stream: Option<FakeStream>,
+    parts: Option<LaneParts>,
+    letters: Arc<Handoff<DeadLetterReason>>,
+    stages: Arc<AtomicUsize>,
+}
+
+fn rig() -> Rig {
+    let gpu = FakeGpu::new();
+    let (lanes, mut streams) = gpu.open_lanes(&["chain"], StreamOptions::default()).unwrap();
+    let letters = Handoff::new();
+    let seen = Arc::clone(&letters);
+    let host = Arc::new(
+        HostRuntime::start(
+            &Settings::with_model(ModelSettings::default()),
+            AsyncIoOptions::default(),
+            move |frame, reason| {
+                seen.send(reason);
+                drop(frame);
+            },
+        )
+        .unwrap(),
+    );
+    let pool = chain_pool::<FakeStream, _>(&host, &gpu, &lanes, 1).unwrap();
+    Rig {
+        gpu,
+        host,
+        pool: Arc::clone(&pool),
+        stream: Some(streams.remove(0)),
+        parts: Some(LaneParts {
+            pool,
+            unsettled: Unsettled::default(),
+        }),
+        letters,
+        stages: Arc::new(AtomicUsize::new(0)),
+    }
+}
+
+impl Rig {
+    /// Starts a chain of two stages on the lane: the first submits (nothing) and waits, the second ends with 7.
+    fn begin(&mut self, probe: Probe) -> Arc<Handoff<Ended>> {
+        let ended = Handoff::new();
+        let report = Arc::clone(&ended);
+        let (first, second) = (Arc::clone(&self.stages), Arc::clone(&self.stages));
+        let wait: Stage<LaneParts, Probe, u32, Failure, FakeStream> = Box::new(move |stream, _, _| {
+            first.fetch_add(1, Ordering::SeqCst);
+            submit(stream, |_| Ok::<(), Failure>(()))?;
+            Ok(Next::Wait(Box::new(move |_, _, _| {
+                second.fetch_add(1, Ordering::SeqCst);
+                Ok(Next::Done(7))
+            })))
+        });
+        start(
+            self.stream.take().expect("the lane's stream is home"),
+            self.parts.take().expect("the lane's parts are home"),
+            probe,
+            |stream, parts| (stream, parts),
+            Box::new(move |finished: Finished<(FakeStream, LaneParts), u32, Failure>| {
+                let (stream, parts) = finished.lane;
+                report.send((stream, parts, finished.result));
+            }),
+            wait,
+        );
+        ended
+    }
+
+    fn home(&mut self, ended: &Arc<Handoff<Ended>>) -> Result<u32, Failure> {
+        let (stream, parts, result) = ended.wait(HANG).expect("the chain never ended");
+        self.stream = Some(stream);
+        self.parts = Some(parts);
+        result
+    }
+
+    /// Waits until the host's close has run to the lattice, which it does once every layer above it is empty.
+    fn drained(&self) {
+        let reached = Handoff::new();
+        let tell = Arc::clone(&reached);
+        assert!(self.host.on_complete(Box::new(move || tell.send(()))).is_ok());
+        reached.wait(HANG).expect("the host never drained");
+    }
+}
+
+#[test]
+fn the_next_stage_runs_only_after_the_device_retired_the_work_before_it() {
+    let mut rig = rig();
+    let ended = rig.begin(Probe(Arc::default()));
+    assert_eq!(
+        rig.stages.load(Ordering::SeqCst),
+        1,
+        "the first stage runs at once, the second waits"
+    );
+    rig.gpu.run_until_idle();
+    assert!(matches!(rig.home(&ended), Ok(7)));
+    assert_eq!(rig.stages.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_graceful_close_waits_for_a_parked_chain() {
+    let mut rig = rig();
+    let ended = rig.begin(Probe(Arc::default()));
+    rig.host.close_gracefully(Instant::now() + HANG);
+    // The chain is parked: the host still takes the work its stages spawn.
+    assert!(
+        rig.host.admit().is_some(),
+        "a parked chain does not count for the close"
+    );
+    rig.gpu.run_until_idle();
+    assert!(matches!(rig.home(&ended), Ok(7)));
+    rig.drained();
+}
+
+#[test]
+fn a_chain_started_on_a_drained_host_ends_with_the_refusal_before_its_first_stage() {
+    let mut rig = rig();
+    rig.host.close_gracefully(Instant::now() + HANG);
+    rig.drained();
+    let ended = rig.begin(Probe(Arc::default()));
+    assert!(matches!(rig.home(&ended), Err(Failure::Broken)));
+    assert_eq!(rig.stages.load(Ordering::SeqCst), 0, "no stage ran");
+}
+
+#[test]
+fn a_continuation_the_pool_gives_up_goes_to_the_dead_letters_and_frees_the_host() {
+    let mut rig = rig();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let _ended = rig.begin(Probe(Arc::clone(&dropped)));
+    rig.host.close_gracefully(Instant::now() + HANG);
+    rig.pool.retire.complete();
+    rig.drained();
+    assert!(matches!(rig.letters.wait(HANG), Ok(DeadLetterReason::SourceCompleted)));
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "the chain's state was given up with the letter"
+    );
+}
+
+#[test]
+fn an_arm_that_is_refused_parks_the_state_until_a_later_retirement() {
+    let mut rig = rig();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    rig.parts.as_mut().unwrap().unsettled().refuse_next_arming();
+    let refused = rig.begin(Probe(Arc::clone(&dropped)));
+    assert!(matches!(rig.home(&refused), Err(Failure::Device)));
+    assert_eq!(rig.parts.as_mut().unwrap().unsettled().len(), 1, "the state is parked");
+    assert_eq!(dropped.load(Ordering::SeqCst), 0, "work may still use it");
+
+    let later = rig.begin(Probe(Arc::default()));
+    rig.gpu.run_until_idle();
+    assert!(matches!(rig.home(&later), Ok(7)));
+    assert_eq!(rig.parts.as_mut().unwrap().unsettled().len(), 0);
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "the confirmed retirement released it"
+    );
+}
+
+#[test]
+fn a_pool_that_refuses_the_retirement_ends_the_chain_with_the_failure_and_parks_its_state() {
+    let mut rig = rig();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    rig.pool.retire.complete();
+    let refused = rig.begin(Probe(Arc::clone(&dropped)));
+    assert!(matches!(rig.home(&refused), Err(Failure::Device)));
+    assert_eq!(
+        rig.stages.load(Ordering::SeqCst),
+        1,
+        "only the stage that submitted ran"
+    );
+    assert_eq!(rig.parts.as_mut().unwrap().unsettled().len(), 1, "the state is parked");
+    assert_eq!(dropped.load(Ordering::SeqCst), 0, "work may still use it");
+}

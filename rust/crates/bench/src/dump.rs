@@ -13,13 +13,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, LogitsSink};
-use euhedral_inference_engine::{EngineRuntime, Handoff};
+use euhedral_inference_runtime::Handoff;
 use euhedral_inference_tokenizer::Tokenizer;
 
 use crate::await_value;
-use crate::config::ConfigError;
-use crate::prompt::chat;
+use crate::error::ConfigError;
+use euhedral_inference_tokenizer::prompt::chat;
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ConfigError> {
     Err(ConfigError::Invalid(message.into()))

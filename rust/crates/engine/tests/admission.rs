@@ -7,9 +7,9 @@
     reason = "a test file: a failed unwrap is the failure"
 )]
 
-use euhedral_inference_engine::error::PlanError;
-use euhedral_inference_engine::residency::planner::{PlanInputs, plan_with, sequences_for};
 use euhedral_inference_engine::runtime::{LaneSizing, lane_sizing, resolve_sequences, stage_ring_for};
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::residency::planner::{PlanInputs, plan_with, sequences_for};
 use euhedral_inference_settings::{Auto, ByteSize};
 
 mod common;

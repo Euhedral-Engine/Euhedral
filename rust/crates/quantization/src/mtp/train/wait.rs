@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 
 use super::error::RunError;
 use crate::resume::Then;

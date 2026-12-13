@@ -16,8 +16,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Frame, FrameError};
-use euhedral_core::generics::{FrameSink, LatticeSource};
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::fake::{FakeGpu, FakeKernel, FakeModule, FakeOp, FakeQueue};
 use euhedral_gpu::{
@@ -25,12 +26,11 @@ use euhedral_gpu::{
     open_shared_lanes,
 };
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, GraphRuntime, LaneId, QuantumOutcome, Stage, StageCx,
-    StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneId, QuantumOutcome, Stage, StageCx, StageError,
+    StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
 use euhedral_inference_engine::quantum::home::{home_of, lane_for};
 use euhedral_inference_engine::quantum::whole::{Launches, Site, run_cached, run_held};
-use euhedral_inference_engine::runtime::open_lane_set;
 use euhedral_inference_engine::stages::{Unmarked, submit_on};
 
 /// The longest any wait in this file takes.
@@ -92,23 +92,35 @@ fn combine<E: LaneEnqueue<Kernel = FakeKernel>>(
     .map_err(|error| StageError::Fatal(error.to_string()))
 }
 
-struct Sink(Producer<Box<dyn Frame>, Multi>);
+/// The receiver of the graph's source: the frames a request delivers wait in its queue for the workers.
+struct Collect(Producer<FrameBox, Multi>);
 
-impl FrameSink for Sink {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
-        self.0.offer(frame)
-    }
+impl LatticeTerminal for Collect {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
 }
 
-fn run_frame(mut frame: Box<dyn Frame>) {
-    if !frame.is_alive() {
-        frame.do_finally();
-        return;
+impl LatticeReceiver for Collect {
+    fn push(&self, frame: FrameBox) {
+        assert!(self.0.offer(frame).is_ok(), "the delivery queue has room");
     }
-    match frame.execute() {
-        Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
-        Err(error) => frame.do_finally_with_error(error),
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _failure: Failure) {}
+}
+
+fn run_frame(frame: FrameBox) {
+    DefaultExecutor::new().run(frame);
+}
+
+/// A frame the source holds; else a request of it, which delivers its frame to the receiver's queue.
+fn refill(source: &dyn LatticeSource) -> Option<FrameBox> {
+    let mut frame = None;
+    source.pull(&mut |next| frame = Some(next), &mut |_| false, 1);
+    if frame.is_none() {
+        source.request(1);
     }
+    frame
 }
 
 /// A quantum: the words its stages combine. `base` is `base`, `base + 4`, ... in the device's memory: the input, the
@@ -160,8 +172,8 @@ impl Stage<Batch, FakeQueue> for Combine {
 struct Rig {
     gpu: Arc<FakeGpu>,
     graph: Arc<StageGraph<Batch, FakeQueue>>,
-    frames: Consumer<Box<dyn Frame>, Multi>,
-    completions: Arc<Completions>,
+    frames: Consumer<FrameBox, Multi>,
+    source: Arc<dyn LatticeSource>,
     retired: Arc<Mutex<Vec<QuantumOutcome>>>,
     submitted: Arc<AtomicUsize>,
 }
@@ -179,22 +191,19 @@ fn rig(markers: u32) -> Rig {
         )
     });
     let lanes = open_shared_lanes(&gpu, &specs).unwrap();
-    let completions = Completions::new(&lanes.queues);
-    let queue = MpmcQueue::<Box<dyn Frame>>::bounded(1024);
-    let frames: Consumer<Box<dyn Frame>, Multi> = queue.consumer();
+    let queue = MpmcQueue::<FrameBox>::bounded(1024);
+    let frames: Consumer<FrameBox, Multi> = queue.consumer();
     let mut spec = StageGraphSpec::new();
     let mut stage = |name: &'static str, lane: u16| {
         spec.stage(StageSpec {
             name,
-            ordered: None,
             lanes: vec![LaneId(lane)],
         })
     };
     let (root, left, right, join) = (stage("root", 0), stage("left", 0), stage("right", 1), stage("join", 0));
-    spec.edge(root, left, EdgeKind::Submission);
-    spec.edge(root, right, EdgeKind::Submission);
-    spec.edge(left, join, EdgeKind::Submission);
-    spec.edge(right, join, EdgeKind::Submission);
+    for (from, to) in [(root, left), (root, right), (left, join), (right, join)] {
+        spec.edge(from, to, EdgeKind::Submission).unwrap();
+    }
     let retries = Arc::new(AtomicUsize::new(0));
     let submitted = Arc::new(AtomicUsize::new(0));
     let combine_stage = |inputs: (usize, usize), out: usize, op: u32| {
@@ -209,7 +218,7 @@ fn rig(markers: u32) -> Rig {
     };
     let retired = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&retired);
-    let graph = StageGraph::new(
+    let graph = StageGraph::new_unattached(
         spec,
         vec![
             // Word 0 holds the input: root writes word 0 + 1 into word 1 ...
@@ -222,20 +231,21 @@ fn rig(markers: u32) -> Rig {
             combine_stage((2, 3), 3, 0),
         ],
         GraphRuntime {
-            stages: Arc::new(Sink(queue.producer())),
-            completions: Arc::clone(&completions),
             lanes: Arc::clone(&lanes.pool),
+            clock: Clock::wall(),
             retries: Arc::default(),
             retry_backstop: DEFAULT_RETRY_BACKSTOP,
         },
         move |_batch: Batch, outcome| lock(&log).push(outcome),
     )
     .unwrap();
+    let source = graph.source().expect("an unattached graph has a source");
+    Arc::clone(&source).add_downstream(Arc::new(Collect(queue.producer())));
     Rig {
         gpu,
         graph,
         frames,
-        completions,
+        source,
         retired,
         submitted,
     }
@@ -268,25 +278,18 @@ impl Rig {
             })
             .collect();
         for words in &batches {
-            let _ = self
-                .graph
-                .start(Batch { words: *words }, Arc::new(AtomicBool::new(false)), None);
+            assert!(self.graph.start(Batch { words: *words }, [], None).is_ok());
         }
         let deadline = Instant::now() + BOUND;
         while lock(&self.retired).len() < quanta {
             assert!(Instant::now() < deadline, "the quanta did not retire in time");
+            if let Some(frame) = refill(&*self.source) {
+                run_frame(frame);
+            }
             // The device runs only once every stage has submitted: every wait is then enqueued (a marker that has
             // run already is not waited for), and what the log shows of the waits does not depend on timing.
-            if self.submitted.load(Ordering::SeqCst) < 4 * quanta {
-                thread::yield_now();
-                continue;
-            }
-            self.gpu.run_until_idle();
-            self.completions.reap();
-            let mut frame = None;
-            self.completions.pull(&mut |next| frame = Some(next), &mut |_| false, 1);
-            if let Some(frame) = frame {
-                run_frame(frame);
+            if self.submitted.load(Ordering::SeqCst) >= 4 * quanta {
+                self.gpu.run_until_idle();
             }
             thread::yield_now();
         }
@@ -370,7 +373,7 @@ fn a_busy_lane_makes_the_stage_retry_and_submits_nothing() {
         )],
     )
     .unwrap();
-    let lane = Arc::clone(lanes.pool.lane(LaneId(0)));
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).unwrap());
     // Two markers fill the ring: the device has run neither.
     let first = submit_on(&*lane, [], &nothing(), |_| Ok(())).unwrap();
     submit_on(&*lane, [], &nothing(), |_| Ok(())).unwrap();
@@ -401,7 +404,7 @@ fn a_refused_launch_publishes_its_marker_keeps_it_and_returns_the_stages_error()
     let kernel = kernel(&gpu);
     let words = [gpu.alloc(4), gpu.alloc(4), gpu.alloc(4)];
     let lanes = open_shared_lanes(&gpu, &[("a", StreamOptions::default())]).unwrap();
-    let lane = Arc::clone(lanes.pool.lane(LaneId(0)));
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).unwrap());
     let unmarked = Unmarked::new(1);
     assert_eq!(unmarked.latest(LaneId(0)), None);
     let refused = submit_on(&*lane, [], &unmarked, |queue| {
@@ -434,7 +437,7 @@ fn a_panicking_launch_publishes_its_marker_keeps_it_and_resumes_the_panic() {
     let kernel = kernel(&gpu);
     let words = [gpu.alloc(4), gpu.alloc(4), gpu.alloc(4)];
     let lanes = open_shared_lanes(&gpu, &[("a", StreamOptions::default())]).unwrap();
-    let lane = Arc::clone(lanes.pool.lane(LaneId(0)));
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).unwrap());
     let unmarked = Unmarked::new(1);
     let caught = catch_unwind(AssertUnwindSafe(|| {
         let _ = submit_on(&*lane, [], &unmarked, |queue| {
@@ -451,121 +454,6 @@ fn a_panicking_launch_publishes_its_marker_keeps_it_and_resumes_the_panic() {
     assert!(next.value > kept);
 }
 
-/// A failed submission on a lane other than the home lane: abandonment orders the home lane behind its marker, on the
-/// device, after the kernels the failed submission queued, and nothing is left kept.
-#[test]
-fn abandonment_orders_the_home_lane_behind_the_marker_of_a_failed_submission_on_another_lane() {
-    let gpu = gpu();
-    let kernel = kernel(&gpu);
-    let words = [gpu.alloc(4), gpu.alloc(4), gpu.alloc(4)];
-    let lanes = open_shared_lanes(
-        &gpu,
-        &[("a", StreamOptions::default()), ("b", StreamOptions::default())],
-    )
-    .unwrap();
-    let home = Arc::clone(lanes.pool.lane(LaneId(0)));
-    let other = Arc::clone(lanes.pool.lane(LaneId(1)));
-    let unmarked = Unmarked::new(2);
-    let failed = submit_on(&*other, [], &unmarked, |queue| {
-        combine(queue, &kernel, words, 2)?;
-        Err(StageError::Fatal("the second stage refused".into()))
-    });
-    assert!(matches!(failed, Err(StageError::Fatal(_))), "{failed:?}");
-    let kept = unmarked.latest(LaneId(1)).unwrap();
-    let queue_of = |lane: LaneId| Some(lanes.pool.lane(lane).id());
-    unmarked.await_on(&*home, queue_of);
-    assert_eq!(unmarked.latest(LaneId(1)), None, "an awaited marker is not kept");
-    gpu.run_until_idle();
-    let log = gpu.log();
-    let mark_at = log
-        .iter()
-        .position(|op| *op == FakeOp::Mark { lane: 1, value: kept })
-        .unwrap();
-    let await_at = log
-        .iter()
-        .position(|op| *op == FakeOp::Await { lane: 0, value: kept })
-        .expect("the home lane waits for the marker of the failed submission");
-    assert!(mark_at < await_at, "{log:?}");
-    // A second abandonment orders nothing more.
-    unmarked.await_on(&*home, queue_of);
-    gpu.run_until_idle();
-    let awaits = gpu
-        .log()
-        .iter()
-        .filter(|op| matches!(op, FakeOp::Await { lane: 0, .. }))
-        .count();
-    assert_eq!(awaits, 1);
-}
-
-/// Failures on several lanes: each lane's latest marker is kept and awaited; a failure on the home lane needs no wait.
-#[test]
-fn abandonment_awaits_the_latest_failed_marker_of_every_other_lane() {
-    let gpu = gpu();
-    let lanes = open_shared_lanes(
-        &gpu,
-        &[
-            ("a", StreamOptions::default()),
-            ("b", StreamOptions::default()),
-            ("c", StreamOptions::default()),
-        ],
-    )
-    .unwrap();
-    let lane = |index: u16| Arc::clone(lanes.pool.lane(LaneId(index)));
-    let unmarked = Unmarked::new(3);
-    let fail = |lane: &Arc<_>| {
-        let _ = submit_on(&**lane, [], &unmarked, |_| Err(StageError::Fatal("refused".into())));
-    };
-    let (home, one, two) = (lane(0), lane(1), lane(2));
-    fail(&home);
-    fail(&one);
-    fail(&one);
-    fail(&two);
-    let (latest_one, latest_two) = (unmarked.latest(LaneId(1)).unwrap(), unmarked.latest(LaneId(2)).unwrap());
-    unmarked.await_on(&*home, |lane| Some(lanes.pool.lane(lane).id()));
-    gpu.run_until_idle();
-    let awaited: Vec<FakeOp> = gpu
-        .log()
-        .into_iter()
-        .filter(|op| matches!(op, FakeOp::Await { .. }))
-        .collect();
-    assert_eq!(
-        awaited,
-        vec![
-            FakeOp::Await {
-                lane: 0,
-                value: latest_one
-            },
-            FakeOp::Await {
-                lane: 0,
-                value: latest_two
-            },
-        ]
-    );
-    assert_eq!(
-        unmarked.latest(LaneId(0)),
-        None,
-        "the home lane's own work needs no wait"
-    );
-}
-
-/// The owner's lane and the transfer lanes are never the home of a run, in either pool.
-#[test]
-fn the_owner_and_transfer_lanes_are_never_a_runs_home() {
-    let gpu = FakeGpu::new();
-    let (compute, transfers) = (3, 4);
-    let set = open_lane_set(&gpu, compute, 8, transfers).unwrap();
-    assert_eq!(set.typed.len(), compute + 1 + transfers);
-    assert_eq!(set.queues.len(), compute + 1 + transfers);
-    let mut seen = [false; 3];
-    for _ in 0..200 {
-        for home in [set.typed.next_home(), set.queues.next_home()] {
-            assert!(usize::from(home.0) < compute, "lane {} is a home", home.0);
-            seen[usize::from(home.0)] = true;
-        }
-    }
-    assert_eq!(seen, [true; 3], "every compute lane is a home in turn");
-}
-
 /// Stages run as one submission of a lane end in one marker, and the launches before it queue in order.
 #[test]
 fn several_launches_in_one_submission_end_in_one_marker() {
@@ -573,7 +461,7 @@ fn several_launches_in_one_submission_end_in_one_marker() {
     let kernel = kernel(&gpu);
     let words = [gpu.alloc(4), gpu.alloc(4), gpu.alloc(4)];
     let lanes = open_shared_lanes(&gpu, &[("a", StreamOptions::default())]).unwrap();
-    let lane = Arc::clone(lanes.pool.lane(LaneId(0)));
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).unwrap());
     let first = submit_on(&*lane, [], &nothing(), |_| Ok(())).unwrap();
     let marker = submit_on(&*lane, [], &nothing(), |queue| {
         // out = a + 1 three times over the same word: x = 0 -> 1 -> 2 -> 3 only if run in order.
@@ -621,10 +509,10 @@ fn quanta_with_different_ids_have_different_homes() {
 
 /// A quantum's stages run on `(home + offset) mod stage_lanes`: a chain (one offset) keeps its lane, the branches of a
 /// fan-out (different offsets, no more than the stage lanes) are on different lanes whatever the home, and no lane
-/// outside the stage lanes (the owner's, the transfer lanes) is ever chosen.
+/// outside the stage lanes is ever chosen.
 #[test]
 fn a_chain_keeps_its_lane_branches_stay_distinct_and_reserved_lanes_are_never_chosen() {
-    let (compute, transfers) = (4, 3);
+    let compute = 4;
     for id in 0..200u64 {
         let home = home_of(id, clock_of(id), compute);
         // A chain of three stages shares offset 1: the same lane each time.
@@ -649,10 +537,6 @@ fn a_chain_keeps_its_lane_branches_stay_distinct_and_reserved_lanes_are_never_ch
             "a reserved lane was chosen: {branches:?}"
         );
     }
-    // RustEE's own rotation (it homes each run's retirement) is limited to the same lanes.
-    let gpu = FakeGpu::new();
-    let set = open_lane_set(&gpu, compute, 8, transfers).unwrap();
-    assert_eq!(set.typed.len(), compute + 1 + transfers);
 }
 
 /// A quantum's launches as a graph body: one kernel writing `words[2] = words[0] + 1`, then, when `refuse`, a refusal.
@@ -679,7 +563,7 @@ fn a_quantum_run_as_a_graph_body_is_one_marked_submission_each_time() {
     let gpu = gpu();
     let words = [gpu.alloc(4), gpu.alloc(4), gpu.alloc(4)];
     let lanes = open_shared_lanes(&gpu, &[("a", StreamOptions::default())]).unwrap();
-    let lane = Arc::clone(lanes.pool.lane(LaneId(0)));
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).unwrap());
     let cache = SharedGraphCache::<FakeGpu, u128>::with_capacity(4);
     cache.set_replay_as_recorded(true);
     let mut launches = Words {
@@ -740,7 +624,7 @@ fn a_failure_in_a_graph_body_answers_its_error_and_a_busy_lane_retries() {
         )],
     )
     .unwrap();
-    let lane = Arc::clone(lanes.pool.lane(LaneId(0)));
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).unwrap());
     let cache = SharedGraphCache::<FakeGpu, u128>::with_capacity(4);
     cache.set_replay_as_recorded(true);
     let mut launches = Words {
@@ -808,7 +692,7 @@ fn a_panicking_graph_body_leaves_its_hold_in_the_store() {
     let gpu = gpu();
     let words = [gpu.alloc(4), gpu.alloc(4), gpu.alloc(4)];
     let lanes = open_shared_lanes(&gpu, &[("a", StreamOptions::default())]).unwrap();
-    let lane = Arc::clone(lanes.pool.lane(LaneId(0)));
+    let lane = Arc::clone(lanes.pool.lane(LaneId(0)).unwrap());
     let cache = SharedGraphCache::<FakeGpu, u128>::with_capacity(4);
     let kept = Arc::new(());
     let mut launches = Panics {

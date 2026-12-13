@@ -11,14 +11,14 @@
 //! [`export`] runs on the calling thread, which waits for each call as the startup of `train-drafter` does: it is for
 //! a binary's main thread, never a frame.
 
-use std::io::Error as IoError;
+use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_graph::Lake;
 use euhedral_inference_edrl::{ModelMetadata, TensorDataType, TensorEntry, WeightFormat, WeightLayout};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_io::{AsyncIo, OwnedFile};
 use thiserror::Error;
 
@@ -35,7 +35,6 @@ use crate::checkpoint::{
     CheckpointError,
     io::{Next, open_read},
 };
-use crate::durable;
 use crate::mixed::QuantOption;
 use crate::resume::{HEADER, ResumeError, ResumeFile, Then};
 use crate::step::idle;
@@ -380,7 +379,7 @@ fn payloads_path(out: &Path) -> PathBuf {
 pub fn export(
     settings: &Settings,
     io: &Arc<AsyncIo>,
-    host: &Arc<Lake>,
+    host: &Arc<HostRuntime>,
     copy_buffer_bytes: usize,
 ) -> Result<(), ExportError> {
     let base = call(|done| ArtifactFile::open(io, &settings.artifact, true, done))?;
@@ -399,10 +398,9 @@ pub fn export(
     let store = Arc::new(call(|done| Safetensors::open(io, &settings.model, done))?);
     let objects = call(|done| Qwen38Objects::open(store, &settings.model, done))?;
     let shapes = shapes(&objects)?;
-    let _unit = host.admit().map_err(|_| ExportError::Resume(ResumeError::LakeClosed))?;
     let built = match &settings.parameters {
         Some(path) => {
-            let file = then_call(|then| ResumeFile::open_read_only(io, host, path, then))?;
+            let file = then_call(|then| ResumeFile::open_read_only(io, path, then))?;
             let expected = HEADER + 4 * shapes.iter().map(|(_, shape)| shape.count()).sum::<u64>();
             let found = then_call(|then| file.len(then))?;
             if found != expected {
@@ -424,12 +422,11 @@ pub fn export(
             bytes_source(built.bytes),
             DEFAULT_BUFFER_BYTES,
             io,
-            host,
             done,
         )
     })?;
     let written = assemble(settings, io, host, copy_buffer_bytes, &base, built.entries, &payloads);
-    let removed = then_call_durable(host, &payloads);
+    let removed = then_call_unlink(io, &payloads);
     written.and(removed)
 }
 
@@ -437,7 +434,7 @@ pub fn export(
 fn assemble(
     settings: &Settings,
     io: &Arc<AsyncIo>,
-    host: &Arc<Lake>,
+    host: &Arc<HostRuntime>,
     copy_buffer_bytes: usize,
     base: &ArtifactFile,
     entries: Vec<TensorEntry>,
@@ -451,17 +448,19 @@ fn assemble(
 }
 
 /// Removes `path` (a file that is not there is removed already), waiting for it.
-fn then_call_durable(host: &Arc<Lake>, path: &Path) -> Result<(), ExportError> {
+fn then_call_unlink(io: &Arc<AsyncIo>, path: &Path) -> Result<(), ExportError> {
     let cell = Handoff::new();
     let sender = Arc::clone(&cell);
-    durable::remove(
-        host,
+    io.unlink(
         path,
         Box::new(move |result| {
-            sender.send(result.map_err(ExportError::from));
+            sender.send(match result {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                other => other.map_err(ExportError::from),
+            });
             idle()
         }),
     )
-    .map_err(|_| ExportError::Resume(ResumeError::LakeClosed))?;
+    .map_err(|refused| ExportError::from(refused.into_error()))?;
     wait(&cell)
 }

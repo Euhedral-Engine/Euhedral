@@ -12,11 +12,12 @@ test-util = []
 
 [dependencies]
 crc32fast.workspace = true
+same-file.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 euhedral-inference-edrl = { path = ".", features = ["test-util"] }
-serde_json.workspace = true
+tempfile.workspace = true
 test-support = { path = "../test-support" }
 
 [lints]

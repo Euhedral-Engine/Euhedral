@@ -5,21 +5,21 @@
 //! tokenizer must load and the chat template must be the one the server renders. Nothing is written before the
 //! checks pass.
 //!
-//! The run is a chain of `AsyncIo` operations and host-lake frames: each completion starts the next step, and the
+//! The run is a chain of `AsyncIo` operations and host runtime frames: each completion starts the next step, and the
 //! final result goes to the callback. The section's body is written, made durable, and only then the footer, so an
 //! interrupted run leaves no section, and running it again repairs the artifact.
 //!
 //! How a run ends, and what it never does while it ends:
-//! - A call that is refused at once returns `Err` and never calls `done`: an I/O engine that is complete, a lake that
-//!   will not admit the run or take its first frame.
+//! - A call that is refused at once returns `Err` and never calls `done`: an I/O engine that is complete, a host
+//!   runtime that will not take the run's first frame.
 //! - A step that `AsyncIo` refuses once the run is going ends the run with the refusal (the I/O error), through the
 //!   run's own failure path, once. That path runs on a worker, so it may remove the temporary output.
-//! - A step that the I/O engine or the host lake accepted and later discards unrun (it is closing) drops the run.
+//! - A step that the I/O engine or the host runtime accepted and later discards unrun (it is closing) drops the run.
 //!   RustEE may discard a frame from the tail of a pull, where a worker must not push, so dropping the run offers
 //!   nothing: not the removal of the temporary output either. `done` is called once with [`PackageError::Lost`], and
 //!   with [`PackageError::PartLeft`] when a temporary output was begun, which says the file was left, or
 //!   [`PackageError::Cut`] when an artifact written in place had been cut back.
-//! - A step that the host lake refuses once the run is going (a removal, a cut, a flush) drops the run the same way.
+//! - A step that `AsyncIo` refuses once the run is going (a removal, a cut, a flush) fails the run with the refusal.
 
 use std::fs::File;
 use std::io;
@@ -28,14 +28,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use euhedral_core::generics::LatticeSource;
-use euhedral_graph::{Lake, UnitGuard};
+use euhedral_inference_edrl::WriteClaim;
 use euhedral_inference_edrl::{FOOTER_BYTES, HEADER_BYTES, Header, TensorTable};
-use euhedral_inference_engine::{Handoff, WriteClaim};
-use euhedral_io::{AsyncIo, Create, IoBuf, OpenSpec, RawFile};
+use euhedral_inference_runtime::{Handoff, HostRuntime, raw_file};
+use euhedral_io::{AsyncIo, Create, IoBuf, OpenSpec, OwnedFile};
 
-use crate::durable::{self, SharedFile};
 use crate::package_error::PackageError;
-use crate::step::{Kind, idle, step};
+use crate::step::idle;
 use crate::tokenizer_files::TokenizerFiles;
 
 /// The most the copy of an artifact's content moves in one read and write.
@@ -89,7 +88,7 @@ pub struct Packaged {
 }
 
 /// Receives the result of a run, once. It usually runs on a worker, but it may also run inside the discard of a frame
-/// or an I/O continuation (a closing engine or lake), or on the caller's thread when the first frame is discarded
+/// or an I/O continuation (a closing engine or runtime), or on the caller's thread when the first frame is discarded
 /// before [`package_tokenizer`] returns. It must only record the result and offer nothing.
 pub type Done = Box<dyn FnOnce(Result<Packaged, PackageError>) + Send>;
 
@@ -119,11 +118,10 @@ pub fn content_end(header: &Header, table: &[u8], file_len: u64) -> Result<u64, 
 /// Starts packaging. The result goes to `done`, which may run inside a discard and must only record it (see [`Done`]);
 /// an `Err` here means nothing started, and `done` is never called.
 ///
-/// `io` does the reads and writes; `host` runs the checks (loading the tokenizer is CPU work) and the few file
-/// operations `AsyncIo` lacks.
+/// `io` does the reads, writes and durability calls; `host` runs the checks (loading the tokenizer is CPU work).
 pub fn package_tokenizer(
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
     request: PackageRequest,
     done: Done,
 ) -> Result<(), PackageError> {
@@ -150,38 +148,40 @@ pub fn package_tokenizer(
             source: io::Error::other("the I/O engine is closed"),
         });
     }
-    // Before the lake is admitted or a file is touched: a running engine that holds the file this run writes refuses it.
+    // Before a file is touched: a running engine that holds the file this run writes refuses it.
     let claim = WriteClaim::take(request.out.as_ref().unwrap_or(&request.artifact))?;
-    let unit = host.admit().map_err(|error| PackageError::Lake(error.to_string()))?;
     let job = Job {
-        io,
+        io: Arc::clone(&io),
         host: Arc::clone(&host),
         request,
         end: RunEnd {
-            host: Arc::clone(&host),
+            io,
             part: None,
             completion: Some(Completion { done: Some(done) }),
             cut: false,
             claim: Some(claim),
         },
-        _unit: unit,
     };
-    // The frame is the job's only holder once it is accepted. A lake that refuses it drops the frame, so the job waits
-    // in a cell: it comes back, spent, and the call returns `Err` without calling `done`.
+    // The frame is the job's only holder once it is accepted. A runtime that refuses it hands the frame back, so the
+    // job waits in a cell: it comes back, spent, and the call returns `Err` without calling `done`.
     let parked = Handoff::new();
     parked.send(job);
     let taken = Arc::clone(&parked);
-    let run = step(Kind::Resolve, move || {
-        if let Some(job) = taken.take() {
+    let started = host.spawn_unordered(move |ran| {
+        // A frame that did not run drops the job, which reports itself lost.
+        if let Some(job) = taken.take()
+            && ran
+        {
             job.read_checkpoint();
         }
     });
-    if host.offer(run).is_err() {
+    if let Err(refused) = started {
         if let Some(mut job) = parked.take() {
             job.end.abandon();
         }
-        return Err(PackageError::Lake(
-            "the host lake refused the run's first step".to_owned(),
+        drop(refused);
+        return Err(PackageError::Closed(
+            "the host runtime refused the run's first step".to_owned(),
         ));
     }
     Ok(())
@@ -216,21 +216,20 @@ impl Drop for Completion {
 
 struct Job {
     io: Arc<AsyncIo>,
-    host: Arc<Lake>,
+    host: Arc<HostRuntime>,
     request: PackageRequest,
     /// The run's end: the callback, and the temporary output to remove before it is called.
     end: RunEnd,
-    _unit: UnitGuard,
 }
 
 /// How a run ends. It owns the callback and, once there is one, the temporary output, so that a failure calls the
 /// callback only after the output is removed ([`RunEnd::remove_then_fail`]), and a caller that starts again never has
 /// its new `.part` deleted by the old run.
 ///
-/// A run that is dropped without ending (a step the I/O engine or the lake accepted and discarded unrun) does not
+/// A run that is dropped without ending (a step the I/O engine or the runtime accepted and discarded unrun) does not
 /// remove the output: the discard may be inside a pull, where nothing may be offered. It says what was left.
 struct RunEnd {
-    host: Arc<Lake>,
+    io: Arc<AsyncIo>,
     part: Option<PathBuf>,
     completion: Option<Completion>,
     /// An artifact written in place was cut back: until its section lands it has none.
@@ -267,7 +266,7 @@ impl RunEnd {
         }
     }
 
-    /// Removes the armed output, then reports `error`. A removal the lake refuses, or accepts and discards, drops
+    /// Removes the armed output, then reports `error`. A removal the I/O engine refuses, or accepts and discards, drops
     /// [`Failing`], which reports all the same.
     fn remove_then_fail(&mut self, error: PackageError) {
         let part = self.part.take();
@@ -290,11 +289,13 @@ impl RunEnd {
             completion: Some(completion),
             error: Some(error),
         };
-        let _ = durable::remove(
-            &self.host,
+        let _ = self.io.unlink(
             &part,
             Box::new(move |removed| {
-                failing.report(removed);
+                failing.report(match removed {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                });
                 idle()
             }),
         );
@@ -350,7 +351,7 @@ impl Drop for Failing {
         if let (Some(completion), Some(error)) = (self.completion.take(), self.error.take()) {
             completion.finish(Err(PackageError::PartLeft {
                 part: self.part.clone(),
-                removal: io::Error::other("the removal was not run: the host lake is closed"),
+                removal: io::Error::other("the removal was not run: the I/O engine is closed"),
                 cause: Box::new(error),
             }));
         }
@@ -365,10 +366,14 @@ struct Checkpoint {
     generation_config: Vec<u8>,
 }
 
-/// Runs `work` as a frame of `host`; a lake that refuses it drops `work`, which the run reports as lost (no output
-/// is begun where this is used, so nothing is left).
-fn on_host(host: &Arc<Lake>, work: impl FnOnce() + Send + 'static) {
-    drop(host.offer(step(Kind::Resolve, work)));
+/// Runs `work` as a frame of `host`; a runtime that refuses or discards it drops `work`, which the run reports as lost
+/// (no output is begun where this is used, so nothing is left).
+fn on_host(host: &Arc<HostRuntime>, work: impl FnOnce() + Send + 'static) {
+    drop(host.spawn_unordered(move |ran| {
+        if ran {
+            work();
+        }
+    }));
 }
 
 type Then<T> = Box<dyn FnOnce(io::Result<T>) + Send>;
@@ -377,33 +382,22 @@ type Then<T> = Box<dyn FnOnce(io::Result<T>) + Send>;
 /// refuses dropped the step, so `held` is given back to `refused` with the error, on this thread, which is not a
 /// discard: it may fail the run through its own path. A step dropped after it was accepted drops the last holder of the
 /// cell and, with it, `held`.
-fn submit<H: Send + 'static>(
+fn submit<H: Send + 'static, R: Into<io::Error>>(
     held: H,
     refused: impl FnOnce(H, io::Error),
-    start: impl FnOnce(Arc<Handoff<H>>) -> io::Result<()>,
+    start: impl FnOnce(Arc<Handoff<H>>) -> Result<(), R>,
 ) {
     let cell = Handoff::new();
     cell.send(held);
     if let Err(error) = start(Arc::clone(&cell))
         && let Some(held) = cell.take()
     {
-        refused(held, error);
+        refused(held, error.into());
     }
 }
 
-#[cfg(unix)]
-fn raw_file(file: &File) -> RawFile {
-    use std::os::fd::AsRawFd;
-
-    file.as_raw_fd()
-}
-
-#[cfg(windows)]
-fn raw_file(file: &File) -> RawFile {
-    use std::os::windows::io::AsRawHandle;
-
-    file.as_raw_handle()
-}
+/// A file the steps of a run share: it stays open until the last step that holds it ends.
+type SharedFile = Arc<OwnedFile>;
 
 /// Opens `path`; a submission the I/O refuses calls `then` with the error.
 fn open(io: &AsyncIo, path: &Path, spec: OpenSpec, then: Then<SharedFile>) {
@@ -416,7 +410,7 @@ fn open(io: &AsyncIo, path: &Path, spec: OpenSpec, then: Then<SharedFile>) {
                 spec,
                 Box::new(move |result| {
                     if let Some(then) = parked.take() {
-                        then(result.map(durable::share));
+                        then(result.map(Arc::new));
                     }
                     idle()
                 }),
@@ -621,7 +615,7 @@ impl Job {
         });
     }
 
-    /// Builds and checks the section on the host lake: loading the tokenizer is CPU work.
+    /// Builds and checks the section on the host runtime: loading the tokenizer is CPU work.
     fn check(self, checkpoint: Checkpoint) {
         let host = Arc::clone(&self.host);
         on_host(&host, move || {
@@ -801,30 +795,37 @@ impl Job {
                 });
             }
         }
-        let host = Arc::clone(&job.host);
-        let file = Arc::clone(&target);
         let written = Written::Part {
             part: part.clone(),
             out: out.clone(),
         };
+        let io = Arc::clone(&job.io);
+        let raw = raw_file(&target);
         // A stale `.part` of an earlier run goes: the copy starts from an empty file.
-        let _ = durable::truncate(
-            &host,
-            &file,
-            0,
-            Box::new(move |cut| {
-                match cut {
-                    Ok(()) => job.copy_content(source, target, part, out, content_end, section),
-                    Err(error) => job.fail_written(
-                        &written,
-                        PackageError::Io {
-                            what: "cannot empty the output",
-                            source: error,
-                        },
-                    ),
-                }
-                idle()
-            }),
+        let failure = |error| PackageError::Io {
+            what: "cannot empty the output",
+            source: error,
+        };
+        let refused_written = written.clone();
+        submit(
+            (job, source, target, part, out, section),
+            |(job, ..), error| job.fail_written(&refused_written, failure(error)),
+            |parked| {
+                io.truncate(
+                    raw,
+                    0,
+                    Box::new(move |cut| {
+                        let Some((job, source, target, part, out, section)) = parked.take() else {
+                            return idle();
+                        };
+                        match cut {
+                            Ok(()) => job.copy_content(source, target, part, out, content_end, section),
+                            Err(error) => job.fail_written(&written, failure(error)),
+                        }
+                        idle()
+                    }),
+                )
+            },
         );
     }
 
@@ -846,28 +847,35 @@ impl Job {
                 }),
                 Ok(target) => {
                     // The artifact is cut back to its content, so a stale tail or a section that was cut short goes.
-                    let host = Arc::clone(&self.host);
-                    let file = Arc::clone(&target);
-                    let _ = durable::truncate(
-                        &host,
-                        &file,
-                        content_end,
-                        Box::new(move |cut| {
-                            match cut {
-                                Ok(()) => {
-                                    let mut job = self;
-                                    job.end.cut = true;
-                                    job.write_section(target, Written::InPlace(artifact), content_end, section);
-                                }
-                                Err(error) => self.fail(PackageError::Io {
-                                    what: "cannot cut the artifact to its content",
-                                    source: error,
+                    let io = Arc::clone(&self.io);
+                    let raw = raw_file(&target);
+                    let failure = |error| PackageError::Io {
+                        what: "cannot cut the artifact to its content",
+                        source: error,
+                    };
+                    submit(
+                        (self, target, artifact, section),
+                        |(job, ..), error| job.fail(failure(error)),
+                        |parked| {
+                            io.truncate(
+                                raw,
+                                content_end,
+                                Box::new(move |cut| {
+                                    let Some((mut job, target, artifact, section)) = parked.take() else {
+                                        return idle();
+                                    };
+                                    match cut {
+                                        Ok(()) => {
+                                            job.end.cut = true;
+                                            job.write_section(target, Written::InPlace(artifact), content_end, section);
+                                        }
+                                        Err(error) => job.fail(failure(error)),
+                                    }
+                                    idle()
                                 }),
-                            }
-                            idle()
-                        }),
+                            )
+                        },
                     );
-                    // A lake that refuses the cut drops the continuation, and the run reports itself lost.
                 }
             }),
         );
@@ -944,24 +952,33 @@ impl Job {
 
     /// Makes what was written to `file` durable, then continues.
     fn barrier(self, file: &SharedFile, written: &Written, next: impl FnOnce(Job, Written) + Send + 'static) {
-        let host = Arc::clone(&self.host);
+        let io = Arc::clone(&self.io);
+        let held = Arc::clone(file);
+        let failure = |error| PackageError::Io {
+            what: "cannot make the artifact durable",
+            source: error,
+        };
+        let refused_written = written.clone();
         let written = written.clone();
-        let _ = durable::sync(
-            &host,
-            file,
-            Box::new(move |synced| {
-                match synced {
-                    Ok(()) => next(self, written),
-                    Err(error) => self.fail_written(
-                        &written,
-                        PackageError::Io {
-                            what: "cannot make the artifact durable",
-                            source: error,
-                        },
-                    ),
-                }
-                idle()
-            }),
+        submit(
+            self,
+            |job, error| job.fail_written(&refused_written, failure(error)),
+            |parked| {
+                io.sync_data(
+                    raw_file(file),
+                    Box::new(move |synced| {
+                        let Some(job) = parked.take() else {
+                            return idle();
+                        };
+                        drop(held);
+                        match synced {
+                            Ok(()) => next(job, written),
+                            Err(error) => job.fail_written(&written, failure(error)),
+                        }
+                        idle()
+                    }),
+                )
+            },
         );
     }
 
@@ -989,7 +1006,7 @@ impl Job {
                     self,
                     |job, error| job.fail_written(&refused_cleanup, move_failure(error)),
                     |parked| {
-                        io.rename(
+                        io.rename_durable(
                             &part,
                             &out,
                             Box::new(move |renamed| {
@@ -1044,9 +1061,9 @@ enum Written {
 
 /// Whether both handles are the same file: the same device and index (the volume and file index on Windows), however
 /// the paths that opened them are spelled.
-fn same_file(first: &File, second: &File) -> io::Result<bool> {
-    let first = same_file::Handle::from_file(first.try_clone()?)?;
-    let second = same_file::Handle::from_file(second.try_clone()?)?;
+fn same_file(first: &OwnedFile, second: &OwnedFile) -> io::Result<bool> {
+    let first = same_file::Handle::from_file(File::from(first.try_clone()?))?;
+    let second = same_file::Handle::from_file(File::from(second.try_clone()?))?;
     Ok(first == second)
 }
 
@@ -1072,36 +1089,33 @@ fn part_path(out: &Path) -> PathBuf {
 )]
 mod tests {
     use std::fs;
-    use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use euhedral_core::control_plane::ControlPlaneLattice;
-    use euhedral_inference_engine::lattice_config;
     use euhedral_inference_settings::{ModelSettings, Settings};
+    use euhedral_io::AsyncIoOptions;
 
     use super::*;
 
-    // Mutant caught: a run dropped inside a discard that offers the removal of its output to the lake (a push where a
-    // worker must not push), or that calls `done` more than once or without saying the file was left.
+    fn started() -> Arc<HostRuntime> {
+        let settings = Settings::with_model(ModelSettings::default());
+        let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame));
+        Arc::new(host.unwrap())
+    }
+
+    // Mutant caught: a run dropped inside a discard that offers the removal of its output to the host runtime's I/O
+    // engine (a push where a worker must not push), or that calls `done` more than once or without saying the file was left.
     #[test]
     fn a_dropped_run_offers_no_removal_and_says_its_output_was_left() {
-        let lattice =
-            ControlPlaneLattice::new(lattice_config(&Settings::with_model(ModelSettings::default()))).unwrap();
-        let host = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        let _unit = host.admit().unwrap();
+        let host = started();
         let directory = tempfile::tempdir().unwrap();
         let part = directory.path().join("out.edrl.part");
         fs::write(&part, b"partial").unwrap();
 
         let (sender, receiver) = mpsc::channel();
         let mut end = RunEnd {
-            host: Arc::clone(&host),
+            io: Arc::clone(host.io()),
             part: None,
             cut: false,
             claim: None,
@@ -1112,7 +1126,7 @@ mod tests {
         end.arm(part.clone());
         drop(end);
 
-        // `done` was called inside the drop: the answer is already there, and nothing was offered to the lake that
+        // `done` was called inside the drop: the answer is already there, and nothing was offered to the host runtime that
         // could still remove the file.
         let result = receiver.try_recv().expect("the drop reports at once");
         assert!(
@@ -1121,20 +1135,19 @@ mod tests {
             "{result:?}"
         );
         assert!(receiver.try_recv().is_err(), "the run reports once");
-        host.complete_gracefully();
-        lattice.close();
+        host.close_gracefully(Instant::now() + Duration::from_secs(60));
         assert!(part.exists(), "the drop removed the output");
     }
 
     /// A job holding the armed `.part` file `part`, and the channel its `done` reports into.
     fn armed_job(
-        host: &Arc<Lake>,
+        host: &Arc<HostRuntime>,
         io: Arc<AsyncIo>,
         part: &Path,
     ) -> (Job, mpsc::Receiver<Result<Packaged, PackageError>>) {
         let (sender, receiver) = mpsc::channel();
         let mut end = RunEnd {
-            host: Arc::clone(host),
+            io: Arc::clone(host.io()),
             part: None,
             cut: false,
             claim: None,
@@ -1148,7 +1161,6 @@ mod tests {
             host: Arc::clone(host),
             request: PackageRequest::in_place(PathBuf::from("artifact"), PathBuf::from("checkpoint")),
             end,
-            _unit: host.admit().unwrap(),
         };
         (job, receiver)
     }
@@ -1157,27 +1169,23 @@ mod tests {
     // (a push inside the discard), or that ends the run twice or not at all.
     #[test]
     fn a_host_frame_or_an_io_step_discarded_unrun_ends_the_run_once_and_offers_nothing() {
-        let lattice =
-            ControlPlaneLattice::new(lattice_config(&Settings::with_model(ModelSettings::default()))).unwrap();
-        let host = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
+        let host = started();
         let io = AsyncIo::open().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let part = directory.path().join("out.edrl.part");
         fs::write(&part, b"partial").unwrap();
 
         let (job, receiver) = armed_job(&host, Arc::clone(&io), &part);
-        drop(step(Kind::Resolve, move || job.read_checkpoint()));
+        // A closed runtime refuses the step: its work is dropped unrun.
+        host.close();
+        on_host(&host, move || job.read_checkpoint());
         let (job, other) = armed_job(&host, Arc::clone(&io), &part);
         submit(
             job,
             |_, _| panic!("an accepted step is not refused"),
             |parked| {
                 drop(parked);
-                Ok(())
+                Ok::<(), io::Error>(())
             },
         );
 
@@ -1186,9 +1194,8 @@ mod tests {
             assert!(matches!(&result, Err(PackageError::PartLeft { .. })), "{result:?}");
             assert!(reports.try_recv().is_err(), "the run reports once");
         }
-        host.complete_gracefully();
+        host.close_gracefully(Instant::now() + Duration::from_secs(60));
         io.complete();
-        lattice.close();
         assert!(part.exists(), "a discard removed the output");
     }
 
@@ -1205,7 +1212,8 @@ mod tests {
             present.path(),
             Box::new(move |result| sender.send(result).unwrap()),
         );
-        io.complete();
+        // Graceful: the accepted open still completes, and the length step after it is the one refused.
+        io.complete_gracefully();
         let begun = Instant::now();
         let result = loop {
             match receiver.try_recv() {
@@ -1229,13 +1237,7 @@ mod tests {
     // Mutant caught: a refused rename that leaves the output, or reports `Lost` instead of the refusal.
     #[test]
     fn a_rename_the_io_refuses_removes_the_output_and_ends_the_run_once_with_the_error() {
-        let lattice =
-            ControlPlaneLattice::new(lattice_config(&Settings::with_model(ModelSettings::default()))).unwrap();
-        let host = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
+        let host = started();
         let io = AsyncIo::open().unwrap();
         io.complete();
         let directory = tempfile::tempdir().unwrap();
@@ -1256,8 +1258,7 @@ mod tests {
         assert!(matches!(&result, Err(PackageError::Io { .. })), "{result:?}");
         assert!(receiver.try_recv().is_err(), "the run reported twice");
         assert!(!part.exists(), "the output was left");
-        host.complete_gracefully();
-        lattice.close();
+        host.close_gracefully(Instant::now() + Duration::from_secs(60));
     }
 
     // Mutant caught: a refused step that drops its continuation (the step is never told, and reports `Lost`) instead
@@ -1267,7 +1268,7 @@ mod tests {
         let io = AsyncIo::open().unwrap();
         io.complete();
         // An anonymous temporary file: a path under the crate is not there in a sandboxed test run.
-        let file = Arc::new(tempfile::tempfile().unwrap());
+        let file = Arc::new(OwnedFile::from(tempfile::tempfile().unwrap()));
         let calls = Arc::new(AtomicUsize::new(0));
         fn counted<T: 'static>(calls: &Arc<AtomicUsize>) -> Then<T> {
             let calls = Arc::clone(calls);
@@ -1286,16 +1287,10 @@ mod tests {
     /// A run dropped after the artifact was cut says the artifact has no section, not just that it was lost.
     #[test]
     fn a_run_dropped_after_the_cut_reports_the_cut() {
-        let lattice =
-            ControlPlaneLattice::new(lattice_config(&Settings::with_model(ModelSettings::default()))).unwrap();
-        let host = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
+        let host = started();
         let (sender, receiver) = mpsc::channel();
         let end = RunEnd {
-            host: Arc::clone(&host),
+            io: AsyncIo::open().unwrap(),
             part: None,
             cut: true,
             claim: None,
@@ -1309,7 +1304,6 @@ mod tests {
             matches!(&result, Err(PackageError::Cut(cause)) if matches!(**cause, PackageError::Lost)),
             "{result:?}"
         );
-        host.complete_gracefully();
-        lattice.close();
+        host.close_gracefully(Instant::now() + Duration::from_secs(60));
     }
 }

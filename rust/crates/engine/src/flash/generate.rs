@@ -24,9 +24,9 @@ use crate::generation::{
     AdmissionError, CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent,
     Speculation, TokenConstraint, Turn,
 };
-use crate::handoff::Handoff;
-use crate::sampling::{TokenFilter, TokenSampler};
 use crate::stages::QuantumKind;
+use euhedral_inference_model::sampling::{TokenFilter, TokenSampler};
+use euhedral_inference_runtime::Handoff;
 
 /// How the head's row of a quantum reaches the owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,8 +46,6 @@ pub struct Step {
     pub score: Score,
     /// The first quantum of a request: the sequence returns to position 0 before it.
     pub fresh: bool,
-    /// Prefill for the rows of the prompt, decode for the one row after.
-    pub kind: QuantumKind,
 }
 
 /// The device side of one sequence, as the owner uses it.
@@ -316,17 +314,7 @@ impl<S: Stepper> FlashOwner<S> {
             return self.fail(format!("the constraint could not prepare the next selection: {error}"));
         }
         let rows = tokens.len() as u32;
-        let kind = if prefill {
-            QuantumKind::Prefill
-        } else {
-            QuantumKind::Decode
-        };
-        let step = Step {
-            tokens,
-            score,
-            fresh,
-            kind,
-        };
+        let step = Step { tokens, score, fresh };
         run.flight = Some(Flight {
             rows,
             start,

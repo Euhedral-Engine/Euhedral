@@ -18,13 +18,12 @@
 mod support;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-use euhedral_core::generics::LatticeSource;
 use euhedral_gpu::cuda::{CudaGpu, CudaModule, CudaStream};
 use euhedral_gpu::{Gpu, StreamOptions};
-use euhedral_graph::{Completions, LanePool};
+use euhedral_graph::LanePool;
 use euhedral_inference_cuda::math::MathLibraries;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, HostWeightsArena};
 use euhedral_inference_quantization::kernels::{Compiled, Module, ModuleOptions, Modules};
@@ -34,6 +33,10 @@ use euhedral_inference_quantization::mtp::train::progress::Update;
 use euhedral_inference_quantization::mtp::train::settings::Window;
 use euhedral_inference_quantization::mtp::train::window::{Addresses, Mode, plan};
 use euhedral_inference_quantization::mtp::{Config, Drafter, DrafterKernels, Shape};
+use euhedral_inference_quantization::{ChainPool, chain_pool};
+use euhedral_inference_runtime::{Handoff, HostRuntime};
+use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_io::AsyncIoOptions;
 use support::gaussians;
 
 const HIDDEN: u32 = 32;
@@ -100,7 +103,8 @@ struct Rig {
     math: Arc<MathLibraries>,
     train: Arc<Compiled<CudaModule>>,
     drafter: Arc<Compiled<CudaModule>>,
-    completions: Arc<Completions>,
+    chains: Arc<ChainPool>,
+    _host: Arc<HostRuntime>,
     streams: Vec<CudaStream>,
 }
 
@@ -208,7 +212,7 @@ impl Rig {
             arena,
             buffers: owned,
             table,
-            completions: Arc::clone(&self.completions),
+            pool: Arc::clone(&self.chains),
             keep: Keep::new(
                 Arc::clone(&self.gpu),
                 Arc::clone(&self.pool),
@@ -233,36 +237,21 @@ impl Rig {
         }
     }
 
-    /// Runs `start` and pumps the lattice until its `done` has run.
+    /// Runs `start` and waits for its `done` to have run.
     fn wait<T: Send + 'static>(
         &self,
         start: impl FnOnce(Box<dyn FnOnce(Finished<TrainLane, T>) + Send>),
     ) -> (TrainLane, T) {
-        let slot: Arc<Mutex<Option<Finished<TrainLane, T>>>> = Arc::new(Mutex::new(None));
+        let slot = Handoff::<Finished<TrainLane, T>>::new();
         let sink = Arc::clone(&slot);
-        start(Box::new(move |finished| *sink.lock().unwrap() = Some(finished)));
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            self.completions.reap();
-            self.completions.pull(
-                &mut |mut frame| {
-                    frame.execute().unwrap();
-                    frame.do_finally();
-                },
-                &mut |_| false,
-                u64::MAX,
-            );
-            if let Some(finished) = slot.lock().unwrap().take() {
-                let value = finished
-                    .result
-                    .unwrap_or_else(|error| panic!("the call failed: {error}"));
-                return (finished.lane, value);
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the call never finished: its retirement did not arrive"
-            );
-        }
+        start(Box::new(move |finished| sink.send(finished)));
+        let finished = slot
+            .wait(Duration::from_secs(60))
+            .expect("the call never finished: its retirement did not arrive");
+        let value = finished
+            .result
+            .unwrap_or_else(|error| panic!("the call failed: {error}"));
+        (finished.lane, value)
     }
 
     fn read(&self, lane: TrainLane, address: u64, bytes: usize) -> (TrainLane, Vec<u8>) {
@@ -325,7 +314,15 @@ fn rig() -> Rig {
     let (pool, streams) = gpu
         .open_lanes(&["lane", "direct"], StreamOptions::default())
         .expect("two lanes open");
-    let completions = Completions::new(&pool);
+    let host = Arc::new(
+        HostRuntime::start(
+            &Settings::with_model(ModelSettings::default()),
+            AsyncIoOptions::default(),
+            |frame, _| drop(frame),
+        )
+        .expect("the host runtime starts"),
+    );
+    let chains = chain_pool(&host, &gpu, &pool, 1).expect("the chain pool attaches");
     Rig {
         gpu,
         pool,
@@ -333,7 +330,8 @@ fn rig() -> Rig {
         math,
         train,
         drafter: drafter_module,
-        completions,
+        chains,
+        _host: host,
         streams,
     }
 }

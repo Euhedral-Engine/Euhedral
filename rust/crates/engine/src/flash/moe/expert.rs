@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use euhedral_graph::{DeviceQueue, Stage, StageCx, StageError, Submitted};
+use euhedral_graph::{Stage, StageCx, StageError, Submitted, Timeline};
 
 use super::block::BlockPlan;
 use super::host::{MoeHost, MoeWork};
@@ -126,10 +126,12 @@ impl<Q: MoeHost> Stage<Q> for MoeExpert {
         })
     }
 
-    fn abandoned(&self, quantum: &Q, home: &dyn DeviceQueue) {
+    fn abandoned(&self, quantum: &Q, home: Option<&(dyn Timeline + 'static)>) {
         // The home lane retires behind work that failed after it was queued on another lane, so that the device has
         // stopped reading the leases kept for retirement.
-        quantum.await_unmarked(home);
+        if let Some(home) = home {
+            quantum.await_unmarked(home);
+        }
         if let Ok(plan) = quantum.block_plan() {
             plan.release_idle(self.index);
         }

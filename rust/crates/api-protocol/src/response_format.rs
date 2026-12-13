@@ -1,8 +1,8 @@
 //! A request's answer format: free text, any JSON object, or a JSON document of a schema.
 
 use crate::error::ApiError;
+use crate::fields::{check_keys, is_function_name, member};
 use crate::json::JsonValue;
-use crate::tool_calling::{check_keys, is_function_name, member};
 
 /// A request's answer format. A JSON format is enforced while sampling, by the schema's grammar; `strict: false` is
 /// enforced as well, since a schema that cannot be enforced is refused outright. `schema_param` names the schema's

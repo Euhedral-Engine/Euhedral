@@ -1,7 +1,7 @@
 use super::*;
-use crate::flash::block::ChunkAt;
-use crate::flash::linear::Expansion;
-use crate::flash::sequence::lines;
+use euhedral_inference_model::flash::buffers::Expansion;
+use euhedral_inference_model::flash::chunk::ChunkAt;
+use euhedral_inference_model::flash::sequence::lines;
 
 fn at(address: u64) -> DevicePtr {
     // SAFETY: the tests never dereference it.
@@ -50,7 +50,7 @@ fn body_on(device: Nvfp4Device) -> GdnBody {
         norm: weight(0x170000),
         out: nvfp4(0x180000),
     };
-    let state = GdnState {
+    let state = FlashGdnState {
         conv_history: at(0x190000),
         recurrent: at(0x1a0000),
     };

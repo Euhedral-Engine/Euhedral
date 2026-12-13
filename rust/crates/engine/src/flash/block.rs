@@ -10,89 +10,15 @@ use std::sync::Arc;
 
 use euhedral_graph::StageError;
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
+use euhedral_inference_model::flash::chunk::ChunkAt;
 
 use super::FlashError;
-use super::buffers::{FlashRegions, ScratchSizes, StreamShape};
 use super::hyper::{HyperScratch, HyperShape, HyperWeights};
-use super::linear::Expansion;
-use super::sequence::{Op, OpList, queue_all};
-use crate::stages::attention::KvSource;
-use crate::stages::{Launch, Quantum, fatal};
-
-/// Where a call's rows lie in their sequence, and the per-chunk device state of that sequence a token mixer reads. The
-/// sequence's owner makes it (for sparse attention from [`QsaState::begin_chunk`](super::qsa::state::QsaState) and the
-/// cache's page tables); a mixer with no state per position (GDN) ignores it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChunkAt {
-    /// The position of the call's first row in its sequence.
-    pub start: u32,
-    /// The device tables of the K and V page addresses of the layer's cache.
-    pub key_table: DevicePtr,
-    pub value_table: DevicePtr,
-    /// The slot (0 or 1) of the raw indexer tail the chunk reads; it writes the other.
-    pub tail_slot: u32,
-}
-
-impl Default for ChunkAt {
-    /// The first chunk of a sequence that has no cache: no page tables, which the mixers that need them refuse.
-    fn default() -> Self {
-        Self {
-            start: 0,
-            key_table: DevicePtr::NULL,
-            value_table: DevicePtr::NULL,
-            tail_slot: 0,
-        }
-    }
-}
-
-/// Where one chunk's rows lie in their sequence, for every layer that reads the cache: what the sequence's owner makes
-/// when it builds the chunk's quantum, and what [`BlockStage`] takes the layer's [`ChunkAt`] from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChunkPlacement {
-    start: u32,
-    tail_slot: u32,
-    /// The K and V page tables of each cache layer, by cache layer index.
-    tables: Vec<(DevicePtr, DevicePtr)>,
-}
-
-impl ChunkPlacement {
-    /// The placement of a chunk starting at `start`, reading raw tail slot `tail_slot` (0 or 1), over `tables`.
-    /// Refuses a slot that is neither.
-    pub fn new(start: u32, tail_slot: u32, tables: Vec<(DevicePtr, DevicePtr)>) -> Result<Self, FlashError> {
-        if tail_slot > 1 {
-            return Err(FlashError::refused(
-                "chunk placement",
-                format!("the raw tail has slots 0 and 1, not {tail_slot}"),
-            ));
-        }
-        Ok(Self {
-            start,
-            tail_slot,
-            tables,
-        })
-    }
-
-    /// The position of the chunk's first row.
-    pub fn start(&self) -> u32 {
-        self.start
-    }
-
-    /// The chunk of the cache layer `layer`: refuses a layer the placement has no tables for.
-    pub fn at(&self, layer: usize) -> Result<ChunkAt, String> {
-        let (key_table, value_table) = self.tables.get(layer).ok_or_else(|| {
-            format!(
-                "the chunk's placement has tables for {} cache layers, not layer {layer}",
-                self.tables.len()
-            )
-        })?;
-        Ok(ChunkAt {
-            start: self.start,
-            key_table: *key_table,
-            value_table: *value_table,
-            tail_slot: self.tail_slot,
-        })
-    }
-}
+use crate::flash::quantum::FlashQuantum;
+use crate::stages::{Launch, fatal};
+use euhedral_inference_model::flash::buffers::Expansion;
+use euhedral_inference_model::flash::buffers::{FlashRegions, ScratchSizes, StreamShape};
+use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
 
 /// What a block is called with.
 #[derive(Clone, Copy, Debug)]
@@ -141,7 +67,7 @@ fn require_hyper(stage: &'static str, hyper: &HyperShape, regions: &FlashRegions
 }
 
 /// The rows of `quantum`, within the regions' capacity.
-fn rows_of(quantum: &Quantum, regions: &FlashRegions) -> Result<u32, StageError> {
+fn rows_of(quantum: &FlashQuantum, regions: &FlashRegions) -> Result<u32, StageError> {
     let rows = quantum.rows_u32()?;
     if rows > regions.capacity_rows() {
         return Err(fatal(format!(
@@ -244,12 +170,12 @@ impl BlockStage {
     }
 }
 
-impl Launch for BlockStage {
-    fn idle(&self, quantum: &Quantum) -> bool {
+impl Launch<FlashQuantum> for BlockStage {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.regions)?;
         let chunk = self.chunk_of(quantum)?;
         let ops = self.ops_at(rows, kernels.exact_numerics(), chunk).map_err(fatal)?;
@@ -258,68 +184,13 @@ impl Launch for BlockStage {
 }
 
 impl BlockStage {
-    /// Where the quantum's rows lie: for a layer that reads the cache, the segment's start and its page tables from
-    /// the quantum's chunk placement, which a sequence's owner supplies with the position, the tail slot and the
-    /// tables. Without one, a launch knows no tail slot: the stage runs only the first chunk of a sequence (slot 0) from
-    /// the segment's view, and refuses a later one, because a stale tail would write wrong block keys.
-    fn chunk_of(&self, quantum: &Quantum) -> Result<ChunkAt, StageError> {
+    /// Where the quantum's rows lie: for a layer that reads the cache, the start and the page tables of the layer from
+    /// the quantum's chunk placement, which the sequence's owner supplies with the tail slot.
+    fn chunk_of(&self, quantum: &FlashQuantum) -> Result<ChunkAt, StageError> {
         let Some(layer) = self.kv_layer else {
             return Ok(ChunkAt::default());
         };
-        if let Some(placement) = quantum.chunk_placement() {
-            return placement.at(layer).map_err(fatal);
-        }
-        let segments = quantum.segments();
-        let tables = match segments {
-            [segment] => segment
-                .refs
-                .kv(KvSource::Base)
-                .map(|view| (view.key_table(layer), view.value_table(layer))),
-            _ => None,
-        };
-        let start = segments.first().map_or(0, |segment| segment.start_position);
-        self.place(segments.len(), start, tables).map_err(fatal)
-    }
-
-    /// The chunk of a launch of a cache layer's stage over `segments` segments, the first at `start_position`, whose
-    /// view of the cache gives `tables` (K and V) for the layer. Refuses a batch, a missing view or table, a position
-    /// of 32 bits or more, and a position past the first chunk.
-    fn place(
-        &self,
-        segments: usize,
-        start_position: u64,
-        tables: Option<(Option<DevicePtr>, Option<DevicePtr>)>,
-    ) -> Result<ChunkAt, String> {
-        let Some(layer) = self.kv_layer else {
-            return Ok(ChunkAt::default());
-        };
-        if segments != 1 {
-            return Err(format!(
-                "the block of a cache layer runs one sequence's chunk, the quantum has {segments} segments"
-            ));
-        }
-        let start = u32::try_from(start_position).map_err(|_| format!("position {start_position} exceeds 32 bits"))?;
-        let (keys, values) = tables.ok_or_else(|| "the quantum has no view of the cache".to_owned())?;
-        let table = |table: Option<DevicePtr>, name: &str| {
-            table.ok_or_else(|| format!("the cache has no {name} page table for layer {layer}"))
-        };
-        Ok(ChunkAt {
-            start,
-            key_table: table(keys, "K")?,
-            value_table: table(values, "V")?,
-            tail_slot: unsupplied_tail_slot(start)?,
-        })
-    }
-}
-
-/// The tail slot of a launch that is told none: only a sequence's first chunk has a known one.
-fn unsupplied_tail_slot(start: u32) -> Result<u32, String> {
-    if start == 0 {
-        Ok(0)
-    } else {
-        Err(format!(
-            "a launch at position {start} does not know the raw tail's slot: the sequence's owner supplies it"
-        ))
+        quantum.chunk_placement().at(layer).map_err(fatal)
     }
 }
 
@@ -347,12 +218,12 @@ impl EndInject {
     }
 }
 
-impl Launch for EndInject {
-    fn idle(&self, quantum: &Quantum) -> bool {
+impl Launch<FlashQuantum> for EndInject {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.regions)?;
         let op = self.op(rows).map_err(fatal)?;
         op.queue(kernels).map_err(fatal)
@@ -397,12 +268,12 @@ impl FinalMix {
     }
 }
 
-impl Launch for FinalMix {
-    fn idle(&self, quantum: &Quantum) -> bool {
+impl Launch<FlashQuantum> for FinalMix {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
         quantum.rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.regions)?;
         let ops = self.ops(rows, kernels.exact_numerics()).map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)

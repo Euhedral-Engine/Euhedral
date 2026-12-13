@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_inference_api_protocol::anthropic::MessagesRequest;
 use euhedral_inference_api_protocol::generation::{Defaults, GenerationRequest, Sampling};
@@ -39,6 +39,7 @@ use euhedral_inference_api_protocol::template::render;
 use euhedral_inference_api_protocol::{ApiError, map_chat, map_count_tokens, map_messages, map_responses};
 
 use crate::backend::{Backend, BackendError, EncodedPrompt, GenerationConfig, OutputSpec};
+use crate::endpoint::Endpoint;
 use crate::frames::once_or_refused;
 
 /// What a request that states nothing takes, and the server's budget for the completion: settings of the server.
@@ -109,21 +110,13 @@ impl Default for RequestDefaults {
 /// Where the frames of a chain go: the lattice's sink of the server. A frame the lattice refuses is dropped, which
 /// tells its work that it never ran.
 pub trait Publisher: Send + Sync + 'static {
-    fn publish(&self, frame: Box<dyn Frame>);
+    fn publish(&self, frame: FrameBox);
 }
 
 impl Publisher for QueueIngestSink {
-    fn publish(&self, frame: Box<dyn Frame>) {
+    fn publish(&self, frame: FrameBox) {
         drop(self.offer(frame));
     }
-}
-
-/// The generating endpoint a request addressed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Endpoint {
-    ChatCompletions,
-    Messages,
-    Responses,
 }
 
 /// What only one surface asks of its reply.
@@ -225,7 +218,7 @@ fn now_seconds() -> u64 {
 
 /// A frame of the chain: `work` runs on a worker with the chain's end, or, if the lattice refuses the frame, the end
 /// is told the server is shutting down.
-fn step(finish: Finish, work: impl FnOnce(Finish) + Send + 'static) -> Box<dyn Frame> {
+fn step(finish: Finish, work: impl FnOnce(Finish) + Send + 'static) -> FrameBox {
     once_or_refused(move |ran| {
         if ran {
             work(finish);
@@ -314,7 +307,7 @@ impl Planner {
 
     /// The chain of a generating request: returns its first frame, which the caller publishes. `outcome` is called
     /// once, with the plan or the error that ended the chain.
-    pub fn plan(&self, endpoint: Endpoint, body: Vec<u8>, outcome: Outcome<Planned>) -> Box<dyn Frame> {
+    pub fn plan(&self, endpoint: Endpoint, body: Vec<u8>, outcome: Outcome<Planned>) -> FrameBox {
         let kind = match endpoint {
             Endpoint::ChatCompletions => Kind::Chat,
             Endpoint::Messages => Kind::Messages,
@@ -324,15 +317,15 @@ impl Planner {
     }
 
     /// The chain of a `count_tokens` request: its first frame; `outcome` is called once with the prompt's token count.
-    pub fn count_tokens(&self, body: Vec<u8>, outcome: Outcome<usize>) -> Box<dyn Frame> {
+    pub fn count_tokens(&self, body: Vec<u8>, outcome: Outcome<usize>) -> FrameBox {
         self.parse(Kind::Count, body, Finish::Count(Guard(Some(outcome))))
     }
 
-    fn publish(&self, frame: Box<dyn Frame>) {
+    pub fn publish(&self, frame: FrameBox) {
         self.inner.publisher.publish(frame);
     }
 
-    fn parse(&self, kind: Kind, body: Vec<u8>, finish: Finish) -> Box<dyn Frame> {
+    fn parse(&self, kind: Kind, body: Vec<u8>, finish: Finish) -> FrameBox {
         let planner = self.clone();
         step(finish, move |finish| {
             let parsed = from_utf8(&body)
@@ -352,7 +345,7 @@ impl Planner {
         })
     }
 
-    fn map(&self, parsed: Parsed, finish: Finish) -> Box<dyn Frame> {
+    fn map(&self, parsed: Parsed, finish: Finish) -> FrameBox {
         let planner = self.clone();
         step(finish, move |finish| {
             let defaults = &planner.inner.defaults;
@@ -406,7 +399,7 @@ impl Planner {
         })
     }
 
-    fn grammar(&self, mapped: Mapped, finish: Finish) -> Box<dyn Frame> {
+    fn grammar(&self, mapped: Mapped, finish: Finish) -> FrameBox {
         let planner = self.clone();
         step(finish, move |finish| {
             let request = &mapped.request;
@@ -418,7 +411,7 @@ impl Planner {
         })
     }
 
-    fn template(&self, mapped: Mapped, grammar: Option<String>, finish: Finish) -> Box<dyn Frame> {
+    fn template(&self, mapped: Mapped, grammar: Option<String>, finish: Finish) -> FrameBox {
         let planner = self.clone();
         step(finish, move |finish| {
             let prompt = match render(&mapped.request.template, &mapped.request.thinking) {
@@ -457,7 +450,7 @@ impl Planner {
         grammar: Option<String>,
         encoded: EncodedPrompt,
         guard: Guard<Planned>,
-    ) -> Box<dyn Frame> {
+    ) -> FrameBox {
         let planner = self.clone();
         once_or_refused(move |ran| {
             if ran {

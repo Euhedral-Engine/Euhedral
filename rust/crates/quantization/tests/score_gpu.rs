@@ -15,17 +15,19 @@
 
 use std::f64::consts::TAU;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-use euhedral_core::generics::LatticeSource;
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{Gpu, StreamOptions};
-use euhedral_graph::Completions;
 use euhedral_inference_cuda::CudaLibrary;
+use euhedral_inference_quantization::chain_pool;
 use euhedral_inference_quantization::kernels::{ModuleOptions, Modules};
 use euhedral_inference_quantization::score::device::{Finished, Geometry, Refused, ScoreKernels, ScoreLane, ScoreRow};
 use euhedral_inference_quantization::score::summary::FIELDS;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
+use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_io::AsyncIoOptions;
 
 const VOCABULARY: usize = 1001;
 const ROWS: usize = 5;
@@ -143,37 +145,22 @@ fn row(case: &Case) -> ScoreRow {
     }
 }
 
-/// Runs one group on `lane`, pumping the lane's completions until it is done (a minute at most).
-fn run(completions: &Arc<Completions>, lane: ScoreLane, rows: Vec<ScoreRow>) -> (ScoreLane, Vec<f64>) {
-    let slot: Arc<Mutex<Option<Finished>>> = Arc::default();
+/// Runs one group on `lane`, waiting for the host runtime to deliver the lane's retirement until it is done (a minute at most).
+fn run(lane: ScoreLane, rows: Vec<ScoreRow>) -> (ScoreLane, Vec<f64>) {
+    let slot = Handoff::<Finished>::new();
     let sink = Arc::clone(&slot);
-    let begun = lane.score(rows, Box::new(move |finished| *sink.lock().unwrap() = Some(finished)));
+    let begun = lane.score(rows, Box::new(move |finished| sink.send(finished)));
     if let Err(refused) = begun {
         let Refused { error, .. } = *refused;
         panic!("the group was refused: {error}");
     }
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        completions.reap();
-        completions.pull(
-            &mut |mut frame| {
-                frame.execute().unwrap();
-                frame.do_finally();
-            },
-            &mut |_| false,
-            u64::MAX,
-        );
-        if let Some(finished) = slot.lock().unwrap().take() {
-            let values = finished
-                .result
-                .unwrap_or_else(|error| panic!("the group failed: {error}"));
-            return (finished.lane, values);
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the group never finished: its retirement did not arrive"
-        );
-    }
+    let finished = slot
+        .wait(Duration::from_secs(60))
+        .expect("the group never finished: its retirement did not arrive");
+    let values = finished
+        .result
+        .unwrap_or_else(|error| panic!("the group failed: {error}"));
+    (finished.lane, values)
 }
 
 fn close(label: &str, actual: f64, wanted: f64) {
@@ -196,17 +183,24 @@ fn rows_match_the_host_arithmetic_and_a_reused_lane_leaves_nothing_behind() {
     let (pool, mut streams) = gpu
         .open_lanes(&["score"], StreamOptions::default())
         .expect("a lane opens");
-    let completions = Completions::new(&pool);
+    let host = Arc::new(
+        HostRuntime::start(
+            &Settings::with_model(ModelSettings::default()),
+            AsyncIoOptions::default(),
+            |frame, _| drop(frame),
+        )
+        .expect("the host runtime starts"),
+    );
+    let chains = chain_pool(&host, &gpu, &pool, 1).expect("the chain pool attaches");
     let geometry = Geometry {
         vocabulary: VOCABULARY,
         record_bytes: 2 * (2 * VOCABULARY.div_ceil(2) + 4),
         group: ROWS,
     };
-    let lane =
-        ScoreLane::new(streams.remove(0), kernels, &library, geometry, Arc::clone(&completions)).expect("the lane");
+    let lane = ScoreLane::new(streams.remove(0), kernels, &library, geometry, Arc::clone(&chains)).expect("the lane");
 
     let cases = cases();
-    let (lane, values) = run(&completions, lane, cases.iter().map(row).collect());
+    let (lane, values) = run(lane, cases.iter().map(row).collect());
     assert_eq!(values.len(), ROWS * FIELDS);
     for (index, case) in cases.iter().enumerate() {
         for (field, wanted) in expected(case).into_iter().enumerate() {
@@ -221,7 +215,7 @@ fn rows_match_the_host_arithmetic_and_a_reused_lane_leaves_nothing_behind() {
     assert_eq!(values[3], 1.0, "the argmax of a tie is the first maximum on both sides");
 
     // The same lane again with a smaller group in another order: what the first group staged must not show.
-    let (lane, again) = run(&completions, lane, vec![row(&cases[3]), row(&cases[1])]);
+    let (lane, again) = run(lane, vec![row(&cases[3]), row(&cases[1])]);
     assert_eq!(again.len(), 2 * FIELDS);
     for (slot, source) in [3, 1].into_iter().enumerate() {
         for field in 0..FIELDS {

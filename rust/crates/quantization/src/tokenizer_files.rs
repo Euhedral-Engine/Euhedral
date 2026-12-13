@@ -4,10 +4,10 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use euhedral_inference_api_protocol::template::check_template_source;
 use euhedral_inference_edrl::{
     FOOTER_BYTES, TokenizerFooter, TokenizerSection, TokenizerTexts, encode_tokenizer_section,
 };
+use euhedral_inference_tokenizer::template::check_template_source;
 use euhedral_inference_tokenizer::{Tokenizer, chat_template};
 use serde_json::{Map, Value};
 

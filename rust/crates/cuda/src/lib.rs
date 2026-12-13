@@ -19,8 +19,12 @@
 //! point as a `pub` function-pointer field; clippy cannot see a call through a field, so `(api.euhedral_cuda_free)(p)`
 //! needs the same scoped allow by convention. Call the methods, which are banned, rather than the fields.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 mod device;
 mod error;
+pub mod flash_error;
+pub mod lanes;
 pub mod launch;
 mod library;
 pub mod math;
@@ -28,9 +32,10 @@ mod memory;
 pub mod ops;
 mod pool;
 pub mod released;
+pub mod shapes;
+pub mod types;
 
 /// The generated declarations of the C ABI (`cargo xtask bindings` rewrites this file).
-#[rustfmt::skip]
 #[allow(
     unsafe_op_in_unsafe_fn,
     missing_debug_implementations,
@@ -44,10 +49,10 @@ pub mod sys;
 
 pub use device::DeviceInfo;
 pub use error::CudaError;
-pub use launch::gdn::{ChunkControl, ConvolutionRecord, RecurrenceRecord};
 pub use library::CudaLibrary;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub use memory::PinnedRange;
 pub use memory::{AllocationId, ArenaRange, DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
 pub use ops::{KernelOps, LaneOps, SubmitMode};
 pub use pool::{PinnedPool, PoolGauges, PooledPinned};
+pub use types::{ChunkControl, ConvolutionRecord, RecurrenceRecord};

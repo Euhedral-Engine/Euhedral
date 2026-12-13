@@ -16,14 +16,15 @@ use std::collections::HashMap;
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::{ComponentGroup, FlashTensor, WeightLayout};
 
-use super::linear::Nvfp4Weight;
+use super::FlashError;
 use super::moe::ops::{nvfp4_bytes, nvfp4_pad_k};
-use super::{FlashError, Weight};
-use crate::formats::shapes::Launch;
-use crate::residency::flash::{FlashPlan, StorageClass};
 use crate::residency::loader::{self, Piece};
-use crate::residency::offload::HOST_ALIGNMENT;
-use crate::residency::planner::{ARENA_ALIGNMENT, Placement, PlacementSource, Tier};
+use euhedral_inference_cuda::shapes::Launch;
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Weight;
+use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
+use euhedral_inference_model::residency::flash::{FlashPlan, StorageClass};
+use euhedral_inference_model::residency::placement::{ARENA_ALIGNMENT, Placement, PlacementSource, Tier};
 
 const OP: &str = "flash weights";
 

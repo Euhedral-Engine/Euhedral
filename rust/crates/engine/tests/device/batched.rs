@@ -8,7 +8,6 @@
 //! the owner of every sequence: it reserves the cache rows, uploads the input record, starts a quantum, waits for its
 //! retirement, reads the results and commits.
 
-#![allow(dead_code, reason = "the rig of the capture tests, of which these tests use a part")]
 #![allow(clippy::print_stderr, reason = "a test reports what it skipped")]
 #![allow(
     clippy::unwrap_used,
@@ -31,44 +30,43 @@ use crate::common;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::mem;
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_gpu::Ran;
 use euhedral_gpu::cuda::CudaQueue;
-use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, GraphRuntime, Lake, LanePool, Marker, QuantumOutcome, RetryCounts, UnitGuard,
-};
+use euhedral_graph::{LanePool, Marker, QuantumOutcome};
+use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, LaneOps, PinnedPool, SubmitMode};
-use euhedral_inference_engine::Handoff;
-use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
 use euhedral_inference_engine::generation::{Accepted, accept};
-use euhedral_inference_engine::lattice_config;
-use euhedral_inference_engine::model::{
-    LayerIndex, LayerKind, MTP_ATTENTION_PACK, ModelConfig, Residence, Role, WeightRef, object_key,
-};
 use euhedral_inference_engine::plan::{Formats, Plan, WeightLookup};
 use euhedral_inference_engine::quantum::Executor;
-use euhedral_inference_engine::residency::planner::{ResidencyPlan, nvfp4, plan as residency_plan};
+use euhedral_inference_engine::runtime::GraphSeat;
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::SelectionPool;
 use euhedral_inference_engine::stages::sampling::token_of;
 use euhedral_inference_engine::stages::{
-    DraftSeed, DraftTokenWrite, InputRecordRef, LaneTable, Outcome as Conclusion, Part, PlaceProbe, Quantum,
-    QuantumError, QuantumKind, SequenceRefs,
+    DenseQuantum, InputRecordRef, LaneTable, Outcome as Conclusion, Part, PlaceProbe, QuantumError, QuantumKind,
+    SequenceRefs,
 };
-use euhedral_inference_engine::state::attention::AttentionScratch;
-use euhedral_inference_engine::state::gdn::GdnStates;
-use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
-use euhedral_inference_engine::state::released::ReleasedBuffers;
-use euhedral_inference_engine::state::{SequenceDevice, SequenceId, SequenceState};
-use euhedral_inference_engine::workspace::{BufferSlot, Workspace, WorkspaceRows};
-use euhedral_inference_settings::{KvFormat, ModelSettings, Settings, TrellisKernelSettings};
+use euhedral_inference_engine::state::SequenceState;
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
+use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency_plan};
+use euhedral_inference_model::state::attention::AttentionScratch;
+use euhedral_inference_model::state::gdn::GdnStates;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
+use euhedral_inference_model::state::{SequenceDevice, SequenceId};
+use euhedral_inference_model::weights::MTP_ATTENTION_PACK;
+use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef, object_key};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_settings::{KvFormat, TrellisKernelSettings};
 use linear_gpu::Artifact;
 
 /// Layers of the reduced model: the artifact's layers 0 to 3.
@@ -225,13 +223,11 @@ struct World {
     typed: Typed,
     table: LaneTable,
     pool: Arc<LanePool>,
-    runtime: GraphRuntime,
+    seat: GraphSeat,
     workspace: Arc<Workspace>,
     pinned: Arc<PinnedPool>,
     released: Arc<ReleasedBuffers>,
-    lattice: Arc<ControlPlaneLattice>,
-    lake: Arc<Lake>,
-    unit: Option<UnitGuard>,
+    host: Arc<HostRuntime>,
     /// The weights the plan addresses: the last world to end frees them.
     _model: Arc<Model>,
 }
@@ -256,24 +252,8 @@ impl World {
         let typed = Typed::plain(&library, width + 1, 8192);
         let table = typed.table.clone();
         let pool = Arc::clone(&typed.queues);
-        let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).unwrap();
-        let lake = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        let completions = Completions::new(&pool);
-        lattice
-            .add_upstream(Arc::clone(&completions) as Arc<dyn LatticeSource>)
-            .unwrap();
-        let runtime = GraphRuntime {
-            stages: Arc::clone(&lake) as Arc<dyn FrameSink>,
-            completions,
-            lanes: Arc::clone(&pool),
-            retries: Arc::new(RetryCounts::default()),
-            retry_backstop: DEFAULT_RETRY_BACKSTOP,
-        };
+        let host = typed::host();
+        let seat = typed.seat(&host);
         let nvfp4_native = residency
             .device
             .iter()
@@ -296,7 +276,6 @@ impl World {
             ..residency.rows
         };
         let workspace = Arc::new(Workspace::allocate(&library, &config, rows, &regions).unwrap());
-        let unit = lake.admit().unwrap();
         Some(World {
             _model: model,
             pinned: PinnedPool::new(&library, 64 << 20),
@@ -308,18 +287,14 @@ impl World {
             typed,
             table,
             pool,
-            runtime,
+            seat,
             workspace,
-            lattice,
-            lake,
-            unit: Some(unit),
+            host,
         })
     }
 
-    fn close(mut self) {
-        drop(self.unit.take());
-        self.lake.complete_gracefully();
-        self.lattice.close();
+    fn close(self) {
+        self.host.close();
         self.typed.sync();
     }
 
@@ -393,7 +368,7 @@ impl World {
 }
 
 /// A retired quantum and how it ended.
-type Retired = (Quantum, QuantumOutcome);
+type Retired = (DenseQuantum, QuantumOutcome);
 
 /// The longest a device test waits for one retirement; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
@@ -439,7 +414,6 @@ enum Step {
         rows: usize,
         commit: usize,
     },
-    Draft,
     /// A verification of `rows` rows (the drafts are the tokens after the first) that commits the rows greedy
     /// acceptance resolves.
     Greedy(usize),
@@ -451,10 +425,9 @@ fn token(position: u64) -> u32 {
 
 /// A quantum built for a step, with what the owner keeps until it retires.
 struct Built {
-    quantum: Quantum,
+    quantum: DenseQuantum,
     step: Step,
     start: u64,
-    drafting: bool,
     logits_rows: usize,
     retained: KvRetained,
     tokens: Vec<u32>,
@@ -467,12 +440,10 @@ struct Run {
     steps: Arc<Steps>,
     started: usize,
     base_next: u64,
-    mtp_next: u64,
     /// Rows each GDN layer replays first, from a partial acceptance.
     replay: Vec<u32>,
-    ids: DeviceBuffer,
-    /// Quanta that ran as one launch of a recorded graph: decode, verification, draft.
-    replayed: [usize; 3],
+    /// Quanta that ran as one launch of a recorded graph: decode, verification.
+    replayed: [usize; 2],
     /// Quanta that recorded a graph as they ran.
     recorded: usize,
     /// Quanta that had a capture key.
@@ -492,7 +463,7 @@ impl Run {
         let again = Arc::clone(&steps);
         let executor = Executor::new(
             Arc::clone(&world.plan),
-            &world.runtime,
+            &world.seat,
             world.plan.fan_out_width(),
             Arc::clone(&world.typed.gpu),
             captures,
@@ -502,43 +473,20 @@ impl Run {
             },
         )
         .unwrap();
-        let ids_bytes: Vec<u8> = (0..131_072u32).flat_map(|row| (row * 2).to_ne_bytes()).collect();
-        let ids = {
-            let buffer = DeviceBuffer::alloc(&world.library, ids_bytes.len()).unwrap();
-            world.on_owner_host(|| buffer.copy_from_host(0, &ids_bytes)).unwrap();
-            buffer
-        };
         Run {
             sequence: world.sequence(),
             executor,
             steps,
             started: 0,
             base_next: 0,
-            mtp_next: 0,
             replay: Vec::new(),
-            ids,
-            replayed: [0; 3],
+            replayed: [0; 2],
             recorded: 0,
             keyed: 0,
             pdl: false,
             tokens: None,
             high: 0,
         }
-    }
-
-    /// Moves the base cache to `position` without computing anything: the rows are reserved and committed, their
-    /// contents are whatever the device memory held.
-    fn skip_to(&mut self, world: &World, position: u64) {
-        let mut retained = KvRetained::default();
-        let cache = &mut self.sequence.kv;
-        let start = cache.submitted();
-        world.on_owner(|lane| cache.reserve(lane, &world.pinned, start, position - start, &mut retained));
-        cache.appended(position - start).unwrap();
-        cache.commit(position - start).unwrap();
-        // The reservation was this cache's call for the next quantum's references: claim it.
-        drop(self.sequence.refs(KvSource::Base).unwrap());
-        self.base_next = position;
-        drop(retained);
     }
 
     /// Prefills the base cache up to `position` in quanta of at most 256 rows.
@@ -556,18 +504,12 @@ impl Run {
             Step::Prefill(rows) => (QuantumKind::Prefill, rows),
             Step::Decode => (QuantumKind::Decode, 1),
             Step::Verify { rows, .. } | Step::Greedy(rows) => (QuantumKind::Verify, rows),
-            Step::Draft => (QuantumKind::Draft, 1),
         };
-        let drafting = kind == QuantumKind::Draft;
-        let start = if drafting { self.mtp_next } else { self.base_next };
+        let start = self.base_next;
         // The owner reserves the rows the quantum appends, and records the marker of that work.
         let mut retained = KvRetained::default();
         let marker = {
-            let cache = if drafting {
-                self.sequence.mtp_kv.as_mut().unwrap()
-            } else {
-                &mut self.sequence.kv
-            };
+            let cache = &mut self.sequence.kv;
             let ((), marker) =
                 world.submit_owner(|lane| cache.reserve(lane, &world.pinned, start, rows as u64, &mut retained));
             cache.appended(rows as u64).unwrap();
@@ -578,10 +520,9 @@ impl Run {
         } else {
             Vec::new()
         };
-        let source = if drafting { KvSource::Mtp } else { KvSource::Base };
         let refs: SequenceRefs = self
             .sequence
-            .refs(source)
+            .refs(KvSource::Base)
             .unwrap()
             .ordered_after(marker, &world.pool)
             .with_replay_rows(replay);
@@ -595,7 +536,7 @@ impl Run {
             .take()
             .unwrap_or_else(|| (0..rows as u64).map(|row| token(start + row)).collect());
         self.high = self.high.max(start + rows as u64);
-        let mut quantum = Quantum::new(
+        let mut quantum = DenseQuantum::new(
             kind,
             rows,
             InputRecordRef::new(start),
@@ -617,20 +558,8 @@ impl Run {
         if logits_rows > 0 {
             quantum = quantum.with_selection_lease(self.sequence.selections.acquire().unwrap());
         }
-        let draft = self.sequence.device.scratch.draft().unwrap();
         if kind == QuantumKind::Prefill {
             quantum = quantum.seeding_draft().unwrap();
-        }
-        if drafting {
-            // A recursive draft seeds from the same rows every time, so its key repeats.
-            quantum = quantum
-                .with_draft_seed(DraftSeed::Address(draft.seed_rows.ptr()))
-                .unwrap()
-                .with_draft_token_write(DraftTokenWrite {
-                    slot: 1,
-                    ids: self.ids.ptr(),
-                })
-                .unwrap();
         }
         // The input record's upload, ahead of the quantum's first stage.
         let ((), prepared) = world.submit_owner(|lane| quantum.prepare(&world.pinned, lane));
@@ -639,7 +568,6 @@ impl Run {
             quantum,
             step,
             start,
-            drafting,
             logits_rows,
             retained,
             tokens,
@@ -657,7 +585,6 @@ impl Run {
             quantum,
             step,
             start,
-            drafting,
             logits_rows,
             retained,
             tokens,
@@ -677,7 +604,6 @@ impl Run {
         let kind_index = match step {
             Step::Decode => Some(0),
             Step::Verify { .. } | Step::Greedy(_) => Some(1),
-            Step::Draft => Some(2),
             Step::Prefill(_) => None,
         };
         let ran = quantum.graph_run();
@@ -689,7 +615,7 @@ impl Run {
         let keys: Vec<u64> = (0..logits_rows)
             .map(|row| quantum.selection().unwrap().key(row).unwrap())
             .collect();
-        let width = if drafting { 131_072 } else { config.vocab_size };
+        let width = config.vocab_size;
         let logits = if logits_rows == 0 {
             Vec::new()
         } else {
@@ -721,11 +647,6 @@ impl Run {
                 self.committed_verify(config, rows, commit);
                 commit
             }
-            Step::Draft => {
-                self.sequence.mtp_kv.as_mut().unwrap().commit(1).unwrap();
-                self.mtp_next += 1;
-                1
-            }
         };
         drop(quantum);
         drop(retained);
@@ -753,6 +674,7 @@ impl Run {
     /// Ends the run: the sequence closes with no quantum in flight, and its graphs go with the executor.
     fn close(self, world: &World) {
         let Run { sequence, executor, .. } = self;
+        executor.drain_graphs();
         executor.clear_graphs();
         drop(executor);
         sequence.close().unwrap();
@@ -782,7 +704,7 @@ impl Runner {
         let again = Arc::clone(&steps);
         let executor = Executor::new(
             Arc::clone(&world.plan),
-            &world.runtime,
+            &world.seat,
             world.plan.fan_out_width(),
             Arc::clone(&world.typed.gpu),
             0,
@@ -800,7 +722,7 @@ impl Runner {
     }
 
     /// Runs `quantum` to its retirement.
-    fn run(&mut self, quantum: Quantum) -> Retired {
+    fn run(&mut self, quantum: DenseQuantum) -> Retired {
         let waiting = self.steps.arm(self.started);
         self.started += 1;
         let started = self
@@ -892,7 +814,12 @@ impl Run {
 
 /// Runs one batched verification of `members` (one per run, in order) and commits what each completed member's owner
 /// would. Returns the batch's quantum, kept to read its conclusions, and each segment's outcome.
-fn batch(world: &World, runner: &mut Runner, runs: &mut [Run], members: &[Member]) -> (Quantum, Vec<SegmentOutcome>) {
+fn batch(
+    world: &World,
+    runner: &mut Runner,
+    runs: &mut [Run],
+    members: &[Member],
+) -> (DenseQuantum, Vec<SegmentOutcome>) {
     assert_eq!(runs.len(), members.len());
     let mut parts = Vec::new();
     let mut retained = Vec::new();
@@ -908,7 +835,7 @@ fn batch(world: &World, runner: &mut Runner, runs: &mut [Run], members: &[Member
         row_exact: true,
         prompt: false,
     };
-    let mut quantum = Quantum::batch(
+    let mut quantum = DenseQuantum::batch(
         parts,
         Arc::clone(&world.workspace),
         mode,
@@ -1291,7 +1218,7 @@ fn a_batch_refuses_what_is_for_one_sequence_and_one_sequence_under_two_ids() {
         prompt: false,
     };
     let make = |parts: Vec<Part>| {
-        Quantum::batch(
+        DenseQuantum::batch(
             parts,
             Arc::clone(&world.workspace),
             mode,
@@ -1356,7 +1283,7 @@ fn each_member_of_a_batch_holds_its_own_count_in_flight() {
     let mut second = prefilled(&world, 411);
     let (a, keep_a, _) = first.part(&world, 0, &Member::all(2));
     let (b, keep_b, _) = second.part(&world, 1, &Member::all(2));
-    let mut quantum = Quantum::batch(
+    let mut quantum = DenseQuantum::batch(
         vec![a, b],
         Arc::clone(&world.workspace),
         mode,
@@ -1408,7 +1335,7 @@ fn each_part_of_a_batch_keeps_its_own_sequences_place() {
         .with_probe_place(&orders_b)
         .into_part(SequenceId(1), cancel())
         .unwrap();
-    let mut quantum = Quantum::batch(
+    let mut quantum = DenseQuantum::batch(
         vec![a, b],
         Arc::clone(&world.workspace),
         mode,

@@ -9,7 +9,7 @@ use std::fmt::{self, Debug, Formatter};
 #[cfg(unix)]
 use std::io;
 
-use crate::{EXIT_SIGINT, EXIT_SIGTERM};
+use crate::exit_codes::{EXIT_SIGINT, EXIT_SIGTERM};
 
 /// The handlers, installed. [`wait`](Signals::wait) blocks the calling (main) thread until the first stop request.
 #[cfg(unix)]

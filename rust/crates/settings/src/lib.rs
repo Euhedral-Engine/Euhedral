@@ -15,17 +15,20 @@
 //!
 //! The key layout is that of `config/euhedral.example.yaml`.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 mod loader;
 mod model;
 mod retired;
 mod single_term;
 mod sizes;
+mod variable;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-pub use loader::{SettingsError, SettingsErrors, known_keys, variable_name};
+pub use loader::{SettingsError, SettingsErrors, known_keys};
 pub use model::{
     Auto, BatchingSettings, ChunkedWarps, ContextSettings, CpuList, FUSED_VERIFY_ROWS, FusedVerifyFrom,
     GdnPromptRecurrence, GraphKernelSettings, HostLayerCompute, HostLayersSettings, HostSettings, KernelSettings,
@@ -36,6 +39,7 @@ pub use model::{
 pub use retired::{key_message as retired_key_message, message as retired_message};
 pub use single_term::{ProjectionKind, SingleTermMask};
 pub use sizes::{ByteSize, parse_duration};
+pub use variable::variable_name;
 
 /// The configuration file named by `--config <path>` or `--config=<path>` in `args`, else by `EUHEDRAL_CONFIG`; `None`
 /// when neither is given, which means the settings come from variables alone. A `--config=` argument that is not valid

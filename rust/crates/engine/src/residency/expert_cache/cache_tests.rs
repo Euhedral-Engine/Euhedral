@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Failure, Frame};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_graph::{LaneId, Marker, QueueId};
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_graph::{LaneId, Marker, QueueId, WorkPool, WorkSource};
 use euhedral_inference_edrl::{
     ComponentGroup, ExpertBank, ExpertProjection, ExpertRecord, TensorDataType, WeightFormat, WeightLayout,
 };
@@ -29,12 +30,14 @@ use euhedral_memory::{LocationKind, LocationSpec, OwnerSpec, Planner, Priority, 
 
 use super::host::{CopyJob, CopyLane, DeviceSlots, Frames, SubmitFailure};
 use super::owner::{Reply, Request};
+use super::source::{TurnFrame, TurnPool, TurnSpec};
 use super::{CacheConfig, CacheError, ExpertCache, ExpertLease, Listener, Outcome};
-use crate::handoff::Handoff;
+use crate::frames::Task;
 use crate::residency::experts::{
     ExpertError, ExpertId, ExpertLayout, ExpertStore, FileRecordSource, HostArena, PartPort, RamTier, WritePart,
 };
-use crate::runtime::lattice_config;
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::lattice_config;
 
 const RECORD: u64 = 4096;
 const EXPERTS: u32 = 6;
@@ -53,6 +56,11 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+/// Runs `frame` as a worker does: it executes, then finishes.
+fn run(frame: FrameBox) {
+    DefaultExecutor::new().run(frame);
+}
+
 fn id(expert: u32) -> ExpertId {
     ExpertId { bank: 0, expert }
 }
@@ -68,6 +76,8 @@ struct Held {
 struct FakePort {
     bytes: Vec<u8>,
     held: Mutex<VecDeque<Held>>,
+    /// Whether the next start of a read panics, before the load it belongs to exists.
+    panic_start: AtomicBool,
 }
 
 impl FakePort {
@@ -95,12 +105,11 @@ impl FakePort {
             Ok(len)
         };
         let filled = result.as_ref().map_or(0, |&moved| moved);
-        let mut frame = then(IoDoneOwned {
+        run(then(IoDoneOwned {
             buf: Some(memory),
             result,
             filled,
-        });
-        frame.execute().expect("the frame runs");
+        }));
     }
 
     fn release_all(&self) {
@@ -118,6 +127,9 @@ impl PartPort for FakePort {
         memory: WritePart,
         then: Continuation<IoDoneOwned<WritePart>>,
     ) -> io::Result<()> {
+        if self.panic_start.swap(false, Ordering::SeqCst) {
+            panic!("the port's start of a read panicked");
+        }
         locked(&self.held).push_back(Held { offset, memory, then });
         Ok(())
     }
@@ -129,13 +141,11 @@ impl PartPort for FakePort {
 
 // ---------------------------------------------------------------- the fake lane
 
-/// Holds what the cache publishes: frames for the lake, frames that wait for a copy's retirement and frames that wait
+/// Holds what the cache publishes: frames for the pool, frames that wait for a copy's retirement and frames that wait
 /// for room, and answers the submissions as a test says.
 struct FakeLane {
     queue: QueueId,
     state: Mutex<LaneState>,
-    /// Lake units admitted and not yet dropped.
-    units: Arc<AtomicUsize>,
 }
 
 /// What one copy was asked to do: its destination, the bytes it would read, and what it waits behind.
@@ -147,13 +157,12 @@ struct Submission {
 
 #[derive(Default)]
 struct LaneState {
-    offered: VecDeque<Box<dyn Frame>>,
-    after: VecDeque<(Marker, Box<dyn Frame>)>,
-    room: VecDeque<Box<dyn Frame>>,
+    offered: VecDeque<Task>,
+    after: VecDeque<(Marker, Task)>,
+    room: VecDeque<Task>,
     submitted: Vec<Submission>,
     busy: usize,
     refuse: bool,
-    refuse_admit: bool,
     /// How many of the next submissions queue the copy and then fail with no marker.
     uncertain: usize,
     /// How many of the next marks find the lane full.
@@ -162,17 +171,8 @@ struct LaneState {
     mark_refuse: bool,
     /// The values of the markers the lane has made.
     issued: u64,
-    /// Whether the lake's hand-off of a frame, or the admission of a unit, panics.
+    /// Whether the hand-off of a frame to the pool panics.
     panic_offer: bool,
-    panic_admit: bool,
-}
-
-struct Unit(Arc<AtomicUsize>);
-
-impl Drop for Unit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 impl FakeLane {
@@ -185,52 +185,41 @@ impl FakeLane {
         take(&mut locked(&self.state))
     }
 
-    /// Runs what the cache offered to the lake, including what that offers in turn.
+    /// Runs what the cache offered to the pool, including what that offers in turn.
     fn run_offered(&self) {
-        while let Some(mut frame) = self.next(|state| state.offered.pop_front()) {
-            frame.execute().expect("the frame runs");
+        while let Some(frame) = self.next(|state| state.offered.pop_front()) {
+            run(frame.into_box());
         }
     }
 
     /// Retires every submitted copy.
     fn retire_all(&self) {
-        while let Some((_, mut frame)) = self.next(|state| state.after.pop_front()) {
-            frame.execute().expect("the frame runs");
+        while let Some((_, frame)) = self.next(|state| state.after.pop_front()) {
+            run(frame.into_box());
         }
     }
 
     fn run_room(&self) {
-        while let Some(mut frame) = self.next(|state| state.room.pop_front()) {
-            frame.execute().expect("the frame runs");
+        while let Some(frame) = self.next(|state| state.room.pop_front()) {
+            run(frame.into_box());
         }
     }
 }
 
 impl Frames for FakeLane {
-    fn offer(&self, frame: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
+    fn offer(&self, task: Task) -> bool {
         let mut state = locked(&self.state);
         if state.panic_offer {
             drop(state);
-            drop(frame);
-            panic!("the lake's hand-off of a frame panicked");
+            drop(task);
+            panic!("the pool's hand-off of a frame panicked");
         }
-        state.offered.push_back(frame);
-        Ok(())
+        state.offered.push_back(task);
+        true
     }
 
-    fn after_marker(&self, marker: Marker, frame: Box<dyn Frame>) {
-        locked(&self.state).after.push_back((marker, frame));
-    }
-
-    fn admit(&self) -> Result<Box<dyn Send>, String> {
-        if locked(&self.state).panic_admit {
-            panic!("the lake's admission of a unit panicked");
-        }
-        if locked(&self.state).refuse_admit {
-            return Err("the lake is closed".to_owned());
-        }
-        self.units.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(Unit(Arc::clone(&self.units))))
+    fn after_marker(&self, marker: Marker, task: Task) {
+        locked(&self.state).after.push_back((marker, task));
     }
 }
 
@@ -272,8 +261,8 @@ impl CopyLane for FakeLane {
         Ok(Marker::new(self.queue, LaneId(0), state.issued))
     }
 
-    fn when_room(&self, frame: Box<dyn Frame>) {
-        locked(&self.state).room.push_back(frame);
+    fn when_room(&self, task: Task) {
+        locked(&self.state).room.push_back(task);
     }
 }
 
@@ -282,7 +271,7 @@ impl CopyLane for FakeLane {
 /// The downstream of the owner's source: it keeps the frames the source pushes, and the test runs them as a worker would.
 #[derive(Default)]
 struct FakeReceiver {
-    pushed: Mutex<VecDeque<Box<dyn Frame>>>,
+    pushed: Mutex<VecDeque<FrameBox>>,
 }
 
 impl FakeReceiver {
@@ -290,7 +279,7 @@ impl FakeReceiver {
         locked(&self.pushed).len()
     }
 
-    fn take(&self) -> Option<Box<dyn Frame>> {
+    fn take(&self) -> Option<FrameBox> {
         locked(&self.pushed).pop_front()
     }
 }
@@ -300,7 +289,7 @@ impl LatticeTerminal for FakeReceiver {
 }
 
 impl LatticeReceiver for FakeReceiver {
-    fn push(&self, frame: Box<dyn Frame>) {
+    fn push(&self, frame: FrameBox) {
         locked(&self.pushed).push_back(frame);
     }
 
@@ -346,15 +335,18 @@ struct Rig {
     lane: Arc<FakeLane>,
     /// The downstream of the owner's source, when the rig is its worker.
     worker: Arc<FakeReceiver>,
-    source: Arc<dyn LatticeSource>,
+    source: Arc<WorkSource<TurnFrame>>,
     artifact: Vec<u8>,
 }
 
-/// Hands the owner's source to the fake worker, as a lattice's attach does.
-fn to_the_fake_worker(worker: Arc<FakeReceiver>) -> impl FnOnce(Arc<dyn LatticeSource>) -> Result<(), String> {
-    move |source| {
-        source.add_downstream(worker as Arc<dyn LatticeReceiver>);
-        Ok(())
+/// Builds the owner's pool unattached and hands its source to the fake worker, as a lattice's attach does.
+fn to_the_fake_worker(worker: Arc<FakeReceiver>) -> impl FnOnce(TurnSpec) -> Result<TurnPool, String> {
+    move |spec| {
+        let pool = WorkPool::unattached(spec).map_err(|error| error.to_string())?;
+        for source in pool.sources() {
+            Arc::clone(source).add_downstream(Arc::clone(&worker) as Arc<dyn LatticeReceiver>);
+        }
+        Ok(pool)
     }
 }
 
@@ -452,7 +444,7 @@ impl Rig {
     fn build(
         settings: Settings,
         worker: Arc<FakeReceiver>,
-        attach: impl FnOnce(Arc<dyn LatticeSource>) -> Result<(), String>,
+        attach: impl FnOnce(TurnSpec) -> Result<TurnPool, String>,
     ) -> Result<Rig, CacheError> {
         let artifact: Vec<u8> = (0..(EXPERTS as usize + 1) * RECORD as usize)
             .map(|position| (position * 7) as u8)
@@ -473,6 +465,7 @@ impl Rig {
         let port = Arc::new(FakePort {
             bytes: artifact.clone(),
             held: Mutex::new(VecDeque::new()),
+            panic_start: AtomicBool::new(false),
         });
         let source =
             FileRecordSource::new(Arc::clone(&layout), Arc::clone(&port) as Arc<dyn PartPort>, 1).expect("a source");
@@ -500,7 +493,6 @@ impl Rig {
         let lane = Arc::new(FakeLane {
             queue: QueueId::next(),
             state: Mutex::new(LaneState::default()),
-            units: Arc::new(AtomicUsize::new(0)),
         });
         let config = CacheConfig {
             store,
@@ -517,9 +509,10 @@ impl Rig {
         };
         let attached = Arc::new(Mutex::new(None));
         let keep = Arc::clone(&attached);
-        let cache = ExpertCache::new(config, move |source| {
-            *locked(&keep) = Some(Arc::clone(&source));
-            attach(source)
+        let cache = ExpertCache::new(config, move |spec| {
+            let pool = attach(spec)?;
+            *locked(&keep) = pool.sources().first().cloned();
+            Ok(pool)
         })?;
         let source = locked(&attached).take().expect("the cache attached its source");
         Ok(Rig {
@@ -538,12 +531,10 @@ impl Rig {
     fn poll(&self) {
         for _ in 0..1000 {
             self.source.request(1);
-            let Some(mut frame) = self.worker.take() else {
+            let Some(frame) = self.worker.take() else {
                 return;
             };
-            frame.execute().expect("the frame runs");
-            // The executor sends a key home after the frame ran.
-            frame.recycle();
+            run(frame);
         }
         panic!("the owner's turns never ran out: a turn keeps posting a record for the next");
     }
@@ -615,11 +606,6 @@ fn a_resident_expert_is_leased_at_once_and_a_miss_after_its_load() {
     let stats = rig.cache.stats();
     assert_eq!((stats.misses, stats.hits, stats.transfers), (1, 1, 1));
     assert_eq!(stats.transferred_bytes, RECORD);
-    assert_eq!(
-        rig.lane.units.load(Ordering::SeqCst),
-        0,
-        "the load's lake unit ended with its copy"
-    );
 }
 
 #[test]
@@ -719,7 +705,6 @@ fn a_read_that_fails_fails_the_request_with_the_experts_name_and_frees_what_it_h
         other => panic!("expected a transfer failure, got {other:?}"),
     }
     assert_eq!(rig.cache.stats().failed_transfers, 1);
-    assert_eq!(rig.lane.units.load(Ordering::SeqCst), 0);
     drop(rig.lease(2));
 }
 
@@ -872,7 +857,7 @@ fn staging_buffers_in_use_hold_the_next_miss_until_a_copy_retires() {
 }
 
 #[test]
-fn closing_waits_for_the_load_in_flight_and_its_unit_ends_with_the_copy() {
+fn closing_waits_for_the_load_in_flight_until_its_copy_retires() {
     let rig = Rig::new(Settings::default());
     let (told, _) = rig.fetch(0);
     rig.port.release_all();
@@ -882,14 +867,12 @@ fn closing_waits_for_the_load_in_flight_and_its_unit_ends_with_the_copy() {
     let closed = rig.cache.close();
     rig.poll();
     assert!(!closed.is_set(), "the copy has not retired");
-    assert_eq!(rig.lane.units.load(Ordering::SeqCst), 1);
     rig.lane.retire_all();
     rig.poll();
     assert!(
         closed.wait(HANG).is_ok(),
         "the close was never told after the copy retired"
     );
-    assert_eq!(rig.lane.units.load(Ordering::SeqCst), 0);
     drop(told.lease());
 }
 
@@ -985,25 +968,6 @@ fn a_lease_fence_is_waited_for_by_the_next_copy_into_its_slot() {
         vec![fence],
         "the copy into the slot waits for the work that read it"
     );
-}
-
-#[test]
-fn a_lake_that_admits_no_unit_fails_the_request_with_the_experts_name_and_frees_the_slot() {
-    let rig = Rig::new(Settings {
-        device_slots: 1,
-        ..Settings::default()
-    });
-    locked(&rig.lane.state).refuse_admit = true;
-    let (told, _) = rig.fetch(2);
-    match told.failure() {
-        CacheError::Transfer { bank, expert, why } => {
-            assert_eq!((bank.as_str(), expert), ("experts", 2));
-            assert!(why.contains("closed"), "{why}");
-        }
-        other => panic!("expected a transfer failure, got {other:?}"),
-    }
-    locked(&rig.lane.state).refuse_admit = false;
-    drop(rig.lease(2));
 }
 
 #[test]
@@ -1161,13 +1125,12 @@ fn a_panic_applying_a_record_poisons_the_owner_and_every_request_is_told_the_err
         closed.wait(HANG).is_ok(),
         "the close never ended after a panic poisoned the owner"
     );
-    assert_eq!(rig.lane.units.load(Ordering::SeqCst), 0, "the load's unit never ended");
 }
 
 #[test]
 fn a_request_in_the_record_that_panicked_is_told_it_was_abandoned() {
     let rig = Rig::new(Settings::default());
-    locked(&rig.lane.state).panic_admit = true;
+    rig.port.panic_start.store(true, Ordering::SeqCst);
     let (told, _) = rig.fetch(0);
     assert!(matches!(told.failure(), CacheError::Abandoned { .. }));
     let (late, _) = rig.fetch(1);
@@ -1187,7 +1150,6 @@ fn a_listener_that_panics_does_not_stop_the_load_from_retiring_or_the_close_or_t
         closed.wait(HANG).is_ok(),
         "the close never ended after a listener panicked while a copy was submitted"
     );
-    assert_eq!(rig.lane.units.load(Ordering::SeqCst), 0, "the load's unit never ended");
     let (late, _) = rig.fetch(2);
     assert_eq!(
         late.failure(),
@@ -1212,36 +1174,6 @@ fn a_cache_whose_source_the_lattice_refuses_is_not_built() {
 }
 
 #[test]
-fn a_lake_whose_hand_off_panics_as_a_load_begins_does_not_leave_the_load_to_hang_the_close() {
-    let rig = Rig::new(Settings {
-        device_slots: 1,
-        tier_slots: Some(3),
-        ..Settings::default()
-    });
-    // Two experts through the one device slot leave the first in the host tier, whose load is then one frame.
-    drop(rig.lease(0));
-    drop(rig.lease(1));
-    locked(&rig.lane.state).panic_offer = true;
-    let (told, _) = rig.fetch(0);
-    assert!(
-        matches!(told.failure(), CacheError::Poisoned { .. }),
-        "the request of the load whose frame was lost was not told the poison"
-    );
-    assert_eq!(
-        rig.lane.units.load(Ordering::SeqCst),
-        0,
-        "the load whose read was never handed off still holds its unit"
-    );
-    locked(&rig.lane.state).panic_offer = false;
-    let closed = rig.cache.close();
-    rig.poll();
-    assert!(
-        closed.wait(HANG).is_ok(),
-        "the close never ended: a load whose read was never handed off was never ended"
-    );
-}
-
-#[test]
 fn a_record_posted_while_a_turn_frame_is_out_is_applied_by_the_next_visit_that_finds_it() {
     let rig = Rig::new(Settings {
         device_slots: 1,
@@ -1255,23 +1187,22 @@ fn a_record_posted_while_a_turn_frame_is_out_is_applied_by_the_next_visit_that_f
     rig.lane.run_offered();
     rig.lane.retire_all();
     rig.source.request(1);
-    let mut turn = rig
+    let turn = rig
         .worker
         .take()
         .expect("the submission is a record waiting: the turn frame is pushed");
-    turn.execute().expect("the turn runs");
     rig.source.request(1);
     assert_eq!(
         rig.worker.waiting(),
         0,
         "a second turn frame was pushed while one is out"
     );
-    turn.recycle();
+    run(turn);
     rig.source.request(1);
     assert_eq!(
         rig.worker.waiting(),
         1,
-        "the release the listener posted during the turn was stranded: the frame that came home pushed nothing"
+        "the release the listener posted during the turn was stranded: the frame that finished left nothing to push"
     );
     let (second, _) = rig.fetch(1);
     assert_eq!(
@@ -1286,11 +1217,8 @@ fn a_record_posted_while_a_turn_frame_is_out_is_applied_by_the_next_visit_that_f
 fn a_record_posted_from_outside_the_lattice_is_applied_by_a_worker_of_a_real_lattice() {
     let runtime = RuntimeSettings::with_model(ModelSettings::default());
     let lattice = ControlPlaneLattice::new(lattice_config(&runtime)).expect("the lattice starts");
-    let rig = Rig::build(Settings::default(), Arc::default(), |source| {
-        lattice
-            .add_upstream(source)
-            .map(drop)
-            .map_err(|error| error.to_string())
+    let rig = Rig::build(Settings::default(), Arc::default(), |spec| {
+        WorkPool::attached(&lattice, spec).map_err(|error| error.to_string())
     })
     .expect("the cache is built");
     let told = Handoff::<Outcome>::new();
@@ -1368,7 +1296,7 @@ fn a_request_posted_after_the_source_completed_is_told_closed_once_by_its_poster
 }
 
 #[test]
-fn a_retirement_frame_the_lake_drops_without_running_still_ends_the_load_and_the_close() {
+fn a_retirement_frame_the_pool_drops_without_running_still_ends_the_load_and_the_close() {
     let rig = Rig::new(Settings::default());
     let (told, _) = rig.fetch(0);
     rig.port.release_all();
@@ -1383,11 +1311,10 @@ fn a_retirement_frame_the_lake_drops_without_running_still_ends_the_load_and_the
         closed.wait(HANG).is_ok(),
         "the close never ended: the retirement frame was dropped and posted nothing"
     );
-    assert_eq!(rig.lane.units.load(Ordering::SeqCst), 0, "the load's unit never ended");
 }
 
 #[test]
-fn a_quarantine_frame_the_lake_drops_without_running_loses_the_slot() {
+fn a_quarantine_frame_the_pool_drops_without_running_loses_the_slot() {
     let rig = Rig::new(Settings {
         staging_slots: 1,
         ..Settings::default()

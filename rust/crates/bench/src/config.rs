@@ -16,16 +16,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use euhedral_inference_engine::sampling::{SamplingConfig, SamplingError};
-use euhedral_inference_quantization::rows::RowsError;
+use euhedral_inference_model::sampling::{SamplingConfig, SamplingError};
 use serde::Deserialize;
 use serde_json::Value;
-use thiserror::Error;
 
 use crate::cpus::{CpuSelection, CpuTopology, ResolvedCpus};
-use crate::prompt::PromptCorpus;
-use crate::prompt::words::DEFAULT_SEED;
+use crate::error::ConfigError;
 use crate::result::civil;
+use euhedral_inference_tokenizer::prompt::PromptCorpus;
+use euhedral_inference_tokenizer::prompt::words::DEFAULT_SEED;
 
 /// The longest sequence the engine keeps device memory for when the file does not say.
 pub const DEFAULT_MAX_CONTEXT_TOKENS: u32 = 32768;
@@ -34,19 +33,6 @@ pub const DEFAULT_KV_DEVICE_MINIMUM_TOKENS: u32 = 65536;
 
 /// The tokens a prefix scenario's request has after its shared prompt.
 pub const PREFIX_TAIL_TOKENS: usize = 16;
-
-/// Why a configuration or a command line was refused.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum ConfigError {
-    #[error("{0}")]
-    Invalid(String),
-}
-
-impl From<RowsError> for ConfigError {
-    fn from(error: RowsError) -> Self {
-        ConfigError::Invalid(error.to_string())
-    }
-}
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ConfigError> {
     Err(ConfigError::Invalid(message.into()))

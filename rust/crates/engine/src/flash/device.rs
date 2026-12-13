@@ -7,45 +7,42 @@
 //! of a request's first chunk, uploads the input record and frees what the caches let go of, all in one marked
 //! submission whose marker orders the graph behind it. The graph's retirement is posted to the owner.
 //!
-//! The quantum is the dense [`Quantum`] over a degenerate [`ModelConfig`] (no layers: only its vocabulary is read),
-//! because the Flash stages take everything else from the carrier they are given: the workspace's input record, the
-//! chunk placement, the n-gram rows and the MoE block.
+//! The quantum is a [`FlashQuantum`]: the workspace's input record, the chunk placement, the n-gram rows and the MoE
+//! block are all the Flash stages take from it. The workspace is sized over a [`ModelConfig`] with no layers, of which
+//! only the vocabulary matters.
 //!
 //! The sequence's state is allocated once and zeroed per request (the stages bake its addresses), and the cache's pages stay allocated between requests and are truncated
 //! at the next request's first chunk. The device allocations are plain allocations, not claims on the memory account.
 
 use std::fmt::{self, Debug, Display, Formatter};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use euhedral_core::generics::FrameSink;
-use euhedral_graph::{DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, QuantumOutcome, RetryCounts};
+use euhedral_graph::{LaneId, QuantumOutcome};
 use euhedral_inference_cuda::{DeviceBuffer, SubmitMode};
 use euhedral_inference_settings::KvFormat;
 
 use super::FlashError;
 use super::assembly::{Blueprint, Ingredients, ngram_ids, sequence_spec};
-use super::buffers::FlashRegions;
 use super::generate::{FlashOwner, Limits, Message, Retired, Score, Step, Stepper};
-use super::linear::Nvfp4Device;
 use super::moe::block::{MoeBlock, MoeStaging};
 use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
 use super::ple::PleRows;
-use super::seq_state::{SequenceLayout, SequenceState};
+use super::quantum::{FlashQuantum, Scoring};
 use super::startup::FlashModel;
 use super::step::{Buckets, FlashStep};
 use crate::generation::Address;
-use crate::model::ModelConfig;
-use crate::runtime::{Core, Units};
+use crate::runtime::Core;
 use crate::stages::sampling::{RowReadback, Selection};
-use crate::stages::{InputRecordRef, Outcome, Quantum, SequenceRefs, conclude};
-use crate::state::SequenceDevice;
-use crate::state::attention::AttentionScratch;
-use crate::state::gdn::GdnStates;
-use crate::state::kv::{KvCache, KvRetained};
-use crate::workspace::{Workspace, WorkspaceRows};
+use crate::stages::{Outcome, conclude};
+use euhedral_inference_model::config::ModelConfig;
+use euhedral_inference_model::flash::buffers::FlashRegions;
+use euhedral_inference_model::flash::seq_state::{SequenceLayout, SequenceState};
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::WorkspaceRows;
 
 const OP: &str = "flash device";
 
@@ -56,7 +53,7 @@ fn refuse<E: Display>(what: &'static str) -> impl FnOnce(E) -> FlashError {
     move |error| FlashError::refused(OP, format!("{what}: {error}"))
 }
 
-/// The configuration the dense carrier is built over: the vocabulary is the model's, every other size is the smallest
+/// The configuration the workspace is sized over: the vocabulary is the model's, every other size is the smallest
 /// positive one, and there are no layers (the Flash stages run on their own regions).
 fn carrier_config(vocabulary: usize) -> ModelConfig {
     ModelConfig {
@@ -99,7 +96,6 @@ pub struct DeviceStepper {
     state: SequenceState,
     workspace: Arc<Workspace>,
     config: Arc<ModelConfig>,
-    device: Arc<SequenceDevice>,
     selection: Arc<Selection>,
     readback: Arc<RowReadback>,
     buckets: Buckets,
@@ -110,9 +106,6 @@ pub struct DeviceStepper {
     // Freed after the graphs and the state that address them.
     _logits: DeviceBuffer,
     _regions: DeviceBuffer,
-    /// The unit admitted on the lakes: they take frames only while one is, so the stages of a quantum run only
-    /// while the stepper lives.
-    _units: Units,
 }
 
 impl Debug for DeviceStepper {
@@ -126,7 +119,6 @@ impl DeviceStepper {
     /// quantum is posted to `address`. Returns the stepper and the limits its owner admits requests by.
     pub(crate) fn new(model: &FlashModel, address: &Arc<OwnerAddress>) -> Result<(Self, Limits), FlashError> {
         let core = Arc::clone(model.core());
-        let units = core.admit().map_err(refuse("the lakes"))?;
         let library = &core.library;
         let config = model.artifact.config();
         let max_tokens = u32::try_from(model.plan.max_context_tokens)
@@ -197,29 +189,16 @@ impl DeviceStepper {
             )
             .map_err(refuse("the workspace"))?,
         );
-        let device = Arc::new(sequence_device(&core, &carrier)?);
         let selection = Arc::new(Selection::new(library, 1).map_err(refuse("the selection"))?);
         let readback = Arc::new(RowReadback::new(library, 1, vocabulary).map_err(refuse("the row readback"))?);
 
-        let runtime = GraphRuntime {
-            stages: Arc::clone(&core.stages) as Arc<dyn FrameSink>,
-            completions: Arc::clone(core.completions()),
-            lanes: Arc::clone(core.lanes()),
-            retries: Arc::new(RetryCounts::default()),
-            retry_backstop: DEFAULT_RETRY_BACKSTOP,
-        };
+        let seat = core.graph_seat();
         let retiring = Arc::clone(address);
-        let step = FlashStep::new(
-            config,
-            buckets,
-            &runtime,
-            LaneId(0),
-            &stages,
-            move |quantum, outcome| {
-                retiring.post(Message::Retired(retired(&quantum, &outcome)));
-            },
-        )
+        let step = FlashStep::new(config, buckets, &seat, LaneId(0), &stages, move |quantum, outcome| {
+            retiring.post(Message::Retired(retired(&quantum, &outcome)));
+        })
         .map_err(refuse("the step"))?;
+        core.teardown.hold_layers(step.layers());
         let limits = Limits {
             vocabulary,
             capacity: max_tokens,
@@ -231,7 +210,6 @@ impl DeviceStepper {
             state,
             workspace,
             config: carrier,
-            device,
             selection,
             readback,
             buckets,
@@ -241,7 +219,6 @@ impl DeviceStepper {
             flight: None,
             _logits: logits,
             _regions: regions_buffer,
-            _units: units,
         };
         Ok((stepper, limits))
     }
@@ -268,7 +245,7 @@ impl DeviceStepper {
         let mut retained = KvRetained::default();
         let core = &self.core;
         let (state, fresh_context) = (&mut self.state, &self.fresh_context);
-        let (workspace, config, device) = (&self.workspace, &self.config, &self.device);
+        let (workspace, config) = (&self.workspace, &self.config);
         let (selection, readback) = (&self.selection, &self.readback);
         let (quantum, marker) = core
             .lane_table()
@@ -285,27 +262,23 @@ impl DeviceStepper {
                     row_exact: false,
                     prompt: false,
                 };
-                let mut quantum = Quantum::new(
-                    step.kind,
-                    rows as usize,
-                    InputRecordRef::new(u64::from(placement.start())),
+                let scoring = match step.score {
+                    Score::None => Scoring::None,
+                    Score::Device => Scoring::Device(Arc::clone(selection)),
+                    Score::Host => Scoring::Host(Arc::clone(readback)),
+                };
+                let mut quantum = FlashQuantum::new(
+                    step.tokens.clone(),
+                    scoring,
+                    Arc::new(placement),
+                    ple,
+                    block,
                     Arc::clone(workspace),
-                    SequenceRefs::new(Arc::clone(device)),
                     mode,
-                    Arc::clone(config),
+                    config,
                     core.lane_table().clone(),
                 )
-                .map_err(|error| error.to_string())?
-                .with_tokens(step.tokens.clone())
-                .map_err(|error| error.to_string())?
-                .with_ple_rows(ple)
-                .with_moe_block(block)
-                .with_chunk_placement(Arc::new(placement));
-                quantum = match step.score {
-                    Score::None => quantum.with_logits_rows(0).map_err(|error| error.to_string())?,
-                    Score::Device => quantum.with_selection(Arc::clone(selection)),
-                    Score::Host => quantum.with_row_readback(Arc::clone(readback)),
-                };
+                .map_err(|error| error.to_string())?;
                 quantum.prepare(&core.pool, lane).map_err(|error| error.to_string())?;
                 let mut freed = Ok(());
                 core.released.drain(|buffer| {
@@ -319,34 +292,18 @@ impl DeviceStepper {
         let mut quantum = quantum;
         quantum.prepared_after(marker);
         // Nothing depends on this quantum, and a held reference keeps it from retiring: let it go at once.
-        let _ = self
-            .step
-            .start(quantum, Arc::new(AtomicBool::new(false)), &[])
-            .map_err(|error| error.to_string())?;
+        let _ = self.step.start(quantum, &[]).map_err(|error| error.to_string())?;
         self.flight = Some(InFlight { _retained: retained });
         Ok(())
     }
 }
 
-/// The GDN and attention state the carrier names: none (the config has no layers), made on the owner lane.
-fn sequence_device(core: &Core, config: &ModelConfig) -> Result<SequenceDevice, FlashError> {
-    let (gdn, _) = core
-        .lane_table()
-        .submit_ops(core.owner_lane(), false, |kernels| {
-            GdnStates::allocate(&core.library, config, 0, kernels)
-        })
-        .map_err(refuse("the carrier's GDN state"))?;
-    let scratch =
-        AttentionScratch::allocate(&core.library, config, 1, false, 0).map_err(refuse("the carrier's scratch"))?;
-    Ok(SequenceDevice { gdn, scratch })
-}
-
 /// What a quantum's retirement tells the owner: the context after its rows, or why it did not complete.
-fn retired(quantum: &Quantum, outcome: &QuantumOutcome) -> Retired {
+fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Retired {
     let result = match conclude(outcome, false) {
         Outcome::Completed => quantum
             .ple_rows()
-            .and_then(|rows| rows.next_context())
+            .next_context()
             .map(Box::from)
             .ok_or_else(|| "the quantum retired without the context after its rows".to_owned()),
         Outcome::Cancelled => Err("the quantum was cancelled".to_owned()),

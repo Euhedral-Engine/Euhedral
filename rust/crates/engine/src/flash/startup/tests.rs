@@ -45,15 +45,15 @@ fn no_widened_region_means_no_widened_weight() {
 
 #[test]
 fn an_idle_owner_runs_the_free_and_returns_its_result() {
-    assert_eq!(RuntimeOwner::idle().shutdown_with(|| 41 + 1), 42);
+    assert_eq!(RuntimeOwner::idle().shutdown_with(Closing::Forced, || 41 + 1), 42);
 }
 
 use euhedral_inference_edrl::{
     ComponentGroup, ExpertBank, ExpertProjection, ExpertRecord, TensorDataType, WeightFormat, WeightLayout,
 };
 
-use crate::residency::accounting::MemoryAccount;
-use crate::residency::flash::{DeviceBytes, ExpertCacheGeometry, ExpertStagingGeometry, HostBytes};
+use euhedral_inference_model::residency::accounting::MemoryAccount;
+use euhedral_inference_model::residency::flash::{DeviceBytes, ExpertCacheGeometry, ExpertStagingGeometry, HostBytes};
 
 const RECORD: u64 = 4096;
 
@@ -296,20 +296,6 @@ fn a_model_is_freed_only_when_the_engine_and_the_cache_have_ended() {
     assert!(matches!(Release::decide(true, || false), Release::Keep(_)));
 }
 
-#[test]
-fn a_spent_window_frees_nothing_and_an_open_one_frees() {
-    // A zero window is spent the moment it begins; the longest one never is.
-    let spent = Release::Free.within(Instant::now(), Duration::ZERO);
-    assert!(matches!(spent, Release::Keep(_)), "{spent:?}");
-    assert_eq!(Release::Free.within(Instant::now(), Duration::MAX), Release::Free);
-    let kept = Release::Keep("a reason").within(Instant::now(), Duration::MAX);
-    assert_eq!(
-        kept,
-        Release::Keep("a reason"),
-        "a kept model is never freed by an open window"
-    );
-}
-
 /// What a fake model did at the end of its shutdown.
 #[derive(Default)]
 struct Fate {
@@ -317,12 +303,10 @@ struct Fate {
     kept: bool,
 }
 
-fn concluded(decided: Release, window: Duration) -> (Result<(), EngineError>, Fate) {
+fn concluded(decided: Release) -> (Result<(), EngineError>, Fate) {
     let mut fate = Fate::default();
     let result = conclude(
         decided,
-        Instant::now(),
-        window,
         64,
         &mut fate,
         |fate| fate.freed = true,
@@ -332,26 +316,17 @@ fn concluded(decided: Release, window: Duration) -> (Result<(), EngineError>, Fa
 }
 
 #[test]
-fn a_spent_window_keeps_the_model_and_says_it_did_not_finish() {
-    let (result, fate) = concluded(Release::Free, Duration::ZERO);
-    assert!(!fate.freed && fate.kept, "a model was freed after its window was spent");
-    assert!(matches!(result, Err(EngineError::Unfinished { .. })), "{result:?}");
-}
-
-#[test]
-fn an_open_window_frees_the_model() {
-    let (result, fate) = concluded(Release::Free, Duration::MAX);
+fn a_model_the_decision_frees_is_freed() {
+    let (result, fate) = concluded(Release::Free);
     assert!(fate.freed && !fate.kept);
     assert!(result.is_ok());
 }
 
 #[test]
-fn a_model_the_decision_keeps_is_kept_whatever_the_window() {
-    let (result, fate) = concluded(Release::Keep("a reason"), Duration::MAX);
+fn a_model_the_decision_keeps_is_kept_and_the_error_names_why_and_the_bytes() {
+    let (result, fate) = concluded(Release::Keep("a reason"));
     assert!(!fate.freed && fate.kept);
-    assert!(
-        matches!(result, Err(EngineError::Unfinished { left, .. }) if left.contains("a reason") && left.contains("64"))
-    );
+    assert!(matches!(result, Err(EngineError::Runtime(left)) if left.contains("a reason") && left.contains("64")));
 }
 
 #[test]

@@ -17,13 +17,12 @@ use euhedral_graph::Stage;
 use euhedral_inference_cuda::{DevicePtr, PinnedPool};
 use euhedral_inference_edrl::{ExpertBank, FlashConfig, FlashLayerType};
 
+use super::FlashError;
 use super::block::{BlockBody, BlockStage, EndInject, FinalMix};
-use super::buffers::{FlashRegions, ScratchSizes, StreamShape};
 use super::embed::EmbedStreams;
 use super::gdn::{GdnBody, GdnShape, GdnWeights};
 use super::head::HeadStage;
 use super::hyper::{HyperShape, HyperWeights};
-use super::linear::{Nvfp4Device, Nvfp4Weight};
 use super::load::{FixedWeights, layer_prefix};
 use super::moe::expert::MoeExpert;
 use super::moe::fetch::MoeFetch;
@@ -35,11 +34,13 @@ use super::moe::stages::{MoeFinish, MoePlan, MoeRoute, MoeShared};
 use super::plan::NodeKind;
 use super::ple::{NgramIds, NgramRows, PARTS, PleApply, PleGatherStage, PleIdsStage, PleShape, PleWeights};
 use super::qsa::{QsaBody, QsaShape, QsaWeights};
-use super::seq_state::{LayerSizes, LayerState, SequenceLayout, SequenceSpec};
 use super::startup::PaddedDown;
 use super::step::{Buckets, NodeStages};
-use super::{FlashError, Weight};
-use crate::stages::Quantum;
+use crate::flash::quantum::FlashQuantum;
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::buffers::{FlashRegions, ScratchSizes, StreamShape};
+use euhedral_inference_model::flash::seq_state::{LayerSizes, LayerState, SequenceLayout, SequenceSpec};
+use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
 
 const OP: &str = "flash stages";
 
@@ -440,24 +441,23 @@ impl FlashStages {
 }
 
 impl NodeStages for FlashStages {
-    fn stage(&self, bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<Quantum>>, FlashError> {
+    fn stage(&self, bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<FlashQuantum>>, FlashError> {
         let missing = |what: &str, index: usize| FlashError::refused(OP, format!("no {what} {index}"));
         Ok(match kind {
-            NodeKind::Embed => Arc::clone(&self.embed) as Arc<dyn Stage<Quantum>>,
-            NodeKind::PleIds => Arc::clone(&self.ple_ids) as Arc<dyn Stage<Quantum>>,
+            NodeKind::Embed => Arc::clone(&self.embed) as Arc<dyn Stage<FlashQuantum>>,
+            NodeKind::PleIds => Arc::clone(&self.ple_ids) as Arc<dyn Stage<FlashQuantum>>,
             NodeKind::PleGather(part) => {
                 Arc::clone(self.gathers.get(part).ok_or_else(|| missing("gather part", part))?)
-                    as Arc<dyn Stage<Quantum>>
+                    as Arc<dyn Stage<FlashQuantum>>
             }
-            NodeKind::Ple => Arc::clone(&self.ple) as Arc<dyn Stage<Quantum>>,
-            NodeKind::Block(layer) => {
-                Arc::clone(self.blocks.get(layer).ok_or_else(|| missing("block", layer))?) as Arc<dyn Stage<Quantum>>
-            }
+            NodeKind::Ple => Arc::clone(&self.ple) as Arc<dyn Stage<FlashQuantum>>,
+            NodeKind::Block(layer) => Arc::clone(self.blocks.get(layer).ok_or_else(|| missing("block", layer))?)
+                as Arc<dyn Stage<FlashQuantum>>,
             NodeKind::End(layer) => {
-                Arc::clone(self.ends.get(layer).ok_or_else(|| missing("end", layer))?) as Arc<dyn Stage<Quantum>>
+                Arc::clone(self.ends.get(layer).ok_or_else(|| missing("end", layer))?) as Arc<dyn Stage<FlashQuantum>>
             }
-            NodeKind::FinalMix => Arc::clone(&self.final_mix) as Arc<dyn Stage<Quantum>>,
-            NodeKind::Head => Arc::clone(&self.head) as Arc<dyn Stage<Quantum>>,
+            NodeKind::FinalMix => Arc::clone(&self.final_mix) as Arc<dyn Stage<FlashQuantum>>,
+            NodeKind::Head => Arc::clone(&self.head) as Arc<dyn Stage<FlashQuantum>>,
             NodeKind::MoeRoute(layer) => Arc::new(MoeRoute::new(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoeShared(layer) => Arc::new(MoeShared::new(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoePlan(layer) => Arc::new(MoePlan::new(Arc::clone(self.moe(bucket, layer)?))),

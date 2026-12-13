@@ -17,8 +17,7 @@ use std::mem::replace;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use euhedral_graph::Lake;
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, OwnedFile};
 
 use super::data::Data;
@@ -117,7 +116,6 @@ struct Evaluating {
 /// What the run owns besides the lane.
 struct Run<L: Lane> {
     io: Arc<AsyncIo>,
-    lake: Arc<Lake>,
     data: Data,
     settings: Settings,
     width: u32,
@@ -204,8 +202,7 @@ pub fn start<L: Lane>(ready: Ready<L>, options: &Options, host: &Host<'_>, log: 
         best_pieces,
     } = ready;
     let run = Box::new(Run {
-        io: Arc::clone(host.io),
-        lake: Arc::clone(host.lake),
+        io: Arc::clone(host.io()),
         data,
         settings: options.settings,
         width,
@@ -524,10 +521,10 @@ fn save<L: Lane>(
         fail_at,
         after,
     };
-    let (io, lake, part) = (Arc::clone(&run.io), Arc::clone(&run.lake), unfinished(&saving.target));
+    let (io, part) = (Arc::clone(&run.io), unfinished(&saving.target));
     let claim = Claim::new(run, lane);
     let opened = claim.then(move |run, lane, file: ResumeFile| write_piece(run, lane, file, saving));
-    claim.started(ResumeFile::open(&io, &lake, &part, opened));
+    claim.started(ResumeFile::open(&io, &part, opened));
 }
 
 /// Reads the next piece from the device and writes it; after the last, seals the file under its own name.

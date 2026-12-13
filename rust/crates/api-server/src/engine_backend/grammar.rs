@@ -21,7 +21,7 @@ use euhedral_inference_api_protocol::output_grammar::{
     DEFAULT_CACHED_GRAMMARS, GrammarChecker, GrammarCompiler, GrammarKind, GrammarMatcher,
 };
 use euhedral_inference_engine::generation::{ConstraintError, TokenConstraint};
-use euhedral_inference_engine::sampling::TokenFilter;
+use euhedral_inference_model::sampling::TokenFilter;
 
 use super::Codec;
 use crate::backend::BackendError;

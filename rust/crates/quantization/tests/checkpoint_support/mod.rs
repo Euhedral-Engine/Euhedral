@@ -10,19 +10,18 @@
 )]
 
 use std::fs;
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
-use euhedral_inference_engine::{Handoff, lattice_config};
+use euhedral_core::generics::{AbstractExecutor, LatticeSource};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_hardware_utils::affinity;
 use euhedral_inference_quantization::checkpoint::{CheckpointError, Done};
-use euhedral_inference_settings::{ModelSettings, Settings};
-use euhedral_io::AsyncIo;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
+use euhedral_inference_settings::{Auto, CpuList, ModelSettings, Settings};
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 use serde_json::{Map, Value, json};
 
 const LONGEST: Duration = Duration::from_secs(20);
@@ -94,21 +93,20 @@ pub fn drive<T: Send + 'static>(
         io.reap();
         let mut frames = Vec::new();
         io.pull(&mut |frame| frames.push(frame), &mut |_| false, u64::MAX);
-        for mut frame in frames {
-            let _ = frame.execute();
-            frame.do_finally();
+        for frame in frames {
+            DefaultExecutor::new().run(frame);
         }
     }
 }
 
 /// Starts the call `start` on an `AsyncIo` driven by hand, once for each of its steps, and in each run drops that
 /// step's frame unrun, as an engine that is closing does. Every run must end its call exactly once, with
-/// `CheckpointError::LakeClosed`; the first run that drops nothing (the call has fewer steps) must end once with
+/// `CheckpointError::Closed`; the first run that drops nothing (the call has fewer steps) must end once with
 /// success. Returns the number of steps the call has.
 pub fn every_step_dropped_unrun<T: Send + 'static>(
     start: impl Fn(&Arc<AsyncIo>, Done<T>) -> Result<(), CheckpointError>,
 ) -> usize {
-    let closed = CheckpointError::LakeClosed.to_string();
+    let closed = CheckpointError::Closed.to_string();
     for dropped in 0.. {
         let io = AsyncIo::open().unwrap();
         let ended: Arc<Handoff<Result<(), String>>> = Handoff::new();
@@ -132,14 +130,13 @@ pub fn every_step_dropped_unrun<T: Send + 'static>(
             io.reap();
             let mut frames = Vec::new();
             io.pull(&mut |frame| frames.push(frame), &mut |_| false, u64::MAX);
-            for mut frame in frames {
+            for frame in frames {
                 seen += 1;
                 if seen - 1 == dropped {
                     drop(frame);
                     continue;
                 }
-                let _ = frame.execute();
-                frame.do_finally();
+                DefaultExecutor::new().run(frame);
             }
         };
         assert_eq!(
@@ -158,37 +155,44 @@ pub fn every_step_dropped_unrun<T: Send + 'static>(
     unreachable!("the loop ends when a call has fewer steps than the one dropped")
 }
 
-/// A lattice that drives an `AsyncIo`, and a lake on it: what the calls that run durability steps need.
+/// A host runtime and the `AsyncIo` a call under test uses: the runtime's own, or one that no lattice drives.
 pub struct World {
-    lattice: Arc<ControlPlaneLattice>,
     pub io: Arc<AsyncIo>,
-    pub host: Arc<Lake>,
+    pub host: Arc<HostRuntime>,
 }
 
 impl World {
     pub fn start() -> World {
-        World::with_sinks(2)
+        let host = Arc::new(started());
+        World {
+            io: Arc::clone(host.io()),
+            host,
+        }
     }
 
-    /// A world whose lake has `sinks` ingest sinks: with one, the frames offered to it are taken in the order they
-    /// were offered.
-    pub fn with_sinks(sinks: usize) -> World {
-        let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).unwrap();
-        let io = AsyncIo::open().unwrap();
-        lattice.add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>).unwrap();
-        let host = Lake::new(Arc::clone(&lattice), NonZeroUsize::new(sinks).unwrap(), LONGEST);
-        World { lattice, io, host }
+    /// A world whose host runtime has one worker and one partition: the frames offered to it run one at a time, in the
+    /// order they were offered.
+    pub fn ordered() -> World {
+        let mut settings = Settings::with_model(ModelSettings::default());
+        let cpu = affinity::current_cpu().unwrap_or(0);
+        settings.host.cpus = Auto::Value(CpuList::parse(&cpu.to_string()).unwrap());
+        settings.host.max_batch_size = Auto::Value(1);
+        settings.host.task_parallelism = 1;
+        let host = Arc::new(HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).unwrap());
+        World {
+            io: Arc::clone(host.io()),
+            host,
+        }
     }
 
     /// A world whose `AsyncIo` no lattice drives: a call that reads or writes through it goes no further than the
     /// steps [`World::drive_until`] runs, so a test holds the call in flight at a step and looks at what it holds.
     pub fn driven() -> World {
-        let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).unwrap();
-        let io = AsyncIo::open().unwrap();
-        let host = Lake::new(Arc::clone(&lattice), NonZeroUsize::new(2).unwrap(), LONGEST);
-        World { lattice, io, host }
+        let host = Arc::new(started());
+        World {
+            io: AsyncIo::open().unwrap(),
+            host,
+        }
     }
 
     /// Runs the next step of the hand-driven `io`, where this thread stands: waits until a frame is ready, runs the
@@ -203,9 +207,8 @@ impl World {
             if frames.is_empty() {
                 continue;
             }
-            for mut frame in frames {
-                let _ = frame.execute();
-                frame.do_finally();
+            for frame in frames {
+                DefaultExecutor::new().run(frame);
             }
             return;
         }
@@ -222,9 +225,8 @@ impl World {
             self.io.reap();
             let mut frames = Vec::new();
             self.io.pull(&mut |frame| frames.push(frame), &mut |_| false, u64::MAX);
-            for mut frame in frames {
-                let _ = frame.execute();
-                frame.do_finally();
+            for frame in frames {
+                DefaultExecutor::new().run(frame);
             }
         }
     }
@@ -240,9 +242,25 @@ impl World {
         handoff.wait(LONGEST).expect("the callback never ran")
     }
 
+    /// Closes the host runtime gracefully and returns once the close has reached the lattice, so every frame admitted
+    /// before it, and whatever it counted, is done.
     pub fn finish(self) {
-        self.host.complete_gracefully();
+        let closed = Handoff::new();
+        let sender = Arc::clone(&closed);
+        assert!(
+            self.host.on_complete(Box::new(move || sender.send(()))).is_ok(),
+            "the first registration is taken"
+        );
+        self.host.close_gracefully(Instant::now() + LONGEST);
+        closed
+            .wait(LONGEST)
+            .expect("the host runtime's close never reached the lattice");
         self.io.complete();
-        self.lattice.close();
     }
+}
+
+/// A host runtime that drops the frames its pool refuses.
+pub fn started() -> HostRuntime {
+    let settings = Settings::with_model(ModelSettings::default());
+    HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).unwrap()
 }

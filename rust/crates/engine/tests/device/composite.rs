@@ -28,9 +28,11 @@ use euhedral_inference_edrl::{
 use euhedral_inference_engine::generation::{
     GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
-use euhedral_inference_engine::model::{TRELLIS_COMPANIONS, is_companion};
-use euhedral_inference_engine::sampling::SamplingConfig;
-use euhedral_inference_engine::{Composite, EngineRuntime, Handoff, Replacement};
+use euhedral_inference_engine::{Composite, EngineRuntime, Replacement};
+use euhedral_inference_model::inventory::TRELLIS_COMPANIONS;
+use euhedral_inference_model::sampling::SamplingConfig;
+use euhedral_inference_model::weights::is_companion;
+use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{ModelSettings, Settings};
 
 /// The longest a device test waits for one hand-off; past it the test fails.
@@ -203,7 +205,7 @@ fn a_composite_reads_each_object_from_its_own_file_and_generates_the_bases_token
     let _card = common::card();
     let (_, _, entries) = index(&machine.artifact);
     let objects = projections(&entries, 8);
-    let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("composite-weights");
+    let scratch = common::scratch_directory().join("composite-weights");
     fs::create_dir_all(&scratch).unwrap();
     let source = scratch.join("source.edrl");
     write_source(&machine.artifact, &source, &objects, false);

@@ -4,7 +4,7 @@ use std::io;
 use std::path::PathBuf;
 
 use euhedral_inference_edrl::EdrlError;
-use euhedral_inference_engine::GuardError;
+use euhedral_inference_edrl::GuardError;
 
 /// A failed `package-tokenizer`: which step, and why.
 #[derive(Debug, thiserror::Error)]
@@ -46,8 +46,7 @@ pub enum PackageError {
     /// The artifact is too short or too large for its format.
     #[error("the artifact is not valid: {0}")]
     Format(&'static str),
-    /// A step of the run was accepted and then discarded before it ran: the I/O engine or the host lake is closing.
-    /// A lake that refuses a step of a run that is going ends it the same way.
+    /// A step of the run was accepted and then discarded before it ran: the I/O engine or the host runtime is closing.
     #[error("the run ended before it finished: a step was dropped")]
     Lost,
     /// An artifact written in place was cut back to its content and the section did not land: it has no tokenizer
@@ -64,9 +63,9 @@ pub enum PackageError {
     /// A running engine holds the file the run would write.
     #[error(transparent)]
     Guard(#[from] GuardError),
-    /// The host lake would not take a frame of the run.
-    #[error("the host lake refused work: {0}")]
-    Lake(String),
+    /// The host runtime would not take a frame of the run.
+    #[error("the host runtime refused work: {0}")]
+    Closed(String),
 }
 
 impl PackageError {

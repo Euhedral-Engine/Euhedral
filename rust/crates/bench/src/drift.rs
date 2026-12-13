@@ -12,10 +12,11 @@ use std::sync::{Arc, OnceLock};
 
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::FinishReason;
-use euhedral_inference_quantization::rows::{self, RowInput, RowTask};
+use euhedral_inference_eval::rows::{self, RowInput, RowTask};
+use euhedral_inference_runtime::HostRuntime;
 
 use crate::await_value;
-use crate::config::ConfigError;
+use crate::error::ConfigError;
 
 /// Steps of a window of the hidden-error peak.
 pub const WINDOW: usize = 32;
@@ -232,12 +233,13 @@ impl RowTask for Compare {
 
 fn run(
     runtime: &Arc<EngineRuntime>,
+    host: &Arc<HostRuntime>,
     prefix: Vec<u32>,
     forced: Vec<u32>,
     task: Arc<dyn RowTask>,
 ) -> Result<Vec<f64>, ConfigError> {
     let steps = forced.len();
-    let (engine, values) = rows::start(runtime, prefix, forced, task)?;
+    let (engine, values) = rows::start(runtime, host, prefix, forced, task)?;
     let outcome = await_value(&engine);
     let values = await_value(&values);
     if outcome.reason != FinishReason::Length || outcome.generated != steps {
@@ -249,15 +251,16 @@ fn run(
     values.map_err(|why| ConfigError::Invalid(format!("the run failed: {why}")))
 }
 
-/// Runs the first sequence on `runtime`, keeping its rows in `store` (which holds `forced.len()` steps). Waits for the
+/// Runs the first sequence on `runtime`, its rows' work running in `host`, keeping its rows in `store` (which holds `forced.len()` steps). Waits for the
 /// run: called by the binary's main thread only.
 pub fn collect(
     runtime: &Arc<EngineRuntime>,
+    host: &Arc<HostRuntime>,
     prefix: Vec<u32>,
     forced: Vec<u32>,
     store: &Arc<RowStore>,
 ) -> Result<(), ConfigError> {
-    run(runtime, prefix, forced, Arc::clone(store) as Arc<dyn RowTask>)?;
+    run(runtime, host, prefix, forced, Arc::clone(store) as Arc<dyn RowTask>)?;
     if store.is_complete() {
         Ok(())
     } else {
@@ -267,11 +270,12 @@ pub fn collect(
     }
 }
 
-/// Runs the second sequence on `runtime` and compares each step with the first's rows in `store`; the metrics of steps
+/// Runs the second sequence on `runtime`, its rows' work running in `host`, and compares each step with the first's rows in `store`; the metrics of steps
 /// `1..` (step 0 is the prefill's row, which both sequences compute alike). Waits for the run: called by the binary's
 /// main thread only.
 pub fn compare(
     runtime: &Arc<EngineRuntime>,
+    host: &Arc<HostRuntime>,
     prefix: Vec<u32>,
     forced: Vec<u32>,
     store: &Arc<RowStore>,
@@ -279,7 +283,7 @@ pub fn compare(
     let task = Arc::new(Compare {
         store: Arc::clone(store),
     });
-    let values = run(runtime, prefix, forced, task)?;
+    let values = run(runtime, host, prefix, forced, task)?;
     Ok(values.chunks(METRICS).skip(1).map(StepMetrics::from_values).collect())
 }
 

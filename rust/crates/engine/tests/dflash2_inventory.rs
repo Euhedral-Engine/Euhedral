@@ -7,8 +7,9 @@
 )]
 
 use euhedral_inference_edrl::TensorTable;
-use euhedral_inference_engine::error::PlanError;
-use euhedral_inference_engine::model::{ArtifactProfile, ModelConfig, Speculation, drafter_names, validate_inventory};
+use euhedral_inference_model::config::{ArtifactProfile, ModelConfig, Speculation};
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::inventory::{drafter_names, validate_inventory};
 
 mod common;
 

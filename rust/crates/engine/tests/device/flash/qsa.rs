@@ -5,12 +5,12 @@
 
 use std::iter::repeat_n;
 
+use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr};
 use euhedral_inference_engine::flash::qsa::ops::{
     Attention, HeadNormRope, Scores, kv_append, merge, pool_keys, select, tail,
 };
-use euhedral_inference_engine::flash::sequence::Op;
-use euhedral_inference_engine::formats::shapes::Launch;
+use euhedral_inference_model::flash::sequence::Op;
 
 use super::{E2M1, e4m3, gaussians, on_device, queue, read, read_f32, round, sigmoid};
 use crate::common;

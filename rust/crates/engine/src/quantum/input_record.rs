@@ -5,7 +5,7 @@
 //! and every decode attention kernel read the position from the record, so a decode quantum's launch parameters do
 //! not change with its position and its graph can be replayed.
 
-use crate::workspace::input_record_bytes;
+use euhedral_inference_model::workspace_layout::input_record_bytes;
 
 /// The bytes of the record of `ids` and `start_position`, in the device's (native) byte order.
 pub fn encode(ids: &[u32], start_position: u64) -> Vec<u8> {

@@ -15,12 +15,13 @@ use euhedral_inference_api_protocol::{ApiError, ToJson};
 use sha2::{Digest, Sha256};
 
 use crate::backend::GenerationResult;
+use crate::endpoint::Endpoint;
 use crate::metrics::FinishReason;
-use crate::planning::{Endpoint, Extras, Planned, new_id};
+use crate::planning::{Extras, Planned, new_id};
 
 /// A generation that ended with an answer to give: what the pipeline settled and how the backend ended.
 #[derive(Debug)]
-pub struct Completed {
+pub(crate) struct Completed {
     /// The settled pieces, in generation order.
     pub parts: Vec<Piece>,
     pub reason: FinishReason,
@@ -53,7 +54,7 @@ impl Completed {
     }
 
     /// The number of tool calls in the answer.
-    pub fn calls(&self) -> usize {
+    pub(crate) fn calls(&self) -> usize {
         self.streamed_calls
             + self
                 .parts
@@ -69,7 +70,7 @@ pub(super) fn count(value: usize) -> i32 {
 
 /// The body of the reply to a finished generation, or the error that replaces it: a structured answer that is not
 /// one JSON document.
-pub fn body(planned: &Planned, model: &str, done: &Completed) -> Result<Vec<u8>, ApiError> {
+pub(super) fn body(planned: &Planned, model: &str, done: &Completed) -> Result<Vec<u8>, ApiError> {
     if planned.request.format.is_json() && done.result.stop_token_reached && done.calls() == 0 {
         let answer = done.text();
         if !answer.trim().is_empty() && JsonValue::parse_distinct(&answer).is_none() {

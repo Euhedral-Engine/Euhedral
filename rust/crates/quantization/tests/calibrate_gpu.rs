@@ -17,10 +17,10 @@ mod gptq_rig;
 use std::fs::read;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use checkpoint_support::World;
 use euhedral_inference_cuda::DeviceBuffer;
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_quantization::calibrate::rounding::{Ended, Linear, RoundSettings, Services, round_all};
 use euhedral_inference_quantization::calibrate::{CalibrateError, round_order};
 use euhedral_inference_quantization::gptq::format::Format;
@@ -28,6 +28,7 @@ use euhedral_inference_quantization::gptq::state::QuantState;
 use euhedral_inference_quantization::gptq::{GptqSettings, RoundRequest, TensorScales};
 use euhedral_inference_quantization::npy::Npy;
 use euhedral_inference_quantization::recipe::{Quantization, Recipe};
+use euhedral_inference_runtime::Handoff;
 use euhedral_memory::LocationId;
 use gptq_rig::{range_of, rig};
 use serde_json::Value;
@@ -119,8 +120,10 @@ fn a_linear_rounded_in_slices_by_the_calibration_equals_the_library_called_direc
             Box::new(move |result| sink.send(result)),
         );
     }
-    rig.pump_until(|| ended.is_set());
-    let Ended { mut lanes, .. } = ended.take().unwrap().unwrap();
+    let Ended { mut lanes, .. } = ended
+        .wait(Duration::from_secs(60))
+        .expect("the rounding did not end in a minute")
+        .unwrap();
     rig.restore_lane(lanes.remove(0));
     world.finish();
 

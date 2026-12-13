@@ -27,17 +27,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::common;
-use euhedral_inference_bench::prompt::PromptCorpus;
-use euhedral_inference_bench::prompt::words::DEFAULT_SEED;
 use euhedral_inference_edrl::{ReadPlan, Region, TokenizerFooter, TokenizerSection};
+use euhedral_inference_tokenizer::prompt::PromptCorpus;
+use euhedral_inference_tokenizer::prompt::words::DEFAULT_SEED;
 
+use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
     Verification,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::stages::QuantumKind;
-use euhedral_inference_engine::{EngineRuntime, Handoff};
+use euhedral_inference_model::sampling::SamplingConfig;
+use euhedral_inference_runtime::Handoff;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);

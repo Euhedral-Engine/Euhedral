@@ -5,7 +5,7 @@ use std::path::Path;
 
 use euhedral_inference_tokenizer::{Tokenizer, read_artifact_tokenizer};
 
-use crate::config::ConfigError;
+use crate::error::ConfigError;
 
 /// Reads the tokenizer of the artifact at `path`.
 pub fn load_tokenizer(path: &Path) -> Result<Tokenizer, ConfigError> {

@@ -9,9 +9,9 @@ use std::mem::take;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use euhedral_graph::Lake;
 use euhedral_inference_cuda::DeviceBuffer;
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_io::AsyncIo;
 use euhedral_memory::{LocationId, OwnerId, Planner};
 
@@ -48,7 +48,7 @@ pub struct Services {
     pub settings: RoundSettings,
     pub out: PathBuf,
     pub io: Arc<AsyncIo>,
-    pub host: Arc<Lake>,
+    pub host: Arc<HostRuntime>,
 }
 
 /// One linear of a layer: where its weight and its Hessian are, and the decoded weight rounding makes.
@@ -459,7 +459,6 @@ fn write(mut object: Box<Object>, lane: GptqLane) {
     let (sender, next) = (parked, Arc::clone(&round));
     save(
         &round.services.io,
-        &round.services.host,
         path,
         bytes,
         Box::new(move |saved| {

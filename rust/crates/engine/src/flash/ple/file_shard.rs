@@ -8,7 +8,7 @@ use std::sync::Arc;
 use euhedral_io::{AsyncIo, IoDoneOwned, OwnedFile};
 
 use super::{RowRead, ShardBytes};
-use crate::runtime::raw_file;
+use euhedral_inference_runtime::raw_file;
 
 /// The `len` bytes at `base` of a file, read by position. It holds the file open, and keeps no cursor, so reads from
 /// many threads need no lock.

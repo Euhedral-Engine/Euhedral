@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use euhedral_gpu::cuda::CudaKernel;
 use euhedral_gpu::{LaneEnqueue, LaneStream};
-use euhedral_inference_cuda::launch::attention::{Partials, prefill_partials_bytes};
+use euhedral_inference_cuda::launch::attention::prefill_partials_bytes;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
+use euhedral_inference_cuda::released::ReleasedBuffers;
+use euhedral_inference_cuda::types::Partials;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, LaneOps, PinnedPool};
-use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
-use euhedral_inference_engine::state::released::ReleasedBuffers;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
 use euhedral_inference_settings::KvFormat;
 
 use super::math::LaneContext;
@@ -609,15 +610,9 @@ impl LayerForward {
     }
 
     /// Hands out the slots, one per sequence a batch holds: each is used by one sequence at a time, on any lane, with
-    /// [`sequence_in`](Self::sequence_in). [`put_slots`](Self::put_slots) takes them back (to
-    /// [`release`](Self::release) them).
+    /// [`sequence_in`](Self::sequence_in). The layer forward holds none afterwards.
     pub fn take_slots(&mut self) -> Vec<Slot> {
         mem::take(&mut self.slots)
-    }
-
-    /// Takes back the slots [`take_slots`](Self::take_slots) gave out.
-    pub fn put_slots(&mut self, slots: Vec<Slot>) {
-        self.slots = slots;
     }
 
     /// Frees the workspace and the slots in stream order on `lane`, every buffer even when one refuses (the first

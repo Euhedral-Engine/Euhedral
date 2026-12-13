@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use euhedral_graph::{Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::{AllocationId, CudaError, CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, PinnedBuffer};
 
-use super::{Launch, Quantum, eager, fatal, launch_u32};
+use super::{DenseQuantum, Launch, eager, fatal, launch_u32};
 
-use crate::state::attention::DRAFT_TOKEN_SLOTS;
-use crate::workspace::BufferSlot;
+use euhedral_inference_model::residency::layout::DRAFT_TOKEN_SLOTS;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 
 /// Bytes of one key.
 pub(crate) const KEY_BYTES: usize = 8;
@@ -223,12 +223,12 @@ impl Argmax {
 }
 
 impl Launch for Argmax {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         // A quantum whose rows go to the host selects there.
         quantum.logits_rows == 0 || quantum.segments().iter().all(|segment| segment.row_readback.is_some())
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         if self.idle(quantum) {
             return Ok(());
         }
@@ -298,11 +298,11 @@ impl Launch for Argmax {
 pub struct SelectedToken;
 
 impl Launch for SelectedToken {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.draft_token_write.is_none()
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let Some(write) = quantum.draft_token_write else {
             return Ok(());
         };
@@ -576,11 +576,11 @@ impl CopyRows {
 }
 
 impl Launch for CopyRows {
-    fn idle(&self, quantum: &Quantum) -> bool {
+    fn idle(&self, quantum: &DenseQuantum) -> bool {
         quantum.logits_rows == 0 || quantum.segments().iter().all(|segment| segment.row_readback.is_none())
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         if self.idle(quantum) {
             return Ok(());
         }

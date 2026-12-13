@@ -1,5 +1,5 @@
-//! The benchmark: its configuration files and result rows, the deterministic prompt corpora
-//! ([`prompt`]) that reproduce its prompts byte for byte, and the runner that measures this engine on them.
+//! The benchmark: its configuration files and result rows, and the runner that measures this engine on the
+//! deterministic prompt corpora of [`euhedral_inference_tokenizer::prompt`].
 //!
 //! The quality tools ([`score`], [`drift`]) read a llama.cpp reference (the quantization library's `kld`) or compare two
 //! runs, scoring the engine's logits rows in `host` lake frames (its `rows`).
@@ -11,13 +11,15 @@
 //! and are called only from the binary's main thread, which only starts requests and waits for them, as the engine's own
 //! tests do.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 pub mod artifact;
 pub mod config;
 pub mod cpus;
 pub mod drift;
 pub mod dump;
+pub mod error;
 pub mod metrics;
-pub mod prompt;
 pub mod result;
 pub mod run;
 pub mod score;
@@ -25,7 +27,7 @@ pub mod tools;
 
 use std::time::Duration;
 
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::Handoff;
 
 /// The longest a benchmark waits for one hand-off: a request, or the startup. Past it a holder lost its sending end.
 const LONGEST_WAIT: Duration = Duration::from_secs(24 * 60 * 60);

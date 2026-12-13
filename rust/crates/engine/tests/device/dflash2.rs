@@ -29,12 +29,13 @@ use crate::generation::CHAT_PROMPT;
 use euhedral_inference_settings::{Auto, ByteSize, KvFormat, ModelSettings, Settings};
 
 use common::Card;
+use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation, Verification,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
 use euhedral_inference_engine::stages::QuantumKind;
-use euhedral_inference_engine::{EngineRuntime, Handoff};
+use euhedral_inference_model::sampling::SamplingConfig;
+use euhedral_inference_runtime::Handoff;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);

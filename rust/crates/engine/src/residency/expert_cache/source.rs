@@ -5,38 +5,38 @@
 //! flag, and returns: nothing runs on the posting thread, so a lease dropped while a panic unwinds, or a driver
 //! callback, only enqueues.
 //!
-//! The records are applied by a worker. [`OwnerSource`] is attached to the lattice (`Lattice::add_upstream`) like the
-//! device completions are; the source owns one reusable *turn frame*, a [`KeySlot`] key. A worker's `request` of it takes
-//! the key from its home and pushes it while the flag is set, and a worker runs the frame like any other; the frame's
-//! `recycle` sends it home. While it is out the source has no second one, so no two turns run at once and nothing is
-//! allocated per turn. The frame applies the records in the order they were posted, with
-//! the claim of the owner's state, then lets the claim go and tells the listeners of the outcomes the records led to.
-//! `request` and `pull` themselves apply nothing and tell nobody: applying records and running a listener is a
-//! frame's work (a worker can only measure it when the frame comes back through its executor). Once a close has ended
-//! with nothing in flight, the source completes: the lattice lets it go, and a fetch finds it complete and is refused at
-//! once, on the calling thread.
+//! The records are applied by a worker. The owner is a one-partition [`WorkPool`] attached to the lattice, whose
+//! readiness check is the gate of its one kind of frame, the *turn frame*: a worker's request of the pool's source asks
+//! the check, which emits a turn frame while a record waits and no turn frame is out, and a worker runs the frame like
+//! any other. While one is out the check emits no second, so no two turns run at once. The frame applies the records in
+//! the order they were posted, with the claim of the owner's state, then lets the claim go and tells the listeners of
+//! the outcomes the records led to. The check applies nothing and tells nobody: applying records and running a listener
+//! is a frame's work (a worker can only measure it when the frame runs through its executor). Once a close has ended
+//! with nothing in flight, the owner is complete: its pool ends gracefully, and a fetch finds it complete and is refused
+//! at once, on the calling thread.
 //!
-//! **Why no record is stranded.** A poster offers, then sets the flag; the turn clears the flag (one swap), then drains the queue.
-//! A record whose offer finished before the clear is drained by the turn; one whose offer finishes after it sets the
-//! flag after it, so the next `request` finds the flag set and pushes the next frame. Workers visit a source on every
-//! cycle and park only for microseconds, so a record posted by a thread outside the lattice is applied at the next
-//! visit, as a registration on the completions is.
+//! **Why no record is stranded.** A poster offers, then sets the flag; the turn clears the flag (one swap), then drains
+//! the queue. A record whose offer finished before the clear is drained by the turn; one whose offer finishes after it
+//! sets the flag after it, so the next request of the source finds the flag set and emits the next frame. Workers visit
+//! a source on every cycle and park only for microseconds, so a record posted by a thread outside the lattice is applied
+//! at the next visit.
 //!
 //! **A panic does not escape.** A record's application is caught by the owner (which poisons itself, see
-//! [`Owner::turn`]); a listener's panic is caught and logged here, and the listeners after it are still told. The turn
-//! frame is replaced by a new one when it is dropped without having run, so a discarded frame cannot stop the owner.
+//! [`Owner::turn`]); a listener's panic is caught and logged here, and the listeners after it are still told.
 
 use std::fmt::{self, Formatter};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Instant;
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader};
-use euhedral_core::generics::{DownstreamSlot, KeySlot, LatticeReceiver, LatticeSource, SourceCell};
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::generics::SourceCell;
+use euhedral_core::impls::FrameFactory;
 use euhedral_data_structures::queues::{Multi, Producer};
+use euhedral_graph::{Clock, Deferrable, Wait, WorkPool, WorkPoolSpec};
 
 use super::owner::{Listener, Message, Owner, Reply};
-use crate::frames::{Kind, id_hash};
 
 /// Where messages for the owner are posted: the producing end of its record queue and the flag that says one waits.
 pub(crate) struct Inbox {
@@ -68,76 +68,47 @@ impl Inbox {
     }
 }
 
-/// The key frame of the owner's source: its `execute` is the owner's turn.
-struct TurnFrame {
-    header: FrameHeader,
+/// The frame of the owner's pool: its `execute` is the owner's turn.
+pub(crate) struct TurnFrame {
     source: Weak<OwnerSource>,
-    /// Counts the pushes, so that each is routed by a hash of its own: the turn may run on any worker.
-    seed: u64,
-}
-
-impl TurnFrame {
-    fn new(source: Weak<OwnerSource>) -> Box<TurnFrame> {
-        Box::new(TurnFrame {
-            header: FrameHeader::new(id_hash(Kind::ExpertOwner, 0)),
-            source,
-            seed: 0,
-        })
-    }
-
-    fn arm(&mut self) {
-        self.seed = self.seed.wrapping_add(1);
-        self.header.randomize_hash(self.seed);
-    }
 }
 
 impl Frame for TurnFrame {
-    fn header(&self) -> &FrameHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut FrameHeader {
-        &mut self.header
-    }
-
-    fn execute(&mut self) -> Result<(), FrameError> {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(source) = self.source.upgrade() {
             source.run_turn();
         }
         Ok(())
     }
+}
 
-    /// The key goes home: the next `request` that finds a record waiting pushes it again. (A source that is gone has no
-    /// home: the frame is dropped.)
-    fn recycle(self: Box<Self>) {
-        if let Some(source) = self.source.upgrade() {
-            source.key.home(self);
-        }
+impl Deferrable for TurnFrame {
+    fn wait(&self) -> Option<Wait> {
+        None
+    }
+
+    fn is_ready(&self, _now: Instant) -> bool {
+        true
     }
 }
 
-impl Drop for TurnFrame {
-    /// A key dropped without having run (a lattice that discarded it) must not strand the owner: a new one goes home. A
-    /// key that is homed does not get here, and there is no other: the slot is empty.
-    fn drop(&mut self) {
-        if let Some(source) = self.source.upgrade() {
-            source
-                .key
-                .home_replacement(TurnFrame::new(self.source.clone()), |frame| {
-                    frame.source = Weak::new();
-                });
-        }
-    }
-}
+/// The spec of the owner's pool: the owner fills in its readiness check.
+pub(crate) type TurnSpec = WorkPoolSpec<Weak<OwnerSource>, TurnFrame>;
 
-/// The owner of the expert cache's bookkeeping, as a [`LatticeSource`] of one kind of frame: its turn.
+/// The owner's pool.
+pub(crate) type TurnPool = WorkPool<Weak<OwnerSource>, TurnFrame>;
+
+/// The owner of the expert cache's bookkeeping, and the pool that runs its turns.
 pub(crate) struct OwnerSource {
     inbox: Arc<Inbox>,
     /// The owner: only a turn frame enters it.
     state: SourceCell<Owner>,
-    downstream: DownstreamSlot,
-    /// The home of the turn frame: empty while a turn frame is out (pushed and not yet recycled or dropped).
-    key: KeySlot<TurnFrame>,
+    /// Set when the owner is told to close and nothing is in flight: it applies no more records than the ones posted
+    /// before it was set.
+    shut: AtomicBool,
+    /// Set while a turn frame is out: emitted and not yet run to its end.
+    scheduled: AtomicBool,
+    pool: OnceLock<TurnPool>,
 }
 
 impl fmt::Debug for OwnerSource {
@@ -147,13 +118,42 @@ impl fmt::Debug for OwnerSource {
 }
 
 impl OwnerSource {
-    pub(super) fn new(inbox: Arc<Inbox>, owner: Owner) -> Arc<OwnerSource> {
-        Arc::new_cyclic(|me| OwnerSource {
+    /// The owner over `owner`, served by the pool `build` makes of the spec it is given (a pool attached to the lattice,
+    /// or one a test drives). Hands back what `build` refuses with.
+    pub(super) fn new(
+        inbox: Arc<Inbox>,
+        owner: Owner,
+        build: impl FnOnce(TurnSpec) -> Result<TurnPool, String>,
+    ) -> Result<Arc<OwnerSource>, String> {
+        let source = Arc::new(OwnerSource {
             inbox,
             state: SourceCell::new(owner),
-            downstream: DownstreamSlot::new(),
-            key: KeySlot::with_key(TurnFrame::new(me.clone())),
+            shut: AtomicBool::new(false),
+            scheduled: AtomicBool::new(false),
+            pool: OnceLock::new(),
+        });
+        let gate = Arc::downgrade(&source);
+        let spec = WorkPoolSpec::new(1, 1, Clock::wall(), |_recycler| {
+            FrameFactory::new(
+                |id, source| {
+                    // Unordered: the turn may run on any worker.
+                    let mut header = FrameHeader::new(id);
+                    header.randomize_hash(0);
+                    TypedFrame::new(header, TurnFrame { source })
+                },
+                |source, frame| frame.source = source,
+            )
         })
+        .with_readiness(move |_partition, _limit, emit| {
+            if let Some(source) = gate.upgrade() {
+                source.emit_turn(&gate, emit);
+            }
+        });
+        let pool = build(spec)?;
+        if source.pool.set(pool).is_err() {
+            return Err("the owner's pool was set twice".to_owned());
+        }
+        Ok(source)
     }
 
     /// Posts `message` for the owner.
@@ -166,26 +166,46 @@ impl OwnerSource {
         Reply::new(listener, Arc::downgrade(&self.inbox))
     }
 
+    /// The readiness check: emits the turn frame when a record waits, the owner is open and no turn frame is out.
+    fn emit_turn(&self, me: &Weak<OwnerSource>, emit: &mut dyn FnMut(FrameBox)) {
+        if !self.inbox.waits() || self.shut.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(pool) = self.pool.get() else {
+            return;
+        };
+        if self.scheduled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        emit(pool.take_frame(me.clone()).into_box());
+    }
+
     /// The turn: applies the records posted, then tells the outcomes they led to. Runs in the turn frame.
     fn run_turn(&self) {
         let Some(mut owner) = self.state.try_enter() else {
             // Another turn holds the state (a caller driving by hand): it was posted for, and looks again.
             self.inbox.pending.store(true, Ordering::SeqCst);
+            self.scheduled.store(false, Ordering::SeqCst);
             return;
         };
         // Cleared before the drain, so that a record offered after the drain's end sets it again.
         self.inbox.pending.swap(false, Ordering::SeqCst);
         let mut finished = owner.turn();
-        if owner.is_shut() {
-            // Closed with nothing in flight: the source ends, and the lattice lets it go. The records posted before the mark
-            // are drained once more, under the claim; a poster that offers after the mark sees it (its own fence) and
-            // tells its listener itself, and the shared slot tells it once.
-            self.downstream.complete();
+        let closed = owner.is_shut();
+        if closed {
+            // Closed with nothing in flight: the owner is complete. The records posted before the mark are drained once
+            // more, under the claim; a poster that offers after the mark sees it (its own fence) and tells its listener
+            // itself, and the shared slot tells it once.
+            self.shut.store(true, Ordering::SeqCst);
             fence(Ordering::SeqCst);
             finished.extend(owner.turn());
         }
         // The claim is free before anyone is told: a listener may post, and the next turn may enter.
         owner.release_seq_cst();
+        self.scheduled.store(false, Ordering::SeqCst);
+        if closed && let Some(pool) = self.pool.get() {
+            pool.complete_gracefully();
+        }
         for finished in finished {
             if catch_unwind(AssertUnwindSafe(|| finished.deliver())).is_err() {
                 log::error!("a listener of the expert cache panicked: the outcomes after it were still told");
@@ -193,51 +213,8 @@ impl OwnerSource {
         }
     }
 
-    /// Pushes the turn frame to the downstream when a record waits and the frame is home.
-    fn push_turn(&self) {
-        if !self.inbox.waits() || self.downstream.is_complete() {
-            return;
-        }
-        let Some(receiver) = self.downstream.receiver() else {
-            return;
-        };
-        let Some(mut key) = self.key.take() else {
-            return;
-        };
-        key.arm();
-        receiver.push(key);
-    }
-}
-
-impl LatticeSource for OwnerSource {
-    fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
-        self.downstream
-            .attach(Arc::clone(&self) as Arc<dyn LatticeSource>, downstream);
-    }
-
-    /// Hands out nothing: the turn leaves as a frame, pushed by [`request`](Self::request).
-    fn pull(
-        &self,
-        _consumer: &mut dyn FnMut(Box<dyn Frame>),
-        _stop: &mut dyn FnMut(&dyn Frame) -> bool,
-        _demand: u64,
-    ) -> u64 {
-        0
-    }
-
-    /// Pushes the turn frame when a record waits. The frame is a control frame, not part of the demand.
-    fn request(&self, demand: u64) {
-        if demand == 0 {
-            return;
-        }
-        self.push_turn();
-    }
-
-    fn complete(&self) {
-        self.downstream.complete();
-    }
-
-    fn is_complete(&self) -> bool {
-        self.downstream.is_complete()
+    /// Whether the owner ended: a post after this finds no turn to apply it.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.shut.load(Ordering::SeqCst) || self.pool.get().is_some_and(TurnPool::is_complete)
     }
 }

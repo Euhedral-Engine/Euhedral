@@ -3,17 +3,19 @@
 //!
 //! The final mix of the last row is the head's norm: [`super::block::FinalMix`] writes it into
 //! [`FlashRegions::final_mixed`], and the head multiplies it by the output
-//! weights. The head runs only for a quantum that scores a row ([`Quantum::logits_rows`] above 0), so it runs
+//! weights. The head runs only for a quantum that scores a row ([`FlashQuantum::logits_rows`] above 0), so it runs
 //! only for the last chunk of a prompt.
 
 use euhedral_graph::StageError;
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
-use super::buffers::FlashRegions;
-use super::sequence::{Op, OpList, queue_all};
-use super::{FlashError, Weight, ops};
+use super::{FlashError, ops};
+use crate::flash::quantum::FlashQuantum;
 use crate::stages::sampling::KEY_BYTES;
-use crate::stages::{Launch, Quantum, fatal};
+use crate::stages::{Launch, fatal};
+use euhedral_inference_model::flash::buffers::FlashRegions;
+use euhedral_inference_model::flash::buffers::Weight;
+use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
 
 const OP: &str = "head";
 const BF16: u64 = 2;
@@ -163,35 +165,21 @@ impl HeadStage {
     }
 }
 
-/// The one segment the head serves: a quantum of any other count is refused, naming it.
-fn single_segment<T>(segments: &[T]) -> Result<&T, FlashError> {
-    match segments {
-        [segment] => Ok(segment),
-        other => Err(FlashError::refused(
-            OP,
-            format!("the head serves one sequence, the quantum has {} segments", other.len()),
-        )),
-    }
-}
-
-impl Launch for HeadStage {
-    fn idle(&self, quantum: &Quantum) -> bool {
+impl Launch<FlashQuantum> for HeadStage {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
         quantum.logits_rows == 0
     }
 
-    fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         if self.idle(quantum) {
             return Ok(());
         }
-        let segment = single_segment(quantum.segments()).map_err(fatal)?;
-        let row = segment
-            .row_readback
-            .as_ref()
+        let row = quantum
+            .row_readback()
             // The pinned buffer belongs to the quantum, which retires only after the marker that follows this launch.
             .map(|rows| (rows.row(0).map_or(0, <[u8]>::len), rows.pinned()));
-        let keys = segment
-            .selection
-            .as_ref()
+        let keys = quantum
+            .selection()
             .map(|selection| (selection.device_keys(), selection.readback()));
         let (select, destination) = self.route(quantum.logits_rows, row, keys).map_err(fatal)?;
         let mut list = self.ops(kernels.exact_numerics(), select).map_err(fatal)?;

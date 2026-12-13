@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use euhedral_inference_engine::Handoff;
 use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationListener, GenerationOutcome, QuantumEvent,
 };
 use euhedral_inference_engine::stages::QuantumKind;
+use euhedral_inference_runtime::Handoff;
 
 use super::{Codec, TextStream};
 use crate::backend::{BackendError, GenerationResult, TextListener};

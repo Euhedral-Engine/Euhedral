@@ -25,8 +25,8 @@ use crate::flash::startup::start;
 use crate::generation::{
     CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
-use crate::handoff::Handoff;
-use crate::sampling::SamplingConfig;
+use euhedral_inference_model::sampling::SamplingConfig;
+use euhedral_inference_runtime::Handoff;
 
 /// The longest the proof run waits for the load.
 const WAIT: Duration = Duration::from_secs(20 * 60);
@@ -118,6 +118,6 @@ fn a_short_prompt_generates_the_same_tokens_twice() {
     assert!(!first.is_empty(), "no token was generated");
     assert_eq!(first, second, "the same prompt generated different tokens");
     assert!(engine.stop(Duration::from_secs(60)), "the engine did not go idle");
-    assert!(engine.close(), "the engine kept its sequence");
+    assert!(engine.close(Duration::from_secs(60)), "the engine kept its sequence");
     model.shutdown(owner, true);
 }

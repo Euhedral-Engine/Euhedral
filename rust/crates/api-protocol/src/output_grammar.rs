@@ -411,18 +411,6 @@ impl GrammarChecker {
             .map_err(|refused| schema_refusal(&refused, param))
     }
 
-    /// As [`GrammarChecker::check_grammar`], with llguidance's summary as the refusal, for a caller that words the
-    /// refusal itself.
-    pub fn check_grammar_text(&mut self, grammar: &str) -> Result<(), String> {
-        self.check(GrammarKind::Lark, grammar)
-    }
-
-    /// As [`GrammarChecker::check_json_schema`] for a schema already in the text [`OutputGrammar::schema_text`]
-    /// gives, with llguidance's summary as the refusal.
-    pub fn check_schema_text(&mut self, schema: &str) -> Result<(), String> {
-        self.check(GrammarKind::JsonSchema, schema)
-    }
-
     /// A handle that compiles grammars over this vocabulary without the checker, so that a caller that shares the
     /// checker behind a lock compiles outside it.
     pub fn compiler(&self) -> GrammarCompiler {
@@ -445,4 +433,5 @@ fn summary(message: &str) -> String {
 #[cfg(test)]
 mod real_vocabulary;
 #[cfg(test)]
+#[path = "../tests/unit/output_grammar.rs"]
 mod tests;

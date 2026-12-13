@@ -1,8 +1,8 @@
 //! The asynchronous file steps the checkpoint readers and the writer chain: open, length, positioned read.
 //!
-//! A step that the I/O engine or a lake accepted and later discards unrun ends its call with
-//! [`CheckpointError::LakeClosed`] ([`Next`], [`Closing`]). RustEE may discard a frame from the tail of a pull, where a
-//! worker must not push, so a continuation that is told `LakeClosed` only records or reports the result: it never
+//! A step that the I/O engine or the runtime accepted and later discards unrun ends its call with
+//! [`CheckpointError::Closed`] ([`Next`], [`Closing`]). RustEE may discard a frame from the tail of a pull, where a
+//! worker must not push, so a continuation that is told `Closed` only records or reports the result: it never
 //! offers or submits new work (the writer does not offer the removal of its `.part` file then; it says the file was
 //! left). A function that returns `Err` started nothing: it disarms its [`Next`] and never calls it.
 
@@ -10,8 +10,8 @@ use std::io::Error as IoError;
 use std::path::Path;
 use std::sync::Arc;
 
-use euhedral_inference_engine::Handoff;
-use euhedral_io::{AsyncIo, IoDoneOwned, OpenSpec, OwnedFile, RawFile};
+use euhedral_inference_runtime::{Handoff, raw_file};
+use euhedral_io::{AsyncIo, IoDoneOwned, OpenSpec, OwnedFile};
 
 use super::CheckpointError;
 use crate::step::{Kind, step};
@@ -19,9 +19,9 @@ use crate::step::{Kind, step};
 /// Where a result goes: called once, from a frame, and must not wait.
 pub type Done<T> = Arc<dyn Fn(Result<T, CheckpointError>) + Send + Sync>;
 
-/// The continuation of a call while a chain holds it. A chain that is dropped without ending (a step that the lake or
+/// The continuation of a call while a chain holds it. A chain that is dropped without ending (a step that the runtime or
 /// the I/O engine accepted and later discarded unrun, because it is closing) ends the call with
-/// [`CheckpointError::LakeClosed`], once. [`Closing::release`] takes the continuation back, for the step that ends the
+/// [`CheckpointError::Closed`], once. [`Closing::release`] takes the continuation back, for the step that ends the
 /// call itself or for the call that returns `Err` and calls nothing.
 pub(crate) struct Closing<T>(Option<Done<T>>);
 
@@ -44,16 +44,16 @@ impl<T> Closing<T> {
 }
 
 impl<T> Drop for Closing<T> {
-    // This runs the caller's continuation inside a drop, on the thread of the lake or engine that discards the step.
+    // This runs the caller's continuation inside a drop, on the thread of the runtime or engine that discards the step.
     fn drop(&mut self) {
         if let Some(then) = self.0.take() {
-            then(Err(CheckpointError::LakeClosed));
+            then(Err(CheckpointError::Closed));
         }
     }
 }
 
 /// What follows a step: the result of one read or open, taken once. Dropped without being called (the step that
-/// carried it was discarded unrun), it is called with [`CheckpointError::LakeClosed`], so the chain it continues ends.
+/// carried it was discarded unrun), it is called with [`CheckpointError::Closed`], so the chain it continues ends.
 pub(crate) struct Next<T>(Option<Step<T>>);
 
 /// The body of a [`Next`].
@@ -77,7 +77,7 @@ impl<T> Next<T> {
 
     /// Hands `start` the cell the submitted step takes `self` from, and starts it. A submission that returns `Err`
     /// dropped the step and says so by the error: `self` is not called then. A step dropped after the submission
-    /// returned `Ok` drops the last holder, which calls `self` with `LakeClosed`.
+    /// returned `Ok` drops the last holder, which calls `self` with `Closed`.
     fn submit(
         self,
         context: &str,
@@ -97,7 +97,7 @@ impl<T> Next<T> {
 impl<T> Drop for Next<T> {
     fn drop(&mut self) {
         if let Some(next) = self.0.take() {
-            next(Err(CheckpointError::LakeClosed));
+            next(Err(CheckpointError::Closed));
         }
     }
 }
@@ -109,20 +109,6 @@ impl<T> Parked<T> {
     fn take(&self) -> Option<Next<T>> {
         self.0.take()
     }
-}
-
-#[cfg(unix)]
-pub(crate) fn raw_file(file: &OwnedFile) -> RawFile {
-    use std::os::fd::AsRawFd;
-
-    file.as_raw_fd()
-}
-
-#[cfg(windows)]
-pub(crate) fn raw_file(file: &OwnedFile) -> RawFile {
-    use std::os::windows::io::AsRawHandle;
-
-    file.as_raw_handle()
 }
 
 /// The error a failed submission becomes.
@@ -145,6 +131,7 @@ pub(crate) fn open_read(io: &AsyncIo, path: &Path, next: Next<OwnedFile>) -> Res
                 })
             }),
         )
+        .map_err(IoError::from)
     })
 }
 
@@ -177,6 +164,7 @@ pub(crate) fn read_exact(
                 })
             }),
         )
+        .map_err(IoError::from)
     })
 }
 
@@ -253,6 +241,7 @@ pub(crate) fn file_length(
                 })
             }),
         )
+        .map_err(IoError::from)
     })
 }
 
@@ -260,7 +249,6 @@ pub(crate) fn file_length(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use euhedral_core::generics::LatticeSource;
     use euhedral_io::AsyncIo;
 
     use super::*;
@@ -292,7 +280,7 @@ mod tests {
         Arc::new(OwnedFile::from(tempfile::tempfile().unwrap()))
     }
 
-    // Mutant caught: a refused submission that leaves its `Next` armed, so the drop calls it with `LakeClosed`.
+    // Mutant caught: a refused submission that leaves its `Next` armed, so the drop calls it with `Closed`.
     #[test]
     fn a_refused_open_length_or_read_returns_err_and_never_calls_next() {
         let io = closed_io();
@@ -322,7 +310,7 @@ mod tests {
         let told = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&told);
         let next = Next::<()>::new(move |result| {
-            assert!(matches!(result, Err(CheckpointError::LakeClosed)));
+            assert!(matches!(result, Err(CheckpointError::Closed)));
             seen.fetch_add(1, Ordering::SeqCst);
         });
         drop(next);

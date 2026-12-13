@@ -1,10 +1,9 @@
-//! Quanta that end before their stages do, on a GPU: a quantum that is killed or fails part-way must still retire.
+//! Quanta that end before their stages do, on a GPU: a quantum that is killed (its graph killed) or fails part-way must still retire.
 //! The tests are `#[ignore]`d and run locally in a memory-capped scope:
 //! `systemd-run --user --scope -p MemoryMax=16G cargo test -p euhedral-inference-engine --test device -- --ignored retire::`.
 //!
 //! The shapes are synthetic: stages that queue nothing but their markers, on lanes of their own, in graphs the test
-//! builds, and the plan's own graphs over weights with no memory behind them (a quantum that is killed never launches
-//! them). No artifact is loaded. The library comes from the `euhedral.cuda.library` property (`EUHEDRAL_TEST_CUDA_LIBRARY`
+//! builds. No artifact is loaded. The library comes from the `euhedral.cuda.library` property (`EUHEDRAL_TEST_CUDA_LIBRARY`
 //! in the environment, in `~/.config/euhedral/test.properties`, or `gradle.properties`); a test skips with a message when it is absent. Every wait for a quantum
 //! to retire has a deadline, so a quantum that never retires fails its test and does not hang the suite.
 
@@ -22,48 +21,42 @@
 use crate::common;
 use crate::typed;
 
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::{FrameSink, LatticeSource};
 use typed::Typed;
 
 use euhedral_gpu::cuda::CudaKernel;
 use euhedral_gpu::cuda::CudaModule;
 use euhedral_gpu::cuda::CudaQueue;
-use euhedral_gpu::{Args, CompileOptions, GraphStats, LaneEnqueue, Launch, Module};
+use euhedral_gpu::{Args, CompileOptions, LaneEnqueue, Launch, Module};
 use euhedral_graph::{
-    Completions, DEFAULT_RETRY_BACKSTOP, DeviceQueue, EdgeKind, ExternalEdge, GraphRuntime, Lake, LaneId, Marker,
-    QuantumOutcome, RetryCounts, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
-    UnitGuard,
+    EdgeKind, ExternalEdge, GraphRuntime, LaneId, Marker, QuantumOutcome, Stage, StageCx, StageError, StageGraph,
+    StageGraphSpec, StageId, StageSpec, Submitted, Timeline,
 };
-use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, KernelOps, LaneOps, PinnedPool, SubmitMode};
-use euhedral_inference_engine::formats::{Nvfp4Linear, TrellisLinear};
-use euhedral_inference_engine::kernels::kernel_sources;
-use euhedral_inference_engine::lattice_config;
-use euhedral_inference_engine::model::{LayerIndex, LayerKind, ModelConfig, Residence, Role, WeightRef, object_key};
-use euhedral_inference_engine::plan::{Formats, Plan, WeightLookup};
-use euhedral_inference_engine::quantum::Executor;
-use euhedral_inference_engine::residency::planner::plan as residency_plan;
+use euhedral_inference_cuda::released::ReleasedBuffers;
+use euhedral_inference_cuda::{CudaError, CudaLibrary, KernelOps, LaneOps, PinnedPool, SubmitMode};
 use euhedral_inference_engine::stages::attention::KvSource;
 use euhedral_inference_engine::stages::sampling::SelectionPool;
 use euhedral_inference_engine::stages::{
-    InputRecordRef, LaneTable, Placed, Quantum, QuantumKind, StageLaunch, submit_on,
+    DenseQuantum, InputRecordRef, LaneTable, Placed, QuantumKind, StageLaunch, submit_on,
 };
-use euhedral_inference_engine::state::attention::AttentionScratch;
-use euhedral_inference_engine::state::gdn::GdnStates;
-use euhedral_inference_engine::state::kv::{KvCache, KvRetained};
-use euhedral_inference_engine::state::released::ReleasedBuffers;
-use euhedral_inference_engine::state::{SequenceDevice, SequenceState};
-use euhedral_inference_engine::workspace::{Workspace, WorkspaceRows};
-use euhedral_inference_settings::{KvFormat, ModelSettings, Settings, TrellisKernelSettings};
+use euhedral_inference_engine::state::SequenceState;
+use euhedral_inference_model::config::{LayerKind, ModelConfig};
+use euhedral_inference_model::kernels::kernel_sources;
+use euhedral_inference_model::state::SequenceDevice;
+use euhedral_inference_model::state::attention::AttentionScratch;
+use euhedral_inference_model::state::gdn::GdnStates;
+use euhedral_inference_model::state::kv::{KvCache, KvRetained};
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_model::workspace_layout::WorkspaceRows;
+use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_settings::{KvFormat, ModelSettings, Settings};
 
 /// How long a quantum may take to retire. The work is a few empty submissions; a quantum that has not retired by now
 /// never will.
@@ -101,10 +94,10 @@ impl Retirements {
         Arc::new(Self((0..64).map(|_| AtomicU8::new(PENDING)).collect()))
     }
 
-    fn retire(&self, quantum: &Quantum, outcome: &QuantumOutcome) {
+    fn retire(&self, quantum: &DenseQuantum, outcome: &QuantumOutcome) {
         let code = match outcome {
             QuantumOutcome::Completed => COMPLETED,
-            QuantumOutcome::Failed { .. } | QuantumOutcome::DeviceFailed { .. } => FAILED,
+            QuantumOutcome::Failed { .. } | QuantumOutcome::TimelineFailed { .. } => FAILED,
             QuantumOutcome::Killed => KILLED,
         };
         self.0[quantum.start_position() as usize].store(code, Ordering::Release);
@@ -147,9 +140,9 @@ struct World {
     workspace: Arc<Workspace>,
     pinned: Arc<PinnedPool>,
     released: Arc<ReleasedBuffers>,
-    lattice: Arc<ControlPlaneLattice>,
-    lake: Arc<Lake>,
-    unit: Option<UnitGuard>,
+    host: Arc<HostRuntime>,
+    /// The graphs the test built, ended before the host closes.
+    graphs: Mutex<Vec<Arc<StageGraph<DenseQuantum>>>>,
 }
 
 impl World {
@@ -159,25 +152,8 @@ impl World {
         let config = reduced_config();
         let typed = Typed::plain(&library, lane_count, 1024);
         let table = typed.table.clone();
-        let pool = Arc::clone(&typed.queues);
-        let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).unwrap();
-        let lake = Lake::new(
-            Arc::clone(&lattice),
-            NonZeroUsize::new(2).unwrap(),
-            Duration::from_secs(1),
-        );
-        let completions = Completions::new(&pool);
-        lattice
-            .add_upstream(Arc::clone(&completions) as Arc<dyn LatticeSource>)
-            .unwrap();
-        let runtime = GraphRuntime {
-            stages: Arc::clone(&lake) as Arc<dyn FrameSink>,
-            completions,
-            lanes: pool,
-            retries: Arc::new(RetryCounts::default()),
-            retry_backstop: DEFAULT_RETRY_BACKSTOP,
-        };
+        let host = typed::host();
+        let runtime = typed.runtime();
         let workspace = Arc::new(
             Workspace::allocate(
                 &library,
@@ -190,7 +166,6 @@ impl World {
             )
             .unwrap(),
         );
-        let unit = lake.admit().unwrap();
         Some(World {
             pinned: PinnedPool::new(&library, 16 << 20),
             released: Arc::new(ReleasedBuffers::new()),
@@ -200,9 +175,8 @@ impl World {
             runtime,
             config,
             workspace,
-            lattice,
-            lake,
-            unit: Some(unit),
+            host,
+            graphs: Mutex::default(),
         })
     }
 
@@ -217,10 +191,16 @@ impl World {
         self.typed.sync();
     }
 
-    fn close(mut self) {
-        drop(self.unit.take());
-        self.lake.complete_gracefully();
-        self.lattice.close();
+    /// Keeps `graph` to end it at the close.
+    fn keep(&self, graph: &Arc<StageGraph<DenseQuantum>>) {
+        self.graphs.lock().unwrap().push(Arc::clone(graph));
+    }
+
+    fn close(self) {
+        for graph in self.graphs.lock().unwrap().drain(..) {
+            graph.complete_gracefully();
+        }
+        self.host.close();
         self.typed.sync();
     }
 
@@ -251,11 +231,11 @@ impl World {
     }
 
     /// The decode quantum at `start`, after the one reservation of its cache row.
-    fn quantum(&self, sequence: &mut SequenceState, start: u64) -> Quantum {
+    fn quantum(&self, sequence: &mut SequenceState, start: u64) -> DenseQuantum {
         let mut retained = KvRetained::default();
         self.on_owner(|lane| sequence.kv.reserve(lane, &self.pinned, start, 1, &mut retained));
         sequence.kv.appended(1).unwrap();
-        let quantum = Quantum::new(
+        let quantum = DenseQuantum::new(
             QuantumKind::Decode,
             1,
             InputRecordRef::new(start),
@@ -276,8 +256,8 @@ impl World {
 #[derive(Clone)]
 enum Act {
     Nothing,
-    /// Sets the quantum's kill switch.
-    Kill(Arc<AtomicBool>),
+    /// Kills the graph the stage belongs to: the quantum still running ends killed.
+    Kill,
     /// Refuses the quantum.
     Fail,
     /// Panics.
@@ -289,23 +269,26 @@ struct Probe {
     act: Act,
     ran: Arc<Vec<AtomicUsize>>,
     index: usize,
+    graph: Arc<OnceLock<Weak<StageGraph<DenseQuantum>>>>,
 }
 
 impl StageLaunch for Probe {
-    fn idle(&self, _quantum: &Quantum) -> bool {
+    fn idle(&self, _quantum: &DenseQuantum) -> bool {
         false
     }
 
-    fn waits(&self, _quantum: &Quantum) -> Vec<Marker> {
+    fn waits(&self, _quantum: &DenseQuantum) -> Vec<Marker> {
         Vec::new()
     }
 
-    fn launch(&self, _quantum: &Quantum, _kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+    fn launch(&self, _quantum: &DenseQuantum, _kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         self.ran[self.index].fetch_add(1, Ordering::AcqRel);
         match &self.act {
             Act::Nothing => Ok(()),
-            Act::Kill(kill) => {
-                kill.store(true, Ordering::Release);
+            Act::Kill => {
+                if let Some(graph) = self.graph.get().and_then(Weak::upgrade) {
+                    graph.kill_all_and_complete();
+                }
                 Ok(())
             }
             Act::Fail => Err(StageError::Fatal("the probe refuses".to_string())),
@@ -329,42 +312,46 @@ fn chain(
     world: &World,
     links: Vec<Link>,
     retirements: &Arc<Retirements>,
-) -> (Arc<StageGraph<Quantum>>, Arc<Vec<AtomicUsize>>) {
+) -> (Arc<StageGraph<DenseQuantum>>, Arc<Vec<AtomicUsize>>) {
     let ran: Arc<Vec<AtomicUsize>> = Arc::new((0..links.len()).map(|_| AtomicUsize::new(0)).collect());
+    let slot = Arc::new(OnceLock::new());
     let mut spec = StageGraphSpec::new();
-    let mut stages: Vec<Arc<dyn Stage<Quantum>>> = Vec::new();
+    let mut stages: Vec<Arc<dyn Stage<DenseQuantum>>> = Vec::new();
     let mut previous: Option<StageId> = None;
     for (index, link) in links.iter().enumerate() {
         let stage = spec.stage(StageSpec {
             name: "probe",
-            ordered: None,
             lanes: vec![LaneId(link.lane)],
         });
         if let Some(previous) = previous {
-            spec.edge(previous, stage, EdgeKind::Submission);
+            spec.edge(previous, stage, EdgeKind::Submission).unwrap();
         }
         previous = Some(stage);
         let launch = Arc::new(Probe {
             act: link.act.clone(),
             ran: Arc::clone(&ran),
             index,
+            graph: Arc::clone(&slot),
         });
         stages.push(Arc::new(Placed::new(launch)));
     }
     let retirements = Arc::clone(retirements);
-    let graph = StageGraph::new(spec, stages, world.runtime.clone(), move |quantum, outcome| {
-        retirements.retire(&quantum, &outcome)
-    })
+    let graph = StageGraph::new(
+        spec,
+        stages,
+        world.runtime.clone(),
+        world.host.lattice(),
+        NonZeroUsize::MIN,
+        move |quantum, outcome| retirements.retire(&quantum, &outcome),
+    )
     .unwrap();
+    slot.set(Arc::downgrade(&graph)).ok();
+    world.keep(&graph);
     (graph, ran)
 }
 
 fn ran_stages(ran: &[AtomicUsize]) -> Vec<usize> {
     ran.iter().map(|count| count.load(Ordering::Acquire)).collect()
-}
-
-fn not_killed() -> Arc<AtomicBool> {
-    Arc::new(AtomicBool::new(false))
 }
 
 #[test]
@@ -373,20 +360,15 @@ fn a_quantum_killed_after_its_first_stage_retires() {
     let _light = common::light();
     let Some(world) = World::open(3) else { return };
     let retirements = Retirements::new();
-    let kill = not_killed();
-    // The first stage submits its marker and sets the kill switch; the stages behind it never run.
+    // The first stage submits its marker and kills its graph; the stages behind it never run.
     let (graph, ran) = chain(
         &world,
-        vec![
-            link(0, Act::Kill(Arc::clone(&kill))),
-            link(0, Act::Nothing),
-            link(0, Act::Nothing),
-        ],
+        vec![link(0, Act::Kill), link(0, Act::Nothing), link(0, Act::Nothing)],
         &retirements,
     );
     let mut sequence = world.sequence(1024);
     let quantum = world.quantum(&mut sequence, 0);
-    let _ = graph.start(quantum, kill, Vec::new());
+    let _ = graph.start(quantum, [], None);
     retirements.assert_outcome(0, KILLED, "killed after its first stage");
     assert_eq!(ran_stages(&ran), vec![1, 0, 0], "only the first stage ran");
     world.close();
@@ -398,13 +380,12 @@ fn a_quantum_killed_with_markers_on_two_lanes_retires() {
     let _light = common::light();
     let Some(world) = World::open(3) else { return };
     let retirements = Retirements::new();
-    let kill = not_killed();
     // Lane 0 holds the first stage's marker and lane 1 the second's when the second sets the switch.
     let (graph, ran) = chain(
         &world,
         vec![
             link(0, Act::Nothing),
-            link(1, Act::Kill(Arc::clone(&kill))),
+            link(1, Act::Kill),
             link(0, Act::Nothing),
             link(1, Act::Nothing),
         ],
@@ -412,24 +393,9 @@ fn a_quantum_killed_with_markers_on_two_lanes_retires() {
     );
     let mut sequence = world.sequence(1024);
     let quantum = world.quantum(&mut sequence, 0);
-    let _ = graph.start(quantum, kill, Vec::new());
+    let _ = graph.start(quantum, [], None);
     retirements.assert_outcome(0, KILLED, "killed with markers on two lanes");
     assert_eq!(ran_stages(&ran), vec![1, 1, 0, 0]);
-    world.close();
-}
-
-#[test]
-#[ignore = "needs a GPU and the native library"]
-fn a_quantum_killed_before_its_first_stage_retires() {
-    let _light = common::light();
-    let Some(world) = World::open(3) else { return };
-    let retirements = Retirements::new();
-    let (graph, ran) = chain(&world, vec![link(0, Act::Nothing), link(0, Act::Nothing)], &retirements);
-    let mut sequence = world.sequence(1024);
-    let quantum = world.quantum(&mut sequence, 0);
-    let _ = graph.start(quantum, Arc::new(AtomicBool::new(true)), Vec::new());
-    retirements.assert_outcome(0, KILLED, "killed before it started");
-    assert_eq!(ran_stages(&ran), vec![0, 0]);
     world.close();
 }
 
@@ -446,7 +412,7 @@ fn a_quantum_whose_middle_stage_fails_retires() {
     );
     let mut sequence = world.sequence(1024);
     let quantum = world.quantum(&mut sequence, 0);
-    let _ = graph.start(quantum, not_killed(), Vec::new());
+    let _ = graph.start(quantum, [], None);
     retirements.assert_outcome(0, FAILED, "a middle stage failed");
     assert_eq!(
         ran_stages(&ran),
@@ -475,7 +441,7 @@ fn a_quantum_whose_last_stage_fails_retires() {
     );
     let mut sequence = world.sequence(1024);
     let quantum = world.quantum(&mut sequence, 0);
-    let _ = graph.start(quantum, not_killed(), Vec::new());
+    let _ = graph.start(quantum, [], None);
     retirements.assert_outcome(0, FAILED, "the last stage failed");
     assert_eq!(ran_stages(&ran), vec![1, 1, 1, 1]);
     world.close();
@@ -494,7 +460,7 @@ fn a_quantum_whose_last_stage_panics_retires() {
     );
     let mut sequence = world.sequence(1024);
     let quantum = world.quantum(&mut sequence, 0);
-    let _ = graph.start(quantum, not_killed(), Vec::new());
+    let _ = graph.start(quantum, [], None);
     retirements.assert_outcome(0, FAILED, "the last stage panicked");
     world.close();
 }
@@ -517,7 +483,7 @@ fn a_quantum_that_runs_to_its_end_retires_completed() {
     );
     let mut sequence = world.sequence(1024);
     let quantum = world.quantum(&mut sequence, 0);
-    let _ = graph.start(quantum, not_killed(), Vec::new());
+    let _ = graph.start(quantum, [], None);
     retirements.assert_outcome(0, COMPLETED, "ran to its end");
     assert_eq!(ran_stages(&ran), vec![1, 1, 1, 1]);
     world.close();
@@ -540,20 +506,18 @@ fn a_killed_quantum_is_followed_by_quanta_on_the_same_sequence() {
     let mut sequence = world.sequence(1024);
 
     // A killed quantum retires by itself, and the next one runs to its end.
-    let kill = not_killed();
-    let (killed, _) = chain(&world, shape(Act::Kill(Arc::clone(&kill))), &retirements);
-    let _ = killed.start(world.quantum(&mut sequence, 0), kill, Vec::new());
+    let (killed, _) = chain(&world, shape(Act::Kill), &retirements);
+    let _ = killed.start(world.quantum(&mut sequence, 0), [], None);
     retirements.assert_outcome(0, KILLED, "the killed quantum");
     let (whole, ran) = chain(&world, shape(Act::Nothing), &retirements);
-    let _ = whole.start(world.quantum(&mut sequence, 1), not_killed(), Vec::new());
+    let _ = whole.start(world.quantum(&mut sequence, 1), [], None);
     retirements.assert_outcome(1, COMPLETED, "the quantum after the killed one");
     assert_eq!(ran_stages(&ran), vec![1, 1, 1, 1]);
 
     // A quantum admitted behind a killed one before it retired: its first stage is ordered after the killed quantum's
     // markers, and both retire.
-    let kill = not_killed();
-    let (killed, _) = chain(&world, shape(Act::Kill(Arc::clone(&kill))), &retirements);
-    let first = killed.start(world.quantum(&mut sequence, 2), kill, Vec::new());
+    let (killed, _) = chain(&world, shape(Act::Kill), &retirements);
+    let first = killed.start(world.quantum(&mut sequence, 2), [], None).unwrap();
     let (whole, ran) = chain(&world, shape(Act::Nothing), &retirements);
     let edge = ExternalEdge {
         from: first,
@@ -561,7 +525,7 @@ fn a_killed_quantum_is_followed_by_quanta_on_the_same_sequence() {
         to_stage: StageId(0),
         kind: EdgeKind::Submission,
     };
-    let _ = whole.start(world.quantum(&mut sequence, 3), not_killed(), vec![edge]);
+    let _ = whole.start(world.quantum(&mut sequence, 3), [edge], None);
     retirements.assert_outcome(2, KILLED, "the killed quantum with one behind it");
     retirements.assert_outcome(3, COMPLETED, "the quantum behind the killed one");
     assert_eq!(ran_stages(&ran), vec![1, 1, 1, 1]);
@@ -589,14 +553,13 @@ fn quanta_that_complete_are_killed_and_fail_on_shared_lanes_all_retire() {
         let mut expected = Vec::new();
         for slot in 0..3usize {
             let id = round * 3 + slot;
-            let kill = not_killed();
             let (act, outcome) = match slot {
-                0 => (Act::Kill(Arc::clone(&kill)), KILLED),
+                0 => (Act::Kill, KILLED),
                 1 => (Act::Nothing, COMPLETED),
                 _ => (Act::Fail, FAILED),
             };
             let (graph, _) = chain(&world, shape(act), &retirements);
-            let _ = graph.start(world.quantum(&mut sequence, id as u64), kill, Vec::new());
+            let _ = graph.start(world.quantum(&mut sequence, id as u64), [], None);
             expected.push((id, outcome));
         }
         for (id, outcome) in expected {
@@ -632,8 +595,8 @@ fn refused(why: impl Display) -> StageError {
     StageError::Fatal(why.to_string())
 }
 
-impl Stage<Quantum> for SpinThenFail {
-    fn run(&self, quantum: &Quantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+impl Stage<DenseQuantum> for SpinThenFail {
+    fn run(&self, quantum: &DenseQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         let id = cx.lane.ok_or_else(|| refused("no lane"))?;
         let lane = self.lanes.get(id).ok_or_else(|| refused("no such lane"))?;
         let marker = submit_on(&**lane, cx.waits.iter().copied(), quantum.unmarked(), |queue| {
@@ -644,7 +607,7 @@ impl Stage<Quantum> for SpinThenFail {
         Ok(Submitted::marker(marker))
     }
 
-    fn abandoned(&self, quantum: &Quantum, home: &(dyn DeviceQueue + 'static)) {
+    fn abandoned(&self, quantum: &DenseQuantum, home: Option<&(dyn Timeline + 'static)>) {
         self.placed.abandoned(quantum, home);
     }
 }
@@ -657,12 +620,12 @@ struct Watch {
     kept: Arc<AtomicU64>,
 }
 
-impl Stage<Quantum> for Watch {
-    fn run(&self, quantum: &Quantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+impl Stage<DenseQuantum> for Watch {
+    fn run(&self, quantum: &DenseQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         self.placed.run(quantum, cx)
     }
 
-    fn abandoned(&self, quantum: &Quantum, home: &(dyn DeviceQueue + 'static)) {
+    fn abandoned(&self, quantum: &DenseQuantum, home: Option<&(dyn Timeline + 'static)>) {
         self.kept
             .store(quantum.unmarked().latest(self.lane).unwrap_or(0), Ordering::Release);
         self.placed.abandoned(quantum, home);
@@ -681,26 +644,26 @@ fn a_stage_that_fails_through_its_own_submission_keeps_its_marker_for_the_abando
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "home",
-        ordered: None,
         lanes: vec![LaneId(0)],
     });
     let second = spec.stage(StageSpec {
         name: "fails",
-        ordered: None,
         lanes: vec![LaneId(1)],
     });
-    spec.edge(first, second, EdgeKind::Submission);
-    let home: Arc<dyn Stage<Quantum>> = Arc::new(Placed::new(Arc::new(Probe {
+    spec.edge(first, second, EdgeKind::Submission).unwrap();
+    let home: Arc<dyn Stage<DenseQuantum>> = Arc::new(Placed::new(Arc::new(Probe {
         act: Act::Nothing,
         ran: Arc::clone(&ran),
         index: 0,
+        graph: Arc::default(),
     })));
     let kept = Arc::new(AtomicU64::new(0));
-    let fails: Arc<dyn Stage<Quantum>> = Arc::new(Watch {
+    let fails: Arc<dyn Stage<DenseQuantum>> = Arc::new(Watch {
         placed: Placed::new(Arc::new(Probe {
             act: Act::Fail,
             ran: Arc::clone(&ran),
             index: 0,
+            graph: Arc::default(),
         })),
         lane: LaneId(1),
         kept: Arc::clone(&kept),
@@ -710,12 +673,15 @@ fn a_stage_that_fails_through_its_own_submission_keeps_its_marker_for_the_abando
         spec,
         vec![home, fails],
         world.runtime.clone(),
+        world.host.lattice(),
+        NonZeroUsize::MIN,
         move |quantum, outcome| log.retire(&quantum, &outcome),
     )
     .unwrap();
+    world.keep(&graph);
     let mut sequence = world.sequence(1024);
     let quantum = world.quantum(&mut sequence, 0);
-    let _ = graph.start(quantum, not_killed(), Vec::new());
+    let _ = graph.start(quantum, [], None);
     retirements.assert_outcome(0, FAILED, "the stage on the other lane failed");
     assert_ne!(
         kept.load(Ordering::Acquire),
@@ -748,27 +714,27 @@ fn a_failed_submission_on_another_lane_retires_only_after_its_kernel_ended() {
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "home",
-        ordered: None,
         lanes: vec![LaneId(0)],
     });
     let second = spec.stage(StageSpec {
         name: "spin",
-        ordered: None,
         lanes: vec![LaneId(1)],
     });
-    spec.edge(first, second, EdgeKind::Submission);
-    let home: Arc<dyn Stage<Quantum>> = Arc::new(Placed::new(Arc::new(Probe {
+    spec.edge(first, second, EdgeKind::Submission).unwrap();
+    let home: Arc<dyn Stage<DenseQuantum>> = Arc::new(Placed::new(Arc::new(Probe {
         act: Act::Nothing,
         ran: Arc::clone(&ran),
         index: 0,
+        graph: Arc::default(),
     })));
-    let spin: Arc<dyn Stage<Quantum>> = Arc::new(SpinThenFail {
+    let spin: Arc<dyn Stage<DenseQuantum>> = Arc::new(SpinThenFail {
         kernel,
         lanes: world.table.clone(),
         placed: Placed::new(Arc::new(Probe {
             act: Act::Nothing,
             ran: Arc::clone(&ran),
             index: 0,
+            graph: Arc::default(),
         })),
     });
     let log = Arc::clone(&retirements);
@@ -776,13 +742,16 @@ fn a_failed_submission_on_another_lane_retires_only_after_its_kernel_ended() {
         spec,
         vec![home, spin],
         world.runtime.clone(),
+        world.host.lattice(),
+        NonZeroUsize::MIN,
         move |quantum, outcome| log.retire(&quantum, &outcome),
     )
     .unwrap();
+    world.keep(&graph);
     let mut sequence = world.sequence(1024);
     let quantum = world.quantum(&mut sequence, 0);
     let begun = Instant::now();
-    let _ = graph.start(quantum, not_killed(), Vec::new());
+    let _ = graph.start(quantum, [], None);
     retirements.assert_outcome(0, FAILED, "the stage on the other lane failed");
     let elapsed = begun.elapsed();
     assert!(
@@ -791,126 +760,4 @@ fn a_failed_submission_on_another_lane_retires_only_after_its_kernel_ended() {
         "the quantum retired after {elapsed:?}, while the kernel it queued runs for {SPIN_NS} ns"
     );
     world.close();
-}
-// The plan's graphs, with a captured quantum.
-
-struct Described(HashMap<(LayerIndex, Role), WeightRef>);
-
-impl WeightLookup for Described {
-    fn weight(&self, layer: LayerIndex, role: Role) -> Option<&WeightRef> {
-        self.0.get(&(layer, role))
-    }
-}
-
-/// The reduced model's plan over weights with no device memory behind them: its stages are never launched here.
-fn plan_without_weights(config: &Arc<ModelConfig>) -> Arc<Plan> {
-    let residency = residency_plan(
-        &common::config(),
-        &common::rco_table(),
-        &common::settings(8192),
-        15 << 30,
-    )
-    .unwrap();
-    let weights = Described(
-        residency
-            .device
-            .iter()
-            .filter_map(|placement| {
-                let key = object_key(&placement.name, LAYERS)?;
-                Some((
-                    key,
-                    WeightRef {
-                        name: placement.name.clone(),
-                        shape: placement.shape.clone(),
-                        dtype: placement.dtype,
-                        format: placement.format,
-                        layout: placement.layout,
-                        ptr: DevicePtr::NULL,
-                        bytes: placement.bytes,
-                        residence: Residence::Device,
-                        trellis: None,
-                    },
-                ))
-            })
-            .collect(),
-    );
-    let formats = Formats::new(
-        Arc::new(TrellisLinear::from_settings(
-            &TrellisKernelSettings::default(),
-            70,
-            2048,
-        )),
-        Arc::new(Nvfp4Linear::with_native_route(true, 70)),
-    );
-    Arc::new(Plan::build(config, &weights, &residency, &formats, None, None).unwrap())
-}
-
-/// A world with the plan's lanes and the owner's, an executor on it that captures, and a decode quantum at position 1,
-/// which has a capture key.
-struct Captured {
-    world: World,
-    executor: Executor,
-    sequence: SequenceState,
-    retirements: Arc<Retirements>,
-    quantum: Option<Quantum>,
-}
-
-fn captured() -> Option<Captured> {
-    let config = reduced_config();
-    let plan = plan_without_weights(&config);
-    let width = plan.fan_out_width();
-    // The plan's lanes, then the owner's.
-    let world = World::open(width + 1)?;
-    let retirements = Retirements::new();
-    let sink = Arc::clone(&retirements);
-    let executor = Executor::new(
-        plan,
-        &world.runtime,
-        width,
-        Arc::clone(&world.typed.gpu),
-        8,
-        move |quantum, outcome| {
-            sink.retire(&quantum, &outcome);
-        },
-    )
-    .unwrap();
-    let mut sequence = world.sequence(1024);
-    // The first reservation allocates and so has no key; the quantum behind it fits the reserved rows and has one.
-    drop(world.quantum(&mut sequence, 0));
-    sequence.kv.commit(1).unwrap();
-    let quantum = world.quantum(&mut sequence, 1);
-    assert!(quantum.capture_key().is_some(), "the quantum has a key");
-    Some(Captured {
-        world,
-        executor,
-        sequence,
-        retirements,
-        quantum: Some(quantum),
-    })
-}
-
-/// The plan has no weights here, so a captured quantum's body is never launched: only the paths that end before it.
-#[test]
-#[ignore = "needs a GPU and the native library"]
-fn a_captured_quantum_killed_before_its_launch_retires() {
-    // A capture fails when another thread of the process allocates or synchronizes meanwhile: nothing else runs.
-    let _card = common::card();
-    let Some(mut captured) = captured() else { return };
-    let quantum = captured.quantum.take().unwrap();
-    let started = captured
-        .executor
-        .start(quantum, Arc::new(AtomicBool::new(true)), &[])
-        .unwrap();
-    // The reference pins the quantum: it retires only once nothing depends on it.
-    drop(started);
-    captured
-        .retirements
-        .assert_outcome(1, KILLED, "a captured quantum killed before its launch");
-    assert_eq!(
-        captured.executor.graph_stats(),
-        GraphStats::default(),
-        "the killed quantum's body never reached the cache"
-    );
-    let _ = &captured.sequence;
-    captured.world.close();
 }

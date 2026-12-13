@@ -1,0 +1,222 @@
+//! The unit test targets of a generated package file carry the `tests/unit` modules as compile data; the device test
+//! targets carry the `gpu` and `external` tags; every target takes the workspace's lints.
+
+use super::*;
+use crate::model::workspace_lints;
+
+const UNIT_MODULES: &str = "\"tests/unit/**/*.rs\"";
+
+fn target(name: &str, root: &str) -> Target {
+    Target {
+        name: name.to_owned(),
+        root: root.to_owned(),
+    }
+}
+
+fn package(lib: bool, bins: &[&str]) -> Package {
+    Package {
+        name: "sample".to_owned(),
+        dir: "rust/crates/sample".to_owned(),
+        version: "0.1.0".to_owned(),
+        edition: "2024".to_owned(),
+        features: Vec::new(),
+        declared_features: Vec::new(),
+        no_wait: true,
+        lib: lib.then(|| target("sample", "src/lib.rs")),
+        bins: bins.iter().map(|name| target(name, "src/main.rs")).collect(),
+        tests: Vec::new(),
+        deps: Vec::new(),
+        outside: Vec::new(),
+        test_only: BTreeMap::new(),
+        test_modules: BTreeMap::new(),
+    }
+}
+
+/// The text of the rule named `name` in the generated file of `package`.
+fn rule(package: Package, name: &str) -> Result<String, String> {
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: Lints::default(),
+    };
+    let file = package_file(&workspace, &package, &[])?;
+    let needle = format!("name = \"{name}\"");
+    file.split("\n)\n")
+        .find(|block| block.contains(&needle))
+        .map(str::to_owned)
+        .ok_or_else(|| format!("no rule named {name} in:\n{file}"))
+}
+
+#[test]
+fn library_unit_test_compiles_the_unit_modules() -> Result<(), String> {
+    let text = rule(package(true, &[]), "unit_test")?;
+    assert!(text.contains("compile_data = glob("), "{text}");
+    assert!(text.contains(UNIT_MODULES), "{text}");
+    assert!(text.contains("allow_empty = True"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn binary_unit_test_compiles_the_unit_modules() -> Result<(), String> {
+    let text = rule(package(false, &["tool"]), "tool_bin_test")?;
+    assert!(text.contains("compile_data = glob("), "{text}");
+    assert!(text.contains(UNIT_MODULES), "{text}");
+    assert!(text.contains("allow_empty = True"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn library_target_does_not_take_the_unit_modules_as_data() -> Result<(), String> {
+    let text = rule(package(true, &[]), "sample")?;
+    assert!(!text.contains(UNIT_MODULES), "{text}");
+    Ok(())
+}
+
+#[test]
+fn linux_dependency_is_selected_on_linux_and_android_only() -> Result<(), String> {
+    let mut sample = package(true, &[]);
+    sample.deps.push(Dep {
+        label: "@e//:io-uring".to_owned(),
+        applies: Applies::Linux,
+        dev: false,
+    });
+    let text = rule(sample, "sample")?;
+    assert!(text.contains("\"@platforms//os:linux\": ["), "{text}");
+    assert!(text.contains("\"@platforms//os:android\": ["), "{text}");
+    assert!(text.contains("\"//conditions:default\": []"), "{text}");
+    assert!(!text.contains("@platforms//os:windows"), "{text}");
+    Ok(())
+}
+
+fn with_tests(name: &str, tests: &[&str]) -> Package {
+    let mut sample = package(true, &[]);
+    sample.name = name.to_owned();
+    sample.tests = tests
+        .iter()
+        .map(|test| target(test, &format!("tests/{test}.rs")))
+        .collect();
+    sample
+}
+
+#[test]
+fn device_test_carries_the_gpu_and_external_tags() -> Result<(), String> {
+    let text = rule(with_tests("euhedral-inference-cuda", &["gpu", "other"]), "gpu_test")?;
+    assert!(
+        text.contains("tags = [\n        \"gpu\",\n        \"external\",\n    ]"),
+        "{text}"
+    );
+    let host = rule(with_tests("euhedral-inference-cuda", &["gpu", "other"]), "other_test")?;
+    assert!(!host.contains("\"gpu\""), "{host}");
+    Ok(())
+}
+
+#[test]
+fn mixed_test_keeps_its_host_target_and_gains_a_device_one() -> Result<(), String> {
+    let sample = || with_tests("euhedral-inference-engine", &["staging_plan"]);
+    let host = rule(sample(), "staging_plan_test")?;
+    assert!(!host.contains("\"gpu\""), "{host}");
+    let device = rule(sample(), "staging_plan_device_test")?;
+    assert!(device.contains("\"gpu\","), "{device}");
+    assert!(device.contains("\"external\","), "{device}");
+    Ok(())
+}
+
+#[test]
+fn device_table_entry_that_is_not_a_test_of_the_workspace_is_refused() {
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: Lints::default(),
+    };
+    let refusal = files(&workspace).err().unwrap_or_default();
+    assert!(refusal.contains("is not a test of the workspace"), "{refusal}");
+}
+
+#[test]
+fn heavy_host_test_is_large_and_the_others_keep_the_default_size() -> Result<(), String> {
+    let sample = || with_tests("euhedral-inference-engine", &["plan", "other"]);
+    let heavy = rule(sample(), "plan_test")?;
+    assert!(heavy.contains("size = \"large\""), "{heavy}");
+    let other = rule(sample(), "other_test")?;
+    assert!(!other.contains("size ="), "{other}");
+    Ok(())
+}
+
+#[test]
+fn every_target_takes_the_workspace_lints() -> Result<(), String> {
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: workspace_lints(
+            "[workspace.lints.clippy]\nunwrap_used = \"warn\"\n[workspace.lints.rust]\nunsafe_code = \"deny\"\n",
+        )?,
+    };
+    let file = package_file(&workspace, &package(true, &[]), &[])?;
+    assert!(file.contains("\"unwrap_used\": \"warn\""), "{file}");
+    assert!(file.contains("\"unsafe_code\": \"deny\""), "{file}");
+    assert_eq!(file.matches("lint_config = \":lints\"").count(), 2, "{file}");
+    Ok(())
+}
+
+#[test]
+fn lint_that_is_not_a_plain_level_is_refused() {
+    let Err(error) = workspace_lints("[workspace.lints.rust]\nx = { level = \"warn\", priority = -1 }\n") else {
+        panic!("a lint table the model cannot express is refused");
+    };
+    assert!(error.contains("priority"), "{error}");
+}
+
+#[test]
+fn package_without_its_own_clippy_configuration_allows_the_no_wait_lints() -> Result<(), String> {
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: Lints::default(),
+    };
+    let mut sample = package(true, &[]);
+    sample.no_wait = false;
+    let text = package_file(&workspace, &sample, &[])?;
+    assert!(text.contains("\"disallowed_methods\": \"allow\""), "{text}");
+    assert!(text.contains("\"disallowed_types\": \"allow\""), "{text}");
+    let strict = package_file(&workspace, &package(true, &[]), &[])?;
+    assert!(!strict.contains("disallowed"), "{strict}");
+    Ok(())
+}
+
+#[test]
+fn a_file_only_one_test_root_includes_is_carried_by_that_test_alone() -> Result<(), String> {
+    let sample = || {
+        let mut sample = with_tests("sample", &["first", "second"]);
+        sample.outside = vec!["rust/shared.txt".to_owned(), "rust/private.txt".to_owned()];
+        sample.test_only = BTreeMap::from([("first".to_owned(), vec!["rust/private.txt".to_owned()])]);
+        sample
+    };
+    let first = rule(sample(), "first_test")?;
+    assert!(first.contains("private.txt") && first.contains("shared.txt"), "{first}");
+    let second = rule(sample(), "second_test")?;
+    assert!(
+        second.contains("shared.txt") && !second.contains("private.txt"),
+        "{second}"
+    );
+    let library = rule(sample(), "sample")?;
+    assert!(
+        library.contains("shared.txt") && !library.contains("private.txt"),
+        "{library}"
+    );
+
+    // Two test roots including the same file each carry it, and the library and a third test do not.
+    let shared = || {
+        let mut sample = with_tests("sample", &["first", "second", "third"]);
+        sample.outside = vec!["rust/both.txt".to_owned()];
+        sample.test_only = BTreeMap::from([
+            ("first".to_owned(), vec!["rust/both.txt".to_owned()]),
+            ("second".to_owned(), vec!["rust/both.txt".to_owned()]),
+        ]);
+        sample
+    };
+    for carrier in ["first_test", "second_test"] {
+        let text = rule(shared(), carrier)?;
+        assert!(text.contains("both.txt"), "{carrier}: {text}");
+    }
+    for other in ["third_test", "sample"] {
+        let text = rule(shared(), other)?;
+        assert!(!text.contains("both.txt"), "{other}: {text}");
+    }
+    Ok(())
+}

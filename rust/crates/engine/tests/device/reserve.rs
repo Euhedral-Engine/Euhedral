@@ -22,11 +22,12 @@ use std::time::{Duration, Instant};
 
 use common::{Closer, limit_below_need, limit_gpu};
 use euhedral_inference_cuda::CudaLibrary;
+use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation, Verification,
 };
-use euhedral_inference_engine::sampling::SamplingConfig;
-use euhedral_inference_engine::{EngineRuntime, Handoff};
+use euhedral_inference_model::sampling::SamplingConfig;
+use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{Auto, ByteSize, KvFormat, ModelSettings, Settings};
 
 /// The free bytes at the quanta of a generation, or `None` when it failed.

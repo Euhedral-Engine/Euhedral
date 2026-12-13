@@ -1,65 +1,71 @@
-//! The engine runtime: the lattice, the lakes, the lanes and the model on the device.
+//! The engine runtime: the lattice, the task pool, the lanes and the model on the device.
 //!
 //! [`EngineRuntime::start`] builds the lattice and what it runs on, on the calling thread, and hands the rest of the
 //! startup to frames: the artifact's index is read by `AsyncIo`, the plan is made, the arena and the sequence state
 //! are allocated, the weights are uploaded along their chains, and the modules are warmed. The latch is set when the
 //! model is ready, or with the error that stopped it. The calling thread waits for the latch and for nothing else.
 
-use std::cell::Cell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::iter;
 use std::mem::{self, ManuallyDrop};
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::LatticeSource;
-use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
+use euhedral_data_structures::queues::{self, MpmcQueue, Multi};
+use euhedral_data_structures::sync::Callback;
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
-use euhedral_gpu::{Gpu, GpuError, Stream, StreamOptions, open_shared_lanes};
-use euhedral_graph::{Completions, DeviceQueue, Lake, LaneId, LanePool, UnitGuard};
-use euhedral_hardware_utils::util::CpuSet;
+use euhedral_graph::{
+    Clock, DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, LanePool, RetryCounts, StageGraph, StageGraphSpec,
+};
 use euhedral_inference_cuda::launch::load::{KernelTable, load};
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
 use euhedral_inference_edrl::ModelFamily;
 use euhedral_inference_edrl::TensorTable;
-use euhedral_inference_settings::{Auto, BatchingSettings, Settings};
-use euhedral_io::{AsyncIo, OwnedFile, RawFile};
+use euhedral_inference_settings::{BatchingSettings, Settings};
+use euhedral_io::{AsyncIo, AsyncIoOptions};
+use euhedral_memory::probe_host_memory;
 
-use crate::artifact_guard::{ArtifactGuard, GuardError};
 use crate::composite::Composite;
-use crate::error::{EngineError, PlanError};
-use crate::flash::start::{family_name, host_budget};
+use crate::error::EngineError;
+use crate::flash::start::family_name;
 use crate::generation::{AdmissionError, CancelHandle, GenerationRequest, Generations, HiddenSink, LogitsSink};
 use crate::generation::{GREEDY_DEPTH, OPERATION_BOUND};
-use crate::handoff::Handoff;
-use crate::kernels::kernel_sources;
-use crate::model::{ArtifactProfile, ModelConfig, Speculation, Weights};
 use crate::pass_assembler::PassStatistics;
 use crate::plan::Plan;
 use crate::prefix::PrefixCacheStats;
 #[cfg(feature = "test-oracles")]
 use crate::quantum::body_fault::{BodyFault, Defect, HoldEvent, RunSnapshot, Sighting};
-use crate::residency::accounting::{Consumer, MemoryAccount, PlanReservation};
-use crate::residency::budget::HostBudget;
 use crate::residency::disk::DiskReader;
-use crate::residency::planner::{
+use crate::residency::weights::Weights;
+use crate::startup;
+use crate::state::SequenceState;
+use crate::summary;
+use crate::tasks::Tasks;
+use crate::warmup::Warmed;
+use euhedral_gpu::Gpu;
+#[cfg(feature = "test-oracles")]
+use euhedral_gpu::GraphStats;
+use euhedral_inference_cuda::lanes::{LaneTable, open_device, open_lane_set};
+use euhedral_inference_cuda::released::ReleasedBuffers;
+use euhedral_inference_edrl::{ArtifactGuard, GuardError};
+use euhedral_inference_model::config::{ArtifactProfile, ModelConfig, Speculation};
+use euhedral_inference_model::error::PlanError;
+use euhedral_inference_model::kernels::kernel_sources;
+use euhedral_inference_model::residency::accounting::{MemoryAccount, PlanReservation};
+use euhedral_inference_model::residency::budget::HostBudget;
+use euhedral_inference_model::residency::consumers::Consumer;
+use euhedral_inference_model::residency::planner::{
     LocationBytes, PlanInputs, ResidencyPlan, TierSummary, forced_rows_of, pass_rows_limit, resolve_prefill_chunk,
     sequences_for, with_prefill_chunk,
 };
-use crate::stages::LaneTable;
-use crate::startup;
-use crate::state::SequenceState;
-use crate::state::released::ReleasedBuffers;
-use crate::summary;
-use crate::warmup::Warmed;
-use crate::workspace::Workspace;
-#[cfg(feature = "test-oracles")]
-use euhedral_gpu::GraphStats;
+use euhedral_inference_model::workspace::Workspace;
+use euhedral_inference_runtime::{Handoff, HostRuntime, lattice_config};
 
 /// The markers a transfer lane's ring holds: a chain has two copies in flight, and the next waits for the completion of
 /// one of them, so the ring has room beyond them.
@@ -145,8 +151,7 @@ pub fn resolve_sequences(
 
 /// The lanes of an engine and what watches them, opened once the plan has decided the sequences ([`Core::open_lanes`]).
 pub(crate) struct DeviceLanes {
-    /// The lanes as query queues, which the completions and the graph runtime poll. Its owner and transfer lanes are
-    /// reserved: no graph run is homed on them.
+    /// The lanes as query queues, which the task pool and the graph runtime poll.
     lanes: Arc<LanePool>,
     /// The lanes the stage graphs run on, by lane id: the plan's compute lanes (`0..` [`Plan::lane_width`]), the
     /// owner's lane (reservations and input records), then the transfer lanes, one per upload chain, the first of
@@ -156,8 +161,6 @@ pub(crate) struct DeviceLanes {
     compute: usize,
     /// The events in the ring of each stage lane ([`stage_ring`]).
     stage_ring: usize,
-    /// Turns the lanes' progress into frames.
-    completions: Arc<Completions>,
     /// The device memory the lanes took when they opened, as the free memory falling across the open (0 if unread). Read by the test oracles only.
     #[cfg_attr(not(feature = "test-oracles"), allow(dead_code))]
     bytes: u64,
@@ -230,13 +233,10 @@ pub fn sized_settings(
 pub(crate) struct Core {
     pub(crate) settings: Settings,
     pub(crate) library: Arc<CudaLibrary>,
+    /// The lattice and the file I/O the frames run on, closed from the top down by the teardown.
     pub(crate) lattice: Arc<ControlPlaneLattice>,
-    /// GPU submission frames.
-    pub(crate) stages: Arc<Lake>,
-    /// CPU tasks: reads' checks, parsing, planning.
-    pub(crate) host: Arc<Lake>,
-    /// Control: the steps of a startup and of a shutdown.
-    pub(crate) control: Arc<Lake>,
+    /// The engine's own host work: its steps, the checks of its reads, the arrivals of the device's markers.
+    pub(crate) tasks: Arc<Tasks>,
     pub(crate) io: Arc<AsyncIo>,
     /// The device RustEE's lanes and kernels are on, kept for as long as they are.
     pub(crate) gpu: Arc<CudaGpu>,
@@ -258,40 +258,75 @@ pub(crate) struct Core {
     /// The pinned pool's size (`memory.pinned-buffer-pool`, resolved): what it keeps, and the ring's budget.
     pub(crate) pool_bytes: u64,
     pub(crate) started: Instant,
-    /// What stops the lattice and its lakes, shared with the owner.
+    /// What stops the engine's layers, shared with the owner.
     pub(crate) teardown: Arc<Teardown>,
     /// The hold on each artifact file served (the base and the composite's sources), until the core is dropped.
     pub(crate) guards: Vec<ArtifactGuard>,
+}
+
+/// Where a stage graph runs.
+pub struct GraphSeat {
+    /// The lanes the graph reads and the clock and retry counts it shares with the engine's other graphs.
+    pub(crate) runtime: GraphRuntime,
+    /// The lattice the graph's frames run on.
+    pub(crate) lattice: Arc<ControlPlaneLattice>,
+    /// The partitions of the graph's work pool.
+    pub(crate) partitions: NonZeroUsize,
+    /// Whether the device poisoned its lanes: what a graph's health check tests.
+    pub(crate) poisoned: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+#[cfg(feature = "test-oracles")]
+impl GraphSeat {
+    /// A seat for tests that run graphs with no engine runtime: `runtime` on `lattice`, in `partitions` partitions, with
+    /// the device poisoned when `poisoned` says so.
+    pub fn over(
+        runtime: GraphRuntime,
+        lattice: Arc<ControlPlaneLattice>,
+        partitions: NonZeroUsize,
+        poisoned: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> GraphSeat {
+        GraphSeat {
+            runtime,
+            lattice,
+            partitions,
+            poisoned: Arc::new(poisoned),
+        }
+    }
+}
+
+impl GraphSeat {
+    /// Fits `spec` to the seat: the lanes outside `compute` are reserved for the engine's other work, so that the
+    /// hash a graph is started with picks the home among `compute` alone, and a poisoned device declares the lanes dead,
+    /// which ends the quanta that wait on them.
+    pub(crate) fn fit(&self, spec: &mut StageGraphSpec, compute: Range<usize>) {
+        let reserved: Vec<LaneId> = (0..self.runtime.lanes.len())
+            .filter(|lane| !compute.contains(lane))
+            .map(|lane| LaneId(lane as u16))
+            .collect();
+        spec.set_reserved_lanes(&reserved);
+        let lanes = Arc::clone(&self.runtime.lanes);
+        let poisoned = Arc::clone(&self.poisoned);
+        spec.set_health_check(move |_partition| {
+            if poisoned() {
+                lanes.declare_dead();
+            }
+        });
+    }
+}
+
+impl fmt::Debug for GraphSeat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GraphSeat")
+            .field("partitions", &self.partitions)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for Core {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Core").finish_non_exhaustive()
     }
-}
-
-/// The raw handle `AsyncIo` reads from.
-#[cfg(unix)]
-pub(crate) fn raw_file(file: &OwnedFile) -> RawFile {
-    use std::os::fd::AsRawFd;
-
-    file.as_raw_fd()
-}
-
-/// The raw handle `AsyncIo` reads from.
-#[cfg(windows)]
-pub(crate) fn raw_file(file: &OwnedFile) -> RawFile {
-    use std::os::windows::io::AsRawHandle;
-
-    file.as_raw_handle()
-}
-
-/// Units admitted on the three lakes while a startup runs: the lakes take frames only while a unit is admitted.
-#[derive(Debug)]
-pub(crate) struct Units {
-    _stages: UnitGuard,
-    _host: UnitGuard,
-    _control: UnitGuard,
 }
 
 impl Core {
@@ -301,7 +336,7 @@ impl Core {
             .unwrap_or_else(|| unreachable!("the lanes open at the plan, before anything uses them"))
     }
 
-    /// The lanes as query queues, which the completions and the graph runtime poll.
+    /// The lanes as query queues, which the task pool and the graph runtime poll.
     pub(crate) fn lanes(&self) -> &Arc<LanePool> {
         &self.device_lanes().lanes
     }
@@ -316,9 +351,22 @@ impl Core {
         self.device_lanes().stage_ring
     }
 
-    /// The completions that turn lane progress into frames.
-    pub(crate) fn completions(&self) -> &Arc<Completions> {
-        &self.device_lanes().completions
+    /// Where a stage graph of this engine runs: its lanes and clock, and the lattice and partitions its frames run on.
+    pub(crate) fn graph_seat(&self) -> GraphSeat {
+        GraphSeat {
+            runtime: GraphRuntime {
+                lanes: Arc::clone(self.lanes()),
+                clock: Clock::wall(),
+                retries: Arc::new(RetryCounts::default()),
+                retry_backstop: DEFAULT_RETRY_BACKSTOP,
+            },
+            lattice: Arc::clone(&self.lattice),
+            partitions: NonZeroUsize::new(self.settings.host.task_parallelism as usize).unwrap_or(NonZeroUsize::MIN),
+            poisoned: {
+                let gpu = Arc::clone(&self.gpu);
+                Arc::new(move || gpu.poisoned().is_some())
+            },
+        }
     }
 
     /// The device bytes the lanes took when they opened.
@@ -327,8 +375,7 @@ impl Core {
         self.device_lanes().bytes
     }
 
-    /// Opens the lanes with rings for `sequences` sequences, and attaches the completions to the lattice. Run in a frame
-    /// of the device lake, after the first resolve of the sequence count and before the plan is made, so that a ring is
+    /// Opens the lanes with rings for `sequences` sequences, and opens the waits of the engine's tasks on them. Run in a frame, after the first resolve of the sequence count and before the plan is made, so that a ring is
     /// never smaller than the quanta the plan's count keeps in flight. The device memory the events take is the free
     /// memory falling across the open: the plan is made from the free memory read after it. `compute` stage lanes are
     /// made for the graphs: [`Plan::lane_width`] of the model's artifact.
@@ -337,25 +384,24 @@ impl Core {
         let chains = startup::transfer_lanes(&self.settings, self.library.max_lanes(), compute);
         let ring = stage_ring(quanta_for(sequences));
         let before = self.library.free_bytes().map_err(EngineError::from)?;
-        let set = open_lane_set(&self.gpu, compute, ring, chains)
+        let set = open_lane_set(&self.gpu, compute, ring, chains, TRANSFER_RING)
             .map_err(|error| runtime("the lanes would not open", &error))?;
         let after = self.library.free_bytes().map_err(EngineError::from)?;
         let bytes = before.saturating_sub(after);
         log::info!(
             "lanes opened: rings of {ring} events for {sequences} sequences took {bytes} bytes of device memory"
         );
-        let lanes = set.queues;
-        let lane_table = LaneTable::new(set.typed, Arc::clone(&self.kernels), Arc::clone(&self.library));
-        let completions = Completions::new(&lanes);
-        self.lattice
-            .add_upstream(Arc::clone(&completions) as Arc<dyn LatticeSource>)
-            .map_err(|error| runtime("the lattice would not take the completions", &format!("{error:?}")))?;
+        let lanes = set.lanes.queues;
+        let lane_table = LaneTable::new(set.lanes.pool, Arc::clone(&self.kernels), Arc::clone(&self.library))
+            .map_err(|error| runtime("the lane table would not build", &error))?;
+        self.tasks
+            .watch(Arc::clone(&lanes))
+            .map_err(|_| EngineError::Runtime("the lanes were opened twice".into()))?;
         let opened = DeviceLanes {
             lanes,
             lane_table,
             compute,
             stage_ring: ring,
-            completions,
             bytes,
         };
         self.device_lanes
@@ -409,16 +455,6 @@ impl Core {
     pub(crate) fn compute_lanes(&self) -> usize {
         self.device_lanes().compute
     }
-
-    /// Admits a unit on every lake.
-    pub(crate) fn admit(&self) -> Result<Units, EngineError> {
-        let closed = |error| EngineError::Runtime(format!("a lake would not take work: {error}"));
-        Ok(Units {
-            _stages: self.stages.admit().map_err(closed)?,
-            _host: self.host.admit().map_err(closed)?,
-            _control: self.control.admit().map_err(closed)?,
-        })
-    }
 }
 
 /// The numbers of one startup.
@@ -470,16 +506,84 @@ pub struct StartupReport {
 /// What `Teardown::leaked_bytes` holds before the leak check has run.
 const NOT_CHECKED: u64 = u64::MAX;
 
-/// What stops an engine: its lakes and its lattice, and the count of device bytes that nothing has freed yet. Closing
-/// waits for the lattice's workers, so only the engine's owner does it, on `main`.
+/// The chunk of the queue the teardown's layers are registered in.
+const LAYER_CHUNK: usize = 16;
+
+/// A layer of the engine that ends gracefully: it takes no new work and ends once what it holds is done.
+pub(crate) trait Drains: Send + Sync {
+    /// Stops this layer's intake and lets what it holds finish. Idempotent; returns at once.
+    fn drain(&self);
+    /// Runs `callback` once the layer has ended, on the thread that ends it (at once, on the caller, if it has);
+    /// hands it back when one is registered already.
+    fn when_drained(&self, callback: Callback) -> Result<(), Callback>;
+    /// Ends this layer now, as a forced close does once the lattice below is closed: what it holds unrun is dropped
+    /// (a graph strands its quanta, which release what they hold, though none retires). Idempotent; returns at once.
+    fn force(&self);
+}
+
+impl Drains for Tasks {
+    fn drain(&self) {
+        self.complete_gracefully();
+    }
+
+    fn when_drained(&self, callback: Callback) -> Result<(), Callback> {
+        self.on_complete(callback)
+    }
+
+    fn force(&self) {
+        self.complete();
+    }
+}
+
+impl<Q: Send + Sync + 'static> Drains for StageGraph<Q> {
+    fn drain(&self) {
+        self.complete_gracefully();
+    }
+
+    fn when_drained(&self, callback: Callback) -> Result<(), Callback> {
+        self.on_complete(callback)
+    }
+
+    fn force(&self) {
+        self.complete();
+    }
+}
+
+/// Drains `layers` one after another, each once the one before it has ended, then runs `end`. Never waits: each step
+/// runs on the thread that ended the one before.
+fn drain_in_order(mut layers: VecDeque<Arc<dyn Drains>>, end: Callback) {
+    let Some(layer) = layers.pop_front() else {
+        end();
+        return;
+    };
+    layer.drain();
+    let next: Callback = Box::new(move || drain_in_order(layers, end));
+    if let Err(next) = layer.when_drained(next) {
+        log::error!("a layer of the engine was asked twice to report its end: the close goes on without its report");
+        next();
+    }
+}
+
+/// What stops an engine, and the count of device bytes that nothing has freed yet. Closing waits for the lattice's
+/// workers, so only the engine's owner does it, on `main`.
+///
+/// A graceful close goes from the top down: the disk reader, then the layers registered with
+/// [`hold_layers`](Teardown::hold_layers) in the order they were, then the engine's task pool, then the host runtime
+/// (its I/O, its dead letters and the lattice), each once the one above it reported it is empty. The owner waits up to
+/// the cancel bound for the lattice's close to start, and forces the close from the bottom up when it does not: the
+/// lattice, then each layer drops what it holds (a graph drops its quanta), then the task pool.
 pub struct Teardown {
-    lakes: Vec<Arc<Lake>>,
-    lattice: Arc<ControlPlaneLattice>,
+    host: Arc<HostRuntime>,
+    tasks: Arc<Tasks>,
+    /// The layers between the generations and the task pool, top first.
+    registered: queues::Consumer<Arc<dyn Drains>, Multi>,
+    registrar: queues::Producer<Arc<dyn Drains>, Multi>,
     /// Device bytes the runtime allocated and `shutdown` has not freed.
     pub(crate) device_bytes: AtomicU64,
     /// The bytes the leak check at shutdown found still claimed; [`NOT_CHECKED`] until it ran.
     pub(crate) leaked_bytes: AtomicU64,
-    /// How long `shutdown` waits for a running request to end after its cancel: the lattice's close timeout.
+    /// How long `shutdown` waits for a running request to end after its cancel, and for the graceful close to reach the
+    /// lattice: the close timeout.
     pub(crate) cancel_bound: Duration,
     /// The disk reader, until the close takes it: reads are stopped first, while the lattice still runs the frames that
     /// end them.
@@ -489,20 +593,23 @@ pub struct Teardown {
 }
 
 impl Teardown {
-    /// The teardown of `lattice` and the `lakes` that feed it.
-    pub fn new(lattice: Arc<ControlPlaneLattice>, lakes: Vec<Arc<Lake>>) -> Arc<Teardown> {
-        Teardown::with_cancel_bound(lattice, lakes, OPERATION_BOUND)
+    /// The teardown of `host` and the `tasks` pool on it.
+    pub fn new(host: Arc<HostRuntime>, tasks: Arc<Tasks>) -> Arc<Teardown> {
+        Teardown::with_cancel_bound(host, tasks, OPERATION_BOUND)
     }
 
     /// [`new`](Teardown::new) with the time `shutdown` waits for a running request to end.
     pub(crate) fn with_cancel_bound(
-        lattice: Arc<ControlPlaneLattice>,
-        lakes: Vec<Arc<Lake>>,
+        host: Arc<HostRuntime>,
+        tasks: Arc<Tasks>,
         cancel_bound: Duration,
     ) -> Arc<Teardown> {
+        let layers = MpmcQueue::<Arc<dyn Drains>>::new(LAYER_CHUNK);
         Arc::new(Teardown {
-            lakes,
-            lattice,
+            host,
+            tasks,
+            registered: layers.consumer(),
+            registrar: layers.producer(),
             device_bytes: AtomicU64::new(0),
             leaked_bytes: AtomicU64::new(NOT_CHECKED),
             cancel_bound,
@@ -516,9 +623,20 @@ impl Teardown {
         self.disk_stuck.load(Ordering::Acquire)
     }
 
-    /// The engine reads from disk: `close` stops `reader` before the lattice stops.
+    /// The engine reads from disk: `close` stops `reader` before the layers below it.
     pub(crate) fn hold_disk(&self, reader: DiskReader) {
         self.disk.send(reader);
+    }
+
+    /// `layers` are drained by `close`, in the order they are held, after the layers held before them and before the
+    /// task pool.
+    pub(crate) fn hold_layers(&self, layers: Vec<Arc<dyn Drains>>) {
+        for layer in layers {
+            if let Err(refused) = self.registrar.offer(layer) {
+                log::error!("a layer of the engine could not be registered with the teardown");
+                refused.drain();
+            }
+        }
     }
 
     /// The bytes the memory account's leak check found still claimed when the engine was shut down and its memory
@@ -530,23 +648,140 @@ impl Teardown {
         }
     }
 
-    /// Closes the lakes, then the lattice. Idempotent. Waits for the workers: never from a worker.
+    /// [`close_by`](Teardown::close_by) with the cancel bound counted from now. Idempotent. Waits for the workers: never
+    /// from a worker.
     pub fn close(&self) {
+        self.close_by(Closing::within(self.cancel_bound));
+    }
+
+    /// Closes the engine as `closing` says, and reports whether the close was graceful. Idempotent. Waits for the
+    /// workers: never from a worker.
+    ///
+    /// - [`Closing::Within`]: the layers close from the top down; every wait ends at the deadline, and a close that has
+    ///   not reached the lattice by then is forced from the bottom up.
+    /// - [`Closing::Forced`]: the lattice closes first, then each layer drops what it holds; nothing is waited for
+    ///   but the lattice's workers.
+    pub fn close_by(&self, closing: Closing) -> Ended {
+        match closing {
+            Closing::Within(deadline) => self.close_gracefully(deadline),
+            Closing::Forced => {
+                self.close_forcibly();
+                Ended::Forced
+            }
+        }
+    }
+
+    fn close_gracefully(&self, deadline: Instant) -> Ended {
+        let left = || deadline.saturating_duration_since(Instant::now());
         // The quanta of the engine have ended by now (the owner stopped the request first), and the reads still in
-        // flight end on the lattice's frames: the reader is closed before the lattice is, and its window is freed only
-        // with the weights, after both.
-        if let Some(reader) = self.disk.take()
-            && reader.close().wait(self.cancel_bound).is_err()
+        // flight end on the lattice's frames: the reader is closed before the layers are, and its window is freed
+        // only with the weights, after both.
+        let reader = self.disk.take();
+        if let Some(reader) = &reader
+            && reader.close().wait(left()).is_err()
         {
+            log::error!("the disk reader did not end its reads before the close's deadline");
+        }
+        let reached = Handoff::new();
+        let signal = Arc::clone(&reached);
+        if self.host.on_complete(Box::new(move || signal.send(()))).is_err() {
+            log::error!("the lattice's close was asked twice to report its start");
+        }
+        let held = self.held_layers();
+        let layers: VecDeque<_> = held.iter().cloned().collect();
+        let host = Arc::clone(&self.host);
+        drain_in_order(layers, Box::new(move || host.close_gracefully(deadline)));
+        let ended = match reached.wait(left()) {
+            Ok(()) => Ended::Graceful,
+            Err(_) => {
+                log::error!("the engine's layers did not end before the close's deadline: the close is forced");
+                self.force_bottom_up(&held);
+                Ended::Forced
+            }
+        };
+        self.host.lattice().close_gracefully(Duration::ZERO).wait();
+        self.mark_stuck_if_reading(reader.as_ref());
+        ended
+    }
+
+    fn close_forcibly(&self) {
+        // The reader's reads end on the I/O the lattice's close ends: the close is posted and not waited for, and what
+        // is still in flight once the lattice is closed keeps the window from being freed.
+        let reader = self.disk.take();
+        if let Some(reader) = &reader {
+            drop(reader.close());
+        }
+        let held = self.held_layers();
+        self.force_bottom_up(&held);
+        self.host.lattice().close_gracefully(Duration::ZERO).wait();
+        self.mark_stuck_if_reading(reader.as_ref());
+    }
+
+    /// The window may still be written to when `reader` has a read in flight once the lattice, which ends the reads on
+    /// the I/O, is closed.
+    fn mark_stuck_if_reading(&self, reader: Option<&DiskReader>) {
+        if reader.is_some_and(|reader| reader.reads_in_flight() > 0) {
             self.disk_stuck.store(true, Ordering::Release);
-            log::error!("the disk reader did not end its reads within {:?}", self.cancel_bound);
+            log::error!("the disk reader still has reads in flight after the close");
         }
-        for lake in &self.lakes {
-            lake.complete_gracefully();
+    }
+
+    /// The registered layers, top first, and the task pool last: the layers between the generations and the host runtime.
+    fn held_layers(&self) -> Vec<Arc<dyn Drains>> {
+        let mut held = Vec::new();
+        self.registered.drain_all(|layer| held.push(layer));
+        held.push(Arc::clone(&self.tasks) as Arc<dyn Drains>);
+        held
+    }
+
+    /// The lattice first, then each layer drops what it holds, the graphs in the reverse of the order they were
+    /// registered, the task pool last.
+    fn force_bottom_up(&self, held: &[Arc<dyn Drains>]) {
+        self.host.close();
+        let above = held.len() - 1;
+        for layer in held[..above].iter().rev() {
+            layer.force();
         }
-        self.lattice.close();
+        self.tasks.complete();
     }
 }
+
+/// How the owner ends an engine.
+#[derive(Clone, Copy, Debug)]
+pub enum Closing {
+    /// From the top down, each layer once the one above it ended; whatever has not ended by the deadline is forced.
+    Within(Instant),
+    /// From the bottom up, at once: the lattice closes first, then each layer drops what it holds.
+    Forced,
+}
+
+impl Closing {
+    /// A graceful close that ends `window` from now.
+    pub fn within(window: Duration) -> Closing {
+        let now = Instant::now();
+        Closing::Within(now.checked_add(window).unwrap_or(now + NEVER))
+    }
+
+    /// The time left to the deadline: zero when it has passed, and for a forced close.
+    pub fn left(self) -> Duration {
+        match self {
+            Closing::Within(deadline) => deadline.saturating_duration_since(Instant::now()),
+            Closing::Forced => Duration::ZERO,
+        }
+    }
+}
+
+/// How a close ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// Every layer drained and reported it was empty before the lattice closed.
+    Graceful,
+    /// The close was forced: by the owner, or because a layer had not ended by the deadline.
+    Forced,
+}
+
+/// A deadline far enough off to never be reached, for a window too large to add to the clock.
+const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
 impl fmt::Debug for Teardown {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -560,9 +795,9 @@ impl fmt::Debug for Teardown {
 /// The contract:
 /// - [`EngineRuntime::start`] returns it; keep it on the thread that started the engine until the engine is done.
 ///   That thread must not be a worker of the engine's lattice.
-/// - To stop the engine, call [`RuntimeOwner::shutdown`] with the runtime from the latch. It closes the lakes and the
+/// - To stop the engine, call [`RuntimeOwner::shutdown`] with the runtime from the latch. It closes the task pool and the
 ///   lattice, then frees the weights, the workspace and the sequence state.
-/// - Dropping the owner always closes the lakes and the lattice, whatever happened to the startup and whatever
+/// - Dropping the owner always closes the task pool and the lattice, whatever happened to the startup and whatever
 ///   handles to the runtime are still alive, so that no worker ever runs the last drop of the lattice. Without
 ///   `shutdown` the device memory is not freed (freeing waits; no `Drop` of the runtime does it): it stays allocated
 ///   until the process exits, and the drop logs the number of bytes.
@@ -584,13 +819,19 @@ impl RuntimeOwner {
         RuntimeOwner { teardown: None }
     }
 
-    /// Stops an engine that is not an [`EngineRuntime`]: closes the lakes and the lattice, waiting for the workers,
-    /// then runs `free`, which frees the device memory the engine holds (it may wait for the device). Call it from the
-    /// thread that started the engine, once no frame is running.
-    pub(crate) fn shutdown_with<R>(mut self, free: impl FnOnce() -> R) -> R {
+    /// [`idle`](RuntimeOwner::idle), for tests of crates above the engine.
+    #[cfg(any(test, feature = "test-oracles"))]
+    pub fn idle_for_tests() -> RuntimeOwner {
+        RuntimeOwner::idle()
+    }
+
+    /// Stops an engine that is not an [`EngineRuntime`]: closes the task pool and the lattice as `closing` says,
+    /// waiting for the workers, then runs `free`, which frees the device memory the engine holds (it may wait for the
+    /// device). Call it from the thread that started the engine, once no frame is running.
+    pub(crate) fn shutdown_with<R>(mut self, closing: Closing, free: impl FnOnce() -> R) -> R {
         let teardown = self.teardown.take();
         if let Some(teardown) = &teardown {
-            teardown.close();
+            teardown.close_by(closing);
         }
         let freed = free();
         if let Some(teardown) = &teardown {
@@ -599,22 +840,50 @@ impl RuntimeOwner {
         freed
     }
 
-    /// Stops the engine: closes the lakes and the lattice, waiting for the workers, then frees the device memory of
+    /// Stops the engine: closes the task pool and the lattice, waiting for the workers, then frees the device memory of
     /// `runtime`. Call it from the thread that started the engine, once no frame is running. It fails, leaving the
     /// device memory allocated until the process exits (and logging how much), if another handle to `runtime` is
     /// alive.
-    pub fn shutdown(mut self, runtime: Arc<EngineRuntime>) -> Result<(), EngineError> {
-        let teardown = self.teardown.take();
-        let bound = teardown
+    pub fn shutdown(self, runtime: Arc<EngineRuntime>) -> Result<(), EngineError> {
+        let bound = self
+            .teardown
             .as_ref()
             .map_or(OPERATION_BOUND, |teardown| teardown.cancel_bound);
-        // The running request ends on the lattice's workers, so before the lattice closes.
-        let mut stopped = runtime.generations.stop(bound);
-        if let Some(teardown) = &teardown {
-            teardown.close();
-            // A read that did not end would write into the window after it is freed.
-            stopped &= !teardown.disk_stuck();
-        }
+        self.shutdown_closing(runtime, Closing::within(bound))
+    }
+
+    /// [`shutdown`](RuntimeOwner::shutdown) with every wait ended `window` from now: the running request is given the
+    /// window to end, the layers close from the top down within what is left of it, and a close that has not reached
+    /// the lattice by then is forced from the bottom up. The memory is freed when the close finishes, unless the device
+    /// may still be using it (a request did not end, a read of the disk window did not end, another handle to the
+    /// runtime is alive): then it stays allocated until the process exits, the reason is logged and the error returned.
+    pub fn shutdown_within(self, runtime: Arc<EngineRuntime>, window: Duration) -> Result<(), EngineError> {
+        self.shutdown_closing(runtime, Closing::within(window))
+    }
+
+    /// Stops the engine at once, from the bottom up: the running request is cancelled and not waited for, the lattice
+    /// closes, then each layer drops what it holds. The memory is freed when the close finishes, unless the device may
+    /// still be using it (as for [`shutdown_within`](RuntimeOwner::shutdown_within)); a request that ran is one of
+    /// those reasons, since it cannot end once the lattice is closed.
+    pub fn shutdown_forced(self, runtime: Arc<EngineRuntime>) -> Result<(), EngineError> {
+        self.shutdown_closing(runtime, Closing::Forced)
+    }
+
+    fn shutdown_closing(mut self, runtime: Arc<EngineRuntime>, closing: Closing) -> Result<(), EngineError> {
+        let teardown = self.teardown.take();
+        let stopped = match closing {
+            Closing::Within(_) => {
+                // The running request ends on the lattice's workers, so before the lattice closes.
+                let ended = runtime.generations.stop(closing.left());
+                // A read that did not end would write into the window after it is freed.
+                let clear = teardown.as_ref().is_none_or(|teardown| {
+                    teardown.close_by(closing);
+                    !teardown.disk_stuck()
+                });
+                ended && clear
+            }
+            Closing::Forced => close_forced(&runtime.generations, teardown.as_deref()),
+        };
         if !stopped {
             // A quantum may still be in flight: nothing it uses is freed. The runtime is forgotten, not dropped, because
             // dropping it frees the sequence's buffers, which waits for the device.
@@ -623,7 +892,7 @@ impl RuntimeOwner {
             }
             mem::forget(runtime);
             return Err(EngineError::Runtime(
-                "a generation did not end after its cancel: the device memory stays allocated until the process exits"
+                "a generation or a read of the disk did not end: the device memory stays allocated until the process exits"
                     .to_string(),
             ));
         }
@@ -648,33 +917,42 @@ impl RuntimeOwner {
     }
 }
 
-/// Stops an engine within `window`: `close` runs (it waits for the workers, up to the lattice's own timeout), and when
-/// the window is spent by then, `free` does not run and `left` says what stays. A `free` that has begun is not
-/// Stops an engine within `window`: `close` runs (it waits for the workers, up to the lattice's own close timeout, which
-/// the start fixed: a `window` shorter than that is not shortened by it, and the free is skipped when the close spent
-/// the window, whatever the two values are). When the window is spent, `keep` (the runtime and the teardown share) is
-/// forgotten and not dropped, because dropping a runtime frees its sequence's buffers, which waits for the device;
-/// the process is ending, and `left` says what stays. A `free` that has begun is not interrupted.
-fn stop_within<T>(
-    window: Duration,
-    keep: T,
-    close: impl FnOnce(&T),
-    free: impl FnOnce(T) -> Result<(), EngineError>,
-    left: impl FnOnce(&T) -> String,
-) -> Result<(), EngineError> {
-    let begun = Instant::now();
-    close(&keep);
-    if begun.elapsed() >= window {
-        let left = left(&keep);
-        mem::forget(keep);
-        return Err(EngineError::Unfinished { window, left });
-    }
-    free(keep)
+/// The requests of a runtime, as its owner's forced close sees them.
+pub(crate) trait Requests {
+    /// Refuses new requests and tells the running ones to cancel, without waiting for any.
+    fn refuse_and_cancel(&self);
+
+    /// Whether nothing runs right now; nothing is waited for.
+    fn idle_now(&self) -> bool;
 }
 
-/// Frees a runtime that arrived after its start was abandoned: the arrival carries the release. It runs in the frame
-/// from the completions source that delivers the runtime, not in the stages lake, and the free waits for the device
-/// there. No hop to the stages lake is possible: the abandoning side's owner has closed the lakes. The lattice is
+impl Requests for Generations {
+    fn refuse_and_cancel(&self) {
+        Generations::refuse_and_cancel(self);
+    }
+
+    fn idle_now(&self) -> bool {
+        Generations::idle_now(self)
+    }
+}
+
+/// The owner's forced close, bottom up: `requests` are told to cancel while the lattice still runs the frames that end
+/// them, then `teardown` closes the lattice and its layers drop what they hold, and only then are the requests looked
+/// at: nothing runs on the lattice any more, so requests that are idle are idle for good. Returns whether what the
+/// requests and the disk reader use may be freed: the requests are idle and no read of the disk is in flight. Waits for
+/// the lattice's workers: never from a worker.
+fn close_forced(requests: &impl Requests, teardown: Option<&Teardown>) -> bool {
+    requests.refuse_and_cancel();
+    let stuck = teardown.is_some_and(|teardown| {
+        teardown.close_by(Closing::Forced);
+        teardown.disk_stuck()
+    });
+    requests.idle_now() && !stuck
+}
+
+/// Frees a runtime that arrived after its start was abandoned: the arrival carries the release. It runs in the task
+/// that delivers the runtime, not in the pool, and the free waits for the device
+/// there. No hop to the pool is possible: the abandoning side's owner has closed it. The lattice is
 /// closed by that owner too, so this only frees the device memory.
 pub(crate) fn free_arrival(arrival: Result<Arc<EngineRuntime>, EngineError>) {
     let Ok(runtime) = arrival else { return };
@@ -696,82 +974,6 @@ impl Teardown {
                 "{bytes} bytes of device memory stay allocated until the process exits: the engine was not shut down"
             );
         }
-    }
-}
-
-impl RuntimeOwner {
-    /// [`shutdown`](RuntimeOwner::shutdown) bounded by `window`: it returns once the window is spent, saying what it
-    /// did not do (`EngineError::Unfinished`), and the device memory it did not free stays allocated until the
-    /// process exits (the runtime is forgotten, not dropped, so nothing waits for the device). The lattice's close is
-    /// bounded by the timeout given to [`EngineRuntime::start_with`], else RustEE's default; when it spends the
-    /// window, the device memory is not freed. A free that has begun is not interrupted.
-    pub fn shutdown_within(mut self, runtime: Arc<EngineRuntime>, window: Duration) -> Result<(), EngineError> {
-        let teardown = self.teardown.take();
-        let stopped = Cell::new(true);
-        stop_within(
-            window,
-            (runtime, teardown),
-            |(runtime, teardown)| {
-                // The running request ends on the lattice's workers, so before the lattice closes.
-                let bound = teardown
-                    .as_ref()
-                    .map_or(window, |teardown| window.min(teardown.cancel_bound));
-                stopped.set(runtime.generations.stop(bound));
-                if let Some(teardown) = teardown {
-                    teardown.close();
-                    if teardown.disk_stuck() {
-                        stopped.set(false);
-                    }
-                }
-            },
-            |(runtime, teardown)| {
-                match stopped.get() {
-                    false => {
-                        // A quantum may still be in flight: nothing it uses is freed, and dropping the runtime would.
-                        if let Some(teardown) = &teardown {
-                            teardown.log_leak();
-                        }
-                        mem::forget(runtime);
-                        Err(EngineError::Runtime(
-                            "a generation did not end after its cancel: the device memory stays allocated until the \
-                         process exits"
-                                .to_string(),
-                        ))
-                    }
-                    true => Ok((runtime, teardown)),
-                }
-                .and_then(|(runtime, teardown)| match Arc::try_unwrap(runtime) {
-                    Ok(runtime) => {
-                        runtime.release();
-                        if let Some(teardown) = &teardown {
-                            teardown.device_bytes.store(0, Ordering::Release);
-                        }
-                        Ok(())
-                    }
-                    Err(_) => {
-                        if let Some(teardown) = &teardown {
-                            teardown.log_leak();
-                        }
-                        Err(EngineError::Runtime(
-                        "another handle to the runtime is alive: its device memory stays allocated until the process \
-                         exits"
-                            .to_string(),
-                    ))
-                    }
-                })
-            },
-            |(_, teardown)| {
-                let bytes = teardown
-                    .as_ref()
-                    .map_or(0, |teardown| teardown.device_bytes.load(Ordering::Acquire));
-                let what = if stopped.get() {
-                    "the lattice was still closing"
-                } else {
-                    "a generation did not end after its cancel"
-                };
-                format!("{what}; {bytes} bytes of device memory stay allocated until the process exits")
-            },
-        )
     }
 }
 
@@ -907,6 +1109,12 @@ impl EngineRuntime {
             reservation: Some(reservation),
             report,
         }
+    }
+
+    /// The host runtime the engine runs on: work that shares its lattice and file I/O runs on it, and ends before the
+    /// owner's shutdown, which closes it.
+    pub fn host(&self) -> &Arc<HostRuntime> {
+        &self.core.teardown.host
     }
 
     /// The residency plan the model was loaded by.
@@ -1167,38 +1375,12 @@ impl EngineRuntime {
         &self.core.pool
     }
 
-    /// The buffers the sequence's caches gave up when their last holder let go. The engine's own generation frees
-    /// them in stream order on each turn of a sequence's owner.
-    pub fn released_buffers(&self) -> &Arc<ReleasedBuffers> {
-        &self.core.released
-    }
-
-    /// The lake of GPU submission frames.
-    pub fn stages(&self) -> &Arc<Lake> {
-        &self.core.stages
-    }
-
-    /// The lake of CPU tasks.
-    pub fn host(&self) -> &Arc<Lake> {
-        &self.core.host
-    }
-
-    /// The lake of control frames.
-    pub fn control(&self) -> &Arc<Lake> {
-        &self.core.control
-    }
-
-    /// The completions that turn lane progress into frames.
-    pub fn completions(&self) -> &Arc<Completions> {
-        self.core.completions()
-    }
-
     /// The asynchronous file I/O.
     pub fn io(&self) -> &Arc<AsyncIo> {
         &self.core.io
     }
 
-    /// The lanes `completions` watches.
+    /// The lanes the engine's tasks wait on.
     pub fn lanes(&self) -> &Arc<LanePool> {
         self.core.lanes()
     }
@@ -1248,111 +1430,6 @@ impl EngineRuntime {
     }
 }
 
-/// The fragment configuration of the engine's lattice: RustEE's default, except that the idle policy has fixed timing,
-/// and with the most frames a worker takes at once from `host.max-batch-size` when that is stated. The policy parks a
-/// worker that sits out for [`IdlePolicy::DEFAULT_IDLE_PARK`] (15 us) and keeps the contention history for
-/// [`IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE`] (1 ms) whatever the worker's history; the unproductive park and the
-/// probe interval stay RustEE's. A decode quantum is a graph of some 290 stages, each a frame handed on once the one
-/// before it completes, and nothing wakes a worker for a frame offered to its cache, so each hand-off waits for a worker
-/// to come round. The adaptive timing derives a park of up to 0.8 ms from each worker's history once the lattice has a
-/// body-cost estimate, and every hand-off then waits out such a park. The fixed park bounds each hand-off by the
-/// 15 us park.
-pub fn fragment_config(settings: &Settings) -> FragmentConfig {
-    let policy = match IdlePolicy::fixed(IdlePolicy::DEFAULT_IDLE_PARK, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE) {
-        Ok(policy) => policy,
-        Err(_) => unreachable!("the default contention half-life is not zero"),
-    };
-    let fragment = FragmentConfig::default().with_idle_policy(policy);
-    let stated = match settings.host.max_batch_size {
-        Auto::Value(size) => NonZeroU64::new(u64::from(size)),
-        Auto::Auto => None,
-    };
-    match stated {
-        Some(size) => fragment.with_max_batch_size(size),
-        None => fragment,
-    }
-}
-
-/// The engine's lattice: [`fragment_config`], frames run by RustEE's default executor, and the workers on the CPUs of
-/// `host.cpus` (`auto` is all of them). Nothing is pinned or restricted beyond that list.
-pub fn lattice_config(settings: &Settings) -> LatticeConfig {
-    let cloneable = BaseCloneableObject::new(fragment_config(settings), DefaultExecutor::new());
-    let mut config = LatticeConfig::new(Arc::new(cloneable));
-    if let Auto::Value(cpus) = &settings.host.cpus {
-        config.allowed_cpus = cpus.ids().map(|cpu| cpu as usize).collect::<CpuSet>();
-    }
-    config
-}
-
-/// The device the native library bound, opened through RustEE. The library reports the device's properties and not its
-/// ordinal, so the device is the first whose compute capability is the library's.
-pub fn open_device(library: &CudaLibrary) -> Result<Arc<CudaGpu>, EngineError> {
-    let (major, minor) = library.device().compute_capability;
-    let wanted = (i32::try_from(major).unwrap_or(0), i32::try_from(minor).unwrap_or(0));
-    for ordinal in 0.. {
-        let Ok(candidate) = CudaGpu::open(ordinal) else { break };
-        if candidate.arch() == wanted {
-            return Ok(candidate);
-        }
-    }
-    Err(EngineError::Runtime(
-        "RustEE found no device of the library's compute capability".into(),
-    ))
-}
-
-/// The lanes of an engine, typed for the engine's own submissions and as queues for the graph runtime and the
-/// completions.
-#[derive(Debug)]
-pub struct LaneSet<L: DeviceQueue> {
-    /// The lanes as the engine submits on them.
-    pub typed: Arc<LanePool<L>>,
-    /// The lanes as queues.
-    pub queues: Arc<LanePool>,
-}
-
-/// Opens the lanes of an engine on shared RustEE lanes: `compute` lanes for the stage graphs (ids `0..`), the
-/// owner's lane, then `transfers` transfer lanes. The lanes after the compute lanes are
-/// reserved in both pools, so no run of a graph is ever homed on them.
-pub fn open_lane_set<G: Gpu>(
-    gpu: &Arc<G>,
-    compute: usize,
-    ring: usize,
-    transfers: usize,
-) -> Result<LaneSet<<G::Stream as Stream>::Lane>, GpuError> {
-    let stage = StreamOptions {
-        markers: ring as u32,
-        spans: 0,
-        ..StreamOptions::default()
-    };
-    let transfer = StreamOptions {
-        markers: TRANSFER_RING as u32,
-        spans: 0,
-        ..StreamOptions::default()
-    };
-    let mut specs: Vec<(&str, StreamOptions)> = Vec::with_capacity(compute + 1 + transfers);
-    specs.extend((0..compute + 1).map(|_| ("stage", stage)));
-    // The last transfer lane is the one the staging transfers run on: it records a marker for each, as a stage lane does.
-    specs.extend((0..transfers).map(|index| match index + 1 == transfers {
-        true => ("staging", stage),
-        false => ("transfer", transfer),
-    }));
-    let shared = open_shared_lanes(gpu, &specs)?;
-    let reserved: Vec<LaneId> = (compute..compute + 1 + transfers)
-        .map(|lane| LaneId(lane as u16))
-        .collect();
-    let solely = || GpuError::Invalid("the lane pools are shared before they are reserved".into());
-    let typed = Arc::try_unwrap(shared.pool)
-        .map_err(|_| solely())?
-        .with_reserved_lanes(&reserved);
-    let queues = Arc::try_unwrap(shared.queues)
-        .map_err(|_| solely())?
-        .with_reserved_lanes(&reserved);
-    Ok(LaneSet {
-        typed: Arc::new(typed),
-        queues: Arc::new(queues),
-    })
-}
-
 /// The hold on `base` and on the source of each replacement of `composite`: every file the engine serves. Refuses with
 /// the path of the first that cannot be held (missing, held by a writer, replaced meanwhile, or on a file system
 /// without locks); the holds taken before it are released.
@@ -1368,7 +1445,7 @@ pub(crate) fn hold_artifacts(base: &Path, composite: &Composite) -> Result<Vec<A
         .collect()
 }
 
-/// Builds the lattice, the lakes, the device with its kernels and the pools of a startup, on the calling thread. The
+/// Builds the lattice, the device with its kernels and the pools of a startup, on the calling thread. The
 /// lanes are not opened here: their rings depend on the sequences the plan resolves ([`Core::open_lanes`]).
 pub(crate) fn build(
     settings: &Settings,
@@ -1387,32 +1464,41 @@ fn build_composite(
 ) -> Result<Arc<Core>, EngineError> {
     let started = Instant::now();
     // First, before the engine's own opens of the artifact: it holds every file it serves for its life, and each later
-    // open of one is checked against the hold (`artifact_guard::admit_held`).
+    // open of one is checked against the hold (`admit_held`).
     let guards = hold_artifacts(&settings.model.artifact, composite)?;
     // Before anything is opened: a stated count the passes cannot hold is refused.
     check_stated_sequences(&settings.batching)?;
-    let machine = startup::read_machine();
-    startup::check_host_limits(settings, &machine).map_err(EngineError::Runtime)?;
+    let host_budget = HostBudget::probe(
+        settings.memory.host_limit.value().map(|size| size.bytes()),
+        settings.memory.host_margin,
+        0,
+    )?;
+    startup::check_host_weights_limit(settings)?;
     let library = CudaLibrary::load(library_path)?;
     let runtime = |what: &str, error: &dyn fmt::Display| EngineError::Runtime(format!("{what}: {error}"));
 
-    let mut config = lattice_config(settings);
-    if let Some(timeout) = close_timeout {
-        config.shutdown_timeout = timeout;
-    }
-    let cancel_bound = config.shutdown_timeout;
-    let lattice = ControlPlaneLattice::new(config)
-        .map_err(|error| runtime("the lattice would not start", &format!("{error:?}")))?;
-
-    let sinks = NonZeroUsize::new(settings.host.task_parallelism as usize).unwrap_or(NonZeroUsize::MIN);
-    let idle_release = settings.host.idle_release;
-    let lake = || Lake::new(Arc::clone(&lattice), sinks, idle_release);
-    let (stages, host, control) = (lake(), lake(), lake());
-
-    let io = AsyncIo::open().map_err(|error| EngineError::io("the asynchronous file I/O would not open", error))?;
-
+    let cancel_bound = close_timeout.unwrap_or_else(|| lattice_config(settings).shutdown_timeout);
+    let host = HostRuntime::start(settings, AsyncIoOptions::default(), |frame, reason| {
+        log::debug!("a frame refused at the end of the engine's host runtime was dropped unrun: {reason:?}");
+        drop(frame);
+    })
+    .map(Arc::new)
+    .map_err(|error| runtime("the host runtime would not start", &error))?;
+    let lattice = Arc::clone(host.lattice());
+    let io = Arc::clone(host.io());
     // The device RustEE's lanes and kernels are on: the one the native library bound.
-    let gpu = open_device(&library)?;
+    let gpu = open_device(&library).map_err(EngineError::from)?;
+    let partitions = settings.host.task_parallelism as usize;
+    let watched = Arc::clone(&gpu);
+    let tasks = Tasks::attach(
+        &lattice,
+        partitions,
+        library.max_lanes(),
+        host.dead_letters().clone(),
+        move || watched.poisoned().is_some(),
+    )
+    .map(Arc::new)
+    .map_err(|error| runtime("the engine's task pool would not start", &error))?;
     let loading = Instant::now();
     let sources = kernel_sources(&library, settings).map_err(|error| runtime("the kernels would not load", &error))?;
     let kernels = Arc::new(load(&gpu, &sources).map_err(|error| runtime("the kernels would not compile", &error))?);
@@ -1421,28 +1507,17 @@ fn build_composite(
         loading.elapsed().as_secs_f64()
     );
 
-    let machine = startup::read_machine();
     // The lanes open at the plan: their width and rings follow the model and the sequences it resolves ([`Core::open_lanes`]).
-    lattice
-        .add_upstream(Arc::clone(&io) as Arc<dyn LatticeSource>)
-        .map_err(|error| runtime("the lattice would not take the file I/O", &format!("{error:?}")))?;
-    let pool_bytes = startup::pinned_pool_bytes(settings, &machine);
+    let pool_bytes = startup::pinned_pool_bytes(settings, probe_host_memory().map(|memory| memory.total));
     let pool = PinnedPool::new(&library, pool_bytes);
-    let teardown = Teardown::with_cancel_bound(
-        Arc::clone(&lattice),
-        vec![Arc::clone(&stages), Arc::clone(&host), Arc::clone(&control)],
-        cancel_bound,
-    );
-    let host_pinned_bytes = startup::host_pinned_bytes(settings, &machine);
-    let host_budget = host_budget(&settings.memory, machine.available);
+    let teardown = Teardown::with_cancel_bound(Arc::clone(&host), Arc::clone(&tasks), cancel_bound);
+    let host_pinned_bytes = startup::host_pinned_bytes(settings, &host_budget);
     let account = MemoryAccount::open(library.free_bytes().unwrap_or(0));
     Ok(Arc::new(Core {
         settings: settings.clone(),
         library,
         lattice,
-        stages,
-        host,
-        control,
+        tasks,
         io,
         gpu,
         kernels,
@@ -1460,27 +1535,40 @@ fn build_composite(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/runtime/seat.rs"]
+mod seat_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/runtime/owner.rs"]
+mod owner_tests;
+
+#[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "the fake port's reads are shared between the test and the closures the reader is given"
 )]
 mod tests {
-    use std::cell::Cell;
     use std::fs;
     use std::io;
     use std::path::PathBuf;
-    use std::rc::Rc;
     use std::sync::Mutex;
     use std::thread;
 
-    use euhedral_inference_settings::ModelSettings;
+    use euhedral_core::frames::FrameBox;
+
+    const HANG: Duration = Duration::from_secs(60);
+    use euhedral_core::ingest::DeadLetterReason;
+    use euhedral_graph::testing::{FakeTimeline, StepClock};
+    use euhedral_graph::{Stage, StageCx, StageError, StageGraphSpec, StageSpec, Submitted};
+    use euhedral_inference_settings::{Auto, ModelSettings};
 
     use super::*;
-    use crate::artifact_guard::WriteClaim;
     use crate::composite::Replacement;
+    use crate::frames::{Kind, settled_step, step};
     use crate::residency::disk::{DiskUse, ReadDone, ReadPort, ReadSpec};
-    use crate::residency::offload::WindowGeometry;
+    use euhedral_inference_edrl::WriteClaim;
+    use euhedral_inference_model::residency::offload::WindowGeometry;
 
     fn composite_of(sources: &[&Path]) -> Composite {
         Composite {
@@ -1627,11 +1715,265 @@ mod tests {
                 true
             }),
         );
-        let settings = Settings::with_model(ModelSettings::default());
-        let lattice = ControlPlaneLattice::new(lattice_config(&settings)).expect("the lattice starts");
-        let teardown = Teardown::with_cancel_bound(lattice, Vec::new(), bound);
+        let (host, tasks, ..) = host_and_tasks(|_frame, _reason| {});
+        let teardown = Teardown::with_cancel_bound(host, tasks, bound);
         teardown.hold_disk(reader.clone());
         (teardown, reader, reads)
+    }
+
+    /// A host runtime whose dead letters go to `dead_letter`, and an engine pool on it that waits on one stepped lane.
+    fn host_and_tasks(
+        dead_letter: impl Fn(FrameBox, DeadLetterReason) + Send + Sync + 'static,
+    ) -> (Arc<HostRuntime>, Arc<Tasks>, Arc<StepClock>, Arc<FakeTimeline>) {
+        let settings = Settings::with_model(ModelSettings::default());
+        let host =
+            Arc::new(HostRuntime::start(&settings, AsyncIoOptions::default(), dead_letter).expect("the host starts"));
+        let tasks = Tasks::attach(host.lattice(), 2, 1, host.dead_letters().clone(), || false)
+            .map(Arc::new)
+            .expect("the pool attaches");
+        let clock = StepClock::new();
+        let (lanes, mut timelines) = FakeTimeline::pool_stepped(&["lane"], &clock);
+        tasks.watch(lanes).expect("the lanes open once");
+        (host, tasks, clock, timelines.remove(0))
+    }
+
+    /// A layer that says when it was told to drain, and ends when the test says.
+    struct Gate {
+        name: &'static str,
+        order: Arc<Mutex<Vec<&'static str>>>,
+        drained: Arc<Handoff<()>>,
+        forced: Arc<Handoff<&'static str>>,
+        ended: Mutex<Option<Callback>>,
+    }
+
+    impl Gate {
+        fn end(&self) {
+            let callback = self.ended.lock().unwrap().take().expect("the close asked for the end");
+            callback();
+        }
+    }
+
+    impl Drains for Gate {
+        fn drain(&self) {
+            self.order.lock().unwrap().push(self.name);
+            self.drained.send(());
+        }
+
+        fn when_drained(&self, callback: Callback) -> Result<(), Callback> {
+            *self.ended.lock().unwrap() = Some(callback);
+            Ok(())
+        }
+
+        fn force(&self) {
+            self.forced.send(self.name);
+        }
+    }
+
+    #[test]
+    fn a_graceful_close_drains_each_layer_only_after_the_one_above_it_ended_and_the_pool_last() {
+        let letters = Handoff::<DeadLetterReason>::new();
+        let heard = Arc::clone(&letters);
+        let (host, tasks, clock, timeline) = host_and_tasks(move |frame, reason| {
+            // Dropping the frame tells its work that it never ran.
+            drop(frame);
+            heard.send(reason);
+        });
+        let teardown = Teardown::with_cancel_bound(host, Arc::clone(&tasks), Duration::from_secs(60));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let gates: Vec<Arc<Gate>> = ["top", "bottom"]
+            .into_iter()
+            .map(|name| {
+                Arc::new(Gate {
+                    name,
+                    order: Arc::clone(&order),
+                    drained: Handoff::new(),
+                    forced: Handoff::new(),
+                    ended: Mutex::new(None),
+                })
+            })
+            .collect();
+        teardown.hold_layers(gates.iter().map(|gate| Arc::clone(gate) as Arc<dyn Drains>).collect());
+        // A task the pool holds until the lane reaches its marker keeps the pool from ending.
+        let held = Handoff::<bool>::new();
+        let marker = timeline.submit(Duration::from_millis(1), &[]);
+        let work = Arc::clone(&held);
+        assert!(tasks.after(marker, step(Kind::Startup, 0, move || work.send(true))));
+        let closed = Handoff::<()>::new();
+        let signal = Arc::clone(&closed);
+        let closer = Arc::clone(&teardown);
+        let thread = thread::spawn(move || {
+            closer.close();
+            signal.send(());
+        });
+        assert!(
+            gates[0].drained.wait(HANG).is_ok(),
+            "the top layer was never told to drain"
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["top"],
+            "the layer below drained before the top one ended"
+        );
+        let early = Handoff::<bool>::new();
+        let work = Arc::clone(&early);
+        assert!(
+            tasks.run(Kind::Startup, 1, move || work.send(true)),
+            "the pool closed while a layer above it was still draining"
+        );
+        assert_eq!(early.wait(HANG).ok(), Some(true));
+        gates[0].end();
+        assert!(
+            gates[1].drained.wait(HANG).is_ok(),
+            "the bottom layer was never told to drain"
+        );
+        gates[1].end();
+        // The last layer ended, so the pool is closing; it still holds the task behind the marker, so it has not
+        // ended and still takes a task.
+        let late = Handoff::<bool>::new();
+        let work = Arc::clone(&late);
+        assert!(
+            tasks.offer(settled_step(Kind::Startup, 0, move |ran| work.send(ran))),
+            "the pool refused a task before it ended"
+        );
+        assert_eq!(
+            late.wait(HANG).ok(),
+            Some(true),
+            "the task the closing pool took never ran"
+        );
+        clock.advance_by(Duration::from_millis(1));
+        assert_eq!(held.wait(HANG).ok(), Some(true), "the task the pool held never ran");
+        assert!(closed.wait(HANG).is_ok(), "the close never reached the lattice");
+        thread.join().expect("the closer ended");
+    }
+
+    /// What a quantum holds: tells `released` when it is dropped.
+    struct Lease {
+        released: Arc<Handoff<()>>,
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.released.send(());
+        }
+    }
+
+    /// A stage that waits for a time the stepped clock never reaches.
+    struct Waits {
+        until: Instant,
+    }
+
+    impl Stage<Lease> for Waits {
+        fn run(&self, _quantum: &Lease, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+            Err(StageError::RetryAt(self.until))
+        }
+    }
+
+    /// A graph of one `stage` on `host`'s lattice.
+    fn graph_of<Q: Send + Sync + 'static>(
+        host: &HostRuntime,
+        clock: &Arc<StepClock>,
+        stage: Arc<dyn Stage<Q>>,
+    ) -> Arc<StageGraph<Q>> {
+        let (lanes, _timelines) = FakeTimeline::pool_stepped(&["lane"], clock);
+        let graph_clock = Clock::stepped(Arc::clone(clock));
+        let mut spec = StageGraphSpec::new();
+        spec.stage(StageSpec {
+            name: "waits",
+            lanes: Vec::new(),
+        });
+        StageGraph::new(
+            spec,
+            vec![stage],
+            GraphRuntime {
+                lanes,
+                clock: graph_clock,
+                retries: Arc::new(RetryCounts::default()),
+                retry_backstop: DEFAULT_RETRY_BACKSTOP,
+            },
+            host.lattice(),
+            NonZeroUsize::MIN,
+            |quantum, _outcome| drop(quantum),
+        )
+        .expect("the graph is built")
+    }
+
+    /// A graph whose one quantum waits for ever.
+    fn waiting_graph(host: &HostRuntime, clock: &Arc<StepClock>) -> Arc<StageGraph<Lease>> {
+        let until = Clock::stepped(Arc::clone(clock)).now() + Duration::from_secs(3600);
+        graph_of(host, clock, Arc::new(Waits { until }))
+    }
+
+    #[test]
+    fn a_forced_close_releases_what_the_quantum_of_a_graph_that_waits_for_ever_holds() {
+        let (host, tasks, clock, _timeline) = host_and_tasks(|frame, _reason| drop(frame));
+        let released = Handoff::<()>::new();
+        let graph = waiting_graph(&host, &clock);
+        drop(
+            graph
+                .start(
+                    Lease {
+                        released: Arc::clone(&released),
+                    },
+                    [],
+                    None,
+                )
+                .expect("the quantum starts"),
+        );
+        let teardown = Teardown::with_cancel_bound(host, tasks, Duration::from_millis(10));
+        teardown.hold_layers(vec![Arc::clone(&graph) as Arc<dyn Drains>]);
+        // The graph holds a quantum that never ends, so the graceful close never reaches the lattice: it is forced.
+        teardown.close();
+        assert!(
+            released.wait(HANG).is_ok(),
+            "the forced close left the quantum alive, holding what it held"
+        );
+    }
+
+    #[test]
+    fn a_forced_close_ends_the_layers_from_the_bottom_up_and_the_task_pool_last() {
+        let letters = Handoff::<DeadLetterReason>::new();
+        let heard = Arc::clone(&letters);
+        let (host, tasks, clock, timeline) = host_and_tasks(move |frame, reason| {
+            drop(frame);
+            heard.send(reason);
+        });
+        let teardown = Teardown::with_cancel_bound(host, Arc::clone(&tasks), Duration::from_millis(10));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let gates: Vec<Arc<Gate>> = ["top", "bottom"]
+            .into_iter()
+            .map(|name| {
+                Arc::new(Gate {
+                    name,
+                    order: Arc::clone(&order),
+                    drained: Handoff::new(),
+                    forced: Handoff::new(),
+                    ended: Mutex::new(None),
+                })
+            })
+            .collect();
+        teardown.hold_layers(gates.iter().map(|gate| Arc::clone(gate) as Arc<dyn Drains>).collect());
+        let held = Handoff::<bool>::new();
+        let marker = timeline.submit(Duration::from_millis(1), &[]);
+        let work = Arc::clone(&held);
+        assert!(tasks.after(marker, settled_step(Kind::Startup, 0, move |ran| work.send(ran))));
+        // The top layer never ends, so the close is forced.
+        teardown.close();
+        assert_eq!(
+            gates[1].forced.wait(HANG).ok(),
+            Some("bottom"),
+            "the bottom layer was never forced"
+        );
+        assert_eq!(
+            gates[0].forced.wait(HANG).ok(),
+            Some("top"),
+            "the top layer was never forced"
+        );
+        assert_eq!(
+            held.wait(HANG).ok(),
+            Some(false),
+            "the task the forced close found in the pool ran, or was lost without being told"
+        );
+        drop((clock, letters));
     }
 
     fn read_of_one_use(reader: &DiskReader) -> Arc<Mutex<Vec<String>>> {
@@ -1672,63 +2014,15 @@ mod tests {
         assert!(teardown.disk_stuck(), "the window may still be written to");
     }
 
-    /// A stand-in for the runtime that counts its drops.
-    struct Counted(Rc<Cell<usize>>);
-
-    impl Drop for Counted {
-        fn drop(&mut self) {
-            self.0.set(self.0.get() + 1);
-        }
-    }
-
     #[test]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test stands for a close that outlasts its window"
-    )]
-    fn a_close_that_spends_the_window_skips_the_free_drops_nothing_and_says_what_is_left() {
-        let freed = Cell::new(false);
-        let drops = Rc::new(Cell::new(0));
-        // Timing-based on purpose: the window is wall time and the closer must really overrun it (the sleep is longer).
-        let window = Duration::from_millis(20);
-        let result = stop_within(
-            window,
-            Counted(Rc::clone(&drops)),
-            |_| thread::sleep(Duration::from_millis(40)),
-            |_| {
-                freed.set(true);
-                Ok(())
-            },
-            |_| "7 bytes stay".to_owned(),
-        );
-        assert!(!freed.get());
-        assert_eq!(drops.get(), 0, "the runtime is left undropped");
-        match result {
-            Err(EngineError::Unfinished { window: reported, left }) => {
-                assert_eq!(reported, window);
-                assert_eq!(left, "7 bytes stay");
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_close_within_the_window_goes_on_to_free() {
-        let freed = Cell::new(false);
-        let drops = Rc::new(Cell::new(0));
-        let result = stop_within(
-            Duration::from_secs(60),
-            Counted(Rc::clone(&drops)),
-            |_| {},
-            |kept| {
-                freed.set(true);
-                drop(kept);
-                Ok(())
-            },
-            |_| unreachable!("nothing is left"),
-        );
-        assert!(result.is_ok());
-        assert!(freed.get());
-        assert_eq!(drops.get(), 1);
+    fn a_forced_close_with_a_read_in_flight_marks_the_disk_stuck_and_one_without_does_not() {
+        let (teardown, reader, reads) = teardown_with_disk(Duration::from_secs(10));
+        let _failures = read_of_one_use(&reader);
+        assert_eq!(reads.0.lock().unwrap().len(), 1);
+        teardown.close_by(Closing::Forced);
+        assert!(teardown.disk_stuck(), "the window may still be written to");
+        let (clean, _reader, _reads) = teardown_with_disk(Duration::from_secs(10));
+        clean.close_by(Closing::Forced);
+        assert!(!clean.disk_stuck(), "no read was in flight");
     }
 }

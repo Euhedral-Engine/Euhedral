@@ -9,9 +9,9 @@
 //!    the upload starts ([`acquire_loans`]): it reads piece `j` into one while piece `j - 1` is checked and copied
 //!    from the other, and the pool allocates nothing while the chains run;
 //! 2. the check, when the piece holds something the format validates (NVFP4 block scales and the global scale), in a
-//!    frame of the `host` lake;
-//! 3. the copy, in a frame of the `stages` lake: `copy_upload_to_device` on the chain's own transfer lane, then a
-//!    marker that `Completions` finds reached;
+//!    task of the engine's pool;
+//! 3. the copy, in a task of the engine's pool: `copy_upload_to_device` on the chain's own transfer lane, then a
+//!    marker that the task pool finds reached;
 //! 4. the completion, which hands the loan to the read of the chain's piece two ahead.
 //!
 //! A piece of an object the plan holds in pinned host memory has no copy: its read lands straight in the object's range
@@ -28,20 +28,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::Frame;
+use euhedral_core::frames::FrameBox;
 use euhedral_gpu::Lane;
 use euhedral_gpu::cuda::CudaQueue;
-use euhedral_graph::{Completions, DeviceQueue, LaneId, Marker};
+use euhedral_graph::{LaneId, Marker, Timeline};
 use euhedral_inference_cuda::{ArenaRange, DeviceBuffer, DevicePtr, HostWeightsArena, PooledPinned};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 use euhedral_io::{IoDoneOwned, OwnedFile};
 
 use crate::error::EngineError;
-use crate::frames::{Kind, step};
-use crate::residency::p2e2::{P2e2Geometry, P2e2Validation};
-use crate::residency::planner::{Placement, PlacementSource, ResidencyPlan, Tier, nvfp4};
-use crate::runtime::{Core, raw_file};
+use crate::frames::{Kind, Task, step};
+use crate::runtime::Core;
 use crate::stages::SubmitError;
+use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
+use euhedral_inference_model::residency::p2e2::{P2e2Geometry, P2e2Validation};
+use euhedral_inference_model::residency::placement::{Placement, PlacementSource, Tier};
+use euhedral_inference_model::residency::planner::ResidencyPlan;
+use euhedral_inference_runtime::raw_file;
 
 /// What a piece's bytes must satisfy before they are copied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -470,7 +473,7 @@ pub(crate) fn acquire_loans(core: &Core, ring: &Ring) -> Result<Vec<PooledPinned
 
 /// Starts the upload of `pieces` into `arena` (and the pieces of the host objects into `host`) along `chains` chains
 /// with their `loans` (two each, from [`acquire_loans`]). `done` runs when the last frame of the load lets go, with the arena and the outcome; it must
-/// hand its work to a lake, not do it.
+/// hand its work to the pool, not do it.
 #[allow(
     clippy::too_many_arguments,
     reason = "the startup's state, moved from one frame to the next"
@@ -521,8 +524,8 @@ pub(crate) fn start(
             issue(Arc::clone(&handle), chain, chain, first);
             issue(handle, chain, chain + chains, second);
         });
-        if core.host.offer(frame).is_err() {
-            shared.fail(EngineError::Runtime("the host lake is closed".to_string()));
+        if !core.tasks.offer(frame) {
+            shared.fail(EngineError::Runtime("the engine's task pool is closed".to_string()));
             break;
         }
     }
@@ -543,11 +546,11 @@ fn issue(shared: Arc<Shared>, chain: usize, index: usize, mut loan: PooledPinned
     }
     let raw = raw_file(shared.file(&piece));
     let next = Arc::clone(&shared);
-    let then = Box::new(move |done: IoDoneOwned<PooledPinned>| -> Box<dyn Frame> {
-        step(Kind::UploadRead, chain, move || read_done(next, chain, index, done))
+    let then = Box::new(move |done: IoDoneOwned<PooledPinned>| -> FrameBox {
+        step(Kind::UploadRead, chain, move || read_done(next, chain, index, done)).into_box()
     });
     if let Err(error) = shared.core.io.read_into(raw, piece.file_offset, loan, then) {
-        shared.fail(io_error(&shared, piece, error));
+        shared.fail(io_error(&shared, piece, error.into_error()));
     }
 }
 
@@ -570,13 +573,14 @@ fn issue_in_place(shared: Arc<Shared>, chain: usize, index: usize, arena_offset:
     };
     let raw = raw_file(shared.file(&piece));
     let next = Arc::clone(&shared);
-    let then = Box::new(move |done: IoDoneOwned<ArenaRange>| -> Box<dyn Frame> {
+    let then = Box::new(move |done: IoDoneOwned<ArenaRange>| -> FrameBox {
         step(Kind::UploadRead, chain, move || {
             in_place_done(next, chain, index, loan, done)
         })
+        .into_box()
     });
     if let Err(error) = shared.core.io.read_into(raw, piece.file_offset, range, then) {
-        shared.fail(io_error(&shared, piece, error));
+        shared.fail(io_error(&shared, piece, error.into_error()));
     }
 }
 
@@ -604,7 +608,7 @@ fn in_place_done(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPi
     if piece.check == Check::None {
         return finish(shared, loan);
     }
-    let host = Arc::clone(&shared.core);
+    let tasks = Arc::clone(&shared.core.tasks);
     let frame = step(Kind::UploadCheck, chain, move || {
         match shared.verify(piece, range.as_slice()) {
             Ok(()) => finish(shared, loan),
@@ -615,7 +619,7 @@ fn in_place_done(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPi
         }
     });
     // A refused frame is dropped with the chain's handle on the load; the load then ends as failed or never started.
-    let _ = host.host.offer(frame);
+    let _ = tasks.offer(frame);
 }
 
 fn short_read(shared: &Shared, piece: Piece, read: usize) -> EngineError {
@@ -658,7 +662,7 @@ fn read_done(shared: Arc<Shared>, chain: usize, index: usize, done: IoDoneOwned<
         copy(shared, chain, index, loan);
         return;
     }
-    let host = Arc::clone(&shared.core);
+    let tasks = Arc::clone(&shared.core.tasks);
     let frame = step(Kind::UploadCheck, chain, move || {
         let bytes = &loan.buffer().as_slice()[..piece.len];
         match shared.verify(piece, bytes) {
@@ -670,13 +674,13 @@ fn read_done(shared: Arc<Shared>, chain: usize, index: usize, done: IoDoneOwned<
         }
     });
     // A refused frame is dropped with the chain's handle on the load; the load then ends as failed or never started.
-    let _ = host.host.offer(frame);
+    let _ = tasks.offer(frame);
 }
 
 /// Queues the copy of a piece on the chain's lane, and a continuation for when it has run. That continuation hands the
 /// loan to the chain's next read: the one piece of the chain that follows the piece being copied by two.
 fn copy(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinned) {
-    let stages = Arc::clone(&shared.core.stages);
+    let tasks = Arc::clone(&shared.core.tasks);
     let frame = step(Kind::UploadCopy, chain, move || {
         let piece = shared.pieces[index];
         let destination = shared.base.offset(piece.arena_offset());
@@ -696,12 +700,18 @@ fn copy(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinned) {
                 // one-call slot pin, or a ring that drained meanwhile. The copy is tried again when the lane's oldest
                 // marker completes, not at once: re-offering it now could only spin a worker.
                 let lane = Arc::clone(shared.core.transfer_lane(chain));
-                let completions = Arc::clone(shared.core.completions());
-                let stages = Arc::clone(&shared.core.stages);
+                let tasks = Arc::clone(&shared.core.tasks);
                 let retry = step(Kind::UploadCopy, chain, move || copy(shared, chain, index, loan));
-                retry_or_offer(&*lane, &completions, retry, |frame| {
-                    let _ = stages.offer(frame);
-                });
+                retry_or_offer(
+                    &*lane,
+                    retry,
+                    |marker, frame| {
+                        tasks.after(marker, frame);
+                    },
+                    |frame| {
+                        tasks.offer(frame);
+                    },
+                );
                 return;
             }
             Err(error) => {
@@ -711,20 +721,20 @@ fn copy(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinned) {
                 return shared.fail(EngineError::from(error));
             }
         };
-        let completions = Arc::clone(shared.core.completions());
+        let tasks = Arc::clone(&shared.core.tasks);
         let chains = shared.chains;
         let done = step(Kind::UploadDone, chain, move || {
             shared.uploaded.fetch_add(piece.len as u64, Ordering::AcqRel);
             issue(shared, chain, index + 2 * chains, loan);
         });
-        completions.after_marker(marker, done);
+        tasks.after(marker, done);
     });
     // A refused frame is dropped with this chain's handle on the load, which then ends as failed.
-    let _ = stages.offer(frame);
+    tasks.offer(frame);
 }
 
 /// A lane the loader may wait on: its queue, and its id in the pool.
-pub(crate) trait RetryLane: DeviceQueue {
+pub(crate) trait RetryLane: Timeline {
     fn lane_id(&self) -> LaneId;
 }
 
@@ -737,26 +747,32 @@ impl RetryLane for CudaQueue {
 /// What a copy refused with `Busy` does: `retry` runs once the lane has completed its oldest marker still in flight,
 /// which frees a slot of its ring. Nothing waits and nothing is offered meanwhile. When the lane has no marker in
 /// flight there is no completion to wait for (something else holds the slot) and `retry` goes to `offer` at once, one
-/// offer per call.
+/// offer per call. Otherwise `wait` is given the marker of that completion with `retry`.
 pub(crate) fn retry_or_offer(
     lane: &dyn RetryLane,
-    completions: &Completions,
-    retry: Box<dyn Frame>,
-    offer: impl FnOnce(Box<dyn Frame>),
+    retry: Task,
+    wait: impl FnOnce(Marker, Task),
+    offer: impl FnOnce(Task),
 ) {
     let oldest = lane.completed() + 1;
     if oldest > lane.issued() {
         return offer(retry);
     }
-    completions.after_marker(Marker::new(lane.id(), lane.lane_id(), oldest), retry);
+    wait(Marker::new(lane.id(), lane.lane_id(), oldest), retry);
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "the test thread, not a worker, holds the tasks that wait for a marker"
+)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
-    use euhedral_core::generics::LatticeSource;
-    use euhedral_graph::{LanePool, QueueId};
+    use euhedral_core::generics::AbstractExecutor;
+    use euhedral_core::impls::DefaultExecutor;
+    use euhedral_graph::QueueId;
 
     use super::*;
 
@@ -794,7 +810,7 @@ mod tests {
         }
     }
 
-    impl DeviceQueue for Ring {
+    impl Timeline for Ring {
         fn id(&self) -> QueueId {
             self.id
         }
@@ -812,7 +828,7 @@ mod tests {
     /// The loader's copy protocol over a fake lane: an attempt that the ring refuses waits for a completion.
     struct Copies {
         ring: Arc<Ring>,
-        completions: Arc<Completions>,
+        waiting: Mutex<Vec<(Marker, Task)>>,
         attempts: AtomicUsize,
         done: AtomicUsize,
         offered: AtomicUsize,
@@ -826,39 +842,45 @@ mod tests {
         }
         let again = Arc::clone(&copies);
         let retry = step(Kind::UploadCopy, 0, move || attempt(again));
-        retry_or_offer(&*copies.ring, &copies.completions, retry, |_| {
-            copies.offered.fetch_add(1, Ordering::AcqRel);
-        });
+        retry_or_offer(
+            &*copies.ring,
+            retry,
+            |marker, frame| copies.waiting.lock().unwrap().push((marker, frame)),
+            |_| {
+                copies.offered.fetch_add(1, Ordering::AcqRel);
+            },
+        );
     }
 
-    /// Runs every frame the completions hold ready.
-    fn run_ready(completions: &Completions) -> usize {
-        let mut ran = 0;
-        completions.reap();
-        completions.pull(
-            &mut |mut frame| {
-                frame.execute().expect("the retry runs");
-                ran += 1;
-            },
-            &mut |_| false,
-            u64::MAX,
-        );
+    /// Runs the waiting retries whose marker the ring has completed, as the task pool does; returns how many ran.
+    fn run_ready(copies: &Copies) -> usize {
+        let completed = copies.ring.completed.load(Ordering::Acquire);
+        let (ready, still): (Vec<_>, Vec<_>) = mem::take(&mut *copies.waiting.lock().unwrap())
+            .into_iter()
+            .partition(|(marker, _)| marker.value <= completed);
+        *copies.waiting.lock().unwrap() = still;
+        let ran = ready.len();
+        for (_, frame) in ready {
+            DefaultExecutor::new().run(frame.into_box());
+        }
         ran
+    }
+
+    fn ring(slots: u64) -> Arc<Ring> {
+        Arc::new(Ring {
+            id: QueueId::next(),
+            slots,
+            issued: 0.into(),
+            completed: 0.into(),
+        })
     }
 
     #[test]
     fn retry_waits_for_a_completion_and_the_load_finishes() {
-        let ring = Arc::new(Ring {
-            id: QueueId::next(),
-            slots: 2,
-            issued: 0.into(),
-            completed: 0.into(),
-        });
-        let queues = Arc::new(LanePool::new(vec![ring.clone()]));
-        let completions = Completions::new(&queues);
+        let ring = ring(2);
         let copies = Arc::new(Copies {
             ring: Arc::clone(&ring),
-            completions: Arc::clone(&completions),
+            waiting: Mutex::default(),
             attempts: 0.into(),
             done: 0.into(),
             offered: 0.into(),
@@ -870,17 +892,17 @@ mod tests {
         }
         assert_eq!(copies.done.load(Ordering::Acquire), 2);
         assert_eq!(copies.attempts.load(Ordering::Acquire), 6);
-        assert_eq!(completions.pending(), 4, "each refused copy is one registration");
-
-        // No completion: the refused copies are not offered again, however long the workers look.
-        for _ in 0..1000 {
-            assert_eq!(run_ready(&completions), 0);
-        }
-        assert_eq!(
-            copies.attempts.load(Ordering::Acquire),
-            6,
-            "no attempt without a completion"
+        assert_eq!(copies.waiting.lock().unwrap().len(), 4, "each refused copy waits once");
+        assert!(
+            copies
+                .waiting
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(marker, _)| marker.value == 1),
+            "each waits for the oldest marker in flight"
         );
+        assert_eq!(run_ready(&copies), 0, "no retry without a completion");
 
         // The device completes markers one by one: each frees one slot, and the retries behind it may run.
         let mut finished = 0;
@@ -889,12 +911,9 @@ mod tests {
             assert!(finished <= 6, "the load is finishing");
             ring.completed.fetch_add(1, Ordering::AcqRel);
             if finished == 1 {
-                assert!(
-                    run_ready(&completions) > 0,
-                    "the retry runs at the first completion, not at the newest marker's"
-                );
+                assert!(run_ready(&copies) > 0, "the retry runs at the first completion");
             }
-            while run_ready(&completions) > 0 {}
+            while run_ready(&copies) > 0 {}
         }
         assert_eq!(copies.done.load(Ordering::Acquire), 6);
         assert_eq!(
@@ -902,27 +921,26 @@ mod tests {
             0,
             "markers were in flight: nothing was offered"
         );
-        // At most the waiters behind the completed marker retry each time: bounded by waiters per completion.
-        assert!(copies.attempts.load(Ordering::Acquire) <= 6 + 4 * 4);
     }
 
     #[test]
     fn a_lane_with_nothing_in_flight_hands_the_frame_back() {
-        let ring = Arc::new(Ring {
-            id: QueueId::next(),
-            slots: 2,
-            issued: 0.into(),
-            completed: 0.into(),
-        });
-        let queues = Arc::new(LanePool::new(vec![ring.clone()]));
-        let completions = Completions::new(&queues);
+        let ring = ring(2);
         let retry = step(Kind::UploadCopy, 0, || {});
         let offered = AtomicUsize::new(0);
-        retry_or_offer(&*ring, &completions, retry, |_| {
-            offered.fetch_add(1, Ordering::AcqRel);
-        });
+        let waited = AtomicUsize::new(0);
+        retry_or_offer(
+            &*ring,
+            retry,
+            |_, _| {
+                waited.fetch_add(1, Ordering::AcqRel);
+            },
+            |_| {
+                offered.fetch_add(1, Ordering::AcqRel);
+            },
+        );
         assert_eq!(offered.load(Ordering::Acquire), 1, "offered once");
-        assert_eq!(completions.pending(), 0);
+        assert_eq!(waited.load(Ordering::Acquire), 0);
     }
 
     fn piece(placement: usize, from: u64, check: impl Fn(u64) -> Check) -> Piece {

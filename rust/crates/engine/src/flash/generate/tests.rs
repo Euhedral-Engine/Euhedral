@@ -10,7 +10,7 @@ use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 
 use super::*;
 use crate::generation::ConstraintError;
-use crate::sampling::SamplingConfig;
+use euhedral_inference_model::sampling::SamplingConfig;
 
 const VOCABULARY: usize = 8;
 
@@ -243,7 +243,6 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
             tokens: vec![1, 2],
             score: Score::None,
             fresh: true,
-            kind: QuantumKind::Prefill,
         }]
     );
     rig.retire(&[10]);
@@ -257,7 +256,6 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
             tokens: vec![3, 4],
             score: Score::None,
             fresh: false,
-            kind: QuantumKind::Prefill,
         }
     );
     assert_eq!(
@@ -266,7 +264,6 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
             tokens: vec![5],
             score: Score::Device,
             fresh: false,
-            kind: QuantumKind::Prefill,
         }
     );
     assert_eq!(rig.device.lock().unwrap().committed, vec![vec![10], vec![11], vec![12]]);
@@ -300,7 +297,6 @@ fn decode_feeds_the_previous_token_and_the_budget_ends_it() {
             tokens: vec![3],
             score: Score::Device,
             fresh: false,
-            kind: QuantumKind::Decode,
         }
     );
     assert_eq!(
@@ -309,7 +305,6 @@ fn decode_feeds_the_previous_token_and_the_budget_ends_it() {
             tokens: vec![4],
             score: Score::Device,
             fresh: false,
-            kind: QuantumKind::Decode,
         }
     );
     assert_eq!(begun.len(), 3);

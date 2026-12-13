@@ -3,23 +3,23 @@
 //! The batch's rows travel as follows: the hidden states of every sequence rest in pinned host memory, a batch is
 //! copied to a device buffer on the main lane, run, and copied back when the pass writes. A slot's lane waits, on the
 //! device, for the main lane's marker after the head; the main lane waits for every slot lane's marker before the
-//! tail. Nothing waits on the host: the pass ends in a frame the lanes' completions emit behind the last marker.
+//! tail. Nothing waits on the host: the pass ends when its last batch retired.
 
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use euhedral_core::frames::Frame;
-use euhedral_gpu::cuda::CudaQueue;
-use euhedral_gpu::{GpuError, Lane, LaneEnqueue};
-use euhedral_graph::{Completions, ControlError, DeviceQueue, Lake, LaneControl, Marker};
-use euhedral_inference_cuda::launch::Modes;
+use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
+use euhedral_gpu::{Lane, LaneEnqueue};
+use euhedral_graph::{LaneId, LanePool, Marker, Timeline};
 use euhedral_inference_cuda::launch::load::KernelTable;
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::LaneHandles;
+use euhedral_inference_cuda::types::Modes;
 use euhedral_inference_cuda::{CudaLibrary, DevicePtr};
-use euhedral_inference_engine::Handoff;
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 
-use super::{Attempt, Done, LaneRef, Scheduler, Stages};
+use super::{CallError, Calls, Done, Pipeline, Site};
 use crate::forward::{ForwardError, ForwardKernels, LaneContext, LayerForward, LayerWeights, Observation, Slot};
 
 const BF16_BYTES: u64 = 2;
@@ -91,19 +91,14 @@ pub struct Job {
 #[derive(Debug)]
 pub struct MainLane {
     handles: LaneHandles,
-    /// How many of a fence's slot marks the main lane waits for already.
-    awaited: usize,
 }
 
 /// The device calls of a pass.
-pub struct DeviceStages {
+pub struct DeviceCalls {
     forward: LayerForward,
     library: Arc<CudaLibrary>,
     table: Arc<KernelTable>,
     kernels: Arc<ForwardKernels>,
-    main: Arc<CudaQueue>,
-    slots: Vec<Arc<CudaQueue>>,
-    completions: Arc<Completions>,
 }
 
 impl Debug for Request {
@@ -124,32 +119,15 @@ impl Debug for Job {
     }
 }
 
-impl Debug for DeviceStages {
+impl Debug for DeviceCalls {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        formatter.debug_struct("DeviceStages").finish_non_exhaustive()
+        formatter.debug_struct("DeviceCalls").finish_non_exhaustive()
     }
 }
 
-fn control(error: ControlError) -> Result<Attempt<Marker>, ForwardError> {
-    match error {
-        ControlError::Busy => Ok(Attempt::Busy),
-        other => Err(ForwardError::Invalid(other.to_string())),
-    }
-}
-
-/// What a submission came to, with the marker it recorded.
-fn settle(made: Result<(Result<(), ForwardError>, Marker), GpuError>) -> Result<Attempt<Marker>, ForwardError> {
-    match made {
-        Ok((Ok(()), marker)) => Ok(Attempt::Ready(marker)),
-        Ok((Err(error), _)) => Err(error),
-        Err(GpuError::Busy) => Ok(Attempt::Busy),
-        Err(error) => Err(error.into()),
-    }
-}
-
-impl DeviceStages {
-    fn home(lane: &Arc<CudaQueue>) -> Marker {
-        Marker::new(DeviceQueue::id(&**lane), Lane::lane(&**lane), 0)
+impl DeviceCalls {
+    fn home(lane: &CudaQueue) -> Marker {
+        Marker::new(Timeline::id(lane), Lane::lane(lane), 0)
     }
 
     fn sequence_bytes(&self, length: u32) -> u64 {
@@ -176,86 +154,72 @@ impl DeviceStages {
     }
 }
 
-impl Stages for DeviceStages {
+impl Calls for DeviceCalls {
+    type Lane = CudaQueue;
     type Main = MainLane;
     type Slot = Slot;
-    type Mark = Marker;
     type Pass = Job;
 
-    fn head(&self, pass: &Job, main: &mut MainLane, first: u32, count: u32) -> Result<Attempt<Marker>, ForwardError> {
-        let (host, bytes) = self.range(pass, first, count)?;
+    fn head(
+        &self,
+        pass: &Job,
+        main: &mut MainLane,
+        site: &Site<'_, CudaQueue>,
+        first: u32,
+        count: u32,
+    ) -> Result<Marker, CallError> {
+        let (host, bytes) = self.range(pass, first, count).map_err(CallError::Failed)?;
         let rows = count * pass.length;
         let mut observer = pass.observer.take();
-        let home = Self::home(&self.main);
-        let made = self.main.submit_marked(|queue| {
+        let home = Self::home(site.lane());
+        let made = site.submit(|queue| {
             // SAFETY: `host` is `bytes` bytes of the caller's pinned memory, kept until the pass ended, and the
             // batch buffer holds a batch; the lane orders the copy before the head.
-            let copied = unsafe { queue.copy_to_device(pass.batch_states.get(), host, bytes) };
-            if let Err(error) = copied {
-                return Ok(Err(ForwardError::from(error)));
-            }
+            unsafe { queue.copy_to_device(pass.batch_states.get(), host, bytes) }?;
             let ops = RusteeOps::new(queue, &self.table, Modes::default()).on_lane(&self.library, home);
             let mut context = LaneContext::new(ops, &mut main.handles, &self.kernels);
             let mut call = |observation: &Observation<'_>, context: &mut LaneContext<'_, _>| match observer.as_mut() {
                 Some(observer) => observer(observation, context),
                 None => Ok(()),
             };
-            Ok(self
-                .forward
-                .head(&mut context, &pass.layer, pass.batch_states, rows, Some(&mut call)))
+            self.forward
+                .head(&mut context, &pass.layer, pass.batch_states, rows, Some(&mut call))
         });
         if let Some(observer) = observer {
             pass.observer.send(observer);
         }
-        settle(made)
+        made
     }
 
     fn sequence(
         &self,
         pass: &Job,
         slot: &mut Slot,
+        site: &Site<'_, CudaQueue>,
         index: u32,
-        after: Marker,
-    ) -> Result<Attempt<Marker>, ForwardError> {
-        let lane = self
-            .slots
-            .get(index as usize)
-            .ok_or_else(|| ForwardError::Invalid(format!("sequence {index} has no lane")))?;
-        if let Err(error) = lane.await_marker(after) {
-            return control(error);
-        }
-        let home = Self::home(lane);
-        settle(lane.submit_marked(|queue| {
+    ) -> Result<Marker, CallError> {
+        let home = Self::home(site.lane());
+        site.submit(|queue| {
             let mut ops = RusteeOps::new(queue, &self.table, Modes::default()).on_lane(&self.library, home);
-            Ok(self
-                .forward
-                .sequence_in(&mut ops, &pass.layer, slot, index, pass.length))
-        }))
+            self.forward
+                .sequence_in(&mut ops, &pass.layer, slot, index, pass.length)
+        })
     }
 
     fn tail(
         &self,
         pass: &Job,
         main: &mut MainLane,
+        site: &Site<'_, CudaQueue>,
         first: u32,
         count: u32,
-        last: bool,
-        marks: &[Marker],
-    ) -> Result<Attempt<Option<Marker>>, ForwardError> {
-        let (host, bytes) = self.range(pass, first, count)?;
+    ) -> Result<Marker, CallError> {
+        let (host, bytes) = self.range(pass, first, count).map_err(CallError::Failed)?;
         let rows = count * pass.length;
-        for mark in marks {
-            if let Err(error) = self.main.await_marker(*mark) {
-                return match control(error)? {
-                    Attempt::Busy => Ok(Attempt::Busy),
-                    Attempt::Ready(_) => Ok(Attempt::Busy),
-                };
-            }
-        }
         let mut observer = pass.observer.take();
-        let home = Self::home(&self.main);
+        let home = Self::home(site.lane());
         let write = pass.write;
-        let made = self.main.submit_marked(|queue| {
+        let made = site.submit(|queue| {
             {
                 let ops = RusteeOps::new(&mut *queue, &self.table, Modes::default()).on_lane(&self.library, home);
                 let mut context = LaneContext::new(ops, &mut main.handles, &self.kernels);
@@ -264,88 +228,19 @@ impl Stages for DeviceStages {
                     Some(observer) => observer(observation, context),
                     None => Ok(()),
                 };
-                if let Err(error) =
-                    self.forward
-                        .tail(&mut context, &pass.layer, pass.batch_states, rows, Some(&mut call))
-                {
-                    return Ok(Err(error));
-                }
+                self.forward
+                    .tail(&mut context, &pass.layer, pass.batch_states, rows, Some(&mut call))?;
             }
             if write {
                 // SAFETY: as for the copy in, in the other direction; the lane orders the copy after the tail.
-                let copied = unsafe { queue.copy_to_host(host, pass.batch_states.get(), bytes) };
-                if let Err(error) = copied {
-                    return Ok(Err(ForwardError::from(error)));
-                }
+                unsafe { queue.copy_to_host(host, pass.batch_states.get(), bytes) }?;
             }
-            Ok(Ok(()))
+            Ok(())
         });
         if let Some(observer) = observer {
             pass.observer.send(observer);
         }
-        Ok(match settle(made)? {
-            Attempt::Ready(marker) => Attempt::Ready(last.then_some(marker)),
-            Attempt::Busy => Attempt::Busy,
-        })
-    }
-
-    fn fence(&self, main: &mut MainLane, marks: &mut Vec<Marker>) -> Result<Result<Marker, LaneRef>, ForwardError> {
-        // The marks of the slot lanes: each claimed once, and waited for once, in the slots' order. A Busy answer
-        // leaves what was done in `marks` and `main.awaited`, and the call is made again.
-        while main.awaited < self.slots.len() {
-            let index = main.awaited;
-            if marks.len() == index {
-                match self.slots[index].mark() {
-                    Ok(mark) => marks.push(mark),
-                    Err(GpuError::Busy) => return Ok(Err(LaneRef::Slot(index as u32))),
-                    Err(error) => {
-                        main.awaited = 0;
-                        return Err(error.into());
-                    }
-                }
-            }
-            match self.main.await_marker(marks[index]) {
-                Ok(()) => main.awaited += 1,
-                Err(ControlError::Busy) => return Ok(Err(LaneRef::Main)),
-                Err(error) => {
-                    main.awaited = 0;
-                    return Err(ForwardError::Invalid(error.to_string()));
-                }
-            }
-        }
-        main.awaited = 0;
-        match self.main.mark() {
-            Ok(mark) => Ok(Ok(mark)),
-            Err(GpuError::Busy) => {
-                main.awaited = self.slots.len();
-                Ok(Err(LaneRef::Main))
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn retry(&self, lane: LaneRef, then: Box<dyn Frame>) -> Result<(), Box<dyn Frame>> {
-        let queue = match lane {
-            LaneRef::Main => &self.main,
-            LaneRef::Slot(index) => match self.slots.get(index as usize) {
-                Some(queue) => queue,
-                None => return Err(then),
-            },
-        };
-        let oldest = DeviceQueue::completed(&**queue) + 1;
-        if oldest > DeviceQueue::issued(&**queue) {
-            return Err(then);
-        }
-        self.completions.after_marker(
-            Marker::new(DeviceQueue::id(&**queue), Lane::lane(&**queue), oldest),
-            then,
-        );
-        Ok(())
-    }
-
-    fn after(&self, mark: Marker, then: Box<dyn Frame>) -> Result<(), ForwardError> {
-        self.completions.after_marker(mark, then);
-        Ok(())
+        made
     }
 
     fn retire(&self, slots: &mut [Slot]) {
@@ -364,30 +259,28 @@ pub struct Parts {
     pub kernels: Arc<ForwardKernels>,
     /// The main lane's math handles; the lane runs the heads, the tails and the copies.
     pub handles: LaneHandles,
-    /// The main lane.
-    pub main: Arc<CudaQueue>,
-    /// One lane per sequence of a batch.
-    pub slots: Vec<Arc<CudaQueue>>,
-    /// The completions that poll those lanes.
-    pub completions: Arc<Completions>,
-    /// Where the pass's frames run.
-    pub lake: Arc<Lake>,
+    /// The pass's lanes: the main lane (lane 0), then one lane per sequence of a batch.
+    pub lanes: Arc<LanePool<CudaQueue>>,
+    /// The device the lanes belong to: a fault of it ends the passes waiting behind the lanes.
+    pub gpu: Arc<CudaGpu>,
+    /// The partitions of the pass's graph on the host's lattice.
+    pub partitions: NonZeroUsize,
+    /// Where the pass's stages run.
+    pub host: Arc<HostRuntime>,
 }
 
 /// The pipelined layer forward: layers in order, up to a batch of sequences in flight, no host wait.
 ///
-/// A pass of a layer over every sequence is a chain of frames on the lake: a start that
-/// copies a batch in and runs the head on the main lane, one frame per sequence on its own lane behind the head, a
-/// finish that runs the tail behind every sequence and copies the batch back, the next batch's start, and the end
-/// that the lanes' completions emit once the last marker is reached.
+/// A pass of a layer over every sequence is a graph of stages on the host runtime (see [`Pipeline`]): a start that
+/// copies a batch in and runs the head on the main lane, one stage per sequence on its own lane behind the head, and
+/// a finish that runs the tail behind every sequence and copies the batch back, the next batch's start behind it.
 #[derive(Debug)]
 pub struct ForwardPipeline {
-    scheduler: Scheduler<DeviceStages>,
-    main: Arc<CudaQueue>,
+    pipeline: Pipeline<DeviceCalls>,
 }
 
 impl ForwardPipeline {
-    /// A pipeline of `slots` sequences in flight. Makes the sequences' states on the main lane
+    /// A pipeline of one sequence in flight per slot lane of `parts`. Makes the sequences' states on the main lane
     /// (the first call waits for pinned memory when the pool is cold).
     pub fn new(parts: Parts) -> Result<Self, ForwardError> {
         let Parts {
@@ -396,16 +289,17 @@ impl ForwardPipeline {
             table,
             kernels,
             handles,
-            main,
-            slots,
-            completions,
-            lake,
+            lanes,
+            gpu,
+            partitions,
+            host,
         } = parts;
-        if slots.is_empty() {
-            return Err(ForwardError::Invalid("a pipeline of no slots".to_owned()));
-        }
-        let count = u32::try_from(slots.len()).map_err(|_| ForwardError::Invalid("too many slots".to_owned()))?;
-        let home = DeviceStages::home(&main);
+        let slots = lanes.len().saturating_sub(1);
+        let count = u32::try_from(slots).map_err(|_| ForwardError::Invalid("too many slots".to_owned()))?;
+        let main = lanes
+            .lane(LaneId(0))
+            .map_err(|error| ForwardError::Invalid(error.to_string()))?;
+        let home = DeviceCalls::home(main);
         let prepared = main.submit_marked(|queue| {
             let mut ops = RusteeOps::new(queue, &table, Modes::default()).on_lane(&library, home);
             Ok(forward.prepare_slots(&mut ops, count))
@@ -416,23 +310,29 @@ impl ForwardPipeline {
             Err(error) => return Err(error.into()),
         }
         let states = forward.take_slots();
-        let stages = DeviceStages {
+        let calls = DeviceCalls {
             forward,
             library,
             table,
             kernels,
-            main: Arc::clone(&main),
-            slots,
-            completions,
         };
-        Ok(ForwardPipeline {
-            scheduler: Scheduler::new(stages, lake, MainLane { handles, awaited: 0 }, states),
-            main,
-        })
+        let pipeline = Pipeline::new(calls, MainLane { handles }, states, &gpu, lanes, partitions, host)?;
+        Ok(ForwardPipeline { pipeline })
+    }
+
+    /// The forced close while the host runs (see [`Pipeline::close`]).
+    pub fn close(&self) {
+        self.pipeline.close();
+    }
+
+    /// The forced close after the host's (see [`Pipeline::strand`]).
+    pub fn strand(&self) {
+        self.pipeline.strand();
     }
 
     /// Starts one pass of `layer` (see [`Request`]). `done` is called once from a frame, after the device is through
-    /// with everything the pass queued (except on `Unfenced`: then the buffers must be leaked), with the pass's result.
+    /// with everything the pass queued and the pass's layer and observer are dropped (except on `Unfenced`: then the
+    /// buffers were leaked), with the pass's result.
     /// An `Err` here started nothing.
     pub fn run(&self, request: Request, done: Done) -> Result<(), ForwardError> {
         let Request {
@@ -445,14 +345,15 @@ impl ForwardPipeline {
             observer,
             write,
         } = request;
+        let calls = self.pipeline.calls();
         let (rows, bytes) = (
             u64::from(batch) * u64::from(length),
-            self.scheduler.stages().sequence_bytes(length) * u64::from(sequences),
+            calls.sequence_bytes(length) * u64::from(sequences),
         );
-        if rows > u64::from(self.scheduler.stages().forward.max_rows()) {
+        if rows > u64::from(calls.forward.max_rows()) {
             return Err(ForwardError::Invalid(format!(
                 "a batch of {rows} rows is past the {} the workspace holds",
-                self.scheduler.stages().forward.max_rows()
+                calls.forward.max_rows()
             )));
         }
         if bytes > states.bytes as u64 {
@@ -473,49 +374,6 @@ impl ForwardPipeline {
             write,
             observer: hold,
         };
-        self.scheduler.run(job, sequences, batch, done)
+        self.pipeline.run(job, sequences, batch, done)
     }
-
-    /// Frees the layer's workspace and the states in stream order on the main lane and closes its handles, once no
-    /// pass is running (a pass is over when its `done` was called; one that ended `Unfenced` never is, and the
-    /// pipeline with its workspace is leaked). Returns the marker after the frees; the lane has
-    /// retired them when it is reached.
-    ///
-    /// While a pass is still running the pipeline comes back in the `Err`, to be finished once the pass has ended.
-    pub fn finish(self) -> Result<Marker, Box<NotFinished>> {
-        let main = self.main;
-        let (stages, lane, slots) = match self.scheduler.into_parts() {
-            Ok(parts) => parts,
-            Err(scheduler) => return Err(Box::new(NotFinished::Running(ForwardPipeline { scheduler, main }))),
-        };
-        let DeviceStages {
-            mut forward,
-            library,
-            table,
-            ..
-        } = stages;
-        forward.put_slots(slots);
-        let home = DeviceStages::home(&main);
-        let released = main.submit_marked(|queue| {
-            let mut ops = RusteeOps::new(queue, &table, Modes::default()).on_lane(&library, home);
-            Ok(forward.release(&mut ops))
-        });
-        let closed = lane.handles.close();
-        let marker = match released {
-            Ok((Ok(()), marker)) => marker,
-            Ok((Err(error), _)) => return Err(Box::new(NotFinished::Failed(error))),
-            Err(error) => return Err(Box::new(NotFinished::Failed(error.into()))),
-        };
-        closed.map_err(|error| Box::new(NotFinished::Failed(error.into())))?;
-        Ok(marker)
-    }
-}
-
-/// Why a pipeline did not finish.
-#[derive(Debug)]
-pub enum NotFinished {
-    /// A pass is still running: the pipeline, to be finished once the pass has ended.
-    Running(ForwardPipeline),
-    /// Freeing the workspace or closing the handles failed.
-    Failed(ForwardError),
 }

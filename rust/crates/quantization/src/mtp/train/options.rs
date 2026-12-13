@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_core::generics::LatticeSource;
-use euhedral_graph::Lake;
+use euhedral_inference_runtime::HostRuntime;
 use euhedral_io::AsyncIo;
 
 use super::settings::Settings;
@@ -42,12 +41,16 @@ pub struct Options {
     pub stall: Duration,
 }
 
-/// The runtime a run goes on: the asynchronous I/O, the host lake and the way to have the lattice take the lane's
-/// completions.
+/// The runtime a run goes on: its asynchronous I/O and the lattice that runs the lane's chains.
 pub struct Host<'a> {
-    pub io: &'a Arc<AsyncIo>,
-    pub lake: &'a Arc<Lake>,
-    pub attach: &'a dyn Fn(Arc<dyn LatticeSource>) -> Result<(), String>,
+    pub runtime: &'a Arc<HostRuntime>,
+}
+
+impl Host<'_> {
+    /// The asynchronous I/O of the runtime.
+    pub fn io(&self) -> &Arc<AsyncIo> {
+        self.runtime.io()
+    }
 }
 
 /// Where the run's lines go.

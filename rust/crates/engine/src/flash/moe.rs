@@ -14,7 +14,7 @@ pub mod expert;
 pub mod fetch;
 pub mod host;
 pub mod layer;
-pub mod ops;
+pub use euhedral_inference_cuda::launch::moe_ops as ops;
 pub mod routing;
 pub mod source;
 pub mod stages;
