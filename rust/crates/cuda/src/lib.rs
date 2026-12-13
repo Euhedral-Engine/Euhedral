@@ -19,6 +19,8 @@
 //! point as a `pub` function-pointer field; clippy cannot see a call through a field, so `(api.euhedral_cuda_free)(p)`
 //! needs the same scoped allow by convention. Call the methods, which are banned, rather than the fields.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 mod device;
 mod error;
 pub mod flash_error;
