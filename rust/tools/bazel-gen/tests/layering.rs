@@ -42,6 +42,9 @@ const RUSTEE_PREFIX: &str = "euhedral-";
 
 const ROOT: &str = include_str!("../../../Cargo.toml");
 
+/// The script that checks the same layers from the shell; its table must agree with `LAYERS` and `TOOLS`.
+const SCRIPT: &str = include_str!("../../../scripts/check-layers.sh");
+
 /// member path -> manifest.
 const MANIFESTS: &[(&str, &str)] = &[
     (
@@ -113,9 +116,13 @@ struct Manifest {
 
 /// Where the lines being read belong.
 enum Section {
+    /// Before the first header: a manifest has no key here, so any entry is refused.
+    Root,
     Other,
     Package,
     Features,
+    /// `[workspace.dependencies]`: the renames members inherit with `workspace = true`.
+    Workspace,
     /// A table of dependencies: `[dependencies]` and its relatives. `named` is the dependency of a dotted table.
     Dependencies {
         kind: Kind,
@@ -124,10 +131,12 @@ enum Section {
     },
 }
 
-/// The dotted table being read: the key it names and the `package` it renames to, if any.
-struct Dotted {
+/// One dependency key as a manifest declares it, before its package is resolved.
+struct Declaration {
     key: String,
     package: Option<String>,
+    /// The dependency is inherited from `[workspace.dependencies]`.
+    workspace: bool,
     kind: Kind,
     target_specific: bool,
 }
@@ -135,41 +144,40 @@ struct Dotted {
 /// What a manifest says about its edges, read so far.
 struct Reading {
     name: Option<String>,
-    edges: Vec<Edge>,
-    /// dependency key -> package name, for the keys that rename.
-    renames: BTreeMap<String, String>,
+    declarations: Vec<Declaration>,
+    /// `[workspace.dependencies]` key -> package name, for the keys that rename.
+    workspace: BTreeMap<String, String>,
     /// `dep/feature` entries of `[features]`: the dependency key.
     feature_keys: Vec<String>,
-    dotted: Option<Dotted>,
 }
 
 impl Reading {
-    fn finish_dotted(&mut self) {
-        let Some(dotted) = self.dotted.take() else {
-            return;
+    /// Records what a manifest says of dependency `key`, merging lines that name the same key (`tok.path`,
+    /// `tok.package`).
+    fn declare(&mut self, new: Declaration) {
+        let same = |old: &&mut Declaration| {
+            old.key == new.key && old.kind == new.kind && old.target_specific == new.target_specific
         };
-        let dep = dotted.package.unwrap_or_else(|| dotted.key.clone());
-        self.renames.insert(dotted.key, dep.clone());
-        self.edges.push(Edge {
-            dep,
-            kind: dotted.kind,
-            target_specific: dotted.target_specific,
-        });
+        if let Some(old) = self.declarations.iter_mut().find(same) {
+            old.package = old.package.take().or(new.package);
+            old.workspace |= new.workspace;
+        } else {
+            self.declarations.push(new);
+        }
     }
 }
 
-/// The edges of one manifest. Refuses a shape it cannot read (a multi-line string, an unclosed bracket or string, a
-/// table of dependencies it does not know, a line that is not `key = value`), so a manifest that hides an edge from
-/// the parser fails the test instead of passing it.
-fn parse(text: &str) -> Result<Manifest, String> {
+/// Reads a manifest into what it declares, refusing a shape it cannot read (a multi-line string, an unclosed bracket
+/// or string, a table of dependencies it does not know, a key outside every table, a line that is not `key = value`),
+/// so a manifest that hides an edge from the parser fails the test instead of passing it.
+fn read(text: &str) -> Result<Reading, String> {
     let mut reading = Reading {
         name: None,
-        edges: Vec::new(),
-        renames: BTreeMap::new(),
+        declarations: Vec::new(),
+        workspace: BTreeMap::new(),
         feature_keys: Vec::new(),
-        dotted: None,
     };
-    let mut section = Section::Other;
+    let mut section = Section::Root;
     let mut entry = String::new();
     let mut depth = 0i32;
     for (number, raw) in text.lines().enumerate() {
@@ -179,7 +187,6 @@ fn parse(text: &str) -> Result<Manifest, String> {
             continue;
         }
         if depth == 0 && line.starts_with('[') {
-            reading.finish_dotted();
             section = header(line).map_err(|why| format!("line {}: {why}", number + 1))?;
             if let Section::Dependencies {
                 kind,
@@ -187,9 +194,10 @@ fn parse(text: &str) -> Result<Manifest, String> {
                 named: Some(key),
             } = &section
             {
-                reading.dotted = Some(Dotted {
+                reading.declare(Declaration {
                     key: key.clone(),
                     package: None,
+                    workspace: false,
                     kind: *kind,
                     target_specific: *target_specific,
                 });
@@ -210,22 +218,48 @@ fn parse(text: &str) -> Result<Manifest, String> {
     if depth != 0 {
         return Err("a bracket is not closed at the end of the manifest".to_owned());
     }
-    reading.finish_dotted();
+    Ok(reading)
+}
+
+/// The `[workspace.dependencies]` key -> package renames of the root manifest.
+fn workspace_renames(root: &str) -> Result<BTreeMap<String, String>, String> {
+    Ok(read(root)?.workspace)
+}
+
+/// The edges of one manifest, with the `workspace = true` dependencies resolved through `workspace`.
+fn parse(text: &str, workspace: &BTreeMap<String, String>) -> Result<Manifest, String> {
+    let reading = read(text)?;
     let Some(name) = reading.name else {
         return Err("no [package] name".to_owned());
     };
-    for key in &reading.feature_keys {
-        let dep = reading.renames.get(key).cloned().unwrap_or_else(|| key.clone());
-        reading.edges.push(Edge {
+    let mut edges = Vec::new();
+    let mut packages: BTreeMap<String, String> = BTreeMap::new();
+    for declaration in reading.declarations {
+        let inherited = if declaration.workspace {
+            workspace.get(&declaration.key).cloned()
+        } else {
+            None
+        };
+        let dep = declaration
+            .package
+            .or(inherited)
+            .unwrap_or_else(|| declaration.key.clone());
+        packages.insert(declaration.key, dep.clone());
+        edges.push(Edge {
+            dep,
+            kind: declaration.kind,
+            target_specific: declaration.target_specific,
+        });
+    }
+    for key in reading.feature_keys {
+        let dep = packages.get(&key).cloned().unwrap_or(key);
+        edges.push(Edge {
             dep,
             kind: Kind::Feature,
             target_specific: false,
         });
     }
-    Ok(Manifest {
-        name,
-        edges: reading.edges,
-    })
+    Ok(Manifest { name, edges })
 }
 
 /// A line without its comment, and how many brackets it opens beyond those it closes (outside strings).
@@ -359,6 +393,13 @@ fn header(line: &str) -> Result<Section, String> {
     if target_specific {
         return Err(format!("`{line}` is not a table the test knows"));
     }
+    if rest[0] == "workspace" && rest.get(1).is_some_and(|word| word == "dependencies") {
+        return if rest.len() == 2 {
+            Ok(Section::Workspace)
+        } else {
+            Err(format!("`{line}` is not a table of dependencies the test knows"))
+        };
+    }
     Ok(match rest[0].as_str() {
         "package" if rest.len() == 1 => Section::Package,
         "features" if rest.len() == 1 => Section::Features,
@@ -373,6 +414,7 @@ fn read_entry(reading: &mut Reading, section: &Section, entry: &str) -> Result<(
         .ok_or_else(|| "not a `key = value` entry".to_owned())?;
     let parts = key_parts(key)?;
     match section {
+        Section::Root => return Err("a key outside every table".to_owned()),
         Section::Other => {}
         Section::Package => {
             if parts[0] == "name" {
@@ -386,22 +428,40 @@ fn read_entry(reading: &mut Reading, section: &Section, entry: &str) -> Result<(
                 }
             }
         }
-        Section::Dependencies { named: Some(_), .. } => {
-            if parts[0] == "package"
-                && let Some(dotted) = reading.dotted.as_mut()
-            {
-                dotted.package = strings(value).into_iter().next();
+        Section::Workspace => {
+            let package = field(&parts, value, "package").and_then(|text| strings(&text).into_iter().next());
+            if let Some(package) = package {
+                reading.workspace.insert(parts[0].clone(), package);
             }
+        }
+        Section::Dependencies {
+            named: Some(key),
+            kind,
+            target_specific,
+        } => {
+            reading.declare(Declaration {
+                key: key.clone(),
+                package: if parts[0] == "package" {
+                    strings(value).into_iter().next()
+                } else {
+                    None
+                },
+                workspace: parts[0] == "workspace" && value.trim_start().starts_with("true"),
+                kind: *kind,
+                target_specific: *target_specific,
+            });
         }
         Section::Dependencies {
             kind,
             target_specific,
             named: None,
         } => {
-            let package = renamed(value).unwrap_or_else(|| parts[0].clone());
-            reading.renames.insert(parts[0].clone(), package.clone());
-            reading.edges.push(Edge {
-                dep: package,
+            let package = field(&parts, value, "package").and_then(|text| strings(&text).into_iter().next());
+            let workspace = field(&parts, value, "workspace").is_some_and(|text| text.trim_start().starts_with("true"));
+            reading.declare(Declaration {
+                key: parts[0].clone(),
+                package,
+                workspace,
                 kind: *kind,
                 target_specific: *target_specific,
             });
@@ -410,19 +470,29 @@ fn read_entry(reading: &mut Reading, section: &Section, entry: &str) -> Result<(
     Ok(())
 }
 
-/// The `package = "name"` of an inline table, if it has one.
-fn renamed(value: &str) -> Option<String> {
+/// What `name` is set to for the dependency `parts` names: in an inline table (`dep = { name = .. }`, the key
+/// possibly quoted) or by a dotted key (`dep.name = ..`).
+fn field(parts: &[String], value: &str, name: &str) -> Option<String> {
+    if parts.len() > 1 {
+        return (parts[1] == name && parts.len() == 2).then(|| value.to_owned());
+    }
+    inline_field(value, name)
+}
+
+/// The text after `name =` in an inline table, where `name` is a bare or quoted key.
+fn inline_field(value: &str, name: &str) -> Option<String> {
     let mut from = 0;
-    while let Some(at) = value[from..].find("package") {
+    while let Some(at) = value[from..].find(name) {
         let start = from + at;
-        let before = value[..start].chars().next_back();
-        let after = value[start + "package".len()..].trim_start();
+        let end = start + name.len();
+        let before = value[..start].trim_end_matches(['"', '\'']).chars().next_back();
+        let after = value[end..].trim_start_matches(['"', '\'']).trim_start();
         if before.is_none_or(|ch| ch == '{' || ch == ',' || ch.is_whitespace())
             && let Some(rest) = after.strip_prefix('=')
         {
-            return strings(rest).into_iter().next();
+            return Some(rest.to_owned());
         }
-        from = start + "package".len();
+        from = end;
     }
     None
 }
@@ -486,7 +556,16 @@ fn violations(manifest: &Manifest) -> Vec<String> {
 }
 
 fn parsed(text: &str) -> Manifest {
-    match parse(text) {
+    parsed_in(ROOT, text)
+}
+
+/// `text` read with the `[workspace.dependencies]` renames of `root`.
+fn parsed_in(root: &str, text: &str) -> Manifest {
+    let workspace = match workspace_renames(root) {
+        Ok(workspace) => workspace,
+        Err(why) => panic!("the root manifest does not parse: {why}"),
+    };
+    match parse(text, &workspace) {
         Ok(manifest) => manifest,
         Err(why) => panic!("the manifest does not parse: {why}"),
     }
@@ -773,7 +852,140 @@ fn an_unreadable_manifest_is_refused() {
         "[package]\nname = \"a\"\n[target.x]\n",
         "[package]\nname = \"a\"\n[dependencies]\nb = ]\n",
         "[dependencies]\n",
+        "dependencies.b = { path = \"x\" }\n[package]\nname = \"a\"\n",
     ] {
-        assert!(parse(text).is_err(), "expected a refusal of {text:?}");
+        assert!(parse(text, &BTreeMap::new()).is_err(), "expected a refusal of {text:?}");
+    }
+}
+
+/// A dependency of the edrl crate that is the tokenizer crate under another name, written in `shape`.
+fn refused_tokenizer(shape: &str) {
+    refused(EDRL, shape, TOKENIZER);
+}
+
+#[test]
+fn a_rename_by_a_dotted_package_key_is_refused_by_its_package() {
+    refused_tokenizer(&format!(
+        "[dependencies]\ntok.path = \"../tokenizer\"\ntok.package = \"{TOKENIZER}\"\n"
+    ));
+}
+
+#[test]
+fn a_rename_by_a_quoted_package_key_is_refused_by_its_package() {
+    refused_tokenizer(&format!("[dependencies]\ntok = {{ \"package\" = \"{TOKENIZER}\" }}\n"));
+}
+
+#[test]
+fn a_dependency_written_before_any_table_is_refused_as_unreadable() {
+    let text = format!("dependencies.{TOKENIZER} = {{ path = \"../tokenizer\" }}\n[package]\nname = \"{EDRL}\"\n");
+    assert!(
+        parse(&text, &BTreeMap::new()).is_err(),
+        "a key before any table must be refused"
+    );
+}
+
+#[test]
+fn a_workspace_dependency_renamed_in_the_root_is_refused_by_its_package() {
+    let root =
+        format!("[workspace.dependencies]\ntok = {{ path = \"crates/tokenizer\", package = \"{TOKENIZER}\" }}\n");
+    let text = format!("[package]\nname = \"{EDRL}\"\n[dependencies]\ntok.workspace = true\n");
+    let found = violations(&parsed_in(&root, &text));
+    assert!(found.iter().any(|why| why.contains(TOKENIZER)), "got {found:?}");
+    let inline = format!("[package]\nname = \"{EDRL}\"\n[dependencies]\ntok = {{ workspace = true }}\n");
+    let found = violations(&parsed_in(&root, &inline));
+    assert!(found.iter().any(|why| why.contains(TOKENIZER)), "got {found:?}");
+}
+
+/// The `NAME = "value"` constants, the `LAYERS` table and the `TOOLS` set of `check-layers.sh`.
+fn script_tables(script: &str) -> Result<(BTreeMap<String, u8>, BTreeSet<String>), String> {
+    let mut names: BTreeMap<String, String> = BTreeMap::new();
+    let mut layers = BTreeMap::new();
+    let mut tools = BTreeSet::new();
+    let mut in_layers = false;
+    for line in script.lines().map(str::trim) {
+        if in_layers {
+            if line == "}" {
+                in_layers = false;
+                continue;
+            }
+            let (key, layer) = line
+                .trim_end_matches(',')
+                .split_once(':')
+                .ok_or_else(|| format!("`{line}` is not a `NAME: layer` row"))?;
+            let name = names
+                .get(key.trim())
+                .ok_or_else(|| format!("`{key}` is not a named crate"))?;
+            let layer = layer
+                .trim()
+                .parse()
+                .map_err(|_| format!("`{line}` has no layer number"))?;
+            layers.insert(name.clone(), layer);
+        } else if line == "LAYERS = {" {
+            in_layers = true;
+        } else if let Some(set) = line.strip_prefix("TOOLS = {").and_then(|rest| rest.strip_suffix('}')) {
+            for key in set.split(',') {
+                let name = names
+                    .get(key.trim())
+                    .ok_or_else(|| format!("`{key}` is not a named crate"))?;
+                tools.insert(name.clone());
+            }
+        } else if let Some((key, value)) = line.split_once(" = ")
+            && key.chars().all(|ch| ch.is_ascii_uppercase() || ch == '_')
+            && value.starts_with('"')
+        {
+            names.insert(key.to_owned(), value.trim_matches('"').to_owned());
+        }
+    }
+    Ok((layers, tools))
+}
+
+/// The differences between the script's tables and this test's.
+fn table_differences(script: &str) -> Result<Vec<String>, String> {
+    let (layers, tools) = script_tables(script)?;
+    let mine: BTreeMap<String, u8> = LAYERS
+        .iter()
+        .map(|(name, layer)| ((*name).to_owned(), *layer))
+        .collect();
+    let my_tools: BTreeSet<String> = TOOLS.iter().map(|name| (*name).to_owned()).collect();
+    let mut found = Vec::new();
+    for (name, layer) in &mine {
+        match layers.get(name) {
+            Some(other) if other == layer => {}
+            Some(other) => found.push(format!("{name}: layer {layer} here, {other} in check-layers.sh")),
+            None => found.push(format!("{name}: placed here, not in check-layers.sh")),
+        }
+    }
+    for name in layers.keys().filter(|name| !mine.contains_key(*name)) {
+        found.push(format!("{name}: placed in check-layers.sh, not here"));
+    }
+    if tools != my_tools {
+        found.push(format!("tools differ: {my_tools:?} here, {tools:?} in check-layers.sh"));
+    }
+    Ok(found)
+}
+
+#[test]
+fn the_script_and_this_test_hold_the_same_layers() {
+    match table_differences(SCRIPT) {
+        Ok(found) => assert!(found.is_empty(), "the layer tables disagree:\n{}", found.join("\n")),
+        Err(why) => panic!("check-layers.sh does not read: {why}"),
+    }
+}
+
+#[test]
+fn a_script_table_that_differs_is_refused() {
+    let moved = SCRIPT.replace("    EDRL: 1,", "    EDRL: 2,");
+    let dropped = SCRIPT.replace("    BENCH: 5,\n", "");
+    let tools = SCRIPT.replace("TOOLS = {XTASK, BAZEL_GEN}", "TOOLS = {XTASK}");
+    for (text, expected) in [
+        (moved, "layer 1 here, 2"),
+        (dropped, "placed here, not in"),
+        (tools, "tools differ"),
+    ] {
+        let found = table_differences(&text).expect("the edited script still reads");
+        assert!(
+            found.iter().any(|why| why.contains(expected)),
+            "expected `{expected}`, got {found:?}"
+        );
     }
 }
