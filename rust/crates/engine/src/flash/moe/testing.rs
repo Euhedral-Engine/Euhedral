@@ -216,8 +216,7 @@ use euhedral_inference_runtime::Handoff;
 /// stages queue, which is logged and answered from a script.
 pub(crate) struct Host {
     pub(crate) plan: Option<Arc<BlockPlan>>,
-    pub(crate) stopped: AtomicBool,
-    pub(crate) cancel: Option<Arc<AtomicBool>>,
+    pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) fits: bool,
     pub(crate) rows: usize,
     pub(crate) log: Log,
@@ -234,8 +233,7 @@ impl Host {
         routing.send(Box::new(Routing::new(layout)));
         Self {
             plan: Some(plan),
-            stopped: AtomicBool::new(false),
-            cancel: None,
+            cancel: Arc::new(AtomicBool::new(false)),
             fits: true,
             rows: 3,
             log: Log::default(),
@@ -278,12 +276,8 @@ impl MoeHost for Host {
             .ok_or_else(|| StageError::Fatal("no block".to_owned()))
     }
 
-    fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::Relaxed)
-    }
-
-    fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
-        self.cancel.clone()
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     fn rows(&self) -> usize {

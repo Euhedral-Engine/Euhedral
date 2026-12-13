@@ -15,7 +15,7 @@ use euhedral_data_structures::queues::MpscQueue;
 
 use super::*;
 use crate::flash::generate::Step;
-use crate::generation::{GenerationListener, GenerationOutcome, QuantumEvent, Speculation};
+use crate::generation::{CancelHandle, GenerationListener, GenerationOutcome, QuantumEvent, Speculation};
 use euhedral_inference_model::sampling::SamplingConfig;
 
 /// A stepper that refuses to start, or starts and never retires, and records that it was dropped.
@@ -25,7 +25,7 @@ struct Fake {
 }
 
 impl Stepper for Fake {
-    fn begin(&mut self, _step: &Step) -> Result<(), String> {
+    fn begin(&mut self, _step: &Step, _cancel: &CancelHandle) -> Result<(), String> {
         if self.refuse { Err("no lane".to_owned()) } else { Ok(()) }
     }
 

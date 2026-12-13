@@ -94,7 +94,7 @@ fn a_slot_past_the_blocks_experts_does_no_work_and_closes_a_lease_it_was_handed(
 fn a_stopped_quantum_does_no_work_and_closes_the_lease() {
     let (stage, harness) = rig(0);
     let (host, log) = (Host::new(block()), Log::default());
-    host.stopped.store(true, Ordering::Relaxed);
+    host.cancel.store(true, Ordering::Relaxed);
     host.plan.as_ref().unwrap().hold(0, Lease::boxed(0xa000, None, &log));
     assert!(harness.run(&stage as &dyn Stage<Host>, &host).result.is_ok());
     assert!(host.log.lines().is_empty());

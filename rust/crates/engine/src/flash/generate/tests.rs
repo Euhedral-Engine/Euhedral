@@ -18,6 +18,8 @@ const VOCABULARY: usize = 8;
 #[derive(Default)]
 struct Device {
     begun: Vec<Step>,
+    /// The cancel handle the last quantum was begun with.
+    cancel: Option<CancelHandle>,
     committed: Vec<Vec<i32>>,
     discarded: usize,
     refuse_begin: Option<String>,
@@ -35,12 +37,13 @@ struct Fake {
 }
 
 impl Stepper for Fake {
-    fn begin(&mut self, step: &Step) -> Result<(), String> {
+    fn begin(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String> {
         let mut device = self.device.lock().unwrap();
         if let Some(why) = device.refuse_begin.clone() {
             return Err(why);
         }
         device.begun.push(step.clone());
+        device.cancel = Some(cancel.clone());
         self.row = device.row.clone();
         Ok(())
     }
@@ -479,6 +482,48 @@ fn a_cancel_ends_the_request_at_the_next_boundary() {
     rig.retire(&[]);
     // The quantum in flight finished; no further one began.
     assert_eq!(rig.begun().len(), 1);
+    let told = rig.told();
+    assert_eq!(told[told.len() - 1], "finished Cancelled 0");
+}
+
+#[test]
+fn a_quantum_of_a_request_cancelled_in_flight_is_discarded_and_gives_no_token() {
+    let mut rig = rig(8, 64);
+    rig.select(7);
+    let cancel = CancelHandle::default();
+    assert!(rig.owner.begin(request(&rig, &[1], 3, &[]), cancel.clone()).is_ok());
+    cancel.cancel();
+    rig.retire(&[10]);
+    let device = rig.device.lock().unwrap();
+    assert_eq!(device.discarded, 1);
+    assert!(
+        device.committed.is_empty(),
+        "the rows of a cancelled quantum are not kept"
+    );
+    drop(device);
+    let told = rig.told();
+    assert!(!told.iter().any(|line| line.starts_with("token")), "{told:?}");
+    assert_eq!(told[told.len() - 1], "finished Cancelled 0");
+}
+
+#[test]
+fn a_quantum_is_begun_with_the_cancel_of_its_request() {
+    let mut rig = rig(8, 64);
+    let cancel = CancelHandle::default();
+    assert!(rig.owner.begin(request(&rig, &[1], 3, &[]), cancel.clone()).is_ok());
+    cancel.cancel();
+    let begun_with = rig.device.lock().unwrap().cancel.clone().expect("a quantum was begun");
+    assert!(begun_with.is_cancelled());
+}
+
+#[test]
+fn a_quantum_that_fails_after_its_request_was_cancelled_ends_it_as_cancelled() {
+    let mut rig = rig(8, 64);
+    let cancel = CancelHandle::default();
+    assert!(rig.owner.begin(request(&rig, &[1], 3, &[]), cancel.clone()).is_ok());
+    cancel.cancel();
+    rig.fail("a router id was out of range");
+    assert_eq!(rig.device.lock().unwrap().discarded, 1);
     let told = rig.told();
     assert_eq!(told[told.len() - 1], "finished Cancelled 0");
 }

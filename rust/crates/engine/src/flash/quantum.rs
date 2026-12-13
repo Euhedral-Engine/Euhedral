@@ -17,6 +17,7 @@ use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
 
 use super::moe::block::MoeBlock;
 use super::ple::PleRows;
+use crate::generation::CancelHandle;
 use crate::quantum::{PrepareError, encode_input_record};
 use crate::stages::sampling::{RowReadback, Selection};
 use crate::stages::{QuantumError, StageQuantum, fatal, next_quantum_id};
@@ -116,12 +117,15 @@ pub struct FlashQuantum {
     pub(crate) ple: Arc<PleRows>,
     pub(crate) moe: Arc<MoeBlock>,
     pub(crate) placement: Arc<ChunkPlacement>,
+    /// The cancel of the quantum's request: its MoE stages fetch and run no further expert once it is set.
+    pub(crate) cancel: CancelHandle,
 }
 
 impl FlashQuantum {
     /// The quantum of the rows `tokens` at `placement`, over `workspace`, whose stages submit with `mode` on `lanes` and
     /// hand one another `ple` and `moe`. Refused when a token is outside the vocabulary of `config`, or when the
-    /// workspace was sized for fewer rows, or cannot score a row.
+    /// workspace was sized for fewer rows, or cannot score a row. `cancel` is the request's: once it is cancelled the
+    /// quantum's remaining experts are skipped.
     #[allow(
         clippy::too_many_arguments,
         reason = "the fields the sequence's owner fixes for a quantum; a builder would only rename them"
@@ -136,6 +140,7 @@ impl FlashQuantum {
         mode: SubmitMode,
         config: &ModelConfig,
         lanes: LaneTable,
+        cancel: CancelHandle,
     ) -> Result<Self, QuantumError> {
         let rows = tokens.len();
         let logits_rows = admit(&tokens, scoring.kind(), workspace.rows(), config.vocab_size)?;
@@ -161,6 +166,7 @@ impl FlashQuantum {
             ple,
             moe,
             placement,
+            cancel,
         })
     }
 

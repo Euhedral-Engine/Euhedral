@@ -38,11 +38,13 @@ pub trait MoeHost: Send + Sync {
     /// The experts the quantum's current block names and the leases of those that arrived.
     fn block_plan(&self) -> Result<&Arc<BlockPlan>, StageError>;
 
-    /// Whether the quantum was stopped, so that its experts are not needed.
-    fn stopped(&self) -> bool;
+    /// Whether the quantum's request was cancelled, so that its experts are not needed.
+    fn stopped(&self) -> bool {
+        self.cancel_flag().load(Ordering::Relaxed)
+    }
 
-    /// The flag that ends a request for an expert when the quantum is cancelled, when the quantum has one of its own.
-    fn cancel_flag(&self) -> Option<Arc<AtomicBool>>;
+    /// The flag of the quantum's request: a request for an expert that carries it ends once it is set.
+    fn cancel_flag(&self) -> Arc<AtomicBool>;
 
     /// The rows of the quantum.
     fn rows(&self) -> usize;
@@ -130,12 +132,8 @@ impl MoeHost for FlashQuantum {
         Ok(self.moe_block().plan())
     }
 
-    fn stopped(&self) -> bool {
-        false
-    }
-
-    fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
-        None
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(self.cancel.flag())
     }
 
     fn rows(&self) -> usize {
