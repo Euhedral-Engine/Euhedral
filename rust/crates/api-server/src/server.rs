@@ -15,7 +15,7 @@ use euhedral_net::{EuhedralHttpServer, HttpServerConfig, HttpServerCounters, Htt
 use crate::admission::Admission;
 use crate::answer::Answerer;
 use crate::backend::Backend;
-use crate::frames::once;
+use crate::frames::{once, once_or_refused};
 use crate::limits::Limits;
 use crate::metrics::Metrics;
 use crate::planning::{Planner, RequestDefaults};
@@ -205,33 +205,32 @@ impl ApiServer {
     ///
     /// The transport accepts no new connection and no new request, and the requests in flight, the waiting ones
     /// included, run to their end however long that takes; a request the transport accepted before the stop is still
-    /// served. `stopped` is offered once the transport has reaped its connections and admission is empty. The caller that wants a bound
-    /// calls [`stop_now`](ApiServer::stop_now) when its deadline passes.
+    /// served. `stopped` is offered once the transport has reaped its connections and admission is empty. The caller
+    /// that wants a bound calls [`stop_now`](ApiServer::stop_now) when its deadline passes.
     pub fn stop(&self, stopped: FrameBox) {
-        let join = Join::new(stopped, self.sink.clone());
-        let transport = join.clone();
-        let admitted = join;
-        self.handle.stop(once(move || transport.arrive()));
-        self.admission.drain(move || admitted.arrive());
+        stop_on(&self.handle, &self.admission, &self.sink, stopped);
     }
 
-    /// Stops the server at once and returns at once. The transport kills its connections and offers `stopped` when
-    /// every operation it had pending is reaped, which does not wait for the backend. Only when the transport reports
-    /// that, admission refuses the waiting entries and interrupts the running generations, which end as the backend
-    /// ends them: a generation interrupted by the shutdown never reaches a client whose connection is still open.
-    /// It escalates a [`stop`](ApiServer::stop) already running.
+    /// Stops the server at once and returns at once; it escalates a [`stop`](ApiServer::stop) already running.
+    ///
+    /// The transport kills its connections and reports it once every operation it had pending is reaped, which does
+    /// not wait for the backend. Only then does admission refuse the waiting entries and interrupt the running
+    /// generations, which end as the backend ends them: a generation interrupted by the shutdown never reaches a
+    /// client whose connection is still open. `stopped` is offered after that.
+    ///
+    /// A transport that drops its report unrun never killed its connections for sure: admission is forced all the
+    /// same, and `stopped` is dropped unrun, which tells the caller not to [`release`](ApiServer::release) the
+    /// server.
     pub fn stop_now(&self, stopped: FrameBox) {
-        let admission = self.admission.clone();
-        let sink = self.sink.clone();
-        self.handle.stop_now(once(move || {
-            admission.force(|| {});
-            drop(sink.offer(stopped));
-        }));
+        kill_on(&self.handle, &self.admission, &self.sink, stopped);
     }
 
     /// Completes everything the server opened: its sink, its timers and, if it opened it, the sockets' engine. Call it
     /// once the stop was reported (no transport operation is pending then; after [`stop_now`](ApiServer::stop_now)
     /// generations may still run, and the close of the backend below ends them) and before the lattice closes.
+    ///
+    /// A server whose stop was never reported (its `stopped` was dropped unrun) is dropped instead: the transport may
+    /// still use what the server opened, and the forced close of the lattice strands it.
     pub fn release(self) {
         self.sink.complete_gracefully();
         self.timers.complete();
@@ -239,6 +238,46 @@ impl ApiServer {
             self.io.complete_gracefully();
         }
     }
+}
+
+/// The part of the server that holds the connections: what a stop orders admission around.
+pub(crate) trait Transport {
+    /// Accepts nothing new and offers `stopped` once the connections in flight ended.
+    fn stop(&self, stopped: FrameBox);
+
+    /// Kills the connections and offers `stopped` once none is left; escalates a [`stop`](Transport::stop).
+    fn stop_now(&self, stopped: FrameBox);
+}
+
+impl Transport for HttpServerHandle {
+    fn stop(&self, stopped: FrameBox) {
+        HttpServerHandle::stop(self, stopped);
+    }
+
+    fn stop_now(&self, stopped: FrameBox) {
+        HttpServerHandle::stop_now(self, stopped);
+    }
+}
+
+/// [`ApiServer::stop`] over `transport`: `stopped` goes to `sink` once the transport and admission both ended.
+fn stop_on(transport: &impl Transport, admission: &Admission, sink: &Arc<QueueIngestSink>, stopped: FrameBox) {
+    let join = Join::new(stopped, sink.clone());
+    let ended = join.clone();
+    transport.stop(once(move || ended.arrive()));
+    admission.drain(move || join.arrive());
+}
+
+/// [`ApiServer::stop_now`] over `transport`: admission is forced only by the transport's report, run or dropped, and
+/// `stopped` goes to `sink` only when the report ran.
+fn kill_on(transport: &impl Transport, admission: &Admission, sink: &Arc<QueueIngestSink>, stopped: FrameBox) {
+    let admission = admission.clone();
+    let sink = sink.clone();
+    transport.stop_now(once_or_refused(move |reported| {
+        admission.force(|| {});
+        if reported {
+            drop(sink.offer(stopped));
+        }
+    }));
 }
 
 /// What a stop waits for: the transport and admission. Offers `stopped` when both arrived.
@@ -269,3 +308,7 @@ impl Join {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/server.rs"]
+mod tests;

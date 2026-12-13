@@ -12,9 +12,10 @@
 //!    included, run to their end. When the server reports it is empty before the deadline, it is released and the
 //!    backend closes gracefully ([`Close::Graceful`]) within what is left of the deadline.
 //! 3. When the deadline passes first, [`ApiServer::stop_now`] kills the connections and the backend closes by force
-//!    ([`Close::Forced`]), bottom up, and every generation ends. The server is released before the backend closes. The
-//!    kill waits for the transport's report for one more `server.shutdown-timeout`; a transport that does not report
-//!    in it is logged and the close goes on.
+//!    ([`Close::Forced`]), bottom up, and every generation ends. The connections are killed at once; the close below
+//!    starts on the transport's report that they are, with no second deadline. The server is released before the
+//!    backend closes, unless the transport dropped its report unrun: that is logged, the server is not released, and
+//!    the close goes on.
 //!
 //! This crate is a binary: its main thread may block, and does, only to wait for the stop request and for the server's
 //! report that it stopped. A packaged binary must be built with `-p euhedral-inference-server --bin euhedral-server`:
@@ -39,7 +40,7 @@ use std::io::{Write, stderr};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::FrameBox;
@@ -159,10 +160,6 @@ fn serve_report(host: IpAddr, port: u16, error: &io::Error) -> String {
         &format!("Correct what the message names. {SETTINGS_HELP}"),
     )
 }
-
-/// The least time the transport has to kill the connections of a forced stop and report it: a healthy transport takes
-/// milliseconds, so a short `server.shutdown-timeout` does not cut the kill short.
-const KILL_WINDOW: Duration = Duration::from_secs(10);
 
 /// The limits of the server the settings state. `server.shutdown-timeout` is not among them: it is the owner's.
 pub fn limits(settings: &Settings) -> Limits {
@@ -318,13 +315,19 @@ pub fn serve(
             let (killed, connections) = channel();
             server.stop_now(report(killed));
             // The connections are killed, and the requests in flight interrupted, before anything below closes. The
-            // kill has a window of its own, at least `KILL_WINDOW`, whatever the timeout was: what does not report in
-            // it is left to the close below.
-            let window = timeout.max(KILL_WINDOW);
-            if connections.recv_timeout(window).is_err() {
-                log::warn!("the transport did not report that its connections were killed within {window:?}");
+            // wait has no bound of its own: the transport reports the kill once the operations it had pending are
+            // reaped (euhedral-net's `stop_now_and_verify` and
+            // `step_clock_stop_policy_escalates_hung_stream_at_exact_drain_limit` prove it), and a transport that held
+            // its report forever would hold the process here. A report dropped unrun reads as a disconnect: admission
+            // was forced all the same, and the server, whose transport may still use what it opened, is not released.
+            if connections.recv().is_ok() {
+                server.release();
+            } else {
+                log::error!(
+                    "the transport never reported its connections killed: the server is left to the lattice's close"
+                );
+                drop(server);
             }
-            server.release();
             stop_backend(shutdown, Close::Forced);
         }
     }
