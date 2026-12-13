@@ -882,17 +882,7 @@ impl RuntimeOwner {
                 });
                 ended && clear
             }
-            Closing::Forced => {
-                // Bottom up: the request is told to cancel and not waited for, the lattice closes and the layers drop
-                // what they hold, and only then are the owners looked at: nothing runs on the lattice any more, so an
-                // owner that is idle is idle for good.
-                runtime.generations.refuse_and_cancel();
-                let stuck = teardown.as_ref().is_some_and(|teardown| {
-                    teardown.close_by(closing);
-                    teardown.disk_stuck()
-                });
-                runtime.generations.idle_now() && !stuck
-            }
+            Closing::Forced => close_forced(&runtime.generations, teardown.as_deref()),
         };
         if !stopped {
             // A quantum may still be in flight: nothing it uses is freed. The runtime is forgotten, not dropped, because
@@ -925,6 +915,39 @@ impl RuntimeOwner {
             }
         }
     }
+}
+
+/// The requests of a runtime, as its owner's forced close sees them.
+pub(crate) trait Requests {
+    /// Refuses new requests and tells the running ones to cancel, without waiting for any.
+    fn refuse_and_cancel(&self);
+
+    /// Whether nothing runs right now; nothing is waited for.
+    fn idle_now(&self) -> bool;
+}
+
+impl Requests for Generations {
+    fn refuse_and_cancel(&self) {
+        Generations::refuse_and_cancel(self);
+    }
+
+    fn idle_now(&self) -> bool {
+        Generations::idle_now(self)
+    }
+}
+
+/// The owner's forced close, bottom up: `requests` are told to cancel while the lattice still runs the frames that end
+/// them, then `teardown` closes the lattice and its layers drop what they hold, and only then are the requests looked
+/// at: nothing runs on the lattice any more, so requests that are idle are idle for good. Returns whether what the
+/// requests and the disk reader use may be freed: the requests are idle and no read of the disk is in flight. Waits for
+/// the lattice's workers: never from a worker.
+fn close_forced(requests: &impl Requests, teardown: Option<&Teardown>) -> bool {
+    requests.refuse_and_cancel();
+    let stuck = teardown.is_some_and(|teardown| {
+        teardown.close_by(Closing::Forced);
+        teardown.disk_stuck()
+    });
+    requests.idle_now() && !stuck
 }
 
 /// Frees a runtime that arrived after its start was abandoned: the arrival carries the release. It runs in the task
