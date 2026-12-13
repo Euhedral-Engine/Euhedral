@@ -21,7 +21,7 @@ pub(crate) fn check_keys(object: &JsonValue, known: &[&str], path: &str) -> Resu
 }
 
 /// OpenAI's function-name rule, which every surface's tools follow: 1-64 of `a-z`, `A-Z`, `0-9`, `_` and `-`.
-pub fn is_function_name(name: &str) -> bool {
+pub(crate) fn is_function_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
