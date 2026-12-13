@@ -975,7 +975,11 @@ fn the_script_and_this_test_hold_the_same_layers() {
 #[test]
 fn a_script_table_that_differs_is_refused() {
     let moved = SCRIPT.replace("    EDRL: 1,", "    EDRL: 2,");
-    let dropped = SCRIPT.replace("    BENCH: 5,\n", "");
+    let dropped: String = SCRIPT
+        .lines()
+        .filter(|line| line.trim() != "BENCH: 5,")
+        .map(|line| format!("{line}\n"))
+        .collect();
     let tools = SCRIPT.replace("TOOLS = {XTASK, BAZEL_GEN}", "TOOLS = {XTASK}");
     for (text, expected) in [
         (moved, "layer 1 here, 2"),
