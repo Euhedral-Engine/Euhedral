@@ -29,6 +29,8 @@
 //! - [`weight_cache`]: the weights several engines on one machine share (loaded once, freed with the last engine that
 //!   uses them) and whether the next engine fits beside those running.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 mod after;
 pub mod assemble;
 pub mod calibrate;

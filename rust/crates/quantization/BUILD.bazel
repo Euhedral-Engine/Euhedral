@@ -45,7 +45,6 @@ rust_library(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -139,7 +138,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -216,7 +214,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -293,7 +290,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -370,7 +366,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -447,7 +442,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -528,7 +522,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -605,7 +598,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -682,7 +674,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -759,7 +750,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -836,7 +826,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -913,7 +902,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -990,7 +978,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1067,7 +1054,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1144,7 +1130,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1225,7 +1210,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1302,7 +1286,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1379,7 +1362,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1456,7 +1438,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1537,7 +1518,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1614,7 +1594,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1695,7 +1674,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1776,7 +1754,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -1853,7 +1830,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2009,7 +1985,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2086,7 +2061,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2163,7 +2137,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2244,7 +2217,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2321,7 +2293,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2402,7 +2373,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2483,7 +2453,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2564,7 +2533,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2645,7 +2613,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2722,7 +2689,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",
@@ -2803,7 +2769,6 @@ rust_test(
     ) + [
         "//:native/src/trellis/codebook.cuh",
         "//rust/crates/model:tests/fixtures/rco_table.tsv",
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
         "//rust:kernels/quantization/drafter.cu",
         "//rust:kernels/quantization/gptq.cu",
         "//rust:kernels/quantization/mtp.cu",

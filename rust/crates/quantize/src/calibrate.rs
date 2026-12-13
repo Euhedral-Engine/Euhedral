@@ -415,7 +415,7 @@ pub(crate) fn plan_for(requested: usize, model_layers: usize) -> Plan {
     clippy::disallowed_methods,
     reason = "a binary: its main thread opens the checkpoint, waits for the run and ends it"
 )]
-pub fn run(args: &[String]) -> Outcome {
+pub(crate) fn run(args: &[String]) -> Outcome {
     let flags = match flags(args) {
         Ok(flags) => flags,
         Err(message) => {

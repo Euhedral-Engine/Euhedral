@@ -20,6 +20,7 @@
 //! This crate is a binary: its main thread may block, and does, only to wait for the stop request and for the server's
 //! report that it stopped. A packaged binary must be built with `-p euhedral-inference-server --bin euhedral-server`:
 //! building the workspace's tests unifies the hidden `scripted` feature into it.
+#![cfg_attr(not(test), warn(unreachable_pub))]
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,

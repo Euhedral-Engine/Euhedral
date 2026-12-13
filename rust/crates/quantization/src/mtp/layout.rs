@@ -3,23 +3,23 @@
 use super::DrafterError;
 
 /// What a parameter's name is, as the training and the export name it.
-pub const INPUT_PROJECTION: &str = "mtp/input_projection";
-pub const QUERY_KEY_GATE_VALUE: &str = "mtp/layer/attention/query_key_gate_value";
-pub const OUTPUT: &str = "mtp/layer/attention/output";
-pub const GATE_UP: &str = "mtp/layer/mlp/gate_up";
-pub const DOWN: &str = "mtp/layer/mlp/down";
-pub const EMBEDDING_NORM: &str = "mtp/embedding_norm";
-pub const HIDDEN_NORM: &str = "mtp/hidden_norm";
-pub const INPUT_NORM: &str = "mtp/layer/input_norm";
-pub const POST_ATTENTION_NORM: &str = "mtp/layer/post_attention_norm";
-pub const QUERY_NORM: &str = "mtp/layer/attention/query_norm";
-pub const KEY_NORM: &str = "mtp/layer/attention/key_norm";
-pub const FINAL_NORM: &str = "mtp/final_norm";
+pub(super) const INPUT_PROJECTION: &str = "mtp/input_projection";
+pub(super) const QUERY_KEY_GATE_VALUE: &str = "mtp/layer/attention/query_key_gate_value";
+pub(super) const OUTPUT: &str = "mtp/layer/attention/output";
+pub(super) const GATE_UP: &str = "mtp/layer/mlp/gate_up";
+pub(super) const DOWN: &str = "mtp/layer/mlp/down";
+pub(super) const EMBEDDING_NORM: &str = "mtp/embedding_norm";
+pub(super) const HIDDEN_NORM: &str = "mtp/hidden_norm";
+pub(super) const INPUT_NORM: &str = "mtp/layer/input_norm";
+pub(super) const POST_ATTENTION_NORM: &str = "mtp/layer/post_attention_norm";
+pub(super) const QUERY_NORM: &str = "mtp/layer/attention/query_norm";
+pub(super) const KEY_NORM: &str = "mtp/layer/attention/key_norm";
+pub(super) const FINAL_NORM: &str = "mtp/final_norm";
 
 /// The projections, in parameter order: each is NVFP4-rounded in the forward pass.
-pub const PROJECTIONS: [&str; 5] = [INPUT_PROJECTION, QUERY_KEY_GATE_VALUE, OUTPUT, GATE_UP, DOWN];
+pub(super) const PROJECTIONS: [&str; 5] = [INPUT_PROJECTION, QUERY_KEY_GATE_VALUE, OUTPUT, GATE_UP, DOWN];
 /// The norms, in parameter order, after the projections.
-pub const NORMS: [&str; 7] = [
+pub(super) const NORMS: [&str; 7] = [
     EMBEDDING_NORM,
     HIDDEN_NORM,
     INPUT_NORM,

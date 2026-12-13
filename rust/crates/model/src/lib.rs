@@ -19,6 +19,8 @@
 //!
 //! [`KernelOps`]: euhedral_inference_cuda::KernelOps
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 pub mod config;
 pub mod dflash2;
 pub mod error;

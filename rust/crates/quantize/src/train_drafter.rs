@@ -150,7 +150,7 @@ fn usage_error(message: &str) -> Outcome {
     clippy::disallowed_methods,
     reason = "a binary: its main thread loads the run and waits for it"
 )]
-pub fn run(args: &[String]) -> Outcome {
+pub(crate) fn run(args: &[String]) -> Outcome {
     let flags = match flags(args) {
         Ok(flags) => flags,
         Err(message) => return usage_error(&message),

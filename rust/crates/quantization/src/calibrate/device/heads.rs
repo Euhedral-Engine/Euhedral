@@ -52,12 +52,12 @@ const I32_BYTES: usize = 4;
 type State = HeadState<DeviceBuffer>;
 
 /// The device calls of the heads.
-pub struct DeviceHeads {
+pub(super) struct DeviceHeads {
     inner: Arc<Inner>,
 }
 
 impl DeviceHeads {
-    pub fn new(inner: Arc<Inner>) -> Self {
+    pub(super) fn new(inner: Arc<Inner>) -> Self {
         Self { inner }
     }
 

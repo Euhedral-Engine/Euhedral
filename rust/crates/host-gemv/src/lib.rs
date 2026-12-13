@@ -4,6 +4,8 @@
 //! the portable scalar variant, which is the exact reference twin of the numeric contract in [`contract`]. A call
 //! computes a range of output rows for every activation row; the engine publishes such ranges as frames.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 #[cfg(target_arch = "aarch64")]
 mod aarch64_dotprod;
 pub mod contract;

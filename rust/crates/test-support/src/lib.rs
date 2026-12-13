@@ -11,6 +11,8 @@
 //! For the key `euhedral.qwen.artifact` the environment variable is `EUHEDRAL_TEST_QWEN_ARTIFACT`: the `euhedral.`
 //! prefix is dropped, the rest is upper-cased, and `.` and `-` become `_`.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

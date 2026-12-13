@@ -11,7 +11,7 @@ use crate::scan::{includes, modules, normalize, rust_files};
 /// Where a dependency applies: everywhere, or only on one family of operating systems. `Unix` is every platform but
 /// Windows, `Linux` is Linux and Android only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Applies {
+pub(crate) enum Applies {
     Always,
     Unix,
     Linux,
@@ -19,7 +19,7 @@ pub enum Applies {
 }
 
 /// Where a dependency with the given `target` applies, or why that target is not modelled.
-pub fn applies(target: Option<&str>) -> Result<Applies, String> {
+pub(crate) fn applies(target: Option<&str>) -> Result<Applies, String> {
     match target {
         None => Ok(Applies::Always),
         Some("cfg(unix)") => Ok(Applies::Unix),
@@ -31,7 +31,7 @@ pub fn applies(target: Option<&str>) -> Result<Applies, String> {
 
 /// One dependency edge of a package.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Dep {
+pub(crate) struct Dep {
     /// The Bazel label: `//rust/crates/x:y` for a member, `@euhedral_rustee//...` for a RustEE crate, `@e//:name` for anything else.
     pub label: String,
     pub applies: Applies,
@@ -39,7 +39,7 @@ pub struct Dep {
 }
 
 #[derive(Clone, Debug)]
-pub struct Target {
+pub(crate) struct Target {
     /// The cargo target name (a bin keeps its hyphens).
     pub name: String,
     /// The source file, relative to the package.
@@ -47,7 +47,7 @@ pub struct Target {
 }
 
 #[derive(Debug)]
-pub struct Package {
+pub(crate) struct Package {
     pub name: String,
     /// The package directory relative to the repository root, with `/` separators.
     pub dir: String,
@@ -65,19 +65,21 @@ pub struct Package {
     pub deps: Vec<Dep>,
     /// Files outside the package that its sources include (`include_str!`), by path from the repository root.
     pub outside: Vec<String>,
+    /// For each test, the files outside the package that only its root file includes: no other target carries them.
+    pub test_only: BTreeMap<String, Vec<String>>,
     /// For each test, the sibling test files it declares with `mod` (`tests/common.rs` for `mod common;`).
     pub test_modules: BTreeMap<String, Vec<String>>,
 }
 
 /// The `[workspace.lints]` tables: lint name and level, sorted by name.
 #[derive(Debug, Default)]
-pub struct Lints {
+pub(crate) struct Lints {
     pub rust: Vec<(String, String)>,
     pub clippy: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
-pub struct Workspace {
+pub(crate) struct Workspace {
     pub packages: Vec<Package>,
     /// The lints every member takes with `[lints] workspace = true`.
     pub lints: Lints,
@@ -85,7 +87,7 @@ pub struct Workspace {
 
 impl Package {
     /// The Bazel name of the library: the crate name.
-    pub fn lib_name(&self) -> String {
+    pub(crate) fn lib_name(&self) -> String {
         self.name.replace('-', "_")
     }
 }
@@ -138,7 +140,7 @@ fn slashes(path: &str) -> String {
 }
 
 /// Reads the metadata, resolves the features and refuses what it does not model.
-pub fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
+pub(crate) fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
     let metadata: Value = serde_json::from_str(metadata).map_err(|error| format!("metadata: {error}"))?;
     let members: BTreeSet<String> = strings(&metadata, "workspace_members").into_iter().collect();
     let root_text = slashes(&root.to_string_lossy());
@@ -245,9 +247,10 @@ pub fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
         deps.dedup();
         tests.sort_by(|a, b| a.name.cmp(&b.name));
         bins.sort_by(|a, b| a.name.cmp(&b.name));
-        let (outside, test_modules) = scan_package(root, &dir, &tests)?;
+        let (outside, test_only, test_modules) = scan_package(root, &dir, &tests)?;
         packages.push(Package {
             outside,
+            test_only,
             test_modules,
             version: text(package, "version")?.to_owned(),
             edition: text(package, "edition")?.to_owned(),
@@ -284,7 +287,7 @@ fn declared_features(package: &Value) -> Vec<String> {
 
 /// The `[workspace.lints.rust]` and `[workspace.lints.clippy]` tables of a manifest. Each entry must be `name = "level"`;
 /// any other form is refused.
-pub fn workspace_lints(manifest: &str) -> Result<Lints, String> {
+pub(crate) fn workspace_lints(manifest: &str) -> Result<Lints, String> {
     let mut lints = Lints::default();
     let mut section: Option<bool> = None;
     for line in manifest
@@ -313,25 +316,54 @@ pub fn workspace_lints(manifest: &str) -> Result<Lints, String> {
     Ok(lints)
 }
 
-/// The includes that leave a package, and the sibling files each test names with `mod`.
-type Scanned = (Vec<String>, BTreeMap<String, Vec<String>>);
+/// The includes that leave a package, those that only one test's root file makes, and the sibling files each test names
+/// with `mod`.
+type Scanned = (
+    Vec<String>,
+    BTreeMap<String, Vec<String>>,
+    BTreeMap<String, Vec<String>>,
+);
 
 /// Reads the package's sources for the includes that leave it and the `mod` lines of its tests.
 fn scan_package(root: &Path, dir: &str, tests: &[Target]) -> Result<Scanned, String> {
     let package_dir = root.join(dir);
     let mut outside = BTreeSet::new();
+    let mut by_test_root: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut elsewhere = BTreeSet::new();
     for file in rust_files(&package_dir)? {
         let text = fs::read_to_string(&file).map_err(|error| format!("read {}: {error}", file.display()))?;
+        let root_of = tests.iter().find(|test| package_dir.join(&test.root) == file);
         for literal in includes(&text) {
             let target = normalize(&file.parent().unwrap_or(&package_dir).join(&literal));
             if !target.starts_with(&package_dir) {
                 let relative = target
                     .strip_prefix(root)
                     .map_err(|_| format!("{} leaves the repository", file.display()))?;
-                outside.insert(slashes(&relative.to_string_lossy()));
+                let relative = slashes(&relative.to_string_lossy());
+                match root_of {
+                    Some(test) => by_test_root
+                        .entry(test.name.clone())
+                        .or_default()
+                        .insert(relative.clone()),
+                    None => elsewhere.insert(relative.clone()),
+                };
+                outside.insert(relative);
             }
         }
     }
+    let test_only: BTreeMap<String, Vec<String>> = by_test_root
+        .into_iter()
+        .map(|(test, files)| {
+            (
+                test,
+                files
+                    .into_iter()
+                    .filter(|file| !elsewhere.contains(file))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .filter(|(_, files)| !files.is_empty())
+        .collect();
     let mut modules_of = BTreeMap::new();
     for test in tests {
         let file = package_dir.join(&test.root);
@@ -345,7 +377,7 @@ fn scan_package(root: &Path, dir: &str, tests: &[Target]) -> Result<Scanned, Str
             modules_of.insert(test.name.clone(), siblings);
         }
     }
-    Ok((outside.into_iter().collect(), modules_of))
+    Ok((outside.into_iter().collect(), test_only, modules_of))
 }
 
 fn dir_abs(manifest: &str) -> &str {

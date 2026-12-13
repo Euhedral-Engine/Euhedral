@@ -17,7 +17,7 @@ use crate::chain::health_check;
 type Work = Box<dyn FnOnce(bool) + Send>;
 
 /// The marker a piece of work waits behind, and the work.
-pub struct Held {
+pub(crate) struct Held {
     marker: Marker,
     work: Work,
     /// Counts the work in the host until it ran or was given up.

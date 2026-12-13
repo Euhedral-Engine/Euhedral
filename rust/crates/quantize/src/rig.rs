@@ -9,7 +9,7 @@ use euhedral_inference_settings::Settings;
 use euhedral_io::AsyncIo;
 
 /// A host runtime a command runs its work on.
-pub struct Rig {
+pub(crate) struct Rig {
     host: Arc<HostRuntime>,
     /// Present for a host the command started; the engine's owner closes the host of an engine.
     owned: Option<OwnedHost>,
@@ -18,7 +18,7 @@ pub struct Rig {
 impl Rig {
     /// Starts the runtime the settings describe; its graceful close waits `server.shutdown-timeout`. For a command with
     /// no engine.
-    pub fn start(settings: &Settings) -> Result<Rig, String> {
+    pub(crate) fn start(settings: &Settings) -> Result<Rig, String> {
         let owned = OwnedHost::start(settings).map_err(|error| error.to_string())?;
         Ok(Rig {
             host: Arc::clone(owned.host()),
@@ -28,7 +28,7 @@ impl Rig {
 
     /// The runtime of the engine the command runs, which the command's work ends on before the engine's owner shuts
     /// down: [`stop`](Self::stop) leaves the host to it.
-    pub fn over(host: &Arc<HostRuntime>) -> Rig {
+    pub(crate) fn over(host: &Arc<HostRuntime>) -> Rig {
         Rig {
             host: Arc::clone(host),
             owned: None,
@@ -37,21 +37,21 @@ impl Rig {
 
     /// Has `hook` run once the host's close has reached the lattice (see [`OwnedHost::after_close`]). Refused for the
     /// host of an engine, and for a second hook.
-    pub fn after_close(&self, hook: impl Fn() + Send + Sync + 'static) -> Result<(), HookRefused> {
+    pub(crate) fn after_close(&self, hook: impl Fn() + Send + Sync + 'static) -> Result<(), HookRefused> {
         self.owned.as_ref().ok_or(HookRefused::NotOwned)?.after_close(hook)
     }
 
-    pub fn host(&self) -> &Arc<HostRuntime> {
+    pub(crate) fn host(&self) -> &Arc<HostRuntime> {
         &self.host
     }
 
-    pub fn io(&self) -> &Arc<AsyncIo> {
+    pub(crate) fn io(&self) -> &Arc<AsyncIo> {
         self.host.io()
     }
 
     /// Ends the command's use of the host: closes a host the command started (see [`OwnedHost::stop`]), and leaves an
     /// engine's to its owner. Called from the command's own thread, never a worker.
-    pub fn stop(self) {
+    pub(crate) fn stop(self) {
         if let Some(owned) = self.owned {
             owned.stop();
         }

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// A source file's `include_str!` / `include_bytes!` literals, as written.
-pub fn includes(text: &str) -> Vec<String> {
+pub(crate) fn includes(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     for mac in ["include_str!", "include_bytes!"] {
         let mut rest = text;
@@ -26,7 +26,7 @@ pub fn includes(text: &str) -> Vec<String> {
 }
 
 /// The names `mod name;` declares (declarations without a body).
-pub fn modules(text: &str) -> Vec<String> {
+pub(crate) fn modules(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|line| {
             let line = line.trim();
@@ -38,7 +38,7 @@ pub fn modules(text: &str) -> Vec<String> {
 }
 
 /// `path` with `.` and `..` folded away, without touching the file system.
-pub fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part.as_os_str().to_str() {
@@ -53,7 +53,7 @@ pub fn normalize(path: &Path) -> PathBuf {
 }
 
 /// Every `.rs` file under `dir` (recursively), skipping Cargo's output.
-pub fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut found = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {

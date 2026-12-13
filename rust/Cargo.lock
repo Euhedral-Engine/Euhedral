@@ -608,7 +608,6 @@ dependencies = [
  "crc32fast",
  "euhedral-inference-edrl",
  "same-file",
- "serde_json",
  "tempfile",
  "test-support",
  "thiserror",
@@ -623,7 +622,6 @@ dependencies = [
  "euhedral-data-structures",
  "euhedral-gpu",
  "euhedral-graph",
- "euhedral-hardware-utils",
  "euhedral-hashing",
  "euhedral-inference-cuda",
  "euhedral-inference-edrl",
@@ -697,7 +695,6 @@ dependencies = [
  "euhedral-memory",
  "log",
  "smallvec",
- "test-support",
  "thiserror",
 ]
 
@@ -759,7 +756,6 @@ dependencies = [
  "euhedral-hardware-utils",
  "euhedral-inference-settings",
  "euhedral-io",
- "tempfile",
 ]
 
 [[package]]

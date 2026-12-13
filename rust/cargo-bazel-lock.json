@@ -1,5 +1,5 @@
 {
-  "checksum": "d90b9e799b976039602f6cfd9d8b121ac2bb485fb9147c5c69d5e6e712dc3995",
+  "checksum": "acf579b28e42e5afee3d3d5f25993044ec8285e9e791e9dcc2b45e8868754cad",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -2871,10 +2871,6 @@
         ],
         "deps_dev": [
           {
-            "id": "serde_json 1.0.154",
-            "target": "serde_json"
-          },
-          {
             "id": "tempfile 3.27.0",
             "target": "tempfile"
           }
@@ -2915,10 +2911,6 @@
           {
             "id": "euhedral-graph 0.1.0",
             "target": "euhedral_graph"
-          },
-          {
-            "id": "euhedral-hardware-utils 0.1.0",
-            "target": "euhedral_hardware_utils"
           },
           {
             "id": "euhedral-hashing 0.1.0",
@@ -3304,12 +3296,6 @@
           {
             "id": "euhedral-io 0.1.0",
             "target": "euhedral_io"
-          }
-        ],
-        "deps_dev": [
-          {
-            "id": "tempfile 3.27.0",
-            "target": "tempfile"
           }
         ],
         "edition": "2024"

@@ -576,11 +576,6 @@ impl RamTier {
         })
     }
 
-    /// Whether every record has a slot.
-    pub fn is_resident(&self) -> bool {
-        self.resident
-    }
-
     /// The slots' memory.
     pub fn arena(&self) -> &Arc<HostArena> {
         &self.arena

@@ -16,7 +16,7 @@ pub(super) struct Candidate {
 
 impl Candidate {
     /// A candidate of a seed or an import: nothing is predicted of it.
-    pub fn given(allocation: Allocation, origin: impl Into<String>) -> Candidate {
+    pub(super) fn given(allocation: Allocation, origin: impl Into<String>) -> Candidate {
         Candidate {
             allocation,
             origin: origin.into(),
@@ -28,7 +28,7 @@ impl Candidate {
     }
 
     /// The same candidate labelled as picked for `kind`.
-    pub fn relabel(&self, kind: &str) -> Candidate {
+    pub(super) fn relabel(&self, kind: &str) -> Candidate {
         Candidate {
             origin: format!("{kind}:{}", self.origin),
             ..self.clone()

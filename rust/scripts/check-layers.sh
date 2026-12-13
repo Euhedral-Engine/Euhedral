@@ -5,9 +5,9 @@
 #   scripts/check-layers.sh              check the workspace (exit 1 on a violation)
 #   scripts/check-layers.sh --self-test  check the workspace, and prove the check fails on planted violations
 #
-# Part of the merge gate (mise task `rust-layers`, the `Layers` step of rust.yaml). Needs python3; reads
-# `cargo metadata` (no build). Crates in the table below that do not exist yet are ignored, so a rule is in force
-# before its crate lands; a workspace crate that is not in the table fails the check until it is placed.
+# Part of the merge gate (mise task `rust-layers`, run by ci.yaml); `layering_test` of bazel-gen enforces the same layers
+# from the manifests under Bazel. Needs python3; reads `cargo metadata` (no build). A workspace crate that is not in the
+# table below fails the check until it is placed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

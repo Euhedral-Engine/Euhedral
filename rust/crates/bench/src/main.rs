@@ -15,6 +15,7 @@
 //! The main thread loads the settings, starts the runtime, starts each request and waits for its hand-off; the work runs on
 //! the engine's lattice. This file is the binary's edge: it prints, and it is the only reader of the environment.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,

@@ -66,7 +66,12 @@ fn expected(cost: &[Vec<f64>], p: &[Vec<f64>]) -> f64 {
 }
 
 impl Objective {
-    pub fn new(ensemble: Arc<Ensemble>, space: Arc<Space>, lambda_prefill: f64, lambda_decode: f64) -> Objective {
+    pub(super) fn new(
+        ensemble: Arc<Ensemble>,
+        space: Arc<Space>,
+        lambda_prefill: f64,
+        lambda_decode: f64,
+    ) -> Objective {
         let (prefill_low, prefill_high) = extent(space.prefill());
         let (decode_low, decode_high) = extent(space.decode());
         Objective {
@@ -129,7 +134,7 @@ pub(super) struct Cell {
 
 impl Cell {
     /// The cell's run, its assignment made to fit the device; none when it cannot be made to fit.
-    pub fn run(self) -> Result<Option<Candidate>, MixedError> {
+    pub(super) fn run(self) -> Result<Option<Candidate>, MixedError> {
         let minimum = self.space.minimum_bytes()?;
         let budget = minimum.saturating_add((self.fraction * (self.ceiling - minimum).max(0) as f64) as i64);
         let unit = (budget / i64::from(self.knapsack_steps)).max(1);

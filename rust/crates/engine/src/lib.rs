@@ -1,6 +1,8 @@
 //! The Qwen3.8 engine on RustEE: the runtime, the residency planner, the weight loader, the workspace and the
 //! sequence state.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 pub mod composite;
 mod context;
 pub mod error;

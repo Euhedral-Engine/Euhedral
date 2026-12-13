@@ -83,12 +83,6 @@ impl Resolved {
         self.kernel.parameter_sizes()
     }
 
-    /// The most dynamic shared bytes a launch of this kernel may use: the limit the kernel was opted in to, or the
-    /// driver's own. `u32::MAX` when the driver reports none, which leaves the check to the driver at the launch.
-    pub fn max_shared_bytes(&self) -> u32 {
-        self.kernel.max_dynamic_shared_bytes().unwrap_or(u32::MAX)
-    }
-
     /// Encodes a tensor map of the kernel's device.
     pub fn tensor_map(&self, description: &TiledMap) -> Result<TensorMap, GpuError> {
         TensorMap::tiled(&self.gpu, description)

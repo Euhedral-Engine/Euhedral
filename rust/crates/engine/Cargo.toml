@@ -19,7 +19,6 @@ euhedral-gpu = { workspace = true, features = ["cuda"] }
 euhedral-graph.workspace = true
 euhedral-io.workspace = true
 euhedral-memory.workspace = true
-euhedral-hardware-utils.workspace = true
 euhedral-hashing.workspace = true
 euhedral-inference-cuda = { path = "../cuda" }
 euhedral-inference-edrl = { path = "../edrl" }

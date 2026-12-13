@@ -15,6 +15,8 @@
 //!
 //! The key layout is that of `config/euhedral.example.yaml`.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 mod loader;
 mod model;
 mod retired;

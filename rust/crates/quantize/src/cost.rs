@@ -111,7 +111,7 @@ fn usage_error(message: &str) -> Outcome {
 }
 
 /// Runs the command on `args`, the words after its name.
-pub fn run(args: &[String]) -> Outcome {
+pub(crate) fn run(args: &[String]) -> Outcome {
     let flags = match parse(args) {
         Ok(flags) => flags,
         Err(message) => return usage_error(&message),

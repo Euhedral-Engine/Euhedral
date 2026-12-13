@@ -15,7 +15,7 @@ use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
 /// The flags of the command.
 #[derive(Debug, PartialEq, Eq)]
-pub struct PackageArgs {
+pub(crate) struct PackageArgs {
     pub artifact: PathBuf,
     pub checkpoint: PathBuf,
     pub out: Option<PathBuf>,
@@ -25,7 +25,7 @@ const USAGE: &str =
     "usage: quantization package-tokenizer --artifact ARTIFACT --tokenizer CHECKPOINT [--out ARTIFACT]\n";
 
 /// Reads the flags of the command; `--config FILE` belongs to the settings and is skipped here.
-pub fn parse(args: &[String]) -> Result<PackageArgs, String> {
+pub(crate) fn parse(args: &[String]) -> Result<PackageArgs, String> {
     let (mut artifact, mut checkpoint, mut out) = (None, None, None);
     let mut words = args.iter();
     while let Some(flag) = words.next() {
@@ -68,7 +68,7 @@ fn usage_error(message: &str) -> Outcome {
 }
 
 /// Runs the command on `args`, the words after its name.
-pub fn run(args: &[String]) -> Outcome {
+pub(crate) fn run(args: &[String]) -> Outcome {
     let parsed = match parse(args) {
         Ok(parsed) => parsed,
         Err(message) => return usage_error(&message),

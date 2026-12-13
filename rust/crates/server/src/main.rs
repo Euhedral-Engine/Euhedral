@@ -12,6 +12,8 @@
 //! This file is the process's edge: it reads the arguments and the environment, installs the logger and the signals,
 //! and starts the engine as the backend (`engine::start_engine`).
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 use std::env;
 #[cfg(feature = "scripted")]
 use std::ffi::OsString;

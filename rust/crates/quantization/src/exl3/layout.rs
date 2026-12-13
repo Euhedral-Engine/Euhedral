@@ -226,7 +226,7 @@ fn written_rank(file: &str) -> (u8, usize) {
 impl Ledger {
     /// Notes that `file` now holds `tensors` (sorted by name) and nothing else: an earlier version of the file is
     /// replaced.
-    pub fn record_file(&mut self, file: &str, tensors: &[(String, Stored)]) {
+    pub(super) fn record_file(&mut self, file: &str, tensors: &[(String, Stored)]) {
         self.weight_map.retain(|(_, held)| held != file);
         let mut bytes = 0;
         for (name, stored) in tensors {
@@ -237,20 +237,20 @@ impl Ledger {
         self.file_bytes.insert(file.to_owned(), bytes);
     }
 
-    pub fn has_file(&self, file: &str) -> bool {
+    pub(super) fn has_file(&self, file: &str) -> bool {
         self.file_bytes.contains_key(file)
     }
 
-    pub fn has_tensor(&self, name: &str) -> bool {
+    pub(super) fn has_tensor(&self, name: &str) -> bool {
         self.weight_map.iter().any(|(held, _)| held == name)
     }
 
-    pub fn files(&self) -> impl Iterator<Item = &str> {
+    pub(super) fn files(&self) -> impl Iterator<Item = &str> {
         self.file_bytes.keys().map(String::as_str)
     }
 
     /// The trellis words per 16x16 tile that module `module` was stored with, if it is a quantized linear.
-    pub fn trellis_words(&self, module: &str) -> Option<u64> {
+    pub(super) fn trellis_words(&self, module: &str) -> Option<u64> {
         self.modules.get(module)?.get("trellis")?.shape.get(2).copied()
     }
 
@@ -276,7 +276,7 @@ impl Ledger {
     }
 
     /// The `model.safetensors.index.json` document.
-    pub fn index(&self) -> Value {
+    pub(super) fn index(&self) -> Value {
         let total: u64 = self.file_bytes.values().sum();
         let mut entries: Vec<&(String, String)> = self.weight_map.iter().collect();
         entries.sort_by_key(|(_, file)| written_rank(file));
@@ -288,7 +288,7 @@ impl Ledger {
     }
 
     /// `tensor_storage` for the text modules written so far, in exllamav3's module order.
-    pub fn tensor_storage(&self, layers: usize) -> Value {
+    pub(super) fn tensor_storage(&self, layers: usize) -> Value {
         let mut keys = vec![format!("{TEXT}embed_tokens")];
         for layer in 0..layers {
             for module in LAYER_MODULES {

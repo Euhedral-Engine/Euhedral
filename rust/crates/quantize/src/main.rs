@@ -1,5 +1,7 @@
 //! `quantization`: the quantization command line. See the library for the commands.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
