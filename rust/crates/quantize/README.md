@@ -163,4 +163,4 @@ one, from the checkpoint's MTP weights.
 
 ## Tests
 
-The tests of the quantization crate are in `rust/crates/quantization`: CPU tests run with `mise run rust-test`; the device tests (`kernels_gpu`, `generate_gpu`, `assemble_score_gpu`, `drafter_gpu`) are `#[ignore]` tests that need a GPU, the checkpoint and the fixtures, and run with `cargo test --release --manifest-path rust/Cargo.toml -p euhedral-inference-quantization --test <name> -- --ignored` ([testing](../../../docs/evaluation/TESTING.md)).
+The tests of the quantization crate are in `rust/crates/quantization`: CPU tests run with `mise run rust-test`; the device tests (`kernels_gpu`, `generate_gpu`, `drafter_gpu`) are `#[ignore]` tests that need a GPU, the checkpoint and the fixtures, and run with `cargo test --release --manifest-path rust/Cargo.toml -p euhedral-inference-quantization --test <name> -- --ignored` ([testing](../../../docs/evaluation/TESTING.md)).

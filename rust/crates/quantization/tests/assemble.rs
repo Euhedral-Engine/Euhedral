@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use checkpoint_support::World;
 use euhedral_inference_edrl::tiny::{DRAFTER_PROJECTION, PROJECTIONS, TOKENIZER, TinyArtifact};
-use euhedral_inference_edrl::{ArtifactGuard, GuardError};
+use euhedral_inference_edrl::{ArtifactGuard, GuardError, TableReplacement, TensorTable, compose_tables};
 use euhedral_inference_edrl::{MAX_DRAFT_DEPTH, TokenizerTexts};
 use euhedral_inference_quantization::assemble::{
     ArtifactFile, AssembleError, Done, Request, SourceSet, View, run, view, write,
@@ -406,6 +406,67 @@ fn the_written_artifact_holds_each_payload_of_its_source_whatever_the_chunk() {
     let TokenizerTexts { special_tokens, .. } = TOKENIZER;
     assert_eq!(tokenizer.text("special_tokens.json"), Some(special_tokens));
     assert!(!small.with_extension("edrl.part").exists());
+    fixture.world.finish();
+}
+
+#[test]
+fn a_view_taking_everything_from_one_source_is_written_as_that_sources_objects() {
+    let fixture = Fixture::new();
+    let artifacts = fixture.two();
+    let sources = fixture.open(&artifacts).unwrap();
+    let every: Vec<(&str, QuantOption)> = PROJECTIONS.iter().map(|name| (*name, BASE)).collect();
+    let out = fixture.dir.path().join("pure.edrl");
+    fixture
+        .write(&view(&sources, &allocation(&every), None).unwrap(), &out, 100)
+        .unwrap();
+    let written = fixture.table(&out);
+    let base = fixture.table(&artifacts[&BASE]);
+    let names =
+        |file: &ArtifactFile| -> Vec<String> { file.table().entries().iter().map(|e| e.name().to_owned()).collect() };
+    assert_eq!(names(&written), names(&base));
+    for name in names(&base) {
+        assert_eq!(payload(&written, &name), payload(&base, &name), "{name}");
+    }
+    fixture.world.finish();
+}
+
+#[test]
+fn the_written_artifact_holds_the_objects_the_composite_of_the_same_choice_resolves_to() {
+    let fixture = Fixture::new();
+    let artifacts = fixture.two();
+    let sources = fixture.open(&artifacts).unwrap();
+    let chosen = [PROJECTIONS[1], PROJECTIONS[2]];
+    let out = fixture.dir.path().join("mixed.edrl");
+    let choices: Vec<(&str, QuantOption)> = chosen.iter().map(|name| (*name, OTHER)).collect();
+    fixture
+        .write(&view(&sources, &allocation(&choices), None).unwrap(), &out, 100)
+        .unwrap();
+    let written = fixture.table(&out);
+    let base = fixture.table(&artifacts[&BASE]);
+    let other = fixture.table(&artifacts[&OTHER]);
+    let objects: Vec<String> = chosen.iter().map(|name| (*name).to_owned()).collect();
+    let composed = compose_tables(
+        base.table(),
+        &[TableReplacement {
+            source: other.path(),
+            table: other.table(),
+            objects: &objects,
+        }],
+    )
+    .unwrap();
+    let names = |table: &TensorTable| -> Vec<String> { table.entries().iter().map(|e| e.name().to_owned()).collect() };
+    assert_eq!(names(written.table()), names(&composed.table));
+    for entry in composed.table.entries() {
+        let name = entry.name();
+        let source = if composed.source_of.contains_key(name) {
+            &other
+        } else {
+            &base
+        };
+        assert_eq!(payload(&written, name), payload(source, name), "{name}");
+        let held = written.table().get(name).unwrap();
+        assert_eq!((held.shape(), held.format()), (entry.shape(), entry.format()), "{name}");
+    }
     fixture.world.finish();
 }
 

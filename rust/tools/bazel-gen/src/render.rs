@@ -26,7 +26,6 @@ const DEVICE_TESTS: &[(&str, &str)] = &[
     ("euhedral-inference-cuda", "kernels_gpu"),
     ("euhedral-inference-cuda", "math_gpu"),
     ("euhedral-inference-engine", "device"),
-    ("euhedral-inference-eval", "assemble_score_gpu"),
     ("euhedral-inference-eval", "generate_gpu"),
     ("euhedral-inference-eval", "reference_gpu"),
     ("euhedral-inference-quantization", "calibrate_gpu"),
