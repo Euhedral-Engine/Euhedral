@@ -7,6 +7,8 @@
 //! when the server listens on every interface (`::` or `0.0.0.0`). Connecting, writing and reading each give up after
 //! two seconds.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 use std::env::args_os;
 use std::ffi::OsString;
 use std::io::{Read, Write};
