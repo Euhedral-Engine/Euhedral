@@ -10,7 +10,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use euhedral_gpu::fake::{FakeEnqueue, FakeGpu, FakeLaneEnqueue, FakeQueue};
@@ -33,6 +33,34 @@ enum Stage {
     Ran,
 }
 
+/// How many retirements the graph armed on the lanes, which it does for a batch only once every stage of the batch
+/// submitted: from then on a forced close cannot end the batch killed.
+#[derive(Debug, Default)]
+struct Retirements {
+    armed: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl Retirements {
+    fn arm(&self) {
+        *self.armed.lock().expect("the count is never poisoned") += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits for `count` retirements to be armed, up to the hang deadline.
+    fn wait_for(&self, count: usize) {
+        let armed = self.armed.lock().expect("the count is never poisoned");
+        let (_armed, timeout) = self
+            .changed
+            .wait_timeout_while(armed, HANG, |armed| *armed < count)
+            .expect("the count is never poisoned");
+        assert!(
+            !timeout.timed_out(),
+            "the graph never armed the retirement of {count} batches"
+        );
+    }
+}
+
 /// A fake lane whose device runs what a retirement queued on it as soon as it is queued, while the device is
 /// `running`: the notification the graph arms behind a stage's marker is work of the device, which the fake does not
 /// run by itself.
@@ -41,6 +69,7 @@ struct Stepped {
     queue: Arc<FakeQueue>,
     gpu: Arc<FakeGpu>,
     running: Arc<AtomicBool>,
+    retirements: Arc<Retirements>,
 }
 
 impl Timeline for Stepped {
@@ -72,6 +101,7 @@ impl LaneControl for Stepped {
 
     fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError> {
         let queued = self.queue.notify_retired(slot);
+        self.retirements.arm();
         if self.running.load(Ordering::SeqCst) {
             self.gpu.run_until_idle();
         }
@@ -329,6 +359,7 @@ struct Rig {
     host: Arc<HostRuntime>,
     pipeline: Pipeline<Fake>,
     running: Arc<AtomicBool>,
+    retirements: Arc<Retirements>,
     retired: Arc<AtomicUsize>,
     drops: Arc<AtomicUsize>,
     /// A slot was freed while the caller was still owed its answer.
@@ -356,6 +387,7 @@ fn rig(running: bool) -> Rig {
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicUsize::new(0)),
     );
+    let retirements = Arc::new(Retirements::default());
     let stepped: Vec<Arc<Stepped>> = (0..lanes.pool.len())
         .map(|lane| {
             let queue = lanes.pool.lane(LaneId(lane as u16)).expect("the lane exists");
@@ -363,6 +395,7 @@ fn rig(running: bool) -> Rig {
                 queue: Arc::clone(queue),
                 gpu: Arc::clone(&gpu),
                 running: Arc::clone(&running),
+                retirements: Arc::clone(&retirements),
             })
         })
         .collect();
@@ -396,6 +429,7 @@ fn rig(running: bool) -> Rig {
         host,
         pipeline,
         running,
+        retirements,
         retired,
         drops,
         owed,
@@ -575,6 +609,9 @@ fn a_forced_close_frees_the_slots_only_once_the_device_is_through_with_the_pass(
     let script = Script::new(5, 3);
     let ended = rig.start(&script).expect("the pass starts");
     script.queued.wait(HANG).expect("the last tail was never queued");
+    // The last tail returning is not the batch being through its stages: a close before the graph took the tail's
+    // submission ends the batch killed. Both batches retire (and so submitted every stage) once armed.
+    rig.retirements.wait_for(2);
     rig.pipeline.close();
     assert_eq!(
         rig.drops.load(Ordering::SeqCst),
