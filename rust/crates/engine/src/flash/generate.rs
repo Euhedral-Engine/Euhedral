@@ -1,12 +1,12 @@
 //! The owner of a Flash-Next sequence's generation: it cuts the prompt
-//! into chunks, starts one quantum at a time through a [`Stepper`], and on each retirement commits the quantum's rows,
+//! into chunks, starts one quantum at a time through a [`Stepper`], and on each retirement commits the quantum's rows (a cancelled request's are dropped instead),
 //! selects the next token (on the device for a greedy request without a constraint, on the host otherwise, through
 //! [`TokenSampler`] and [`TokenConstraint`] as the dense path does) and reports it to the listener.
 //!
 //! Role: the owner is the only holder of the request. It runs inside a [`Mailbox`](crate::generation::Mailbox): the
 //! retirement of a quantum is posted as a [`Message`] and the owner's turn takes it in. Call sequence: [`FlashOwner::begin`]
-//! admits a request and starts its first quantum; each [`Message::Retired`] commits that quantum and starts the next
-//! until the request ends, when its outcome waits in [`Turn::take_finished`] to be told once the claim is free.
+//! admits a request and starts its first quantum; each [`Message::Retired`] commits that quantum (or discards it, when the request was cancelled) and starts the
+//! next until the request ends, when its outcome waits in [`Turn::take_finished`] to be told once the claim is free.
 //!
 //! One quantum is in flight at a time: the next chunk, and the token the decode feeds, depend on the one before it.
 //! Each chunk of a prompt is its own quantum, started at the
@@ -50,9 +50,9 @@ pub struct Step {
 
 /// The device side of one sequence, as the owner uses it.
 pub trait Stepper: Send + 'static {
-    /// Starts the quantum of `step` at the sequence's position, for the request `cancel` ends: once it is cancelled the
-    /// quantum's experts are neither fetched nor run, so its rows are not valid. Its retirement is posted as [`Message::Retired`]
-    /// (also when it failed); a refusal here means nothing was started and nothing will be posted.
+    /// Starts the quantum of `step` at the sequence's position, for the request `cancel` ends: once it is cancelled
+    /// the quantum's experts are neither fetched nor run, so its rows are not valid. Its retirement is posted as
+    /// [`Message::Retired`] (also when it failed); a refusal here means nothing was started and nothing will be posted.
     fn begin(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String>;
     /// The token the retired quantum's argmax chose; `None` when no logit could be selected.
     fn selected(&self) -> Option<u32>;
@@ -60,7 +60,7 @@ pub trait Stepper: Send + 'static {
     fn row(&self) -> Option<&[u8]>;
     /// Publishes the retired quantum's rows, with the n-gram context after them.
     fn commit(&mut self, next_context: &[i32]) -> Result<(), String>;
-    /// Drops what a failed quantum reserved.
+    /// Drops what a failed or cancelled quantum reserved.
     fn discard(&mut self);
 }
 
@@ -336,15 +336,16 @@ impl<S: Stepper> FlashOwner<S> {
     fn retired(&mut self, retired: Retired) {
         let Some(run) = self.run.as_mut() else { return };
         let Some(flight) = run.flight.take() else { return };
-        let next_context = match retired.result {
-            Ok(context) => context,
-            Err(why) => return self.fail(why),
-        };
-        // A cancelled request's experts were skipped from some step on: the rows are not valid and are not kept.
+        // A cancelled request's experts were skipped from some step on: the rows are not valid and are not kept, and a
+        // failure of the quantum is the cancel's own effect, so the request ends as cancelled either way.
         if run.cancel.is_cancelled() {
             self.stepper.discard();
             return self.end(FinishReason::Cancelled);
         }
+        let next_context = match retired.result {
+            Ok(context) => context,
+            Err(why) => return self.fail(why),
+        };
         if let Err(why) = self.stepper.commit(&next_context) {
             return self.fail(format!("the quantum's rows were not committed: {why}"));
         }

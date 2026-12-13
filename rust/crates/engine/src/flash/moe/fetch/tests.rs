@@ -53,12 +53,17 @@ fn a_fetch_past_the_experts_of_the_block_completes_without_a_request() {
 }
 
 #[test]
-fn a_fetch_of_a_stopped_quantum_asks_for_nothing() {
+fn a_fetch_of_a_cancelled_request_asks_for_no_further_expert() {
     let rig = rig(Source::default());
     let host = host(block());
+    assert_eq!(pass(&rig, 0, &host), (false, true));
     host.cancel.store(true, Ordering::Relaxed);
-    assert_eq!(pass(&rig, 0, &host), (true, false));
-    assert_eq!(rig.source.pending(), 0);
+    assert_eq!(pass(&rig, 1, &host), (true, false));
+    assert_eq!(
+        rig.source.pending(),
+        1,
+        "only the expert asked for before the cancel is pending"
+    );
 }
 
 #[test]
@@ -158,20 +163,6 @@ fn a_request_carries_the_cancel_flag_of_the_quantum() {
     let host = host(block());
     pass(&rig, 0, &host);
     assert!(Arc::ptr_eq(&rig.source.take(1).unwrap().cancel, &host.cancel));
-}
-
-#[test]
-fn a_cancelled_flash_request_fetches_no_further_experts() {
-    let rig = rig(Source::default());
-    let host = host(block());
-    assert_eq!(pass(&rig, 0, &host), (false, true));
-    host.cancel.store(true, Ordering::Relaxed);
-    assert_eq!(pass(&rig, 1, &host), (true, false));
-    assert_eq!(
-        rig.source.pending(),
-        1,
-        "only the expert asked for before the cancel is pending"
-    );
 }
 
 #[test]

@@ -39,7 +39,9 @@ pub trait MoeHost: Send + Sync {
     fn block_plan(&self) -> Result<&Arc<BlockPlan>, StageError>;
 
     /// Whether the quantum's request was cancelled, so that its experts are not needed.
-    fn stopped(&self) -> bool;
+    fn stopped(&self) -> bool {
+        self.cancel_flag().load(Ordering::Relaxed)
+    }
 
     /// The flag of the quantum's request: a request for an expert that carries it ends once it is set.
     fn cancel_flag(&self) -> Arc<AtomicBool>;
@@ -128,10 +130,6 @@ impl Launch<FlashQuantum> for Queued<'_> {
 impl MoeHost for FlashQuantum {
     fn block_plan(&self) -> Result<&Arc<BlockPlan>, StageError> {
         Ok(self.moe_block().plan())
-    }
-
-    fn stopped(&self) -> bool {
-        self.cancel.is_cancelled()
     }
 
     fn cancel_flag(&self) -> Arc<AtomicBool> {

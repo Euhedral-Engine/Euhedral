@@ -276,10 +276,6 @@ impl MoeHost for Host {
             .ok_or_else(|| StageError::Fatal("no block".to_owned()))
     }
 
-    fn stopped(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
-    }
-
     fn cancel_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
     }
