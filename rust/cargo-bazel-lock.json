@@ -1,5 +1,5 @@
 {
-  "checksum": "acf579b28e42e5afee3d3d5f25993044ec8285e9e791e9dcc2b45e8868754cad",
+  "checksum": "06df3d325658b6021b10ad1d703884b99cfd98076e93fc95d5d44e4710473dc9",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -367,6 +367,14 @@
     },
     "aws-lc-sys 0.47.0": {
       "build_script_attrs": {
+        "build_script_env": {
+          "common": {},
+          "selects": {
+            "x86_64-pc-windows-msvc": {
+              "CARGO_MANIFEST_DIR": "external/rules_rust++crate+e__aws-lc-sys-0.47.0"
+            }
+          }
+        },
         "deps": {
           "common": [
             {

@@ -79,6 +79,19 @@ crate.from_cargo(
         "x86_64-pc-windows-msvc",
     ],
 )
+
+# The Windows compiler opens no path of 260 characters or more, and aws-lc-sys's build script compiles C files that include
+# headers by `../../..` paths, which it opens unnormalized. By default the script's CARGO_MANIFEST_DIR is a copy of the crate
+# under `bazel-out/<config>/bin/external/<repository>/_bs.cargo_runfiles/<repository>`, which carries the repository name
+# twice (257 characters for the longest include, `jitterentropy.h`, with this hub and version). The Windows build points it at
+# the crate's own source directory in the execution root instead (179 characters). The script only reads the crate's files.
+# The path names the version: when aws-lc-sys is bumped, change it with the version (the Windows build fails at the first
+# missing file until then).
+crate.annotation_select(
+    crate = "aws-lc-sys",
+    build_script_env = {"CARGO_MANIFEST_DIR": "external/rules_rust++crate+e__aws-lc-sys-0.47.0"},
+    triples = ["x86_64-pc-windows-msvc"],
+)
 use_repo(crate, "e")
 
 # RustEE's build files name their third-party crates as @crates//:X. Pointing that hub at this one makes the whole build link one
