@@ -24,7 +24,6 @@ thiserror.workspace = true
 [dev-dependencies]
 euhedral-inference-model = { path = ".", features = ["test-oracles"] }
 euhedral-inference-edrl = { path = "../edrl", features = ["test-util"] }
-test-support = { path = "../test-support" }
 
 [lints]
 workspace = true
