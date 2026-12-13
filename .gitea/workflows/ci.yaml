@@ -42,7 +42,8 @@
 #
 # The Bazel labels give a job no token and no secret, so it has no `actions/checkout` and no artifact upload: it copies the
 # runner's read-only checkout, and what a job hands to another goes through the actions cache. The Bazel disk cache of the
-# runner host is shared by the jobs of the label.
+# runner host is shared by the jobs of a run, so the group jobs find the targets that `device-build` built; a miss makes a
+# group job build them within its own sizing.
 name: ci
 
 on:
@@ -111,8 +112,11 @@ jobs:
           rust_paths=(
             ':(glob)rust/**' ':(glob)native/include/**' ':(glob)mise.toml' ':(glob).gitea/workflows/ci.yaml'
           )
+          # The device jobs also depend on the Bazel files, the test settings of .bazelrc and the script that runs the groups.
           native_paths=(
             ':(glob)native/**' ':(glob)mise.toml' ':(glob)rust/**' ':(glob).gitea/workflows/ci.yaml'
+            ':(glob)MODULE.bazel' ':(glob)MODULE.bazel.lock' ':(glob).bazelrc' ':(glob).bazelversion' ':(glob)BUILD.bazel'
+            ':(glob)scripts/ci-device.py'
           )
 
           # The Bazel gate: the workspace, the Bazel files, and the GitHub workflow the Windows leg runs.
@@ -211,8 +215,8 @@ jobs:
         if: failure()
         uses: ./.gitea/actions/fail-fast
 
-  # What Bazel cannot do: the CUDA bindings are current (bindgen) and the layering of the crates holds. Formatting, lints,
-  # the unit tests and the aarch64 build are Bazel's (`gate`, `arm-linux`).
+  # What Bazel cannot do: the CUDA bindings are current (bindgen), the layering of the crates holds, and the server crates
+  # build with their own features. Formatting, lints, the unit tests and the aarch64 build are Bazel's (`gate`, `arm-linux`).
   rust:
     name: rust
     needs: changes
@@ -220,7 +224,7 @@ jobs:
     runs-on: arbiter-docker-unconfined
     env:
       ARBITER_ARGS: "--mem 8G"
-      ARBITER_EST: "900"
+      ARBITER_EST: "1200"
       # local/ci-base trusts only its own build directory.
       MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
     steps:
@@ -242,6 +246,13 @@ jobs:
         run: |
           eval "$(mise env -s bash)"
           scripts/check-layers.sh --self-test
+      # A build of the server alone, which does not turn on the engine's test-only features that the workspace build does
+      # (and Bazel's, which takes the workspace's features).
+      - name: Check the server crates alone
+        working-directory: rust
+        run: |
+          eval "$(mise env -s bash)"
+          cargo check -p euhedral-inference-server -p euhedral-inference-api-server -p euhedral-inference-bench
       # Last step: the first failed job cancels the run (see the action).
       - name: Cancel the run
         if: failure()

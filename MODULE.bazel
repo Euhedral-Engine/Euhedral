@@ -41,6 +41,8 @@ bazel_dep(name = "rules_rust", version = "0.75.0")
 # file. host_tools is the cargo that crate_universe splices with: rules_rust declares its own at its own version, which
 # moves when rules_rust is bumped, so this one has another name and from_cargo is pointed at it.
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+# The allocator library of the toolchain is the empty one: its default is C++ that needs a C++ toolchain of the target,
+# which the aarch64 platform build (rust/BUILD.bazel, `linux_aarch64`) has none of, and no target here links through cc.
 rust.toolchain(
     allocator_library = "@rules_rust//rust/private/cc:empty",
     edition = "2024",
