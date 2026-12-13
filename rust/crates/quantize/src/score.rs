@@ -143,7 +143,7 @@ fn values_file(scored: &[Vec<f64>], steps: usize) -> Vec<u8> {
     clippy::disallowed_methods,
     reason = "a binary: its main thread reads headers, waits for the runs and writes the results"
 )]
-pub fn run(args: &[String]) -> Outcome {
+pub(crate) fn run(args: &[String]) -> Outcome {
     let flags = match flags(args) {
         Ok(flags) => flags,
         Err(message) => {

@@ -49,7 +49,7 @@ fn failed(what: &str, error: impl Display) -> MixedError {
 
 /// Reads the object `name` of `option`'s source through `io`, from a thread that is not one of the lattice's workers,
 /// and returns when it was read.
-pub fn fetch(
+pub(super) fn fetch(
     io: &Arc<AsyncIo>,
     sources: &SourceSet,
     option: QuantOption,
@@ -94,7 +94,7 @@ struct Operands {
 }
 
 /// The card, its kernels and the stream the launches run on.
-pub struct DeviceBench<'a> {
+pub(super) struct DeviceBench<'a> {
     sources: &'a SourceSet,
     io: Arc<AsyncIo>,
     library: Arc<CudaLibrary>,
@@ -111,7 +111,7 @@ pub struct DeviceBench<'a> {
 
 impl<'a> DeviceBench<'a> {
     /// Opens the card `library` bound and loads the kernels the engine loads there under `settings`.
-    pub fn open(
+    pub(super) fn open(
         library: &Arc<CudaLibrary>,
         settings: &Settings,
         sources: &'a SourceSet,

@@ -222,7 +222,7 @@ fn answered(
     clippy::disallowed_methods,
     reason = "a binary: its main thread reads the prompts and waits for the run"
 )]
-pub fn run(args: &[String]) -> Outcome {
+pub(crate) fn run(args: &[String]) -> Outcome {
     let flags = match flags(args) {
         Ok(flags) => flags,
         Err(message) => {
