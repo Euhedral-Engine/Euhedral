@@ -217,20 +217,19 @@ fn a_kill_report_the_transport_drops_still_forces_admission_and_drops_the_stops_
     rig.offer(0);
     assert_eq!(rig.next(), Event::Started(0));
     rig.kill();
-    // The dropped report runs here, on the dropping thread: the stop's own report is dropped with it.
+    // The dropped report runs here, on the dropping thread: it forces admission, and the stop's own report is dropped
+    // with it.
     rig.transport.lose();
-    assert_eq!(rig.next(), Event::Stopped(false));
     // Posted after the dropped report forced admission: refused, as every offer of a forced stop is.
     rig.offer(1);
-    let first = rig.next();
-    assert_ne!(first, Event::Started(1), "a dropped kill report left admission open");
-    let mut ended = vec![first, rig.next()];
-    ended.sort_by_key(|event| format!("{event:?}"));
+    // The interrupt of request 0 is posted to a worker, so it can arrive before or after the stop's report: the three
+    // events are read as a set, and a left-open admission would show as `Started(1)` in it.
     assert_eq!(
-        ended,
+        rig.next_set(3),
         vec![
             Event::Interrupted(0, Interruption::Shutdown),
             Event::Refused(1, ApiError::shutting_down()),
+            Event::Stopped(false),
         ]
     );
     rig.finish();
