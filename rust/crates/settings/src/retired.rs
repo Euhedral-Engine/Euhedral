@@ -111,7 +111,7 @@ pub fn key_message(key: &str) -> Option<String> {
 }
 
 /// Every retired variable name.
-pub fn variables() -> impl Iterator<Item = &'static str> {
+pub(crate) fn variables() -> impl Iterator<Item = &'static str> {
     RETIRED.iter().map(|(name, _)| *name)
 }
 
