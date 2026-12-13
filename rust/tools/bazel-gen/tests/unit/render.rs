@@ -130,6 +130,16 @@ fn device_table_entry_that_is_not_a_test_of_the_workspace_is_refused() {
 }
 
 #[test]
+fn heavy_host_test_is_large_and_the_others_keep_the_default_size() -> Result<(), String> {
+    let sample = || with_tests("euhedral-inference-engine", &["plan", "other"]);
+    let heavy = rule(sample(), "plan_test")?;
+    assert!(heavy.contains("size = \"large\""), "{heavy}");
+    let other = rule(sample(), "other_test")?;
+    assert!(!other.contains("size ="), "{other}");
+    Ok(())
+}
+
+#[test]
 fn every_target_takes_the_workspace_lints() -> Result<(), String> {
     let workspace = Workspace {
         packages: Vec::new(),

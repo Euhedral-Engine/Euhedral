@@ -49,6 +49,11 @@ const DEVICE_TESTS: &[(&str, &str)] = &[
 /// device tests are the `gpu` target `<test>_device_test`, built from the same sources.
 const MIXED_DEVICE_TESTS: &[(&str, &str)] = &[("euhedral-inference-engine", "staging_plan")];
 
+/// The host tests that are heavy proofs, which get Bazel's `large` size (a 900 s timeout, not the 300 s of the default
+/// `medium`): (package, test). `plan` places every view of the 758-stage decode graph on a started runtime, 40 times,
+/// in an unoptimised build; a run alone takes 50 s, and a loaded runner several times that.
+const LARGE_TESTS: &[(&str, &str)] = &[("euhedral-inference-engine", "plan")];
+
 /// Test data under `rust/` itself, in the `rust` package: (filegroup, glob from `rust/`).
 const RUST_DATA: &[(&str, &str)] = &[
     ("benchmark_configs", "resources/bench/configs/**"),
@@ -561,6 +566,9 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
                 );
                 // The gate's `stale-build: tested` input looks for this tag.
                 rule.list("tags", vec!["stale-build".to_owned()]);
+            }
+            if listed(LARGE_TESTS) {
+                rule.text("size", "large");
             }
             if device {
                 rule.list("tags", vec!["gpu".to_owned(), "external".to_owned()]);

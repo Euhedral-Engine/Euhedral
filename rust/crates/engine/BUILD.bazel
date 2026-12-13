@@ -703,6 +703,7 @@ rust_test(
         "CARGO_MANIFEST_DIR": "rust/crates/engine",
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
+    size = "large",
     srcs = glob(
         [
             "tests/plan.rs",
