@@ -9,6 +9,9 @@ common --lockfile_mode=error
 common:windows --enable_runfiles
 # Winsock cannot start in a child that has no system root; Bazel passes tests only a minimal environment.
 test:windows --test_env=SYSTEMROOT
+# The build script of aws-lc-sys compiles with `/showIncludes` (from the Windows C++ toolchain), so its stderr is about 5 MB even
+# when it succeeds; with Bazel's default limit of 1 MB a failure of it prints nothing. -1 prints every failed action's output.
+build:windows --experimental_ui_max_stdouterr_bytes=-1
 
 # C7
 test --test_tag_filters=-gpu,-exclusive
