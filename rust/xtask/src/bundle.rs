@@ -118,7 +118,7 @@ impl Build {
 }
 
 /// Parses the arguments, builds the server and writes the bundle and its archive.
-pub fn run(arguments: &[&str]) -> Result<(), String> {
+pub(crate) fn run(arguments: &[&str]) -> Result<(), String> {
     let (mut product, mut native, mut out) = (None, None, None);
     let mut remaining = arguments.iter();
     while let Some(&flag) = remaining.next() {
