@@ -64,8 +64,8 @@ impl fmt::Debug for GenerationRequest {
 /// while the generation starts is never lost: a handle already cancelled ends the generation before its first quantum.
 /// One handle belongs to one generation. Clones share it. [`cancel`](CancelHandle::cancel) may be called from any thread, from a
 /// listener's methods too, at any time and any number of times: it only sets a flag, never waits, and the generation's
-/// owner observes it at its next turn, which is a quantum boundary. A Flash generation's quantum in flight also reads it
-/// at each expert step and skips the experts it has not started, so that quantum is discarded. The generation then
+/// owner observes it at its next turn, which is a quantum boundary. A Flash generation's quantum in flight also reads
+/// it at each expert step and skips the experts it has not started, so that quantum is discarded. The generation then
 /// ends through its listener, once, as [`FinishReason::Cancelled`], and the sequence is free for the next request. A
 /// cancel after the generation ended does nothing.
 #[derive(Clone, Debug, Default)]

@@ -229,8 +229,8 @@ impl DeviceStepper {
     }
 
     /// Builds the quantum of `step` for the request `cancel` ends, and starts it. The owner lane's one submission
-    /// reserves the cache rows (after zeroing the state of a request's first chunk), uploads the input record and frees the buffers the caches let go
-    /// of.
+    /// reserves the cache rows (after zeroing the state of a request's first chunk), uploads the input record and
+    /// frees the buffers the caches let go of.
     fn launch(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String> {
         let rows = u32::try_from(step.tokens.len()).map_err(|_| "a chunk of too many rows".to_owned())?;
         let bucket = self.buckets.bucket_for(rows).map_err(|error| error.to_string())?;
