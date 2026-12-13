@@ -62,7 +62,7 @@ GROUPS = {
     ],
     "engine-small": [(ENGINE_DEVICE, SMALL_ENGINE_MODULES)],
     "engine-big": [(ENGINE_DEVICE, BIG_ENGINE_MODULES)],
-    "engine-dflash2": [(ENGINE_DEVICE, DFLASH2_ENGINE_MODULES)],
+    "engine-draft": [(ENGINE_DEVICE, DFLASH2_ENGINE_MODULES)],
 }
 
 # A test that prints `skipped:` (or `skipped,` after what it skipped) did not run. These lines are expected: two
@@ -150,7 +150,7 @@ def run(group):
 
 def check():
     claimed = {}
-    for name in ("engine-rig", "engine-small", "engine-big", "engine-dflash2"):
+    for name in ("engine-rig", "engine-small", "engine-big", "engine-draft"):
         for _, modules in GROUPS[name]:
             for module in modules or []:
                 if module in claimed:

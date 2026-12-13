@@ -769,8 +769,8 @@ jobs:
       - uses: ./.gitea/actions/fail-fast
 
   # The engine binary, the tests that load the dflash2 artifact (and, in the cut-invariance one, the RCO artifact too).
-  device-engine-dflash2:
-    name: device-engine-dflash2
+  device-engine-draft:
+    name: device-engine-draft
     needs: [changes, device-native, device-build]
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
     runs-on: arbiter-gpu-bazel
@@ -828,16 +828,16 @@ jobs:
           for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
             [ -n "${!name:-}" ] || unset "$name"
           done
-          python3 scripts/ci-device.py run engine-dflash2
+          python3 scripts/ci-device.py run engine-draft
       # The server is shut down last, so the caches are collected and the lease released.
       - name: Shut down Bazel
         if: always()
         run: bazel shutdown
 
-  device-engine-dflash2-failed:
-    name: device-engine-dflash2-failed
-    needs: device-engine-dflash2
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-engine-dflash2.result == 'failure'
+  device-engine-draft-failed:
+    name: device-engine-draft-failed
+    needs: device-engine-draft
+    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-engine-draft.result == 'failure'
     runs-on: arbiter-docker
     env:
       ARBITER_ARGS: "--mem 1G"
@@ -850,7 +850,7 @@ jobs:
   # cancelled) is a failure here, not a pass; only a run that touched no native path skips everything.
   device:
     name: device
-    needs: [changes, device-native, device-build, device-kernels, device-servers, device-engine-rig, device-engine-small, device-engine-big, device-engine-dflash2]
+    needs: [changes, device-native, device-build, device-kernels, device-servers, device-engine-rig, device-engine-small, device-engine-big, device-engine-draft]
     if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land'))
     runs-on: arbiter-docker
     steps:
@@ -862,7 +862,7 @@ jobs:
           NATIVE: ${{ needs.changes.outputs.native }}
           RESULTS: >-
             ${{ needs.device-native.result }} ${{ needs.device-build.result }} ${{ needs.device-kernels.result }} ${{ needs.device-servers.result }}
-            ${{ needs.device-engine-rig.result }} ${{ needs.device-engine-small.result }} ${{ needs.device-engine-big.result }} ${{ needs.device-engine-dflash2.result }}
+            ${{ needs.device-engine-rig.result }} ${{ needs.device-engine-small.result }} ${{ needs.device-engine-big.result }} ${{ needs.device-engine-draft.result }}
         run: |
           test "$CHANGES" = success
           if test "$NATIVE" != true; then
