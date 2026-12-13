@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The layer check: dependencies between the workspace's crates point one way, a few external crates are confined to
-# the crates that own them, and the no-wait clippy rules apply to every library crate.
+# the crates that own them, the no-wait clippy rules apply to every library crate, and no source file defines an
+# inline test module (its tests live in the crate's tests/unit folder, included with `#[path]`).
 #
 #   scripts/check-layers.sh              check the workspace (exit 1 on a violation)
 #   scripts/check-layers.sh --self-test  check the workspace, and prove the check fails on planted violations
@@ -20,6 +21,8 @@ fi
 python3 -I - "$@" "$metadata" <<'PY'
 import copy
 import fnmatch
+import glob
+import re
 import json
 import os
 import sys
@@ -192,6 +195,50 @@ def check(meta, clippy_texts):
     return errors
 
 
+SOURCE_GLOBS = ("crates/*/src/**/*.rs", "xtask/src/**/*.rs", "tools/*/src/**/*.rs")
+# An item line that opens an inline module body (`mod name {`), not a file module (`mod name;`).
+INLINE_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+
+
+def inline_test_modules(text):
+    """(line number, text) of each inline module body that follows a `#[cfg(test)]` attribute. The attribute block
+    may span lines; its brackets are counted until the item starts."""
+    lines = text.split("\n")
+    found = []
+    for k, line in enumerate(lines):
+        if line.strip() != "#[cfg(test)]":
+            continue
+        j, depth = k + 1, 0
+        while j < len(lines):
+            s = lines[j].strip()
+            if depth == 0 and not s.startswith("#["):
+                break
+            depth += s.count("[") - s.count("]")
+            j += 1
+        if j < len(lines) and INLINE_MOD.match(lines[j]):
+            found.append((j + 1, lines[j].strip()))
+    return found
+
+
+def check_sources(sources):
+    """sources: path -> text. Refuses an inline test module, which the crate keeps in its tests folder instead."""
+    errors = []
+    for path in sorted(sources):
+        for line, text in inline_test_modules(sources[path]):
+            errors.append(f"{path}:{line}: an inline test module ({text}) under #[cfg(test)]: move its body to the "
+                          f"crate's tests/unit folder and include it with `#[cfg(test)] #[path = \"...\"] mod name;`")
+    return errors
+
+
+def read_sources():
+    found = {}
+    for pattern in SOURCE_GLOBS:
+        for path in glob.glob(pattern, recursive=True):
+            with open(path, encoding="utf-8") as f:
+                found[path] = f.read()
+    return found
+
+
 def clippy_for(meta):
     texts = {"__canonical__": open(CANONICAL).read()}
     for p in meta["packages"]:
@@ -297,6 +344,21 @@ def self_test(meta, texts):
     cases.append(("a crate missing from the table", unplaced, dict(texts), "is not in the layer table"))
 
     ok = True
+    # The source rule: an inline test module is refused, at its line; a file module include is accepted.
+    inline = "#[cfg(test)]\n#[allow(\n    clippy::expect_used,\n    reason = \"a test\"\n)]\nmod tests {\n    #[test]\n    fn planted() {}\n}\n"
+    for description, planted_text, expected in (
+        ("an inline test module", "pub fn f() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn planted() {}\n}\n", "crates/x/src/planted.rs:4: an inline test module"),
+        ("an inline test module after a multi-line attribute", inline, "crates/x/src/planted.rs:6: an inline test module"),
+    ):
+        found = check_sources({"crates/x/src/planted.rs": planted_text})
+        if not any(expected in e for e in found):
+            print(f"self-test: NOT caught: {description} (expected {expected!r}, got {found})", file=sys.stderr)
+            ok = False
+    accepted = "#[cfg(test)]\n#[path = \"../tests/unit/planted.rs\"]\nmod tests;\n"
+    if check_sources({"crates/x/src/planted.rs": accepted}):
+        print("self-test: a #[path] test include was refused", file=sys.stderr)
+        ok = False
+
     for description, planted, planted_texts, phrase in cases:
         found = check(planted, planted_texts)
         if not any(phrase in e for e in found):
@@ -325,7 +387,7 @@ def self_test(meta, texts):
 
 meta = json.loads(sys.argv[-1])
 texts = clippy_for(meta)
-errors = check(meta, texts)
+errors = check(meta, texts) + check_sources(read_sources())
 for e in errors:
     print("layer check:", e, file=sys.stderr)
 
