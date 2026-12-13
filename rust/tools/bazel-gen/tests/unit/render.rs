@@ -199,5 +199,24 @@ fn a_file_only_one_test_root_includes_is_carried_by_that_test_alone() -> Result<
         library.contains("shared.txt") && !library.contains("private.txt"),
         "{library}"
     );
+
+    // Two test roots including the same file each carry it, and the library and a third test do not.
+    let shared = || {
+        let mut sample = with_tests("sample", &["first", "second", "third"]);
+        sample.outside = vec!["rust/both.txt".to_owned()];
+        sample.test_only = BTreeMap::from([
+            ("first".to_owned(), vec!["rust/both.txt".to_owned()]),
+            ("second".to_owned(), vec!["rust/both.txt".to_owned()]),
+        ]);
+        sample
+    };
+    for carrier in ["first_test", "second_test"] {
+        let text = rule(shared(), carrier)?;
+        assert!(text.contains("both.txt"), "{carrier}: {text}");
+    }
+    for other in ["third_test", "sample"] {
+        let text = rule(shared(), other)?;
+        assert!(!text.contains("both.txt"), "{other}: {text}");
+    }
     Ok(())
 }

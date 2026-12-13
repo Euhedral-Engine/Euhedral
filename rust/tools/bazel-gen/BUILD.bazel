@@ -104,6 +104,7 @@ rust_test(
         "//rust/crates/settings:Cargo.toml",
         "//rust/crates/test-support:Cargo.toml",
         "//rust/crates/tokenizer:Cargo.toml",
+        "//rust:scripts/check-layers.sh",
         "//rust/xtask:Cargo.toml",
     ],
     crate_name = "layering",

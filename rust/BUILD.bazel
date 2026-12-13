@@ -22,6 +22,7 @@ exports_files([
     "kernels/quantization/train.cu",
     "kernels/quantization/trellis.cu",
     "resources/bench/chat-corpus-v1-document.md",
+    "scripts/check-layers.sh",
 ])
 
 # The clippy configuration of the aspect, which accepts only a file named clippy.toml.

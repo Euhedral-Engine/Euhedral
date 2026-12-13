@@ -414,16 +414,14 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         Value::Map(entries)
     };
     // The labels of the files a target includes from outside the package: those its package includes, less the ones that
-    // only the root file of another test includes.
+    // only the root files of tests include, which stay with those tests.
     let outside_labels = |test: Option<&str>| -> Vec<String> {
         package
             .outside
             .iter()
             .filter(|path| {
-                !package
-                    .test_only
-                    .iter()
-                    .any(|(owner, files)| Some(owner.as_str()) != test && files.contains(path))
+                let includes = |owner: &str| package.test_only.get(owner).is_some_and(|files| files.contains(path));
+                test.is_some_and(includes) || !package.test_only.keys().any(|owner| includes(owner))
             })
             .map(|path| outside_label(workspace, path))
             .collect()
