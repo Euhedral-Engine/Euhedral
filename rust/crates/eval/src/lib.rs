@@ -9,6 +9,8 @@
 //! - [`score`]: a candidate artifact scored against a reference: its logits reduced on the device to a KL divergence and a
 //!   negative log likelihood per position.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 mod frames;
 pub mod generate;
 pub mod owned;
