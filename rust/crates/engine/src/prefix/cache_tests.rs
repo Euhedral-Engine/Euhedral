@@ -4,7 +4,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use euhedral_graph::{Marker, Sequencer, Ticket};
@@ -1113,6 +1114,49 @@ fn a_group_that_fails_fails_the_job_at_the_last_group() {
     assert_eq!(answer(&captured), rig.cache.root());
     let stats = rig.stats();
     assert_eq!((stats.failed, stats.captures, stats.used_bytes), (1, 0, 0));
+}
+
+/// How long a test waits for something that must happen before it calls it a hang.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
+#[test]
+fn closing_while_the_lattice_runs_waits_for_a_copy_that_ends_within_the_bound_and_publishes_it() {
+    // The hand-off that carries the close's shut tells the copier once the cache has taken it, so the copy ends while
+    // the close waits for it, not before.
+    let armed = Arc::new(AtomicBool::new(false));
+    let (shut, taken) = mpsc::channel();
+    let hook = Arc::clone(&armed);
+    let rig = Rig::with_spawn(
+        64,
+        1 << 20,
+        Box::new(move |work| {
+            work();
+            if hook.swap(false, Ordering::SeqCst) {
+                let _ = shut.send(());
+            }
+            true
+        }),
+    );
+    let source = Device::new(FORMAT, 1024);
+    let captured = rig.capture(&source, &tokens(0, 600), rig.cache.root(), 512, None);
+    let mut job = rig.next_job();
+    let closed = thread::scope(|scope| {
+        scope.spawn(move || {
+            taken
+                .recv_timeout(HANG_GUARD)
+                .expect("the cache never took the close's shut");
+            job.finish(Ended::Done);
+        });
+        armed.store(true, Ordering::SeqCst);
+        rig.cache.close(HANG_GUARD)
+    });
+    assert!(closed, "a copy that ended within the bound was reported in flight");
+    assert_ne!(
+        answer(&captured),
+        rig.cache.root(),
+        "the copy that ended within the bound was abandoned, not published"
+    );
+    assert_eq!(rig.stats().failed, 0, "the copy that ended within the bound was failed");
 }
 
 #[test]
