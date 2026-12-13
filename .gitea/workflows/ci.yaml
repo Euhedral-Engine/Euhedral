@@ -41,9 +41,9 @@
 # No job asks for more than --mem 32G, and none uses a cpu form (scripts/lint-workflows.py checks both).
 #
 # The Bazel labels give a job no token and no secret, so it has no `actions/checkout` and no artifact upload: it copies the
-# runner's read-only checkout, and what a job hands to another goes through the actions cache. The Bazel disk cache of the
-# runner host is shared by the jobs of a run, so the group jobs find the targets that `device-build` built; a miss makes a
-# group job build them within its own sizing.
+# runner's read-only checkout, and what a job hands to another goes through the actions cache. A pull-request job reads the
+# CI Bazel cache server and never writes it, so a job's own build is not seen by another job of the run: every group job
+# builds the targets it runs, within its own sizing.
 name: ci
 
 on:
@@ -293,8 +293,8 @@ jobs:
   # The ignored device tests of the workspace, on the card, through Bazel: the targets tagged `gpu`, run with
   # `bazel test --config=gpu` in groups that each ask the arbiter for what their own tests need.
   # `device-native` builds the native library without the card and hands it over through the actions cache;
-  # `device-build` builds the test targets of the groups without the card, which leaves them in the runner's Bazel disk
-  # cache, so a group job builds nothing when the cache holds them. Each `device-*` job runs one group of
+  # `device-build` builds the test targets of the groups without the card, so a compile error ends the run before a group
+  # holds the card. Each `device-*` job runs one group of
   # `scripts/ci-device.py`: a failing group is red when it ends and cancels the run through its `-failed` job.
   # `device` is the one check to require: it fails unless every group passed, a skipped group included.
   # Every location comes from the Actions variables below; the jobs write none.
@@ -340,7 +340,7 @@ jobs:
         uses: ./.gitea/actions/fail-fast
 
   # The test targets of every group, built at the device profile (optimised, with debug assertions and overflow checks on:
-  # `build:gpu` of .bazelrc), so that the group jobs find them in the disk cache.
+  # `build:gpu` of .bazelrc), the profile the groups run.
   device-build:
     name: device-build
     needs: changes
@@ -385,10 +385,11 @@ jobs:
     env:
       # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
       # Measured: 0.5 GB on the card, 0.5 GB of host memory, 114 s.
-      ARBITER_ARGS: "--gpu shared:1.5 --mem 2G --no-learned-cap"
-      ARBITER_EST: "240"
-      # Bazel plans its actions within the ask; the build of the targets is a cache hit of `device-build`.
-      BAZEL_FLAGS: "--local_resources=memory=1536"
+      ARBITER_ARGS: "--gpu shared:1.5 --mem 3G --no-learned-cap"
+      ARBITER_EST: "300"
+      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
+      # about 40 s with 2.4 GB at most).
+      BAZEL_FLAGS: "--local_resources=memory=2560"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
@@ -466,7 +467,8 @@ jobs:
       # 280 s when other jobs share it, so the estimate leaves room for a shared card.
       ARBITER_ARGS: "--gpu shared:13.5 --mem 8G --no-learned-cap"
       ARBITER_EST: "480"
-      # Bazel plans its actions within the ask; the build of the targets is a cache hit of `device-build`.
+      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
+      # about 40 s with 2.4 GB at most).
       BAZEL_FLAGS: "--local_resources=memory=6144"
     steps:
       - name: Copy the runner's checkout
@@ -545,7 +547,8 @@ jobs:
       # other device jobs on the card.
       ARBITER_ARGS: "--gpu shared:6 --mem 14G --no-learned-cap"
       ARBITER_EST: "600"
-      # Bazel plans its actions within the ask; the build of the targets is a cache hit of `device-build`.
+      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
+      # about 40 s with 2.4 GB at most).
       BAZEL_FLAGS: "--local_resources=memory=10240"
     steps:
       - name: Copy the runner's checkout
@@ -624,7 +627,8 @@ jobs:
       # past 300 s beside other device jobs on the card.
       ARBITER_ARGS: "--gpu shared:14 --mem 6G --no-learned-cap"
       ARBITER_EST: "600"
-      # Bazel plans its actions within the ask; the build of the targets is a cache hit of `device-build`.
+      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
+      # about 40 s with 2.4 GB at most).
       BAZEL_FLAGS: "--local_resources=memory=4608"
     steps:
       - name: Copy the runner's checkout
@@ -703,7 +707,8 @@ jobs:
       # 582 s; the disk-tier and forced-row tests added since take it to about 700 s, so the hold leaves room above that.
       ARBITER_ARGS: "--gpu shared:22.5 --mem 28G --no-learned-cap"
       ARBITER_EST: "1000"
-      # Bazel plans its actions within the ask; the build of the targets is a cache hit of `device-build`.
+      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
+      # about 40 s with 2.4 GB at most).
       BAZEL_FLAGS: "--local_resources=memory=22528"
     steps:
       - name: Copy the runner's checkout
@@ -781,7 +786,8 @@ jobs:
       # Measured: 17.5 GB on the card, 14.6 GB of host memory, 567 s.
       ARBITER_ARGS: "--gpu shared:18 --mem 16G --no-learned-cap"
       ARBITER_EST: "800"
-      # Bazel plans its actions within the ask; the build of the targets is a cache hit of `device-build`.
+      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
+      # about 40 s with 2.4 GB at most).
       BAZEL_FLAGS: "--local_resources=memory=14336"
     steps:
       - name: Copy the runner's checkout
@@ -938,7 +944,7 @@ jobs:
   gate:
     needs: changes
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.bazel == 'true'
-    uses: euhedral/ci/.gitea/workflows/bazel-gate.yml@refs/tags/v10
+    uses: euhedral/ci/.gitea/workflows/bazel-gate.yml@refs/tags/v13
     with:
       stale-build: gazelle
       bazel-mem: 16
@@ -951,7 +957,7 @@ jobs:
   windows:
     needs: changes
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.bazel == 'true'
-    uses: euhedral/ci/.gitea/workflows/bazel-windows.yml@refs/tags/v10
+    uses: euhedral/ci/.gitea/workflows/bazel-windows.yml@refs/tags/v13
     with:
       repo: Euhedral-Engine/Euhedral
       permissions: contents:write,actions:write,workflows:write
