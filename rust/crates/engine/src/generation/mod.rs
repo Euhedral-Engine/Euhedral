@@ -770,6 +770,7 @@ impl Generations {
                     back.push(sequence);
                     back.extend(waiting.map(|(_, (sequence, _))| sequence));
                     if let Some(cache) = &prefix {
+                        // The lattice runs and nothing was submitted: the wait ends when a worker runs the shut.
                         cache.close(OPERATION_BOUND);
                     }
                     drop(order.close());
@@ -1009,14 +1010,44 @@ impl Generations {
         stopped
     }
 
-    /// Ends the sequences, then the workspace's order, which they use. Nothing may be running: a sequence with a
-    /// request in flight stays allocated, says so, and keeps the order's pins.
+    /// The first half of a forced close: refuses new requests and tells every owner to cancel what runs, without
+    /// waiting for any. The cancel is an operation each owner runs when it next holds the claim, on a worker or, once
+    /// the lattice is closed, in [`idle_now`](Generations::idle_now). For the engine's owner, before the lattice closes.
+    pub(crate) fn refuse_and_cancel(&self) {
+        for generation in &self.generations {
+            generation.shared.closing.store(true, Ordering::SeqCst);
+            drop(generation.mailbox.stopping());
+        }
+    }
+
+    /// Whether every owner is idle right now (nothing runs, nothing is parked, nothing waits to be told): the second
+    /// half of a forced close, after the lattice closed. Nothing is waited for; a request that was running when the
+    /// lattice closed can no longer end, so this is `false` for it and the caller must not free what it uses.
+    pub(crate) fn idle_now(&self) -> bool {
+        let idle: Vec<bool> = self
+            .generations
+            .iter()
+            .map(|generation| generation.mailbox.idle_now())
+            .collect();
+        let all = idle.iter().all(|idle| *idle);
+        if !all {
+            log::error!(
+                "a generation was running when the lattice closed: its sequence's device memory stays allocated"
+            );
+        }
+        all
+    }
+
+    /// Ends the sequences, then the workspace's order, which they use. Call it once the lattice is closed; nothing is
+    /// waited for. Nothing may be running: a sequence with a request in flight stays allocated, says so, and keeps the
+    /// order's pins.
     pub(crate) fn close(&self) {
         let closed: Vec<bool> = self.generations.iter().map(Generation::close).collect();
         // The cache is shut once, after every owner (so no owner posts to it) and before the order its copy jobs
         // are admitted through.
         if let Some(cache) = &self.prefix {
-            cache.close(OPERATION_BOUND);
+            // The lattice is closed: nothing can end a copy job any more, so nothing is waited for.
+            cache.close(Duration::ZERO);
         }
         if closed.into_iter().all(|closed| closed) {
             // What the workspace's owner still pins goes with it.

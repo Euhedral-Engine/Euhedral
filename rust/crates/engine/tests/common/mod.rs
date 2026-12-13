@@ -342,6 +342,15 @@ impl Closer {
             .shutdown(runtime)
     }
 
+    /// Shuts the engine down at once, from the bottom up.
+    pub fn shutdown_forced(mut self, runtime: Arc<EngineRuntime>) -> Result<(), EngineError> {
+        drop(self.runtime.take());
+        self.owner
+            .take()
+            .expect("the engine is not shut down yet")
+            .shutdown_forced(runtime)
+    }
+
     /// Shuts the engine down within `window`.
     pub fn shutdown_within(mut self, runtime: Arc<EngineRuntime>, window: Duration) -> Result<(), EngineError> {
         drop(self.runtime.take());

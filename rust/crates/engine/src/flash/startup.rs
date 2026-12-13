@@ -20,7 +20,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use euhedral_core::frames::FrameBox;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PooledPinned};
@@ -45,7 +45,7 @@ use crate::residency::experts::{
     ExpertError, ExpertLayout, ExpertStore, FilePartPort, FileRecordSource, HostArena, PartPort, RamTier,
 };
 use crate::residency::loader::{self, LoadOutcome, Ring};
-use crate::runtime::{Core, RuntimeOwner, build};
+use crate::runtime::{Closing, Core, RuntimeOwner, build};
 use crate::startup::{self, read_region};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::sequence::Op;
@@ -158,35 +158,47 @@ impl FlashModel {
     ///
     /// [`FlashEngine::close`]: super::engine::FlashEngine::close
     pub fn shutdown(self, owner: RuntimeOwner, engine_ended: bool) {
-        // Unbounded: the refusal is already logged, and a start that failed has no caller to tell.
-        let _ = self.shutdown_within(owner, engine_ended, Duration::MAX);
+        // The refusal is already logged, and a start that failed has no caller to tell.
+        let bound = self.core.teardown.cancel_bound;
+        let _ = self.shutdown_closing(owner, |_| engine_ended, Closing::within(bound));
     }
 
-    /// [`shutdown`](FlashModel::shutdown) bounded by `window`, as the dense engine's `shutdown_within` is: the cache's
-    /// wait never exceeds it, and when it is spent before the lattice has closed nothing is freed (the model is
-    /// forgotten, its bytes logged) and [`EngineError::Unfinished`] says so. A free that has begun is not interrupted.
-    pub fn shutdown_within(self, owner: RuntimeOwner, engine_ended: bool, window: Duration) -> Result<(), EngineError> {
-        let begun = Instant::now();
-        let bound = window.min(self.core.teardown.cancel_bound);
-        let decided = Release::decide(engine_ended, || {
-            self.held.cache.as_deref().is_none_or(|cache| wait_closed(cache, bound))
-        });
+    /// [`shutdown`](FlashModel::shutdown) as `closing` says. `close_engine` closes the engine's sequence, waiting at
+    /// most the bound it is given for the claim, and answers as [`FlashEngine::close`] does. A graceful close calls it
+    /// first, with what is left of the deadline, then waits for the cache's loads and for the layers until the deadline
+    /// and forces what has not ended; a forced close closes the lattice first, which ends the cache's source and the
+    /// engine's graphs, then calls it with no wait, and frees only if the engine ended and the cache then reports no
+    /// load left. A model that is not freed is forgotten, its bytes logged, and the reason returned as the error.
+    ///
+    /// [`FlashEngine::close`]: super::engine::FlashEngine::close
+    pub fn shutdown_closing(
+        self,
+        owner: RuntimeOwner,
+        close_engine: impl FnOnce(Duration) -> bool,
+        closing: Closing,
+    ) -> Result<(), EngineError> {
+        // A graceful close decides before the lattice closes: the cache's loads end on it.
+        let before = match closing {
+            Closing::Within(_) => Ok(Release::decide(close_engine(closing.left()), || {
+                self.cache_ended(closing.left())
+            })),
+            Closing::Forced => Err(close_engine),
+        };
         let allocated = self.core.teardown.device_bytes.load(Ordering::Acquire);
         let teardown = Arc::clone(&self.core.teardown);
-        // The lattice closes first; `conclude` then frees the model or keeps it, by the window.
-        let result = owner.shutdown_with(move || {
-            conclude(
-                decided,
-                begun,
-                window,
-                allocated,
-                self,
-                FlashModel::release,
-                mem::forget,
-            )
+        let result = owner.shutdown_with(closing, move || {
+            let decided = before.unwrap_or_else(|close_engine| {
+                Release::decide(close_engine(Duration::ZERO), || self.cache_ended(Duration::ZERO))
+            });
+            conclude(decided, allocated, self, FlashModel::release, mem::forget)
         });
         counted(&result, &teardown.device_bytes, allocated);
         result
+    }
+
+    /// Whether the expert cache's loads ended within `bound` (no cache: they did).
+    fn cache_ended(&self, bound: Duration) -> bool {
+        self.held.cache.as_deref().is_none_or(|cache| wait_closed(cache, bound))
     }
 
     #[allow(
@@ -232,16 +244,6 @@ impl Release {
         }
         Release::Free
     }
-
-    /// `self`, unless it frees and the `window` that began at `begun` is spent: a spent window frees nothing.
-    fn within(self, begun: Instant, window: Duration) -> Release {
-        match self {
-            Release::Free if begun.elapsed() >= window => {
-                Release::Keep("the window was spent before the lattice closed")
-            }
-            decided => decided,
-        }
-    }
 }
 
 #[allow(
@@ -253,30 +255,25 @@ fn wait_closed(cache: &ExpertCache, bound: Duration) -> bool {
     cache.close().wait(bound).is_ok()
 }
 
-/// The end of a model's shutdown, once the lattice has closed: `free` when `decided` frees and the `window` that began
-/// at `begun` is not spent, else `keep` (the model is forgotten: its `allocated` bytes stay until the process exits)
-/// and [`EngineError::Unfinished`] says why.
+/// The end of a model's shutdown, once the lattice has closed: `free` when `decided` frees, else `keep` (the model is
+/// forgotten: its `allocated` bytes stay until the process exits) and the error says why.
 fn conclude<M>(
     decided: Release,
-    begun: Instant,
-    window: Duration,
     allocated: u64,
     model: M,
     free: impl FnOnce(M),
     keep: impl FnOnce(M),
 ) -> Result<(), EngineError> {
-    match decided.within(begun, window) {
+    match decided {
         Release::Free => {
             free(model);
             Ok(())
         }
         Release::Keep(why) => {
-            log::error!("{why}: {allocated} bytes of device memory stay allocated until the process exits");
+            let left = format!("{why}; {allocated} bytes of device memory stay allocated until the process exits");
+            log::error!("{left}");
             keep(model);
-            Err(EngineError::Unfinished {
-                window,
-                left: format!("{why}; {allocated} bytes of device memory stay allocated until the process exits"),
-            })
+            Err(EngineError::Runtime(left))
         }
     }
 }

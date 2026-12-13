@@ -5,7 +5,6 @@
 //! are allocated, the weights are uploaded along their chains, and the modules are warmed. The latch is set when the
 //! model is ready, or with the error that stopped it. The calling thread waits for the latch and for nothing else.
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::iter;
@@ -649,49 +648,140 @@ impl Teardown {
         }
     }
 
-    /// Closes the engine's layers from the top down, then the lattice; forces the close from the bottom up when the
-    /// lattice's close has not started within the cancel bound. Idempotent. Waits for the workers: never from a worker.
+    /// [`close_by`](Teardown::close_by) with the cancel bound counted from now. Idempotent. Waits for the workers: never
+    /// from a worker.
     pub fn close(&self) {
+        self.close_by(Closing::within(self.cancel_bound));
+    }
+
+    /// Closes the engine as `closing` says, and reports whether the close was graceful. Idempotent. Waits for the
+    /// workers: never from a worker.
+    ///
+    /// - [`Closing::Within`]: the layers close from the top down; every wait ends at the deadline, and a close that has
+    ///   not reached the lattice by then is forced from the bottom up.
+    /// - [`Closing::Forced`]: the lattice closes first, then each layer drops what it holds; nothing is waited for
+    ///   but the lattice's workers.
+    pub fn close_by(&self, closing: Closing) -> Ended {
+        match closing {
+            Closing::Within(deadline) => self.close_gracefully(deadline),
+            Closing::Forced => {
+                self.close_forcibly();
+                Ended::Forced
+            }
+        }
+    }
+
+    fn close_gracefully(&self, deadline: Instant) -> Ended {
+        let left = || deadline.saturating_duration_since(Instant::now());
         // The quanta of the engine have ended by now (the owner stopped the request first), and the reads still in
         // flight end on the lattice's frames: the reader is closed before the layers are, and its window is freed
         // only with the weights, after both.
-        if let Some(reader) = self.disk.take()
-            && reader.close().wait(self.cancel_bound).is_err()
+        let reader = self.disk.take();
+        if let Some(reader) = &reader
+            && reader.close().wait(left()).is_err()
         {
-            self.disk_stuck.store(true, Ordering::Release);
-            log::error!("the disk reader did not end its reads within {:?}", self.cancel_bound);
+            log::error!("the disk reader did not end its reads before the close's deadline");
         }
         let reached = Handoff::new();
         let signal = Arc::clone(&reached);
         if self.host.on_complete(Box::new(move || signal.send(()))).is_err() {
             log::error!("the lattice's close was asked twice to report its start");
         }
-        let mut held = Vec::new();
-        self.registered.drain_all(|layer| held.push(layer));
-        // The task pool is the last layer above the host runtime.
-        held.push(Arc::clone(&self.tasks) as Arc<dyn Drains>);
+        let held = self.held_layers();
         let layers: VecDeque<_> = held.iter().cloned().collect();
         let host = Arc::clone(&self.host);
-        // The lattice's wait for its queued frames ends with the cancel bound, counted from here.
-        let deadline = Instant::now() + self.cancel_bound;
         drain_in_order(layers, Box::new(move || host.close_gracefully(deadline)));
-        if reached.wait(self.cancel_bound).is_err() {
-            log::error!(
-                "the engine's layers did not end within {:?}: the close is forced",
-                self.cancel_bound
-            );
-            // Bottom up: the lattice first, then each layer drops what it holds, the graphs in the reverse of the
-            // order they were registered, the task pool last.
-            self.host.close();
-            let above = held.len() - 1;
-            for layer in held[..above].iter().rev() {
-                layer.force();
+        let ended = match reached.wait(left()) {
+            Ok(()) => Ended::Graceful,
+            Err(_) => {
+                log::error!("the engine's layers did not end before the close's deadline: the close is forced");
+                self.force_bottom_up(&held);
+                Ended::Forced
             }
-            self.tasks.complete();
-        }
+        };
         self.host.lattice().close_gracefully(Duration::ZERO).wait();
+        self.mark_stuck_if_reading(reader.as_ref());
+        ended
+    }
+
+    fn close_forcibly(&self) {
+        // The reader's reads end on the I/O the lattice's close ends: the close is posted and not waited for, and what
+        // is still in flight once the lattice is closed keeps the window from being freed.
+        let reader = self.disk.take();
+        if let Some(reader) = &reader {
+            drop(reader.close());
+        }
+        let held = self.held_layers();
+        self.force_bottom_up(&held);
+        self.host.lattice().close_gracefully(Duration::ZERO).wait();
+        self.mark_stuck_if_reading(reader.as_ref());
+    }
+
+    /// The window may still be written to when `reader` has a read in flight once the lattice, which ends the reads on
+    /// the I/O, is closed.
+    fn mark_stuck_if_reading(&self, reader: Option<&DiskReader>) {
+        if reader.is_some_and(|reader| reader.reads_in_flight() > 0) {
+            self.disk_stuck.store(true, Ordering::Release);
+            log::error!("the disk reader still has reads in flight after the close");
+        }
+    }
+
+    /// The registered layers, top first, and the task pool last: the layers between the generations and the host runtime.
+    fn held_layers(&self) -> Vec<Arc<dyn Drains>> {
+        let mut held = Vec::new();
+        self.registered.drain_all(|layer| held.push(layer));
+        held.push(Arc::clone(&self.tasks) as Arc<dyn Drains>);
+        held
+    }
+
+    /// The lattice first, then each layer drops what it holds, the graphs in the reverse of the order they were
+    /// registered, the task pool last.
+    fn force_bottom_up(&self, held: &[Arc<dyn Drains>]) {
+        self.host.close();
+        let above = held.len() - 1;
+        for layer in held[..above].iter().rev() {
+            layer.force();
+        }
+        self.tasks.complete();
     }
 }
+
+/// How the owner ends an engine.
+#[derive(Clone, Copy, Debug)]
+pub enum Closing {
+    /// From the top down, each layer once the one above it ended; whatever has not ended by the deadline is forced.
+    Within(Instant),
+    /// From the bottom up, at once: the lattice closes first, then each layer drops what it holds.
+    Forced,
+}
+
+impl Closing {
+    /// A graceful close that ends `window` from now.
+    pub fn within(window: Duration) -> Closing {
+        let now = Instant::now();
+        Closing::Within(now.checked_add(window).unwrap_or(now + NEVER))
+    }
+
+    /// The time left to the deadline: zero when it has passed, and for a forced close.
+    pub fn left(self) -> Duration {
+        match self {
+            Closing::Within(deadline) => deadline.saturating_duration_since(Instant::now()),
+            Closing::Forced => Duration::ZERO,
+        }
+    }
+}
+
+/// How a close ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// Every layer drained and reported it was empty before the lattice closed.
+    Graceful,
+    /// The close was forced: by the owner, or because a layer had not ended by the deadline.
+    Forced,
+}
+
+/// A deadline far enough off to never be reached, for a window too large to add to the clock.
+const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
 impl fmt::Debug for Teardown {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -729,13 +819,19 @@ impl RuntimeOwner {
         RuntimeOwner { teardown: None }
     }
 
-    /// Stops an engine that is not an [`EngineRuntime`]: closes the task pool and the lattice, waiting for the workers,
-    /// then runs `free`, which frees the device memory the engine holds (it may wait for the device). Call it from the
-    /// thread that started the engine, once no frame is running.
-    pub(crate) fn shutdown_with<R>(mut self, free: impl FnOnce() -> R) -> R {
+    /// [`idle`](RuntimeOwner::idle), for tests of crates above the engine.
+    #[cfg(any(test, feature = "test-oracles"))]
+    pub fn idle_for_tests() -> RuntimeOwner {
+        RuntimeOwner::idle()
+    }
+
+    /// Stops an engine that is not an [`EngineRuntime`]: closes the task pool and the lattice as `closing` says,
+    /// waiting for the workers, then runs `free`, which frees the device memory the engine holds (it may wait for the
+    /// device). Call it from the thread that started the engine, once no frame is running.
+    pub(crate) fn shutdown_with<R>(mut self, closing: Closing, free: impl FnOnce() -> R) -> R {
         let teardown = self.teardown.take();
         if let Some(teardown) = &teardown {
-            teardown.close();
+            teardown.close_by(closing);
         }
         let freed = free();
         if let Some(teardown) = &teardown {
@@ -748,18 +844,46 @@ impl RuntimeOwner {
     /// `runtime`. Call it from the thread that started the engine, once no frame is running. It fails, leaving the
     /// device memory allocated until the process exits (and logging how much), if another handle to `runtime` is
     /// alive.
-    pub fn shutdown(mut self, runtime: Arc<EngineRuntime>) -> Result<(), EngineError> {
-        let teardown = self.teardown.take();
-        let bound = teardown
+    pub fn shutdown(self, runtime: Arc<EngineRuntime>) -> Result<(), EngineError> {
+        let bound = self
+            .teardown
             .as_ref()
             .map_or(OPERATION_BOUND, |teardown| teardown.cancel_bound);
-        // The running request ends on the lattice's workers, so before the lattice closes.
-        let mut stopped = runtime.generations.stop(bound);
-        if let Some(teardown) = &teardown {
-            teardown.close();
-            // A read that did not end would write into the window after it is freed.
-            stopped &= !teardown.disk_stuck();
-        }
+        self.shutdown_closing(runtime, Closing::within(bound))
+    }
+
+    /// [`shutdown`](RuntimeOwner::shutdown) with every wait ended `window` from now: the running request is given the
+    /// window to end, the layers close from the top down within what is left of it, and a close that has not reached
+    /// the lattice by then is forced from the bottom up. The memory is freed when the close finishes, unless the device
+    /// may still be using it (a request did not end, a read of the disk window did not end, another handle to the
+    /// runtime is alive): then it stays allocated until the process exits, the reason is logged and the error returned.
+    pub fn shutdown_within(self, runtime: Arc<EngineRuntime>, window: Duration) -> Result<(), EngineError> {
+        self.shutdown_closing(runtime, Closing::within(window))
+    }
+
+    /// Stops the engine at once, from the bottom up: the running request is cancelled and not waited for, the lattice
+    /// closes, then each layer drops what it holds. The memory is freed when the close finishes, unless the device may
+    /// still be using it (as for [`shutdown_within`](RuntimeOwner::shutdown_within)); a request that ran is one of
+    /// those reasons, since it cannot end once the lattice is closed.
+    pub fn shutdown_forced(self, runtime: Arc<EngineRuntime>) -> Result<(), EngineError> {
+        self.shutdown_closing(runtime, Closing::Forced)
+    }
+
+    fn shutdown_closing(mut self, runtime: Arc<EngineRuntime>, closing: Closing) -> Result<(), EngineError> {
+        let teardown = self.teardown.take();
+        let stopped = match closing {
+            Closing::Within(_) => {
+                // The running request ends on the lattice's workers, so before the lattice closes.
+                let ended = runtime.generations.stop(closing.left());
+                // A read that did not end would write into the window after it is freed.
+                let clear = teardown.as_ref().is_none_or(|teardown| {
+                    teardown.close_by(closing);
+                    !teardown.disk_stuck()
+                });
+                ended && clear
+            }
+            Closing::Forced => close_forced(&runtime.generations, teardown.as_deref()),
+        };
         if !stopped {
             // A quantum may still be in flight: nothing it uses is freed. The runtime is forgotten, not dropped, because
             // dropping it frees the sequence's buffers, which waits for the device.
@@ -768,7 +892,7 @@ impl RuntimeOwner {
             }
             mem::forget(runtime);
             return Err(EngineError::Runtime(
-                "a generation did not end after its cancel: the device memory stays allocated until the process exits"
+                "a generation or a read of the disk did not end: the device memory stays allocated until the process exits"
                     .to_string(),
             ));
         }
@@ -793,28 +917,37 @@ impl RuntimeOwner {
     }
 }
 
-/// Stops an engine within `window`: `close` runs (it waits for the workers, up to the lattice's own timeout), and when
-/// the window is spent by then, `free` does not run and `left` says what stays. A `free` that has begun is not
-/// Stops an engine within `window`: `close` runs (it waits for the workers, up to the lattice's own close timeout, which
-/// the start fixed: a `window` shorter than that is not shortened by it, and the free is skipped when the close spent
-/// the window, whatever the two values are). When the window is spent, `keep` (the runtime and the teardown share) is
-/// forgotten and not dropped, because dropping a runtime frees its sequence's buffers, which waits for the device;
-/// the process is ending, and `left` says what stays. A `free` that has begun is not interrupted.
-fn stop_within<T>(
-    window: Duration,
-    keep: T,
-    close: impl FnOnce(&T),
-    free: impl FnOnce(T) -> Result<(), EngineError>,
-    left: impl FnOnce(&T) -> String,
-) -> Result<(), EngineError> {
-    let begun = Instant::now();
-    close(&keep);
-    if begun.elapsed() >= window {
-        let left = left(&keep);
-        mem::forget(keep);
-        return Err(EngineError::Unfinished { window, left });
+/// The requests of a runtime, as its owner's forced close sees them.
+pub(crate) trait Requests {
+    /// Refuses new requests and tells the running ones to cancel, without waiting for any.
+    fn refuse_and_cancel(&self);
+
+    /// Whether nothing runs right now; nothing is waited for.
+    fn idle_now(&self) -> bool;
+}
+
+impl Requests for Generations {
+    fn refuse_and_cancel(&self) {
+        Generations::refuse_and_cancel(self);
     }
-    free(keep)
+
+    fn idle_now(&self) -> bool {
+        Generations::idle_now(self)
+    }
+}
+
+/// The owner's forced close, bottom up: `requests` are told to cancel while the lattice still runs the frames that end
+/// them, then `teardown` closes the lattice and its layers drop what they hold, and only then are the requests looked
+/// at: nothing runs on the lattice any more, so requests that are idle are idle for good. Returns whether what the
+/// requests and the disk reader use may be freed: the requests are idle and no read of the disk is in flight. Waits for
+/// the lattice's workers: never from a worker.
+fn close_forced(requests: &impl Requests, teardown: Option<&Teardown>) -> bool {
+    requests.refuse_and_cancel();
+    let stuck = teardown.is_some_and(|teardown| {
+        teardown.close_by(Closing::Forced);
+        teardown.disk_stuck()
+    });
+    requests.idle_now() && !stuck
 }
 
 /// Frees a runtime that arrived after its start was abandoned: the arrival carries the release. It runs in the task
@@ -841,82 +974,6 @@ impl Teardown {
                 "{bytes} bytes of device memory stay allocated until the process exits: the engine was not shut down"
             );
         }
-    }
-}
-
-impl RuntimeOwner {
-    /// [`shutdown`](RuntimeOwner::shutdown) bounded by `window`: it returns once the window is spent, saying what it
-    /// did not do (`EngineError::Unfinished`), and the device memory it did not free stays allocated until the
-    /// process exits (the runtime is forgotten, not dropped, so nothing waits for the device). The lattice's close is
-    /// bounded by the timeout given to [`EngineRuntime::start_with`], else RustEE's default; when it spends the
-    /// window, the device memory is not freed. A free that has begun is not interrupted.
-    pub fn shutdown_within(mut self, runtime: Arc<EngineRuntime>, window: Duration) -> Result<(), EngineError> {
-        let teardown = self.teardown.take();
-        let stopped = Cell::new(true);
-        stop_within(
-            window,
-            (runtime, teardown),
-            |(runtime, teardown)| {
-                // The running request ends on the lattice's workers, so before the lattice closes.
-                let bound = teardown
-                    .as_ref()
-                    .map_or(window, |teardown| window.min(teardown.cancel_bound));
-                stopped.set(runtime.generations.stop(bound));
-                if let Some(teardown) = teardown {
-                    teardown.close();
-                    if teardown.disk_stuck() {
-                        stopped.set(false);
-                    }
-                }
-            },
-            |(runtime, teardown)| {
-                match stopped.get() {
-                    false => {
-                        // A quantum may still be in flight: nothing it uses is freed, and dropping the runtime would.
-                        if let Some(teardown) = &teardown {
-                            teardown.log_leak();
-                        }
-                        mem::forget(runtime);
-                        Err(EngineError::Runtime(
-                            "a generation did not end after its cancel: the device memory stays allocated until the \
-                         process exits"
-                                .to_string(),
-                        ))
-                    }
-                    true => Ok((runtime, teardown)),
-                }
-                .and_then(|(runtime, teardown)| match Arc::try_unwrap(runtime) {
-                    Ok(runtime) => {
-                        runtime.release();
-                        if let Some(teardown) = &teardown {
-                            teardown.device_bytes.store(0, Ordering::Release);
-                        }
-                        Ok(())
-                    }
-                    Err(_) => {
-                        if let Some(teardown) = &teardown {
-                            teardown.log_leak();
-                        }
-                        Err(EngineError::Runtime(
-                        "another handle to the runtime is alive: its device memory stays allocated until the process \
-                         exits"
-                            .to_string(),
-                    ))
-                    }
-                })
-            },
-            |(_, teardown)| {
-                let bytes = teardown
-                    .as_ref()
-                    .map_or(0, |teardown| teardown.device_bytes.load(Ordering::Acquire));
-                let what = if stopped.get() {
-                    "the lattice was still closing"
-                } else {
-                    "a generation did not end after its cancel"
-                };
-                format!("{what}; {bytes} bytes of device memory stay allocated until the process exits")
-            },
-        )
     }
 }
 
@@ -1498,11 +1555,9 @@ mod owner_tests;
     reason = "the fake port's reads are shared between the test and the closures the reader is given"
 )]
 mod tests {
-    use std::cell::Cell;
     use std::fs;
     use std::io;
     use std::path::PathBuf;
-    use std::rc::Rc;
     use std::sync::Mutex;
     use std::thread;
 
@@ -1965,63 +2020,15 @@ mod tests {
         assert!(teardown.disk_stuck(), "the window may still be written to");
     }
 
-    /// A stand-in for the runtime that counts its drops.
-    struct Counted(Rc<Cell<usize>>);
-
-    impl Drop for Counted {
-        fn drop(&mut self) {
-            self.0.set(self.0.get() + 1);
-        }
-    }
-
     #[test]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test stands for a close that outlasts its window"
-    )]
-    fn a_close_that_spends_the_window_skips_the_free_drops_nothing_and_says_what_is_left() {
-        let freed = Cell::new(false);
-        let drops = Rc::new(Cell::new(0));
-        // Timing-based on purpose: the window is wall time and the closer must really overrun it (the sleep is longer).
-        let window = Duration::from_millis(20);
-        let result = stop_within(
-            window,
-            Counted(Rc::clone(&drops)),
-            |_| thread::sleep(Duration::from_millis(40)),
-            |_| {
-                freed.set(true);
-                Ok(())
-            },
-            |_| "7 bytes stay".to_owned(),
-        );
-        assert!(!freed.get());
-        assert_eq!(drops.get(), 0, "the runtime is left undropped");
-        match result {
-            Err(EngineError::Unfinished { window: reported, left }) => {
-                assert_eq!(reported, window);
-                assert_eq!(left, "7 bytes stay");
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_close_within_the_window_goes_on_to_free() {
-        let freed = Cell::new(false);
-        let drops = Rc::new(Cell::new(0));
-        let result = stop_within(
-            Duration::from_secs(60),
-            Counted(Rc::clone(&drops)),
-            |_| {},
-            |kept| {
-                freed.set(true);
-                drop(kept);
-                Ok(())
-            },
-            |_| unreachable!("nothing is left"),
-        );
-        assert!(result.is_ok());
-        assert!(freed.get());
-        assert_eq!(drops.get(), 1);
+    fn a_forced_close_with_a_read_in_flight_marks_the_disk_stuck_and_one_without_does_not() {
+        let (teardown, reader, reads) = teardown_with_disk(Duration::from_secs(10));
+        let _failures = read_of_one_use(&reader);
+        assert_eq!(reads.0.lock().unwrap().len(), 1);
+        teardown.close_by(Closing::Forced);
+        assert!(teardown.disk_stuck(), "the window may still be written to");
+        let (clean, _reader, _reads) = teardown_with_disk(Duration::from_secs(10));
+        clean.close_by(Closing::Forced);
+        assert!(!clean.disk_stuck(), "no read was in flight");
     }
 }

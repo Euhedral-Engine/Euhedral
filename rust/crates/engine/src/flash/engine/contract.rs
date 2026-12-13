@@ -108,7 +108,7 @@ fn a_first_quantum_that_cannot_start_is_told_to_the_listener() {
 #[test]
 fn an_idle_engine_closes_and_frees_its_stepper() {
     let (engine, dropped, _queue) = engine(false);
-    assert!(engine.close());
+    assert!(engine.close(Duration::from_secs(60)));
     assert!(dropped.load(Ordering::SeqCst), "the stepper was not freed");
 }
 
@@ -117,7 +117,10 @@ fn an_engine_with_a_request_in_flight_keeps_its_stepper_when_closed() {
     let (engine, dropped, _queue) = engine(false);
     let told = Arc::new(Mutex::new(Vec::new()));
     assert!(engine.generate(request(&told), CancelHandle::default()).is_ok());
-    assert!(!engine.close(), "a close with a request in flight reported success");
+    assert!(
+        !engine.close(Duration::ZERO),
+        "a close with a request in flight reported success"
+    );
     assert!(
         !dropped.load(Ordering::SeqCst),
         "the stepper was freed under the running quantum"

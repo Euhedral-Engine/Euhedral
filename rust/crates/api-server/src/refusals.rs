@@ -3,7 +3,7 @@
 
 use euhedral_inference_api_protocol::ApiError;
 use euhedral_inference_api_protocol::generation::GenerationRequest;
-use euhedral_inference_engine::sampling::{SamplingConfig, SamplingError};
+use euhedral_inference_model::sampling::{SamplingConfig, SamplingError};
 
 /// What the engine's sampler refuses of the request's sampling, as the surface's error. The mappers validate the
 /// ranges the API documents, so this answers only for a value the sampler cannot take (not finite).

@@ -8,17 +8,25 @@
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
-use euhedral_core::frames::Frame;
+use std::str::from_utf8;
+
+use euhedral_core::frames::FrameError;
+use euhedral_core::frames::FrameHeader;
 use euhedral_inference_api_protocol::{ApiError, Surface};
-use euhedral_net::{Handler, Method, Request, Responder, Response, no_work};
+use euhedral_net::{
+    CommunicationMethod, DetachedResponder, ErrorReply, ErrorReplyContext, ErrorReplyFormatter, HeaderValue,
+    HttpService, KnownHeader, Method, PieceChain, RequestHead, RouteDecision, ServerInbound, ServerResponder,
+};
 
 use crate::answer::Answerer;
 use crate::backend::Backend;
+use crate::endpoint::Endpoint;
 use crate::health;
+use crate::http_reply::{Reply, error_reply, head_of, json, reply};
 use crate::limits::Limits;
 use crate::metrics::{CONTENT_TYPE as METRICS_TYPE, Metrics, RequestTimer, Uri};
 use crate::models::Served;
-use crate::planning::{Endpoint, Planner};
+use crate::planning::Planner;
 
 const JSON: &str = "application/json";
 
@@ -269,16 +277,32 @@ impl Media {
     }
 }
 
-/// The JSON reply with `status`.
-pub(crate) fn json(status: u16, body: Vec<u8>) -> Response {
-    Response::with_status(status)
-        .header("Content-Type", JSON)
-        .with_body(body)
-}
+/// Formats the replies the transport makes itself (a malformed request, a body that took too long or is too large, a
+/// handler that failed) as the API's error of the surface the request addressed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ApiErrors;
 
-/// The reply that carries `error` in the format of `surface`.
-pub fn error_response(error: &ApiError, surface: Surface) -> Response {
-    json(error.status_on(surface), error.body(surface))
+impl ErrorReplyFormatter for ApiErrors {
+    fn format_error(&self, ctx: &ErrorReplyContext<'_>) -> ErrorReply {
+        let surface = ctx
+            .request_head
+            .map_or(Surface::OpenAi, |head| Surface::of_path(path_of(head)));
+        let error = match ctx.status {
+            413 => ApiError::request_too_large(),
+            500 => ApiError::server_error(),
+            503 => ApiError::unavailable("The server is unavailable."),
+            status => ApiError::framework(status, None),
+        };
+        let mut headers = euhedral_net::HeaderList::new();
+        if let Ok(value) = HeaderValue::from_static(JSON) {
+            headers.push(KnownHeader::ContentType, value);
+        }
+        ErrorReply {
+            status: error.status_on(surface),
+            headers,
+            body: PieceChain::single(error.body(surface).into()),
+        }
+    }
 }
 
 /// The answer of every route that needs no generation; the others are planned here and answered by the answerer.
@@ -323,112 +347,108 @@ impl Router {
         }
     }
 
-    /// The path of `request` without its query, and the surface that answers its errors.
-    fn locate(request: &Request) -> (&str, Surface) {
-        let target = request.target.as_str();
-        // An absolute-form target is the path after its authority.
-        let target = target
-            .strip_prefix("http://")
-            .or_else(|| target.strip_prefix("https://"))
-            .map_or(target, |rest| rest.find('/').map_or("/", |at| &rest[at..]));
-        let path = target.split(['?', '#']).next().unwrap_or(target);
-        (path, Surface::of_path(path))
-    }
-
-    /// The whole answer to `request`, or the work that answers it: the first frame of the chain of a generating
-    /// route whose request passed the checks made before its body is read.
-    fn route(&self, request: Request, reply: Responder) -> Box<dyn Frame> {
-        let (path, surface) = Router::locate(&request);
-        let method = request.method.as_str();
+    /// The whole answer to a request of the routes that need no generation, or the work that plans one that does.
+    fn route(&self, head: &RequestHead, body: &PieceChain, responder: &mut ServerResponder) {
+        let path = path_of(head);
+        let surface = Surface::of_path(path);
+        let method = head.method.as_str();
         let timer = Arc::new(RequestTimer::start(
             self.metrics.clone(),
             uri_of(path),
-            request.method.clone(),
+            head.method.clone(),
         ));
-        let response = match resolve(&request.method, path) {
-            Resolution::NotFound => error_response(&ApiError::unknown_url(method, path), surface),
-            Resolution::MethodNotAllowed => error_response(&ApiError::method_not_supported(method), surface),
-            Resolution::Options(allow) => Response::with_status(200).header("Allow", allow),
+        let reply = match resolve(&head.method, path) {
+            Resolution::NotFound => error_reply(&ApiError::unknown_url(method, path), surface),
+            Resolution::MethodNotAllowed => error_reply(&ApiError::method_not_supported(method), surface),
+            Resolution::Options(allow) => options(allow),
             Resolution::Found(Route::ChatCompletions) => {
-                return self.generating(Some(Endpoint::ChatCompletions), request, reply, surface, timer);
+                return self.generating(Some(Endpoint::ChatCompletions), head, body, responder, surface, timer);
             }
             Resolution::Found(Route::Messages) => {
-                return self.generating(Some(Endpoint::Messages), request, reply, surface, timer);
+                return self.generating(Some(Endpoint::Messages), head, body, responder, surface, timer);
             }
             Resolution::Found(Route::Responses) => {
-                return self.generating(Some(Endpoint::Responses), request, reply, surface, timer);
+                return self.generating(Some(Endpoint::Responses), head, body, responder, surface, timer);
             }
             Resolution::Found(Route::CountTokens) => {
-                return self.generating(None, request, reply, surface, timer);
+                return self.generating(None, head, body, responder, surface, timer);
             }
-            Resolution::Found(route) => self.serve(route, &request, surface),
+            Resolution::Found(route) => self.serve(route, head, surface),
         };
-        timer.finish(response.status);
-        reply.send(response);
-        no_work()
+        timer.finish(reply.head.status);
+        drop(responder.respond(reply.head, reply.body));
     }
 
-    /// The first frame of a generating route's chain once the checks made before the body is read pass, or the error
+    /// Plans a generating route's request once the checks made before the body is planned pass, or answers the error
     /// that ends the request. `endpoint` `None` counts the tokens of a Messages request.
     fn generating(
         &self,
         endpoint: Option<Endpoint>,
-        request: Request,
-        reply: Responder,
+        head: &RequestHead,
+        body: &PieceChain,
+        responder: &mut ServerResponder,
         surface: Surface,
         timer: Arc<RequestTimer>,
-    ) -> Box<dyn Frame> {
-        if let Err(error) = self.check_generating(&request) {
-            let response = error_response(&error, surface);
-            timer.finish(response.status);
-            reply.send(response);
-            return no_work();
+    ) {
+        let body = bytes_of(body);
+        if let Err(error) = self.check_generating(head, body.len()) {
+            let reply = error_reply(&error, surface);
+            timer.finish(reply.head.status);
+            drop(responder.respond(reply.head, reply.body));
+            return;
         }
+        // A request that was cancelled has nobody to answer.
+        let Some(detached) = responder.take() else {
+            return;
+        };
         match endpoint {
             Some(endpoint) => {
                 let arrived = self.answerer.now();
                 let answerer = self.answerer.clone();
-                self.planner.plan(
+                let first = self.planner.plan(
                     endpoint,
-                    request.body,
+                    body,
                     Box::new(move |planned| match planned {
-                        Ok(planned) => answerer.answer(planned, reply, surface, arrived, timer),
+                        Ok(planned) => answerer.answer(planned, detached, surface, arrived, timer),
                         Err(error) => {
                             answerer.planning_failed(endpoint, &error);
-                            let response = error_response(&error, surface);
-                            timer.finish(response.status);
-                            reply.send(response);
+                            fail(detached, &error, surface, &timer);
                         }
                     }),
-                )
+                );
+                self.planner.publish(first);
             }
-            None => self.planner.count_tokens(
-                request.body,
-                Box::new(move |counted| {
-                    let response = match counted {
-                        Ok(tokens) => json(200, format!("{{\"input_tokens\":{tokens}}}").into_bytes()),
-                        Err(error) => error_response(&error, surface),
-                    };
-                    timer.finish(response.status);
-                    reply.send(response);
-                }),
-            ),
+            None => {
+                let first = self.planner.count_tokens(
+                    body,
+                    Box::new(move |counted| match counted {
+                        Ok(tokens) => {
+                            let reply = json(200, format!("{{\"input_tokens\":{tokens}}}").into_bytes());
+                            timer.finish(reply.head.status);
+                            let mut detached = detached;
+                            drop(detached.respond(reply.head, reply.body));
+                        }
+                        Err(error) => fail(detached, &error, surface, &timer),
+                    }),
+                );
+                self.planner.publish(first);
+            }
         }
     }
 
-    fn serve(&self, route: Route, request: &Request, surface: Surface) -> Response {
-        let anthropic_form = request.headers.contains("anthropic-version");
+    fn serve(&self, route: Route, head: &RequestHead, surface: Surface) -> Reply {
+        let anthropic_form = head.headers.get_str("anthropic-version").is_some();
         match route {
             Route::Health => {
-                if let Some(refusal) = refuse_accept(request, &[JSON]) {
-                    return error_response(&refusal, surface);
+                if let Some(refusal) = refuse_accept(head, &[JSON]) {
+                    return error_reply(&refusal, surface);
                 }
                 let (status, body) = health::report(self.backend.is_available(), self.backend.model_id());
                 json(status, body.into_bytes())
             }
             Route::Metrics => {
-                if let Some(refusal) = refuse_accept(request, &[METRICS_TYPE]) {
-                    return error_response(&refusal, surface);
+                if let Some(refusal) = refuse_accept(head, &[METRICS_TYPE]) {
+                    return error_reply(&refusal, surface);
                 }
                 let counts = self.answerer.counts();
                 self.metrics.set_queue(counts.active, counts.waiting);
@@ -440,13 +460,11 @@ impl Router {
                     now_ms,
                 );
                 text.push_str(&self.metrics.render_platform(now_ms));
-                Response::with_status(200)
-                    .header("Content-Type", METRICS_TYPE)
-                    .with_body(text.into_bytes())
+                reply(200, METRICS_TYPE, text.into_bytes())
             }
             Route::Models => {
-                if let Some(refusal) = refuse_accept(request, &MODEL_TYPES) {
-                    return error_response(&refusal, surface);
+                if let Some(refusal) = refuse_accept(head, &MODEL_TYPES) {
+                    return error_reply(&refusal, surface);
                 }
                 json(
                     200,
@@ -454,23 +472,23 @@ impl Router {
                 )
             }
             Route::Model(name) => match self.served.one(self.backend.model_id(), &name, anthropic_form) {
-                Some(body) => match refuse_accept(request, &MODEL_TYPES) {
-                    Some(refusal) => error_response(&refusal, surface),
+                Some(body) => match refuse_accept(head, &MODEL_TYPES) {
+                    Some(refusal) => error_reply(&refusal, surface),
                     None => json(200, body.into_bytes()),
                 },
-                None => error_response(&ApiError::model_not_found(&name), surface),
+                None => error_reply(&ApiError::model_not_found(&name), surface),
             },
             // The generating routes are started by `route`, which has the body's owner and the responder.
             Route::ChatCompletions | Route::Messages | Route::CountTokens | Route::Responses => {
-                error_response(&ApiError::server_error(), surface)
+                error_reply(&ApiError::server_error(), surface)
             }
         }
     }
 
     /// The checks every generating route makes before it reads the body, in the order a client sees their errors: type, size, readiness.
-    fn check_generating(&self, request: &Request) -> Result<(), ApiError> {
-        require_json(request)?;
-        self.limits.check_body(request.body.len())?;
+    fn check_generating(&self, head: &RequestHead, body_bytes: usize) -> Result<(), ApiError> {
+        require_json(head)?;
+        self.limits.check_body(body_bytes)?;
         if !self.backend.is_available() {
             return Err(ApiError::engine_unavailable("inference engine is shutting down"));
         }
@@ -479,8 +497,13 @@ impl Router {
 }
 
 /// 415 unless the request's content type is `application/json`. A missing or empty header is read as no type at all.
-fn require_json(request: &Request) -> Result<(), ApiError> {
-    let Some(text) = request.headers.get("content-type").filter(|text| !text.is_empty()) else {
+fn require_json(head: &RequestHead) -> Result<(), ApiError> {
+    let Some(text) = head
+        .headers
+        .get_known(KnownHeader::ContentType)
+        .map(text_of)
+        .filter(|text| !text.is_empty())
+    else {
         return Err(ApiError::unsupported_media_type("null"));
     };
     let Some(media) = media_type(text) else {
@@ -495,8 +518,8 @@ fn require_json(request: &Request) -> Result<(), ApiError> {
 
 /// 406 when `Accept` allows none of `produces`; an absent or empty `Accept` allows everything, and one that cannot be
 /// read is refused too.
-fn refuse_accept(request: &Request, produces: &[&str]) -> Option<ApiError> {
-    let lines: Vec<&str> = request.headers.get_all("accept").collect();
+fn refuse_accept(head: &RequestHead, produces: &[&str]) -> Option<ApiError> {
+    let lines: Vec<&str> = head.headers.get_all_known(KnownHeader::Accept).map(text_of).collect();
     let mut accepted = Vec::new();
     for item in tokenize(&lines.join(",")) {
         if item.trim().is_empty() {
@@ -517,16 +540,89 @@ fn refuse_accept(request: &Request, produces: &[&str]) -> Option<ApiError> {
     (!fits).then(|| ApiError::not_acceptable(produces))
 }
 
-/// The server's handler: answers a request at once, or returns the first frame of the chain that plans it.
-impl Handler for Router {
-    fn handle(&self, request: Request, reply: Responder) -> Box<dyn Frame> {
-        self.route(request, reply)
+/// The text of a header value; one that is not UTF-8 reads as empty.
+fn text_of(value: &HeaderValue) -> &str {
+    from_utf8(value.as_bytes()).unwrap_or("")
+}
+
+/// The path of a request without its query. An absolute-form target is the path after its authority.
+fn path_of(head: &RequestHead) -> &str {
+    let target = from_utf8(head.target.as_slice()).unwrap_or("/");
+    let target = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+        .map_or(target, |rest| rest.find('/').map_or("/", |at| &rest[at..]));
+    target.split(['?', '#']).next().unwrap_or(target)
+}
+
+/// The bytes of a body.
+fn bytes_of(body: &PieceChain) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(body.len_bytes());
+    for piece in body.iter() {
+        bytes.extend_from_slice(piece.as_slice());
+    }
+    bytes
+}
+
+/// The answer to `OPTIONS`: 200 with `Allow`.
+fn options(allow: &'static str) -> Reply {
+    let mut head = head_of(200, JSON);
+    head.headers.clear();
+    if let Ok(value) = HeaderValue::from_static(allow) {
+        head.headers.push(KnownHeader::Allow, value);
+    }
+    Reply {
+        head,
+        body: PieceChain::empty(),
+    }
+}
+
+/// Answers `error` on `surface` through `responder`, whose request ended with it.
+fn fail(mut responder: DetachedResponder, error: &ApiError, surface: Surface, timer: &RequestTimer) {
+    let reply = error_reply(error, surface);
+    timer.finish(reply.head.status);
+    drop(responder.respond(reply.head, reply.body));
+}
+
+/// The server's service: answers a request at once, or hands it to the chain that plans it.
+impl HttpService for Router {
+    /// Every request is handled here, so that a refusal (404, 405, 415, 413, 503) is the API's JSON error made after
+    /// the body was read, and the connection stays usable. The transport reads at most the body limit.
+    fn classify(&self, head: &RequestHead) -> RouteDecision {
+        let method = match route_of(path_of(head)) {
+            Some((Route::ChatCompletions | Route::Messages | Route::Responses, _)) => CommunicationMethod::ServerStream,
+            _ => CommunicationMethod::SingleResponse,
+        };
+        RouteDecision::Handle {
+            method,
+            ordered: false,
+            max_body_bytes: Some(self.limits.transport_body_bytes()),
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        if let ServerInbound::Request { head, body, .. } = inbound {
+            self.route(head, body, responder);
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use euhedral_net::Piece;
+
     use super::*;
+
+    fn accept(text: &str) -> HeaderValue {
+        HeaderValue::from_bytes(text.as_bytes()).expect("a header value")
+    }
 
     #[test]
     fn a_path_resolves_to_its_route_by_method() {
@@ -590,9 +686,9 @@ mod tests {
 
     /// Whether `Accept: header` (none: no header) lets a route that produces `produces` answer.
     fn allows(header: Option<&str>, produces: &[&str]) -> Result<bool, String> {
-        let mut request = Request::new(Method::Get, "/");
+        let mut request = RequestHead::new(Method::Get, Piece::from_static(b"/"));
         if let Some(header) = header {
-            request = request.header("Accept", header);
+            request.headers.push(KnownHeader::Accept, accept(header));
         }
         match refuse_accept(&request, produces) {
             None => Ok(true),
@@ -644,9 +740,9 @@ mod tests {
 
     #[test]
     fn several_accept_lines_are_one_list() {
-        let request = Request::new(Method::Get, "/")
-            .header("Accept", "text/plain")
-            .header("Accept", "application/json");
+        let mut request = RequestHead::new(Method::Get, Piece::from_static(b"/"));
+        request.headers.push(KnownHeader::Accept, accept("text/plain"));
+        request.headers.push(KnownHeader::Accept, accept("application/json"));
         assert!(refuse_accept(&request, &[JSON]).is_none());
     }
 

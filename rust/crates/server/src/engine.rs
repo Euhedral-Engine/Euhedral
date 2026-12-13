@@ -3,13 +3,13 @@
 
 use std::env::current_exe;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_inference_api_server::engine_backend::start;
 use euhedral_inference_api_server::{EngineHost, StartError as EngineStartError};
 use euhedral_inference_settings::{Auto, Settings};
 
-use crate::{StartError, Started};
+use crate::{Close, StartError, Started};
 
 /// What the engine's start waits for the engine to load: no limit in practice (the
 /// operator stops a start that hangs). A bounded value because the wait takes a duration.
@@ -85,9 +85,16 @@ fn started(host: EngineHost) -> Started {
     Started {
         lattice: host.lattice().clone(),
         backend: host.backend(),
+        io: host.runtime().map(|runtime| runtime.io().clone()),
         // The engine's shutdown closes the backend, then the lattice, and returns when the device memory is freed or
-        // `server.shutdown-timeout` is spent, saying what it left.
-        shutdown: Box::new(move |window| host.shutdown(window).map_err(|error| error.to_string())),
+        // the engine says why it was kept.
+        shutdown: Box::new(move |close| {
+            match close {
+                Close::Graceful(deadline) => host.shutdown(deadline.saturating_duration_since(Instant::now())),
+                Close::Forced => host.shutdown_forced(),
+            }
+            .map_err(|error| error.to_string())
+        }),
     }
 }
 

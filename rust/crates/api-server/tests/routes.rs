@@ -8,11 +8,12 @@
 
 mod common;
 
-use common::{Fixture, Raw, assert_json, headers, small_limits, text};
+use common::{Fixture, Raw, assert_json, headers, once, small_limits, text};
 use euhedral_core::generics::LatticeSource;
+use euhedral_graph::Clock;
 use euhedral_inference_api_server::scripted::ScriptedBackend;
-use euhedral_inference_api_server::{ApiConfig, RequestDefaults, once, start};
-use euhedral_io::AsyncIo;
+use euhedral_inference_api_server::{ApiConfig, RequestDefaults, start};
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 use euhedral_net::Method;
 use std::sync::mpsc::channel;
 
@@ -280,11 +281,14 @@ fn a_body_over_the_limit_is_413_with_the_json_error() {
 }
 
 #[test]
-fn a_body_far_over_the_limit_is_refused_by_the_transport_with_no_body() {
+fn a_body_far_over_the_limit_is_refused_by_the_transport_with_the_json_error() {
     let fixture = Fixture::start();
     let response = fixture.post("/v1/chat/completions", JSON, &"x".repeat(64 + 1024 + 1));
-    assert_eq!(response.status, 413);
-    assert!(response.body.is_empty());
+    assert_json(
+        &response,
+        413,
+        r#"{"error":{"message":"The chat completion request body exceeds the configured size limit.","type":"invalid_request_error","param":null,"code":"request_too_large"}}"#,
+    );
     fixture.finish();
 }
 
@@ -326,7 +330,7 @@ fn stop_ends_the_server_and_refuses_new_connections() {
     assert_eq!(fixture.get("/health").status, 200);
     fixture.stop();
     assert!(fixture.try_call(&Fixture::req(Method::Get, "/health")).is_err());
-    assert_eq!(fixture.server.counters().open, 0);
+    assert_eq!(fixture.server.counters().active_connections(), 0);
     fixture.finish_after_stop();
 }
 
@@ -334,27 +338,28 @@ fn stop_ends_the_server_and_refuses_new_connections() {
 fn stop_with_an_idle_connection_open_closes_it() {
     let fixture = Fixture::start();
     let mut idle = Raw::connect(fixture.addr);
-    fixture.wait_open(1);
+    // The answer shows the server has taken the connection, which then idles on keep-alive.
+    idle.send("GET /health HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert!(idle.read_until("\"engine\"").starts_with("HTTP/1.1 200"));
     fixture.stop();
     assert!(idle.closed_by_server(), "the idle connection stayed open");
-    assert_eq!(fixture.server.counters().open, 0);
+    assert_eq!(fixture.server.counters().active_connections(), 0);
     fixture.finish_after_stop();
 }
 
 #[test]
-fn stop_with_a_request_half_received_closes_the_connection() {
+fn a_forced_stop_with_a_request_half_received_closes_the_connection() {
     let fixture = Fixture::start();
     let mut partial = Raw::connect(fixture.addr);
     partial.send("POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{\"a\"");
-    fixture.wait_open(1);
-    // The head and a part of the body are in: the request is waiting for the rest of its body.
-    fixture.stop();
+    // The head and a part of the body are in (or on their way): the request is waiting for the rest of its body.
+    fixture.stop_now();
     assert_eq!(
         partial.read_to_close().as_deref(),
         Some(""),
         "the half-received request kept its connection or was answered"
     );
-    assert_eq!(fixture.server.counters().open, 0);
+    assert_eq!(fixture.server.counters().active_connections(), 0);
     fixture.finish_after_stop();
 }
 
@@ -396,8 +401,7 @@ fn a_blank_content_type_is_no_content_type() {
 #[test]
 fn a_server_can_share_the_callers_io_and_leaves_it_running() {
     let lattice = common::lattice(Some(2));
-    let io = AsyncIo::open().expect("an AsyncIo");
-    lattice.add_upstream(io.clone()).expect("io attached");
+    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("an AsyncIo");
     let backend = ScriptedBackend::on(&lattice);
     let config = ApiConfig {
         address: "127.0.0.1:0".parse().expect("an address"),
@@ -405,7 +409,7 @@ fn a_server_can_share_the_callers_io_and_leaves_it_running() {
         backend: backend.clone(),
         defaults: RequestDefaults::default(),
         io: Some(io.clone()),
-        clock: None,
+        clock: Clock::wall(),
         created_at: 1,
     };
     let server = start(&lattice, config).expect("a started server");

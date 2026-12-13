@@ -132,7 +132,8 @@ pub struct ServerSettings {
     pub host: IpAddr,
     /// The port to listen on.
     pub port: u16,
-    /// How long closing the engine waits for its workers to stop.
+    /// How long a stop lets the requests in flight finish and the engine close, counted from the stop request. After it the
+    /// remaining connections are killed and the engine closes by force.
     pub shutdown_timeout: Duration,
     /// Limits on one request.
     pub requests: RequestSettings,
@@ -160,6 +161,9 @@ pub struct RequestSettings {
     pub max_body_size: ByteSize,
     /// Longest a request may run.
     pub timeout: Duration,
+    /// Most bytes of a streamed reply the server holds unsent for one client; a client whose stream fills it is
+    /// dropped. `auto` is no cap.
+    pub max_stream_buffer: Auto<ByteSize>,
 }
 
 impl Default for RequestSettings {
@@ -169,6 +173,7 @@ impl Default for RequestSettings {
             max_queued: 16,
             max_body_size: ByteSize::mib(1),
             timeout: Duration::from_secs(30 * 60),
+            max_stream_buffer: Auto::Auto,
         }
     }
 }

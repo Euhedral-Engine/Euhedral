@@ -114,10 +114,10 @@ impl<S: Stepper> FlashEngine<S> {
 
     /// Ends the engine's sequence and frees its device memory; `true` when it did. With a request in flight the
     /// sequence stays allocated and running (the engine's mailbox is kept for as long as the process, so the running
-    /// graph's memory is not freed under it) and this says so and returns `false`. Drop the engine's stages (the
-    /// model's) after this, before shutting the model down.
-    pub fn close(self) -> bool {
-        if let Some(owner) = self.mailbox.close() {
+    /// graph's memory is not freed under it) and this says so and returns `false`. At most `bound` is waited for the
+    /// claim. Drop the engine's stages (the model's) after this, before shutting the model down.
+    pub fn close(self, bound: Duration) -> bool {
+        if let Some(owner) = self.mailbox.close_within(bound) {
             drop(owner);
             return true;
         }

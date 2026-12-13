@@ -8,11 +8,9 @@
 
 mod common;
 
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use common::{Fixture, HANG_GUARD, Raw};
-use euhedral_inference_api_server::answer::{owner_fault_is_held, release_owner_fault};
+use common::{Fixture, Raw};
 use euhedral_inference_api_server::scripted::{LaunchFault, MODEL_ID, Script};
 use euhedral_inference_api_server::{Counts, Generation, Limits};
 
@@ -39,7 +37,7 @@ fn tokens(chunks: &[&str], stop_token: bool) -> Script {
 }
 
 const END: &str = "\r\n0\r\n\r\n";
-const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream;charset=UTF-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n";
+const HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream;charset=UTF-8\r\ncache-control: no-cache\r\nx-accel-buffering: no\r\ntransfer-encoding: chunked\r\n\r\n";
 
 fn norm(body: &str) -> String {
     let mut out = String::new();
@@ -153,25 +151,14 @@ fn call(name: &str, parameters: &[(&str, &str)]) -> String {
     out
 }
 
+/// Waits until no request holds or awaits a slot.
 fn settle(fx: &Fixture) {
-    let end = Instant::now() + HANG_GUARD;
-    while fx.server.admission().counts() != Counts::default() {
-        assert!(Instant::now() < end, "slots held: {:?}", fx.server.admission().counts());
-        sleep(Duration::from_millis(5));
-    }
-}
-
-fn until(what: &str, check: impl Fn() -> bool) {
-    let end = Instant::now() + HANG_GUARD;
-    while !check() {
-        assert!(Instant::now() < end, "never: {what}");
-        sleep(Duration::from_millis(5));
-    }
+    fx.until("no slot held", || fx.server.admission().counts() == Counts::default());
 }
 
 /// Lets a hung generation end (a generation that is not held is left alone), then waits for every close and slot.
 fn assert_closed_once(fx: &Fixture) {
-    until("every generation closed", || {
+    fx.until("every generation closed", || {
         let generations = fx.backend.generations();
         for generation in &generations {
             generation.finish_held_ok(0, false);
@@ -195,7 +182,7 @@ fn named(events: &[String]) -> Vec<&str> {
 }
 
 fn prompt_tokens(fx: &Fixture, index: usize) -> usize {
-    until("a generation started", || {
+    fx.until("a generation started", || {
         fx.backend
             .generations()
             .get(index)
@@ -991,15 +978,15 @@ fn errors_before_the_head_are_json_replies() {
     hung(&fx);
     let mut first = Raw::connect(fx.addr);
     first.send(&post_raw(CHAT, &chat_body(BIG)));
-    until("launched", || launched(&fx));
+    fx.until("launched", || launched(&fx));
     let mut second = Raw::connect(fx.addr);
     second.send(&post_raw(CHAT, &chat_body(BIG)));
-    until("queued", || fx.server.admission().counts().waiting == 1);
+    fx.until("queued", || fx.server.admission().counts().waiting == 1);
     let mut third = Raw::connect(fx.addr);
     third.send(&post_raw(CHAT, &chat_body(BIG)));
     let seen = third.read_until("at generation capacity");
     assert!(seen.starts_with("HTTP/1.1 503"), "{seen}");
-    assert!(seen.contains("Content-Type: application/json"), "{seen}");
+    assert!(seen.contains("content-type: application/json"), "{seen}");
     drop((first, second, third));
     assert_closed_once(&fx);
     fx.finish();
@@ -1015,10 +1002,10 @@ fn time_limit_while_queued_is_a_json_503() {
     hung(&fx);
     let mut first = Raw::connect(fx.addr);
     first.send(&post_raw(CHAT, &chat_body(BIG)));
-    until("launched", || launched(&fx));
+    fx.until("launched", || launched(&fx));
     let mut second = Raw::connect(fx.addr);
     second.send(&post_raw(CHAT, &chat_body(BIG)));
-    until("queued", || fx.server.admission().counts().waiting == 1);
+    fx.until("queued", || fx.server.admission().counts().waiting == 1);
     clock.advance(LIMIT);
     let seen = second.read_until(r#""code":"timeout""#);
     assert!(seen.starts_with("HTTP/1.1 503"), "{seen}");
@@ -1036,12 +1023,17 @@ fn disconnect_while_queued_leaves_the_queue() {
     hung(&fx);
     let mut first = Raw::connect(fx.addr);
     first.send(&post_raw(CHAT, &chat_body(BIG)));
-    until("launched", || launched(&fx));
+    fx.until("launched", || launched(&fx));
     let mut second = Raw::connect(fx.addr);
-    second.send(&post_raw(CHAT, &chat_body(BIG)));
-    until("queued", || fx.server.admission().counts().waiting == 1);
+    // A request that is not streamed has only its connection to hold it: a closed one leaves the queue. A queued
+    // stream keeps its place when its client half-closes, so it is not the one that shows a client that left.
+    second.send(&post_raw(
+        CHAT,
+        &chat_body(BIG).replace(r#""stream":true"#, r#""stream":false"#),
+    ));
+    fx.until("queued", || fx.server.admission().counts().waiting == 1);
     drop(second);
-    until("left the queue", || fx.server.admission().counts().waiting == 0);
+    fx.until("left the queue", || fx.server.admission().counts().waiting == 0);
     assert_eq!(fx.backend.generations().len(), 1);
     drop(first);
     assert_closed_once(&fx);
@@ -1059,15 +1051,16 @@ fn disconnect_while_generating_cancels() {
     let mut raw = Raw::connect(fx.addr);
     raw.send(&post_raw(CHAT, &chat_body(BIG)));
     raw.read_until(HEAD);
-    until("launched", || launched(&fx));
+    fx.until("launched", || launched(&fx));
     assert!(fx.backend.generations()[0].emit_held("tok0 "));
     let seen = raw.read_until("tok0");
     assert!(seen.contains("tok0"), "{seen}");
     drop(raw);
-    until("cancelled", || {
-        fx.backend.generations()[0].emit_held("tok ");
-        fx.backend.generations()[0].is_cancelled()
-    });
+    // The server learns that the client is gone when a write fails: the generation says more than the socket holds.
+    for _ in 0..200 {
+        assert!(fx.backend.generations()[0].emit_held(&"a".repeat(64 << 10)));
+    }
+    fx.until("cancelled", || fx.backend.generations()[0].is_cancelled());
     assert!(fx.backend.generations()[0].finish_held_ok(1, true));
     assert_closed_once(&fx);
     fx.backend.set_script(tokens(&["Hi"], true));
@@ -1075,31 +1068,25 @@ fn disconnect_while_generating_cancels() {
     fx.finish();
 }
 
-/// Feeds a hung generation 64 KiB pieces until `stop` holds, within the hang guard.
-fn feed(fx: &Fixture, stop: impl Fn() -> bool) {
+/// Feeds a hung generation 64 KiB pieces until `stop` holds or `most` were fed, then waits for `stop`.
+fn feed(fx: &Fixture, most: usize, stop: impl Fn() -> bool) {
     let piece = "a".repeat(64 << 10);
-    let end = Instant::now() + HANG_GUARD;
-    while !stop() {
-        assert!(
-            Instant::now() < end,
-            "never reached: {} emitted, {:?}",
-            fx.backend.generations()[0].emitted(),
-            fx.server.admission().counts()
-        );
+    for _ in 0..most {
+        if stop() {
+            break;
+        }
         assert!(fx.backend.generations()[0].emit_held(&piece));
-        sleep(Duration::from_millis(1));
     }
+    fx.until("the feed reached its end", stop);
 }
 
 #[test]
 fn disconnect_during_a_write_cancels() {
-    let mut limits = limits();
-    limits.max_held_bytes = 1 << 30;
-    let fx = Fixture::with(limits, Some(2));
+    let fx = Fixture::with(limits(), Some(2));
     fx.backend.set_script(Script::Hung);
     let mut raw = Raw::connect(fx.addr);
     raw.send(&post_raw(CHAT, &chat_body("")));
-    until("launched", || {
+    fx.until("launched", || {
         fx.backend.generations().first().is_some_and(|g| g.started().is_some())
     });
     // The client reads nothing: the first writes fill the socket and one stays in flight.
@@ -1107,36 +1094,28 @@ fn disconnect_during_a_write_cancels() {
         assert!(fx.backend.generations()[0].emit_held(&"a".repeat(64 << 10)));
     }
     drop(raw);
-    until("cancelled", || fx.backend.generations()[0].is_cancelled());
+    fx.until("cancelled", || fx.backend.generations()[0].is_cancelled());
     assert!(fx.backend.generations()[0].finish_held_ok(1, true));
     assert_closed_once(&fx);
     fx.finish();
 }
 
 #[test]
-fn a_reader_too_slow_for_the_held_bound_ends_the_request() {
+fn a_reader_too_slow_for_the_stream_cap_is_dropped_and_its_generation_cancelled() {
     let mut limits = limits();
-    limits.max_held_bytes = 256 << 10;
+    limits.max_stream_tx_bytes = Some(256 << 10);
     let fx = Fixture::with(limits, Some(2));
     fx.backend.set_script(Script::Hung);
     let mut raw = Raw::connect(fx.addr);
     raw.send(&post_raw(CHAT, &chat_body("")));
-    until("launched", || {
+    fx.until("launched", || {
         fx.backend.generations().first().is_some_and(|g| g.started().is_some())
     });
-    feed(&fx, || fx.backend.generations()[0].is_cancelled());
+    feed(&fx, 400, || fx.backend.generations()[0].is_cancelled());
     assert!(fx.backend.generations()[0].finish_held_ok(1, true));
     // The stream is cut: whatever the client reads, it never gets the closing chunk.
-    let mut seen = String::new();
-    let end = Instant::now() + HANG_GUARD;
-    while Instant::now() < end {
-        match raw.read_for(Duration::from_millis(200)) {
-            Some(more) => seen.push_str(&more),
-            None => break,
-        }
-        assert!(!seen.ends_with(END), "the stream ended cleanly");
-    }
-    assert!(!seen.ends_with(END));
+    let seen = raw.read_to_close().expect("the connection was not closed");
+    assert!(!seen.ends_with(END), "the stream ended cleanly");
     assert_closed_once(&fx);
     fx.finish();
 }
@@ -1147,7 +1126,8 @@ fn time_limit_while_generating_ends_the_stream_with_an_error() {
     limits.request_limit = LIMIT;
     let (fx, clock) = Fixture::timed(limits);
     fx.backend.set_max_active(2);
-    fx.backend.set_script(Script::Hung);
+    fx.backend.set_context_length(1 << 30);
+    fx.backend.set_script(Script::Endless);
     let mut raws = Vec::new();
     for (index, (target, body)) in [(CHAT, chat_body("")), (MESSAGES, message_body(""))]
         .into_iter()
@@ -1156,7 +1136,7 @@ fn time_limit_while_generating_ends_the_stream_with_an_error() {
         let mut raw = Raw::connect(fx.addr);
         raw.send(&post_raw(target, &body));
         let head = raw.read_until(HEAD);
-        until("launched", || {
+        fx.until("launched", || {
             fx.backend
                 .generations()
                 .get(index)
@@ -1178,30 +1158,24 @@ fn time_limit_while_generating_ends_the_stream_with_an_error() {
                 "{seen}"
             );
         }
-        until("cancelled", || fx.backend.generations()[index].is_cancelled());
+        fx.until("cancelled", || fx.backend.generations()[index].is_cancelled());
     }
     assert_closed_once(&fx);
     fx.finish();
 }
 
 #[test]
-fn shutdown_ends_the_stream_with_an_error() {
-    let mut limits = limits();
-    limits.drain_limit = Duration::from_millis(100);
-    limits.shutdown_limit = Duration::from_millis(300);
-    let fx = Fixture::with(limits, Some(2));
-    hung(&fx);
+fn a_forced_stop_cuts_the_stream_and_ends_the_generation() {
+    let fx = Fixture::with(limits(), Some(2));
+    fx.backend.set_context_length(1 << 30);
+    fx.backend.set_script(Script::Endless);
     let mut raw = Raw::connect(fx.addr);
     raw.send(&post_raw(RESPONSES, &response_body(BIG_OUTPUT)));
-    until("launched", || launched(&fx));
-    fx.stop();
-    let seen = raw.read_until(END);
-    assert!(seen.contains("interrupted by server shutdown"), "{seen}");
-    assert!(
-        seen.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"),
-        "{seen}"
-    );
-    assert!(fx.backend.generations()[0].finish_held_ok(1, false));
+    let head = raw.read_until(HEAD);
+    fx.until("launched", || launched(&fx));
+    fx.stop_now();
+    let seen = head + &raw.read_to_close().expect("the connection was not closed");
+    assert!(!seen.ends_with(END), "the stream ended cleanly: {seen}");
     assert_closed_once(&fx);
     fx.finish_after_stop();
 }
@@ -1214,7 +1188,7 @@ fn a_backend_failure_after_the_head_is_an_error_event() {
     raw.send(&post_raw(CHAT, &chat_body("")));
     let seen = raw.read_until(HEAD);
     assert!(seen.starts_with(HEAD), "{seen}");
-    until("launched", || {
+    fx.until("launched", || {
         fx.backend.generations().first().is_some_and(|g| g.started().is_some())
     });
     assert!(fx.backend.generations()[0].emit_held("Hi"));
@@ -1226,29 +1200,6 @@ fn a_backend_failure_after_the_head_is_an_error_event() {
     fx.finish();
 }
 
-#[test]
-fn a_panic_in_the_owner_after_the_head_ends_the_stream_and_frees_the_slot() {
-    let fx = Fixture::with(limits(), Some(2));
-    fx.backend.set_max_active(1);
-    fx.backend.set_script(Script::Hung);
-    let faulty = format!(
-        r#"{{"model":"{MODEL_ID}","stream":true,"reasoning_effort":"none","messages":[{{"role":"user","content":"owner-turn-fault-late"}}]}}"#
-    );
-    let mut raw = Raw::connect(fx.addr);
-    raw.send(&post_raw(CHAT, &faulty));
-    until("the launch was handled", owner_fault_is_held);
-    assert!(fx.backend.generations()[0].finish_held());
-    release_owner_fault();
-    let seen = raw.read_until(END);
-    assert!(seen.contains("server_error"), "{seen}");
-    assert_closed_once(&fx);
-    fx.backend.set_script(tokens(&["Hi"], true));
-    assert!(!stream(&fx, CHAT, &chat_body("")).is_empty());
-    fx.finish();
-}
-
-// What the review asked for.
-
 /// Reads the stream of a raw connection to its end.
 fn rest(raw: &mut Raw, head: String) -> Vec<String> {
     let wire = head + &raw.read_until(END);
@@ -1257,15 +1208,13 @@ fn rest(raw: &mut Raw, head: String) -> Vec<String> {
 
 #[test]
 fn a_large_reasoning_block_on_a_slow_reader_still_completes() {
-    let mut limits = limits();
-    limits.max_held_bytes = 512 << 10;
-    let fx = Fixture::with(limits, Some(2));
+    let fx = Fixture::with(limits(), Some(2));
     fx.backend.set_script(Script::Hung);
     let on = format!(r#"{{"model":"{MODEL_ID}","stream":true,"input":"Hi"}}"#);
     let mut raw = Raw::connect(fx.addr);
     raw.send(&post_raw(RESPONSES, &on));
     let head = raw.read_until(HEAD);
-    until("launched", || launched(&fx));
+    fx.until("launched", || launched(&fx));
     let generation = fx.backend.generations()[0].clone();
     assert!(generation.emit_held("\nthinking "));
     // The reader reads nothing while a quarter of a megabyte of reasoning is said; the events repeat it several times.
@@ -1316,7 +1265,7 @@ fn a_half_closed_client_gets_the_whole_stream() {
     let mut raw = Raw::connect(fx.addr);
     raw.send(&post_raw(CHAT, &chat_body("")));
     let head = raw.read_until(HEAD);
-    until("launched", || launched(&fx));
+    fx.until("launched", || launched(&fx));
     raw.half_close();
     let generation = fx.backend.generations()[0].clone();
     assert!(generation.emit_held("one "));
@@ -1346,13 +1295,13 @@ fn a_client_that_leaves_during_prefill_is_found_by_a_keep_alive() {
     let mut raw = Raw::connect(fx.addr);
     raw.send(&post_raw(CHAT, &chat_body("")));
     raw.read_until(HEAD);
-    until("launched", || launched(&fx));
+    fx.until("launched", || launched(&fx));
     drop(raw);
     // Each quantum writes a keep-alive; the write that fails ends the request.
-    until("cancelled", || {
-        fx.backend.generations()[0].prefill_held();
-        fx.backend.generations()[0].is_cancelled()
-    });
+    for _ in 0..200 {
+        assert!(fx.backend.generations()[0].prefill_held());
+    }
+    fx.until("cancelled", || fx.backend.generations()[0].is_cancelled());
     assert!(fx.backend.generations()[0].finish_held_ok(0, false));
     assert_closed_once(&fx);
     assert_eq!(fx.backend.generations().len(), 1);
@@ -1381,7 +1330,7 @@ fn text_arrives_as_it_is_generated() {
     let mut raw = Raw::connect(fx.addr);
     raw.send(&post_raw(CHAT, &chat_body("")));
     let mut seen = raw.read_until(HEAD);
-    until("launched", || launched(&fx));
+    fx.until("launched", || launched(&fx));
     let generation = fx.backend.generations()[0].clone();
     for word in ["alpha", "beta", "gamma"] {
         assert!(generation.emit_held(word));
@@ -1402,14 +1351,14 @@ fn a_queued_request_that_starts_after_its_client_left_is_released() {
     hung(&fx);
     let mut first = Raw::connect(fx.addr);
     first.send(&post_raw(CHAT, &chat_body(BIG)));
-    until("launched", || launched(&fx));
+    fx.until("launched", || launched(&fx));
     let mut second = Raw::connect(fx.addr);
     second.send(&post_raw(CHAT, &chat_body(BIG)));
-    until("queued", || fx.server.admission().counts().waiting == 1);
+    fx.until("queued", || fx.server.admission().counts().waiting == 1);
     // The first ends while the second is still connected, so the second starts; then its client leaves. Its stream
     // is open and nothing is written to it until text comes: the slot is released when the generation ends.
     assert!(fx.backend.generations()[0].finish_held_ok(1, true));
-    until("second launched", || fx.backend.generations().len() == 2);
+    fx.until("second launched", || fx.backend.generations().len() == 2);
     drop((first, second));
     assert_closed_once(&fx);
     fx.finish();

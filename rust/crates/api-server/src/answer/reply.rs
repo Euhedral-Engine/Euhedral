@@ -15,8 +15,9 @@ use euhedral_inference_api_protocol::{ApiError, ToJson};
 use sha2::{Digest, Sha256};
 
 use crate::backend::GenerationResult;
+use crate::endpoint::Endpoint;
 use crate::metrics::FinishReason;
-use crate::planning::{Endpoint, Extras, Planned, new_id};
+use crate::planning::{Extras, Planned, new_id};
 
 /// A generation that ended with an answer to give: what the pipeline settled and how the backend ended.
 #[derive(Debug)]

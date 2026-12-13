@@ -13,10 +13,12 @@
 mod common;
 
 use std::fs::write;
+use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::thread::sleep;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread::spawn;
 use std::time::{Duration, Instant};
 
 use common::{status, try_exchange};
@@ -63,29 +65,38 @@ fn the_server_serves_the_engine_and_stops_on_sigterm() {
     let mut child = Command::new(SERVER)
         .args(["--config", file.to_str().expect("a path")])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .expect("the server binary");
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
-    // The port opens once the engine has loaded; a connection in the first moments can be reset, so retry.
-    let deadline = Instant::now() + LOAD;
+    // The log says it when the port opens, once the engine has loaded. A watchdog kills a server that does not say it
+    // within the load window, which the read then reports as the process ending.
+    let (loaded, watched) = channel::<()>();
+    let pid = child.id();
+    let watchdog = spawn(move || {
+        if watched.recv_timeout(LOAD) == Err(RecvTimeoutError::Timeout) {
+            Command::new("kill").arg("-KILL").arg(pid.to_string()).status().ok();
+        }
+    });
+    let mut log = BufReader::new(child.stdout.take().expect("a piped stdout"));
+    let mut announced = String::new();
     loop {
-        if try_exchange(addr, "GET", "/health", None).is_ok_and(|answer| status(&answer) == 200) {
-            println!("healthy after {:?}", began.elapsed());
+        let mut line = String::new();
+        let read = log.read_line(&mut line).expect("a log line");
+        announced.push_str(&line);
+        if read == 0 {
+            let code = child.wait().expect("a status");
+            panic!("the server exited with {code} or did not serve within {LOAD:?}, before it served: {announced}");
+        }
+        if line.contains("Listening on ") {
             break;
         }
-        if let Some(code) = child.try_wait().expect("a status") {
-            panic!("the server exited with {code} before it served");
-        }
-        if Instant::now() > deadline {
-            child.kill().ok();
-            child.wait().ok();
-            panic!("the server did not serve within {LOAD:?}");
-        }
-        sleep(Duration::from_millis(500));
     }
+    drop(loaded);
+    watchdog.join().expect("the watchdog");
+    println!("serving after {:?}", began.elapsed());
 
     let body = "{\"model\":\"m\",\"reasoning_effort\":\"none\",\"max_tokens\":24,\"messages\":[{\"role\":\"user\",\
                 \"content\":\"What is the capital of France? Answer in one word.\"}]}";
@@ -99,18 +110,17 @@ fn the_server_serves_the_engine_and_stops_on_sigterm() {
         .expect("kill");
     assert!(stop.success());
     let stopped_at = Instant::now();
-    let code = loop {
-        if let Some(status) = child.try_wait().expect("a status") {
-            break status.code();
+    // A watchdog kills a server that outlasts the stop window and its margin: the exit code is then missing.
+    let (exited, watched) = channel::<()>();
+    let watchdog = spawn(move || {
+        if watched.recv_timeout(STOP * 2) == Err(RecvTimeoutError::Timeout) {
+            Command::new("kill").arg("-KILL").arg(pid.to_string()).status().ok();
         }
-        // Timing-based on purpose: the stop window is the product's promise about a real process; this bound checks it.
-        if stopped_at.elapsed() > STOP * 2 {
-            child.kill().ok();
-            child.wait().ok();
-            panic!("the server did not exit within the stop window");
-        }
-        sleep(Duration::from_millis(50));
-    };
+    });
+    let code = child.wait().expect("a status").code();
+    drop(exited);
+    watchdog.join().expect("the watchdog");
+    assert!(code.is_some(), "the server did not exit within the stop window");
     println!("SIGTERM to exit {:?}, code {code:?}", stopped_at.elapsed());
     let answer = answer.expect("a chat answer");
     assert_eq!(status(&answer), 200, "{answer}");

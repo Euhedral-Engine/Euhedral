@@ -20,21 +20,21 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{CREATED, Raw, text};
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+use common::{CREATED, Client, Raw, Request, Response, once, text};
+use euhedral_graph::Clock;
 use euhedral_inference_api_protocol::json::JsonValue;
 use euhedral_inference_api_server::engine_backend::start;
-use euhedral_inference_api_server::{ApiConfig, Limits, RequestDefaults, once, start as start_server};
+use euhedral_inference_api_server::{ApiConfig, Limits, RequestDefaults, start as start_server};
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
 use euhedral_inference_engine::runtime::EngineRuntime;
-use euhedral_inference_engine::sampling::SamplingConfig;
+use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_inference_tokenizer::{Tokenizer, read_artifact_tokenizer};
-use euhedral_io::AsyncIo;
-use euhedral_net::{ClientConfig, Method, Request, Response, request};
+use euhedral_io::{AsyncIo, AsyncIoOptions};
+use euhedral_net::Method;
 
 /// The longest the test waits for the engine to load or for one answer.
 const WAIT: Duration = Duration::from_secs(9 * 60);
@@ -188,37 +188,18 @@ fn counted_tokens(addr: SocketAddr) -> u64 {
     panic!("no completion token count in the metrics: {seen:?}");
 }
 
-struct Client {
-    io: Arc<AsyncIo>,
-    sink: Arc<QueueIngestSink>,
+/// A client of the server at `addr`.
+struct Caller {
+    client: Client,
     addr: SocketAddr,
 }
 
-impl Client {
+impl Caller {
     fn post(&self, body: &str) -> Response {
         let post = Request::new(Method::Post, "/v1/chat/completions")
-            .header("Host", "t")
             .header("Content-Type", "application/json")
             .with_body(body);
-        let (tx, rx) = channel();
-        let config = ClientConfig {
-            time_limit: Some(WAIT),
-            ..ClientConfig::default()
-        };
-        request(
-            &self.io,
-            &self.sink,
-            self.addr,
-            &post,
-            config,
-            Box::new(move |outcome| {
-                drop(tx.send(outcome));
-                once(|| {})
-            }),
-        );
-        rx.recv_timeout(WAIT + Duration::from_secs(5))
-            .expect("the client reported")
-            .expect("an answer")
+        self.client.call(self.addr, &post)
     }
 }
 
@@ -236,23 +217,19 @@ fn a_greedy_chat_completion_matches_the_engine_and_a_cancel_frees_the_sequence()
     let host = start(&settings, &machine.library, WAIT, None).expect("the engine starts");
     let backend = host.backend();
 
+    let io = AsyncIo::attached(host.lattice(), AsyncIoOptions::default()).expect("an AsyncIo");
     let config = ApiConfig {
         address: "127.0.0.1:0".parse().expect("an address"),
         limits: Limits::default(),
         backend,
         defaults: RequestDefaults::default(),
-        io: None,
-        clock: None,
+        io: Some(io.clone()),
+        clock: Clock::wall(),
         created_at: CREATED,
     };
     let server = start_server(host.lattice(), config).expect("a started server");
-    let io = AsyncIo::open().expect("an AsyncIo");
-    let sink = Arc::new(QueueIngestSink::new());
-    host.lattice().add_upstream(io.clone()).expect("io attached");
-    host.lattice().add_upstream(sink.delegate()).expect("sink attached");
-    let client = Client {
-        io,
-        sink: Arc::clone(&sink),
+    let client = Caller {
+        client: Client::start(host.lattice(), &io),
         addr: server.local_addr(),
     };
 
@@ -393,6 +370,7 @@ fn a_greedy_chat_completion_matches_the_engine_and_a_cancel_frees_the_sequence()
     }));
     rx.recv_timeout(Duration::from_secs(30)).expect("the server stopped");
     server.release();
-    sink.complete_gracefully();
+    client.client.stop();
+    io.complete_gracefully();
     host.shutdown(Duration::from_secs(30)).expect("the engine stops");
 }

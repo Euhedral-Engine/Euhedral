@@ -1,30 +1,26 @@
-//! Starting and stopping the server on a lattice.
-
 use std::fmt::{self, Debug, Formatter};
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::Frame;
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::frames::FrameBox;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_data_structures::sync::ClaimCell;
-use euhedral_graph::Completions;
-use euhedral_io::AsyncIo;
-use euhedral_net::{Counters, ServerHandle, serve};
+use euhedral_graph::Clock;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
+use euhedral_net::{EuhedralHttpServer, HttpServerConfig, HttpServerCounters, HttpServerHandle, StopPolicy};
 
 use crate::admission::Admission;
 use crate::answer::Answerer;
 use crate::backend::Backend;
-use crate::clock::{Clock, Timers};
-use crate::frames::once_or_refused;
+use crate::frames::{once, once_or_refused};
 use crate::limits::Limits;
 use crate::metrics::Metrics;
 use crate::planning::{Planner, RequestDefaults};
-use crate::router::Router;
+use crate::router::{ApiErrors, Router};
+use crate::timers::Timers;
 
 /// What a server needs to start.
 #[derive(Clone)]
@@ -40,11 +36,10 @@ pub struct ApiConfig {
     /// What a request that states nothing takes, and the completion budget when it states none.
     pub defaults: RequestDefaults,
     /// The sockets' engine, when the caller has one to share: it must be attached to the lattice already, and the
-    /// caller completes it. `None`: the server opens one, attaches it and completes it on release.
+    /// caller completes it. `None`: the server attaches one and completes it on release.
     pub io: Option<Arc<AsyncIo>>,
-    /// The time admission and the stop's drain limit read and the timers they arm, when the caller owns them (a test
-    /// that moves time itself). `None`: the wall clock, with timers of the lattice.
-    pub clock: Option<Arc<dyn Clock>>,
+    /// The time admission, the timers and the transport read: [`Clock::wall`], or a stepped clock a test moves itself.
+    pub clock: Clock,
 }
 
 impl Debug for ApiConfig {
@@ -59,13 +54,11 @@ impl Debug for ApiConfig {
 
 /// A running server. Stop it, wait to be told, then [`release`](ApiServer::release) it before the lattice closes.
 pub struct ApiServer {
-    handle: ServerHandle,
+    handle: HttpServerHandle,
     local_addr: SocketAddr,
     sink: Arc<QueueIngestSink>,
-    timers: Arc<Completions>,
-    clock: Arc<dyn Clock>,
+    timers: Arc<Timers>,
     admission: Admission,
-    drain_limit: Duration,
     // The sockets' engine, held so that it outlives the server (the transport holds it weakly); `own_io` says the
     // server opened it and so completes it.
     io: Arc<AsyncIo>,
@@ -102,46 +95,63 @@ pub fn start_on(lattice: &Arc<ControlPlaneLattice>, config: ApiConfig, listener:
         .defaults
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    config
+        .limits
+        .validate()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let local_addr = listener.local_addr()?;
+    let sink = Arc::new(QueueIngestSink::new());
+    let attach = |result: Result<_, _>| result.map(|_| ()).map_err(|e| io::Error::other(format!("{e:?}")));
     let (io, own_io) = match config.io {
         Some(io) => (io, false),
-        None => (AsyncIo::open()?, true),
+        None => (AsyncIo::attached(lattice, AsyncIoOptions::default())?, true),
     };
-    let sink = Arc::new(QueueIngestSink::new());
-    let timers = Completions::without_lanes();
-    let undo = |attached_io: bool| {
+    let undo = |timers: Option<&Timers>| {
         sink.complete_gracefully();
-        timers.complete();
-        if attached_io && own_io {
+        if let Some(timers) = timers {
+            timers.complete();
+        }
+        if own_io {
             io.complete();
         }
     };
-    let attach = |result: Result<_, _>| result.map(|_| ()).map_err(|e| io::Error::other(format!("{e:?}")));
-    if own_io && let Err(error) = attach(lattice.add_upstream(io.clone())) {
-        undo(false);
+    if let Err(error) = attach(lattice.add_upstream(sink.delegate())) {
+        undo(None);
         return Err(error);
     }
-    if let Err(error) =
-        attach(lattice.add_upstream(sink.delegate())).and_then(|()| attach(lattice.add_upstream(timers.clone())))
-    {
-        undo(true);
-        return Err(error);
-    }
-    let clock = config.clock.unwrap_or_else(|| Arc::new(Timers::new(timers.clone())));
-    let admission = Admission::with_clock(config.backend.clone(), &config.limits, sink.clone(), clock.clone());
+    let timers = match Timers::attach(lattice, config.clock.clone()) {
+        Ok(timers) => Arc::new(timers),
+        Err(error) => {
+            undo(None);
+            return Err(io::Error::other(format!("{error:?}")));
+        }
+    };
+    let admission = Admission::new(config.backend.clone(), &config.limits, sink.clone(), timers.clone());
     let metrics = Arc::new(Metrics::new(
         config.backend.engine_report().speculative_depth,
         Metrics::wall_clock_ms(),
     ));
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(signal) = config.backend.observer() {
+        admission.notify_on(signal.clone());
+        metrics.notify_on(signal);
+    }
     let planner = match Planner::new(config.backend.clone(), config.defaults, sink.clone()) {
         Ok(planner) => planner,
         Err(error) => {
-            undo(true);
+            undo(Some(&timers));
             return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
         }
     };
-    let answerer = Answerer::new(config.backend.clone(), metrics.clone(), admission.clone(), sink.clone())
-        .with_held_limit(config.limits.max_held_bytes);
+    let answerer = Answerer::new(config.backend.clone(), metrics.clone(), admission.clone(), sink.clone());
+    let transport = HttpServerConfig {
+        error_formatter: Arc::new(ApiErrors),
+        stop_policy: StopPolicy {
+            drain_limit: None,
+            ..StopPolicy::default()
+        },
+        ..config.limits.transport()
+    };
     let router = Router::new(
         config.backend,
         config.created_at,
@@ -150,18 +160,11 @@ pub fn start_on(lattice: &Arc<ControlPlaneLattice>, config: ApiConfig, listener:
         planner,
         answerer,
     );
-    let handle = match serve(
-        lattice.clone(),
-        io.clone(),
-        sink.clone(),
-        listener,
-        config.limits.transport(),
-        Arc::new(router),
-        timers.clone(),
-    ) {
+    let handle = match EuhedralHttpServer::serve_with_listener(transport, listener, lattice, &io, config.clock, router)
+    {
         Ok(handle) => handle,
         Err(error) => {
-            undo(true);
+            undo(Some(&timers));
             return Err(error);
         }
     };
@@ -170,9 +173,7 @@ pub fn start_on(lattice: &Arc<ControlPlaneLattice>, config: ApiConfig, listener:
         local_addr,
         sink,
         timers,
-        clock,
         admission,
-        drain_limit: config.limits.drain_limit,
         io,
         own_io,
         metrics,
@@ -191,7 +192,7 @@ impl ApiServer {
     }
 
     /// What the transport counted so far.
-    pub fn counters(&self) -> Counters {
+    pub fn counters(&self) -> &Arc<HttpServerCounters> {
         self.handle.counters()
     }
 
@@ -200,65 +201,100 @@ impl ApiServer {
         &self.admission
     }
 
-    /// Stops the server and offers `stopped` when it is done; returns at once.
+    /// Stops the server gracefully and offers `stopped` when it is done; returns at once.
     ///
-    /// The transport stops accepting at once and lets the requests in flight, the waiting ones included, finish.
-    /// Admission stops when they all have, or when the drain limit passes, whichever comes first: it then refuses the
-    /// requests still waiting for a slot, interrupts the running generations and waits for them up to the shutdown
-    /// limit (after which it tells them to give up). `stopped` is offered once the transport and admission are both
-    /// done.
-    pub fn stop(&self, stopped: Box<dyn Frame>) {
-        let stop = Arc::new(Stop {
-            remaining: AtomicUsize::new(2),
-            stopped: ClaimCell::new(Some(stopped)),
-            sink: self.sink.clone(),
-            admission: self.admission.clone(),
-            begun: AtomicBool::new(false),
-        });
-        let drained = stop.clone();
-        self.handle.stop(once_or_refused(move |_| {
-            drained.stop_admission();
-            drained.arrive();
-        }));
-        let late = stop;
-        let deadline = self.clock.now().checked_add(self.drain_limit);
-        let frame = once_or_refused(move |_| late.stop_admission());
-        match deadline {
-            Some(deadline) => self.clock.at(deadline, frame),
-            // A drain limit too long to count is never reached.
-            None => drop(frame),
-        }
+    /// The transport accepts no new connection and no new request, and the requests in flight, the waiting ones
+    /// included, run to their end however long that takes; a request the transport accepted before the stop is still
+    /// served. `stopped` is offered once the transport has reaped its connections and admission is empty. The caller
+    /// that wants a bound calls [`stop_now`](ApiServer::stop_now) when its deadline passes.
+    pub fn stop(&self, stopped: FrameBox) {
+        stop_on(&self.handle, &self.admission, &self.sink, stopped);
+    }
+
+    /// Stops the server at once and returns at once; it escalates a [`stop`](ApiServer::stop) already running.
+    ///
+    /// The transport kills its connections and reports it once every operation it had pending is reaped, which does
+    /// not wait for the backend. Only then does admission refuse the waiting entries and interrupt the running
+    /// generations, which end as the backend ends them: a generation interrupted by the shutdown never reaches a
+    /// client whose connection is still open. `stopped` is offered after that.
+    ///
+    /// A transport that drops its report unrun never killed its connections for sure: admission is forced all the
+    /// same, and `stopped` is dropped unrun, which tells the caller not to [`release`](ApiServer::release) the
+    /// server.
+    pub fn stop_now(&self, stopped: FrameBox) {
+        kill_on(&self.handle, &self.admission, &self.sink, stopped);
     }
 
     /// Completes everything the server opened: its sink, its timers and, if it opened it, the sockets' engine. Call it
-    /// once the stop was reported (no operation is pending then) and before the lattice closes.
+    /// once the stop was reported (no transport operation is pending then; after [`stop_now`](ApiServer::stop_now)
+    /// generations may still run, and the close of the backend below ends them) and before the lattice closes.
+    ///
+    /// A server whose stop was never reported (its `stopped` was dropped unrun) is dropped instead: the transport may
+    /// still use what the server opened, and the forced close of the lattice strands it.
     pub fn release(self) {
         self.sink.complete_gracefully();
         self.timers.complete();
         if self.own_io {
-            self.io.complete();
+            self.io.complete_gracefully();
         }
     }
 }
 
-/// What the stop of a server waits for: the transport and admission. Offers `stopped` when both arrived.
-struct Stop {
-    remaining: AtomicUsize,
-    /// Taken by the last arrival only, so it is never contended.
-    stopped: ClaimCell<Option<Box<dyn Frame>>>,
-    sink: Arc<QueueIngestSink>,
-    admission: Admission,
-    /// Admission's stop was started.
-    begun: AtomicBool,
+/// The part of the server that holds the connections: what a stop orders admission around.
+pub(crate) trait Transport {
+    /// Accepts nothing new and offers `stopped` once the connections in flight ended.
+    fn stop(&self, stopped: FrameBox);
+
+    /// Kills the connections and offers `stopped` once none is left; escalates a [`stop`](Transport::stop).
+    fn stop_now(&self, stopped: FrameBox);
 }
 
-impl Stop {
-    /// Starts admission's stop, once.
-    fn stop_admission(self: &Arc<Self>) {
-        if !self.begun.swap(true, Ordering::AcqRel) {
-            let stop = self.clone();
-            self.admission.stop(move || stop.arrive());
+impl Transport for HttpServerHandle {
+    fn stop(&self, stopped: FrameBox) {
+        HttpServerHandle::stop(self, stopped);
+    }
+
+    fn stop_now(&self, stopped: FrameBox) {
+        HttpServerHandle::stop_now(self, stopped);
+    }
+}
+
+/// [`ApiServer::stop`] over `transport`: `stopped` goes to `sink` once the transport and admission both ended.
+fn stop_on(transport: &impl Transport, admission: &Admission, sink: &Arc<QueueIngestSink>, stopped: FrameBox) {
+    let join = Join::new(stopped, sink.clone());
+    let ended = join.clone();
+    transport.stop(once(move || ended.arrive()));
+    admission.drain(move || join.arrive());
+}
+
+/// [`ApiServer::stop_now`] over `transport`: admission is forced only by the transport's report, run or dropped, and
+/// `stopped` goes to `sink` only when the report ran.
+fn kill_on(transport: &impl Transport, admission: &Admission, sink: &Arc<QueueIngestSink>, stopped: FrameBox) {
+    let admission = admission.clone();
+    let sink = sink.clone();
+    transport.stop_now(once_or_refused(move |reported| {
+        admission.force(|| {});
+        if reported {
+            drop(sink.offer(stopped));
         }
+    }));
+}
+
+/// What a stop waits for: the transport and admission. Offers `stopped` when both arrived.
+struct Join {
+    remaining: AtomicUsize,
+    /// Taken by the last arrival only, so it is never contended.
+    stopped: ClaimCell<Option<FrameBox>>,
+    sink: Arc<QueueIngestSink>,
+}
+
+impl Join {
+    fn new(stopped: FrameBox, sink: Arc<QueueIngestSink>) -> Arc<Join> {
+        Arc::new(Join {
+            remaining: AtomicUsize::new(2),
+            stopped: ClaimCell::new(Some(stopped)),
+            sink,
+        })
     }
 
     fn arrive(&self) {
@@ -272,3 +308,7 @@ impl Stop {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/server.rs"]
+mod tests;

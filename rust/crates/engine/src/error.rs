@@ -2,7 +2,6 @@
 
 use std::io;
 use std::path::Path;
-use std::time::Duration;
 
 use euhedral_inference_cuda::CudaError;
 use euhedral_inference_edrl::{EdrlError, GuardError};
@@ -53,10 +52,6 @@ pub enum EngineError {
     /// The runtime could not start the lattice or one of its sources.
     #[error("{0}")]
     Runtime(String),
-
-    /// The engine did not finish stopping within the window it was given; `left` says what was not done.
-    #[error("the engine did not finish stopping within {} ms: {left}", .window.as_millis())]
-    Unfinished { window: Duration, left: String },
 }
 
 /// A file the hold could not open is an I/O error naming the path, as the engine's own open of it would be; a refusal

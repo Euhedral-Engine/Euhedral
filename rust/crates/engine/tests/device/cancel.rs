@@ -502,6 +502,26 @@ fn closing_the_engine_mid_decode_cancels_the_generation_and_frees_the_sequence()
     owner.shutdown(runtime).unwrap();
 }
 
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_forced_close_of_an_idle_engine_frees_its_memory_and_reports_success() {
+    let Some(machine) = machine() else { return };
+    let _card = common::card();
+    let (owner, runtime) = common::start_engine(&settings(&machine), &machine.library);
+    let done = run_with(&runtime, &prompt(40), Speculation::Off, Trigger::Never);
+    assert_eq!(done.outcome.reason, FinishReason::Length);
+
+    owner
+        .shutdown_forced(runtime)
+        .expect("an idle engine's forced close frees its memory");
+
+    // The memory went: a second engine loads and generates in the same process.
+    let (owner, runtime) = common::start_engine(&settings(&machine), &machine.library);
+    let again = run_with(&runtime, &prompt(40), Speculation::Off, Trigger::Never);
+    assert_eq!(again.outcome.reason, FinishReason::Length);
+    owner.shutdown(runtime).unwrap();
+}
+
 /// Two sequences with projections staged through the one ring: a cancel of one ends it with a prefix of what it gives
 /// alone and leaves the other's tokens as they are alone; both run on after it. The waits are bounded.
 #[test]
