@@ -43,6 +43,8 @@ pub enum StartError {
     Driver(String),
     /// The engine did not load.
     Engine(String),
+    /// The engine's close kept its device memory, for the reason given.
+    Close(String),
 }
 
 impl Display for StartError {
@@ -59,6 +61,7 @@ impl Display for StartError {
                 )
             }
             StartError::Engine(reason) => write!(out, "Loading the inference engine failed: {reason}"),
+            StartError::Close(reason) => write!(out, "Closing the inference engine failed: {reason}"),
         }
     }
 }
@@ -603,8 +606,8 @@ impl EngineHost {
     pub fn shutdown(self, window: Duration) -> Result<(), StartError> {
         self.backend.close();
         match self.held {
-            Held::Dense { owner, runtime } => owner.shutdown_within(runtime, window).map_err(StartError::from),
-            Held::Flash { owner, runtime } => FlashRuntime::shutdown(runtime, owner, window).map_err(StartError::from),
+            Held::Dense { owner, runtime } => owner.shutdown_within(runtime, window).map_err(closing),
+            Held::Flash { owner, runtime } => FlashRuntime::shutdown(runtime, owner, window).map_err(closing),
         }
     }
 
@@ -614,10 +617,15 @@ impl EngineHost {
     pub fn shutdown_forced(self) -> Result<(), StartError> {
         self.backend.close();
         match self.held {
-            Held::Dense { owner, runtime } => owner.shutdown_forced(runtime).map_err(StartError::from),
-            Held::Flash { owner, runtime } => FlashRuntime::shutdown_forced(runtime, owner).map_err(StartError::from),
+            Held::Dense { owner, runtime } => owner.shutdown_forced(runtime).map_err(closing),
+            Held::Flash { owner, runtime } => FlashRuntime::shutdown_forced(runtime, owner).map_err(closing),
         }
     }
+}
+
+/// A close's error: the engine's reason, named as the close's.
+fn closing(error: EngineError) -> StartError {
+    StartError::Close(error.to_string())
 }
 
 /// Starts the engine and waits up to `limit` for it: [`begin_start`] and [`EngineStarting::wait`].
