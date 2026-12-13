@@ -265,7 +265,7 @@ fn identifier(name: &str) -> String {
 }
 
 /// Every file the generator writes, by path from the repository root.
-pub fn files(workspace: &Workspace) -> Result<BTreeMap<String, String>, String> {
+pub(crate) fn files(workspace: &Workspace) -> Result<BTreeMap<String, String>, String> {
     for (package, test) in DEVICE_TESTS.iter().chain(MIXED_DEVICE_TESTS) {
         let found = workspace
             .packages

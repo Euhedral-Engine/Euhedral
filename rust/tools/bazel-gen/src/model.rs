@@ -11,7 +11,7 @@ use crate::scan::{includes, modules, normalize, rust_files};
 /// Where a dependency applies: everywhere, or only on one family of operating systems. `Unix` is every platform but
 /// Windows, `Linux` is Linux and Android only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Applies {
+pub(crate) enum Applies {
     Always,
     Unix,
     Linux,
@@ -19,7 +19,7 @@ pub enum Applies {
 }
 
 /// Where a dependency with the given `target` applies, or why that target is not modelled.
-pub fn applies(target: Option<&str>) -> Result<Applies, String> {
+pub(crate) fn applies(target: Option<&str>) -> Result<Applies, String> {
     match target {
         None => Ok(Applies::Always),
         Some("cfg(unix)") => Ok(Applies::Unix),
@@ -31,7 +31,7 @@ pub fn applies(target: Option<&str>) -> Result<Applies, String> {
 
 /// One dependency edge of a package.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Dep {
+pub(crate) struct Dep {
     /// The Bazel label: `//rust/crates/x:y` for a member, `@euhedral_rustee//...` for a RustEE crate, `@e//:name` for anything else.
     pub label: String,
     pub applies: Applies,
@@ -39,7 +39,7 @@ pub struct Dep {
 }
 
 #[derive(Clone, Debug)]
-pub struct Target {
+pub(crate) struct Target {
     /// The cargo target name (a bin keeps its hyphens).
     pub name: String,
     /// The source file, relative to the package.
@@ -47,7 +47,7 @@ pub struct Target {
 }
 
 #[derive(Debug)]
-pub struct Package {
+pub(crate) struct Package {
     pub name: String,
     /// The package directory relative to the repository root, with `/` separators.
     pub dir: String,
@@ -73,13 +73,13 @@ pub struct Package {
 
 /// The `[workspace.lints]` tables: lint name and level, sorted by name.
 #[derive(Debug, Default)]
-pub struct Lints {
+pub(crate) struct Lints {
     pub rust: Vec<(String, String)>,
     pub clippy: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
-pub struct Workspace {
+pub(crate) struct Workspace {
     pub packages: Vec<Package>,
     /// The lints every member takes with `[lints] workspace = true`.
     pub lints: Lints,
@@ -87,7 +87,7 @@ pub struct Workspace {
 
 impl Package {
     /// The Bazel name of the library: the crate name.
-    pub fn lib_name(&self) -> String {
+    pub(crate) fn lib_name(&self) -> String {
         self.name.replace('-', "_")
     }
 }
@@ -140,7 +140,7 @@ fn slashes(path: &str) -> String {
 }
 
 /// Reads the metadata, resolves the features and refuses what it does not model.
-pub fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
+pub(crate) fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
     let metadata: Value = serde_json::from_str(metadata).map_err(|error| format!("metadata: {error}"))?;
     let members: BTreeSet<String> = strings(&metadata, "workspace_members").into_iter().collect();
     let root_text = slashes(&root.to_string_lossy());
@@ -287,7 +287,7 @@ fn declared_features(package: &Value) -> Vec<String> {
 
 /// The `[workspace.lints.rust]` and `[workspace.lints.clippy]` tables of a manifest. Each entry must be `name = "level"`;
 /// any other form is refused.
-pub fn workspace_lints(manifest: &str) -> Result<Lints, String> {
+pub(crate) fn workspace_lints(manifest: &str) -> Result<Lints, String> {
     let mut lints = Lints::default();
     let mut section: Option<bool> = None;
     for line in manifest

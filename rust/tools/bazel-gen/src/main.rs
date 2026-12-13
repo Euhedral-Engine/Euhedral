@@ -10,6 +10,8 @@
 //! from guesses: a library, its unit tests and doctests, each integration test, each binary and its unit tests.
 //! Anything the generator does not model stops it with a message.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 mod model;
 mod render;
 mod scan;
