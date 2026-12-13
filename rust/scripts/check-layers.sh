@@ -197,26 +197,70 @@ def check(meta, clippy_texts):
 
 SOURCE_GLOBS = ("crates/*/src/**/*.rs", "xtask/src/**/*.rs", "tools/*/src/**/*.rs")
 # An item line that opens an inline module body (`mod name {`), not a file module (`mod name;`).
-INLINE_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+# A module body after its attributes: `mod name {` (not `mod name;`), optionally with a visibility.
+MOD_BODY = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+
+
+def test_only_cfg(attr):
+    """Whether an attribute's text (between `#[` and its closing `]`) is a test-only cfg: `cfg(test)`, or
+    `cfg(all(...))` with `test` as one of its arguments. Spaces are ignored. `cfg(any(test, ...))` is not
+    test-only: that module also builds without tests."""
+    s = re.sub(r"\s+", "", attr)
+    if s == "cfg(test)":
+        return True
+    if s.startswith("cfg(all(") and s.endswith("))"):
+        parts, part, depth = [], "", 0
+        for ch in s[len("cfg(all("):-2]:
+            if ch == "," and depth == 0:
+                parts.append(part)
+                part = ""
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            part += ch
+        parts.append(part)
+        return "test" in parts
+    return False
+
+
+def attribute_end(text, start):
+    """The index just past the `]` that closes the attribute whose `#` is at `start`, or None."""
+    depth = 0
+    for i in range(start + 1, len(text)):
+        if text[i] == "[":
+            depth += 1
+        elif text[i] == "]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
 
 
 def inline_test_modules(text):
-    """(line number, text) of each inline module body that follows a `#[cfg(test)]` attribute. The attribute block
-    may span lines; its brackets are counted until the item starts."""
-    lines = text.split("\n")
+    """(line number, text) of each inline module body under a test-only cfg attribute. The attributes may share
+    a line with the module, and may span lines; a block is read to the item it decorates."""
     found = []
-    for k, line in enumerate(lines):
-        if line.strip() != "#[cfg(test)]":
-            continue
-        j, depth = k + 1, 0
-        while j < len(lines):
-            s = lines[j].strip()
-            if depth == 0 and not s.startswith("#["):
+    seen = set()
+    for m in re.finditer(r"#\[", text):
+        pos, test_only = m.start(), False
+        while True:
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if not text.startswith("#[", pos):
                 break
-            depth += s.count("[") - s.count("]")
-            j += 1
-        if j < len(lines) and INLINE_MOD.match(lines[j]):
-            found.append((j + 1, lines[j].strip()))
+            end = attribute_end(text, pos)
+            if end is None:
+                break
+            test_only = test_only or test_only_cfg(text[pos + 2:end - 1])
+            pos = end
+        if not test_only or pos in seen:
+            continue
+        seen.add(pos)
+        body = MOD_BODY.match(text, pos)
+        if body:
+            found.append((text.count("\n", 0, pos) + 1, body.group(0)))
     return found
 
 
@@ -357,6 +401,22 @@ def self_test(meta, texts):
     accepted = "#[cfg(test)]\n#[path = \"../tests/unit/planted.rs\"]\nmod tests;\n"
     if check_sources({"crates/x/src/planted.rs": accepted}):
         print("self-test: a #[path] test include was refused", file=sys.stderr)
+        ok = False
+    # The forms of a test-only cfg, on one line or spread over lines, are refused at the module's line; a cfg that
+    # also builds without tests is allowed.
+    for description, planted_text, expected in (
+        ("an attribute and module on one line", "#[cfg(test)] mod tests {\n    fn planted() {}\n}\n", "planted.rs:1: an inline test module"),
+        ("a visibility on the one-line form", "#[cfg(test)] pub(crate) mod fake {\n}\n", "planted.rs:1: an inline test module"),
+        ("cfg(all(test, ...))", "#[cfg(all(test, feature = \"x\"))]\nmod tests {\n}\n", "planted.rs:2: an inline test module"),
+        ("cfg with spaces inside the brackets", "#[ cfg( test ) ]\nmod tests {\n}\n", "planted.rs:2: an inline test module"),
+    ):
+        found = check_sources({"crates/x/src/planted.rs": planted_text})
+        if not any(expected in e for e in found):
+            print(f"self-test: NOT caught: {description} (expected {expected!r}, got {found})", file=sys.stderr)
+            ok = False
+    allowed = "#[cfg(any(test, debug_assertions))]\nmod counts {\n}\n"
+    if check_sources({"crates/x/src/planted.rs": allowed}):
+        print("self-test: a cfg that also builds without tests was refused", file=sys.stderr)
         ok = False
 
     for description, planted, planted_texts, phrase in cases:
