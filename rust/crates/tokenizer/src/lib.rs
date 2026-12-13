@@ -5,6 +5,8 @@
 //! `edrl` crate reads. Encoding runs on the `tokenizers` library (byte-level BPE, NFC, one isolated split); decoding
 //! is [`TokenStream`], which holds back an incomplete UTF-8 suffix between tokens.
 
+#![cfg_attr(not(test), warn(unreachable_pub))]
+
 mod artifact;
 mod byte_level;
 mod chat_template;
