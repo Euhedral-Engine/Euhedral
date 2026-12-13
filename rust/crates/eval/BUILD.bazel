@@ -104,69 +104,6 @@ rust_doc_test(
 )
 
 rust_test(
-    name = "assemble_score_gpu_test",
-    compile_data = glob(
-        [
-            "tests/**",
-            "src/**",
-            "Cargo.toml",
-            "README.md",
-        ],
-        exclude = ["tests/**/*.rs", "src/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_name = "assemble_score_gpu",
-    crate_root = "tests/assemble_score_gpu.rs",
-    data = glob(
-        [
-            "tests/**",
-            "src/**",
-            "Cargo.toml",
-            "README.md",
-        ],
-        exclude = ["tests/**/*.rs", "src/**/*.rs"],
-        allow_empty = True,
-    ),
-    deps = [
-        ":euhedral_inference_eval",
-        "//rust/crates/cuda:euhedral_inference_cuda",
-        "//rust/crates/engine:euhedral_inference_engine",
-        "//rust/crates/model:euhedral_inference_model",
-        "//rust/crates/quantization:euhedral_inference_quantization",
-        "//rust/crates/runtime:euhedral_inference_runtime",
-        "//rust/crates/settings:euhedral_inference_settings",
-        "//rust/crates/test-support:test_support",
-        "//rust/crates/tokenizer:euhedral_inference_tokenizer",
-        "@e//:tempfile",
-        "@e//:thiserror",
-        "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
-        "@euhedral_rustee//euhedral-data-structures:euhedral_data_structures_cuda_testing",
-        "@euhedral_rustee//euhedral-gpu:euhedral_gpu_cuda_testing",
-        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
-        "@euhedral_rustee//euhedral-hashing:euhedral_hashing_cuda_testing",
-        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
-    ],
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_MANIFEST_DIR": "rust/crates/eval",
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/assemble_score_gpu.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    tags = [
-        "gpu",
-        "external",
-    ],
-    version = "0.1.0",
-)
-
-rust_test(
     name = "generate_test",
     compile_data = glob(
         [
