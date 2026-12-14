@@ -945,7 +945,7 @@ jobs:
   gate:
     needs: changes
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.bazel == 'true'
-    uses: euhedral/ci/.gitea/workflows/bazel-gate.yml@refs/tags/v13
+    uses: euhedral/ci/.gitea/workflows/bazel-gate.yml@refs/tags/v14
     with:
       stale-build: gazelle
       bazel-mem: 16
@@ -958,7 +958,7 @@ jobs:
   windows:
     needs: changes
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.bazel == 'true'
-    uses: euhedral/ci/.gitea/workflows/bazel-windows.yml@refs/tags/v13
+    uses: euhedral/ci/.gitea/workflows/bazel-windows.yml@refs/tags/v14
     with:
       repo: Euhedral-Engine/Euhedral
       permissions: contents:write,actions:write,workflows:write
