@@ -11,6 +11,7 @@
     reason = "no-wait, waiting call: a test thread waits on the hand-off for the run it started, and reads its files"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +27,6 @@ use euhedral_inference_eval::reference::{
 };
 use euhedral_inference_quantization::kld::{Reference, encode_head};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{Auto, CpuList, ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 const CONTEXT: usize = 12;
@@ -40,9 +40,7 @@ struct World {
 
 impl World {
     fn start() -> World {
-        let mut settings = Settings::with_model(ModelSettings::default());
-        // Two workers: a test host does not need a lattice worker per core, and starting and closing one does.
-        settings.host.cpus = Auto::Value(CpuList::parse("0-1").expect("a CPU list"));
+        let settings = host_settings();
         let host =
             HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts");
         World { host: Arc::new(host) }

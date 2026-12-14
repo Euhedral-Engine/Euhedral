@@ -12,6 +12,7 @@
     reason = "no-wait, waiting call: a test thread waits on the hand-off for the frames it started; the fake records in a mutex"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
@@ -27,7 +28,6 @@ use euhedral_inference_quantization::calibrate::files::{
 use euhedral_inference_quantization::calibrate::manifest::{Ledger, Manifest, inspect};
 use euhedral_inference_quantization::resume::{HEADER, Header, ResumeError, ResumeFile, Then};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{Auto, CpuList, ModelSettings, Settings};
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 
 const HANG: Duration = Duration::from_secs(10);
@@ -304,9 +304,7 @@ struct World {
 
 impl World {
     fn start() -> World {
-        let mut settings = Settings::with_model(ModelSettings::default());
-        // Two workers: a test host does not need a lattice worker per core, and starting and closing one does.
-        settings.host.cpus = Auto::Value(CpuList::parse("0-1").unwrap());
+        let settings = host_settings();
         let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame));
         let host = Arc::new(host.expect("the host runtime starts"));
         World {

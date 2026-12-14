@@ -8,6 +8,7 @@
     reason = "a test: the calls record what they were given under a mutex the test reads once the pass has ended"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -18,7 +19,6 @@ use euhedral_gpu::{GpuError, GraphHold, Lane, StreamOptions, open_shared_lanes};
 use euhedral_graph::{ControlError, LaneControl, LaneId, LanePool, Marker, QueueId, RetireSlot, Timeline};
 use euhedral_inference_cuda::lanes::Unmarked;
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use super::{CallError, Calls, Done, ForwardError, Pass, Pipeline, Shared, Site};
@@ -375,12 +375,8 @@ fn rig(running: bool) -> Rig {
         .collect();
     let lanes = open_shared_lanes(&gpu, &named).expect("the fake device opens its lanes");
     let host = Arc::new(
-        HostRuntime::start(
-            &Settings::with_model(ModelSettings::default()),
-            AsyncIoOptions::default(),
-            |frame, _| drop(frame),
-        )
-        .expect("the host starts"),
+        HostRuntime::start(&host_settings(), AsyncIoOptions::default(), |frame, _| drop(frame))
+            .expect("the host starts"),
     );
     let (running, retired, drops) = (
         Arc::new(AtomicBool::new(running)),

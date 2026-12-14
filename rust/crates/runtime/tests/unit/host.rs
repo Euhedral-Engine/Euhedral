@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::frames::FrameBox;
 use euhedral_hardware_utils::affinity;
-use euhedral_inference_settings::{CpuList, ModelSettings};
+use euhedral_inference_settings::CpuList;
 
 use super::*;
 use crate::Handoff;
+use crate::testing::host_settings;
 
 /// The longest a test waits for work that must finish; a miss means the work never happened.
 const HANG: Duration = Duration::from_secs(60);
@@ -29,7 +30,7 @@ fn far() -> Instant {
 }
 
 fn settings() -> Settings {
-    Settings::with_model(ModelSettings::default())
+    host_settings()
 }
 
 /// A dead-letter handler that drops the frame, which tells its closure it never ran.
@@ -38,8 +39,7 @@ fn drop_letter(frame: FrameBox, _reason: DeadLetterReason) {
 }
 
 fn started() -> HostRuntime {
-    HostRuntime::start(&settings(), AsyncIoOptions::default(), drop_letter)
-        .expect("the runtime starts with default settings")
+    HostRuntime::start(&settings(), AsyncIoOptions::default(), drop_letter).expect("the runtime starts")
 }
 
 /// A runtime with one worker, which takes one frame at a time. Only workers visit the pool, so while that worker is

@@ -35,6 +35,7 @@ socket2.workspace = true
 signal-hook.workspace = true
 
 [dev-dependencies]
+euhedral-inference-runtime = { path = "../runtime", features = ["test-util"] }
 euhedral-inference-server = { path = ".", features = ["scripted"] }
 tempfile.workspace = true
 test-support = { path = "../test-support" }

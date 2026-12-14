@@ -9,6 +9,7 @@
 )]
 #![allow(dead_code, reason = "each test file uses part of the rig")]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::f64::consts::TAU;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +27,6 @@ use euhedral_inference_quantization::trellis::{
 };
 use euhedral_inference_quantization::{ChainPool, chain_pool};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 use euhedral_memory::{LocationId, LocationKind, LocationSpec, OwnerId, OwnerSpec, Planner, Priority, Scope};
 
@@ -69,12 +69,8 @@ pub fn rig(settings: TrellisSettings) -> Rig {
         .expect("a lane opens");
     let mut stream = streams.remove(0);
     let host = Arc::new(
-        HostRuntime::start(
-            &Settings::with_model(ModelSettings::default()),
-            AsyncIoOptions::default(),
-            |frame, _| drop(frame),
-        )
-        .expect("the host runtime starts"),
+        HostRuntime::start(&host_settings(), AsyncIoOptions::default(), |frame, _| drop(frame))
+            .expect("the host runtime starts"),
     );
     let chains = chain_pool(&host, &gpu, &pool, 1).expect("the chain pool attaches");
     let mut handles = None;

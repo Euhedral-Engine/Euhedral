@@ -8,6 +8,7 @@
     reason = "a test: a failed unwrap is the failure, and the test thread waits for the frames it started"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::mem::discriminant;
 use std::path::Path;
@@ -16,7 +17,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use euhedral_inference_runtime::HostRuntime;
-use euhedral_inference_settings::{ModelSettings, Settings as Product};
 use euhedral_io::{AsyncIo, AsyncIoOptions, OwnedFile};
 
 use super::*;
@@ -148,7 +148,7 @@ struct World {
 
 impl World {
     fn start() -> World {
-        let settings = Product::with_model(ModelSettings::default());
+        let settings = host_settings();
         let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).unwrap();
         let host = Arc::new(host);
         World {

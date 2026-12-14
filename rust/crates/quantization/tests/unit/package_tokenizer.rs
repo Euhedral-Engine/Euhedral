@@ -1,15 +1,15 @@
+use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use super::*;
 
 fn started() -> Arc<HostRuntime> {
-    let settings = Settings::with_model(ModelSettings::default());
+    let settings = host_settings();
     let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame));
     Arc::new(host.unwrap())
 }
