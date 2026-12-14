@@ -91,6 +91,7 @@ rust_test(
     ],
     edition = "2024",
     lint_config = ":lints",
+    tags = ["windows"],
     version = "0.1.0",
 )
 
@@ -156,6 +157,7 @@ rust_test(
     ],
     edition = "2024",
     lint_config = ":lints",
+    tags = ["windows"],
     version = "0.1.0",
 )
 
@@ -211,6 +213,7 @@ rust_test(
     ],
     edition = "2024",
     lint_config = ":lints",
+    tags = ["windows"],
     version = "0.1.0",
 )
 
@@ -474,6 +477,7 @@ rust_test(
         ],
         allow_empty = True,
     ),
+    tags = ["windows"],
     version = "0.1.0",
 )
 

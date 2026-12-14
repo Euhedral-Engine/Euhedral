@@ -37,6 +37,58 @@ pub(crate) fn modules(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the source holds a `cfg` condition (`#[cfg(..)]`, `cfg!(..)`, `cfg_attr(..)`) that names Windows: the word
+/// `windows` bare (`cfg(windows)`) or quoted (`target_os = "windows"`), also under `not` or `any`. Comment lines are skipped.
+pub(crate) fn mentions_windows(text: &str) -> bool {
+    let code: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    let mut rest = code.as_str();
+    while let Some(at) = rest.find("cfg") {
+        rest = &rest[at + 3..];
+        let after = rest
+            .strip_prefix('!')
+            .or_else(|| rest.strip_prefix("_attr"))
+            .unwrap_or(rest);
+        if let Some(args) = after.strip_prefix('(')
+            && has_word(parenthesised(args), "windows")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The text of `args` up to the parenthesis that closes the one before it (all of it when none does).
+fn parenthesised(args: &str) -> &str {
+    let mut depth = 1usize;
+    for (at, symbol) in args.char_indices() {
+        match symbol {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &args[..at];
+                }
+            }
+            _ => {}
+        }
+    }
+    args
+}
+
+/// Whether `word` occurs in `text` with no identifier character on either side.
+fn has_word(text: &str, word: &str) -> bool {
+    let identifier = |symbol: char| symbol.is_alphanumeric() || symbol == '_';
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(identifier) && !after.is_some_and(identifier)
+    })
+}
+
 /// `path` with `.` and `..` folded away, without touching the file system.
 pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -73,3 +125,7 @@ pub(crate) fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     found.sort();
     Ok(found)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/scan.rs"]
+mod tests;

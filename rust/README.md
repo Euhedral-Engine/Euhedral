@@ -1,7 +1,19 @@
 # Rust workspace
 
 The Rust crates of Euhedral-Inference. `mise run rust-check` runs the layer check, formatting, clippy (`-D warnings`)
-and the CPU tests; CI runs the same on Linux and Windows (the layer check on Linux).
+and the CPU tests; CI runs the tests through Bazel on Linux, and the Windows-specific tests on Windows.
+
+## CI
+
+CI is Bazel (`.gitea/workflows/ci.yaml`); Cargo runs there only for what Bazel cannot do today (the CUDA bindings check, the
+layer script, the server crates built alone, the native library and the bundles).
+- `gate`: `bazel test //... --config=ci` on Linux, which includes `sde_avx512_vnni_test` of host-gemv: its tests under
+  Intel SDE (a pinned release, `intel_sde` in `MODULE.bazel`), where the AVX-512 VNNI kernel runs and must be selected.
+- `windows`: on a local Windows VM, the tests tagged `windows` with `--platforms=@euhedral_build//platforms:windows_x86_64`,
+  and a build of `euhedral-server`. bazel-gen gives the tag to the unit tests of a library or binary whose `src/` or
+  `tests/unit/` names Windows in a `cfg` (`cfg(windows)`, `target_os = "windows"`, also under `not` or `any`), and to the
+  integration tests whose root or sibling files do. A new Windows code path joins by itself after `bazel run //:gazelle`.
+- GitHub runs only the NEON test of host-gemv, on an arm64 runner (`.github/workflows/rust.yaml`).
 
 ## Architecture rules
 

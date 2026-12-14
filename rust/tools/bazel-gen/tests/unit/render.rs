@@ -1,5 +1,6 @@
 //! The unit test targets of a generated package file carry the `tests/unit` modules as compile data; the device test
-//! targets carry the `gpu` and `external` tags; every target takes the workspace's lints.
+//! targets carry the `gpu` and `external` tags; the tests of Windows-specific sources carry the `windows` tag; every target
+//! takes the workspace's lints.
 
 use super::*;
 use crate::model::workspace_lints;
@@ -29,6 +30,8 @@ fn package(lib: bool, bins: &[&str]) -> Package {
         outside: Vec::new(),
         test_only: BTreeMap::new(),
         test_modules: BTreeMap::new(),
+        windows_unit: false,
+        windows_tests: BTreeSet::new(),
     }
 }
 
@@ -218,5 +221,75 @@ fn a_file_only_one_test_root_includes_is_carried_by_that_test_alone() -> Result<
         let text = rule(shared(), other)?;
         assert!(!text.contains("both.txt"), "{other}: {text}");
     }
+    Ok(())
+}
+
+#[test]
+fn unit_tests_of_windows_sources_carry_the_windows_tag() -> Result<(), String> {
+    let windows = || {
+        let mut sample = package(true, &["tool"]);
+        sample.windows_unit = true;
+        sample
+    };
+    for name in ["unit_test", "tool_bin_test"] {
+        let text = rule(windows(), name)?;
+        assert!(text.contains("tags = [\"windows\"]"), "{text}");
+    }
+    for name in ["unit_test", "tool_bin_test"] {
+        let text = rule(package(true, &["tool"]), name)?;
+        assert!(!text.contains("tags"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn integration_test_carries_the_windows_tag_only_when_its_files_name_windows() -> Result<(), String> {
+    let sample = || {
+        let mut sample = with_tests("sample", &["process", "other"]);
+        sample.windows_tests.insert("process".to_owned());
+        sample
+    };
+    let named = rule(sample(), "process_test")?;
+    assert!(named.contains("tags = [\"windows\"]"), "{named}");
+    let other = rule(sample(), "other_test")?;
+    assert!(!other.contains("windows"), "{other}");
+    Ok(())
+}
+
+#[test]
+fn device_test_does_not_carry_the_windows_tag() -> Result<(), String> {
+    let mut sample = with_tests("euhedral-inference-cuda", &["gpu"]);
+    sample.windows_tests.insert("gpu".to_owned());
+    let text = rule(sample, "gpu_test")?;
+    assert!(!text.contains("windows"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn sde_test_runs_the_package_tests_under_the_emulator_on_linux_x86_64_only() -> Result<(), String> {
+    let sample = with_tests("euhedral-inference-host-gemv", &["bound", "contract", "twin"]);
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: Lints::default(),
+    };
+    let file = package_file(&workspace, &sample, &[])?;
+    assert!(
+        file.contains("load(\"@rules_shell//shell:sh_test.bzl\", \"sh_test\")"),
+        "{file}"
+    );
+    let text = rule(sample, "sde_avx512_vnni_test")?;
+    for needle in [
+        "srcs = [\"tests/sde.sh\"]",
+        "$(rlocationpath @intel_sde//:sde64)",
+        "\"@intel_sde//:sde64\"",
+        "\"avx512-vnni\"",
+        "$(rlocationpath :twin_test)",
+        "\"@platforms//os:linux\"",
+        "\"@platforms//cpu:x86_64\"",
+    ] {
+        assert!(text.contains(needle), "{needle} in {text}");
+    }
+    let other = package_file(&workspace, &package(true, &[]), &[])?;
+    assert!(!other.contains("sh_test"), "{other}");
     Ok(())
 }
