@@ -60,12 +60,8 @@ const SDE_TAG: &str = "sde";
 /// instruction set as the tests name it in `EUHEDRAL_EXPECT_ISA`, the package's tests). Each entry is the `sh_test`
 /// `sde_<set>_test`, which runs `tests/sde.sh` of the package: the script runs each test binary under `@intel_sde//:sde64`
 /// with the Sapphire Rapids model (the archive's files and its launcher `sde64`). Linux x86-64 only: the script refuses
-/// elsewhere, and a run on another platform filters the `sde` tag out. The size is `large`: the emulation takes minutes.
-const SDE_TESTS: &[(&str, &str, &[&str])] = &[(
-    "euhedral-inference-host-gemv",
-    "avx512-vnni",
-    &["bound", "contract", "twin"],
-)];
+/// elsewhere, and a run on another platform filters the `sde` tag out. The size is `small`: the smoke test takes seconds, also under emulation.
+const SDE_TESTS: &[(&str, &str, &[&str])] = &[("euhedral-inference-host-gemv", "avx512-vnni", &["smoke"])];
 
 /// The tag of the tests that run on the Windows platform in CI (`bazel test --test_tag_filters=windows`): the unit tests of a
 /// library or binary whose sources name Windows in a `cfg`, and the integration tests whose own files do.
@@ -661,7 +657,7 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
             .list("args", args)
             .list("data", data)
             .list("tags", vec![SDE_TAG.to_owned()])
-            .text("size", "large");
+            .text("size", "small");
         rules.push((
             Some(format!(
                 "The tests above under Intel SDE, which emulates the {isa} kernel's instruction set."

@@ -2,7 +2,8 @@
 # merge the target into the branch, add the label, wait for this run on that exact head, merge if green). A push to a pull
 # request starts nothing. Any other label event, a label removal included (Gitea maps both to `labeled`), does start a run, with
 # every job skipped (the `if:` of each job) except `land-guard`, which fails there; a skipped job counts as passing for a required
-# check, so `land-guard` (required) is what keeps such a run from showing the pull request green. Gitea's `pull_request`
+# check, so `land-guard` (required) is what keeps such a run from showing the pull request green. `land-guard` also needs
+# every other job and runs last, so a run in which a job failed or was cancelled never shows it green. Gitea's `pull_request`
 # payload carries no `label` object: the label added is in `github.event.changes.added_labels` (an array). The concurrency
 # group tells a land run from another label's run, so a label added during a land run cannot cancel it. No path filter: the
 # jobs are required checks, and a filtered pull request would never post its context; the job `changes` decides which groups
@@ -1055,24 +1056,62 @@ jobs:
           test "$AARCH64" = success
           test "$WINDOWS" = success
 
-  # The guard of the land rule. Gitea starts this workflow for every `labeled` event of a pull request, and a label removal counts
-  # as one (the removal of `land` after a land included): the jobs above are skipped for it, and a skipped job counts as passing
-  # for a required check, so a run for another label would show the pull request green. This job runs on every run and fails
-  # unless a pull request run is a land run (the label `land` is among the labels the event added); its context is required, so
-  # a run for another label is red here, and a later land run on the same head posts a newer success. `pr-land` requires it, and
-  # `changes`, to be `success`.
+  # The guard of the land rule, and the last check of a run. Gitea starts this workflow for every `labeled` event of a pull
+  # request, and a label removal counts as one (the removal of `land` after a land included): the jobs above are skipped for
+  # it, and a skipped job counts as passing for a required check, so a run for another label would show the pull request
+  # green. This job needs every other job and runs always, so it ends the run instead of starting it: it succeeds only for a
+  # land run (the label `land` is among the labels the event added) in which no job failed or was cancelled and `changes`
+  # passed. A job that was skipped passes: its group did not change (its `if:`), or an earlier job failed, and that one is
+  # the failure. A run cancelled before this job starts ends it cancelled (a job that waits on its needs is cancelled with the
+  # run); one cancelled while it runs fails here. Its context is required, so a run for another label is red here, and a
+  # later land run on the same head posts a newer success. `pr-land` requires it, and `changes`, to be `success`.
   land-guard:
     name: land-guard
+    needs:
+      - changes
+      - landed
+      - rust
+      - arm-linux
+      - arm-linux-failed
+      - device-native
+      - device-build
+      - device-build-failed
+      - device-kernels
+      - device-kernels-failed
+      - device-servers
+      - device-servers-failed
+      - device-engine-rig
+      - device-engine-rig-failed
+      - device-engine-small
+      - device-engine-small-failed
+      - device-engine-big
+      - device-engine-big-failed
+      - device-engine-draft
+      - device-engine-draft-failed
+      - device
+      - native-package
+      - gate
+      - windows
+      - gate-failed
+      - gate-ok
+    if: always()
     runs-on: arbiter-docker
     env:
       ARBITER_ARGS: "--mem 1G"
       ARBITER_EST: "60"
       EVENT: ${{ github.event_name }}
       LAND_ADDED: ${{ contains(github.event.changes.added_labels.*.name, 'land') }}
+      RESULTS: ${{ join(needs.*.result, ' ') }}
+      CHANGES: ${{ needs.changes.result }}
     steps:
-      - name: Fail unless a pull request run is a land run
+      - name: Succeed only for a land run in which no job failed
         shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
         env:
           PATH: /usr/bin:/bin
         run: |
           [ "$EVENT" != pull_request ] || [ "$LAND_ADDED" = true ] || { echo "not a land run: the label land was not added by this event"; exit 1; }
+          echo "results: $RESULTS"
+          case " $RESULTS " in
+            *" failure "*|*" cancelled "*) echo "a job failed or was cancelled"; exit 1 ;;
+          esac
+          [ "$CHANGES" = success ] || { echo "changes did not pass: $CHANGES"; exit 1; }

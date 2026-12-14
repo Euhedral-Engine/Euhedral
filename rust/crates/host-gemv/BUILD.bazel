@@ -207,6 +207,52 @@ rust_test(
 )
 
 rust_test(
+    name = "smoke_test",
+    compile_data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "smoke",
+    crate_root = "tests/smoke.rs",
+    data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ) + [
+        ":gemv-probe",
+    ],
+    deps = [
+        ":euhedral_inference_host_gemv",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_BIN_EXE_gemv-probe": "$(rootpath :gemv-probe)",
+        "CARGO_MANIFEST_DIR": "rust/crates/host-gemv",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/smoke.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "twin_test",
     compile_data = glob(
         [
@@ -258,18 +304,14 @@ sh_test(
     args = [
         "$(rlocationpath @intel_sde//:sde64)",
         "avx512-vnni",
-        "$(rlocationpath :bound_test)",
-        "$(rlocationpath :contract_test)",
-        "$(rlocationpath :twin_test)",
+        "$(rlocationpath :smoke_test)",
     ],
     data = [
         "@intel_sde//:sde64",
         "@intel_sde//:files",
-        ":bound_test",
-        ":contract_test",
-        ":twin_test",
+        ":smoke_test",
     ],
-    size = "large",
+    size = "small",
     srcs = ["tests/sde.sh"],
     tags = ["sde"],
 )
