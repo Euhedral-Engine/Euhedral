@@ -30,7 +30,7 @@
 # A cancelled run is never green: the checks to require are `changes`, `land-guard`, `rust`, `native-package`, `device`,
 # `gate-ok` and `windows`, and the others are cancelled with it.
 # Every Rust check and every device test runs through Bazel (`bazel test //... --config=ci` in `gate`: tests, rustfmt and
-# clippy; `bazel test --config=gpu` in the device jobs; `windows`: the tests tagged `windows`, on the Windows platform);
+# clippy; `bazel test --config=gpu` in the device jobs; `windows`: build and clippy of the workspace on the Windows platform, and the tests tagged `windows`);
 # Cargo is left what Bazel cannot do today: the CUDA bindings, the layer check, the server crates built alone, the native
 # library and the bundles.
 #
@@ -917,7 +917,7 @@ jobs:
       - name: Bundle the Rust server (linux-x64)
         working-directory: rust
         run: mise exec -- cargo xtask bundle --product linux-x64
-      # The Windows server bundle, cross-built here with zig as the linker (the `windows` job builds the server with Bazel on
+      # The Windows server bundle, cross-built here with zig as the linker (the `windows` job builds the workspace with Bazel on
       # Windows and runs the Windows-specific tests, but packages nothing). The check refuses a native product that lacks its
       # runtime DLLs or imports the wrong library, and the bundle refuses a missing or empty input, so a bad package fails the
       # job.
@@ -960,9 +960,9 @@ jobs:
       forge-read-token: ${{ secrets.FORGE_READ_TOKEN }}
 
   # The Windows-specific code, tested on the Windows platform on a local Windows VM (one fresh VM per job, label
-  # `arbiter-windows`, steps in Git Bash): the tests tagged `windows` (bazel-gen tags the tests of the sources that name
-  # Windows in a `cfg`), and a build of the server executables the windows-x64 bundle carries. The rest of the suite runs on
-  # Linux in `gate`. The VM asks no arbiter lease (its dispatcher holds the memory) and gets the job's token.
+  # `arbiter-windows`, steps in Git Bash): a build and clippy of the whole workspace for Windows, and the tests tagged
+  # `windows` (bazel-gen tags the tests of the sources that name Windows in a `cfg`). The rest of the suite runs on Linux in
+  # `gate`. The VM asks no arbiter lease (its dispatcher holds the memory) and gets the job's token.
   # Bazel's output base is on D:, the VM's data volume, with the short output paths: MSVC's link.exe and rustc open no path of
   # 260 characters or more, and runfiles are copies on Windows. user.bazelrc is the machine's layer.
   windows:
@@ -974,6 +974,8 @@ jobs:
       MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Short output paths
         shell: bash
         run: |
@@ -983,29 +985,20 @@ jobs:
             echo "common --experimental_override_platform_cpu_name=@euhedral_build//platforms:windows_x86_64=w"
             echo "common --compilation_mode=dbg"
           } > user.bazelrc
-      # Every run of this job is cold (no Bazel cache on the VM), so it builds once and only what it runs. The targets are
-      # the tests tagged `windows` and the server executable the windows-x64 bundle carries; they are named in one list, so
-      # the build and the test step have the same targets and flags and the test step only runs what the build left. (A
-      # `--build_tests_only` build would skip the server.) `--config=ci` is not used: its rustfmt and clippy aspects would
-      # compile every target a second time (`gate` runs them on Linux). An empty list is an error here.
-      - name: Select the targets
+      # Every run of this job is cold (no Bazel cache on the VM), so it builds once. The build step compiles and lints the
+      # whole workspace for Windows (`--config=ci`: the rustfmt and clippy aspects, as `gate` runs them on Linux), minus the
+      # targets that cannot be built or run there (`gpu` and `exclusive` device tests, `sde` tests of the Linux emulator).
+      # The test step has the same flags and targets, so it only runs the `windows`-tagged tests on that build: its log has
+      # test results and no compile or link action. An empty selection is an error (Bazel exits 4).
+      - name: Build the workspace for Windows
         shell: bash
         run: |
-          bazel query \
-            'attr(tags, "\bwindows\b", tests(//rust/...)) except attr(tags, "\b(gpu|exclusive)\b", tests(//rust/...))' > targets.txt
-          echo //rust/crates/server:euhedral-server >> targets.txt
-          test "$(wc -l < targets.txt)" -gt 1
-          cat targets.txt
-      - name: Build
-        shell: bash
-        run: |
-          bazel build --platforms=@euhedral_build//platforms:windows_x86_64 --keep_going --target_pattern_file=targets.txt
-      # Same targets and flags as the build: the log of this step lists them as up to date and runs only the tests
-      # (no compile or link action).
+          bazel build --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde //...
       - name: Test the Windows-specific code
         shell: bash
         run: |
-          bazel test --platforms=@euhedral_build//platforms:windows_x86_64 --keep_going --target_pattern_file=targets.txt
+          bazel test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde \
+            --test_tag_filters=windows,-gpu,-exclusive,-sde //...
       # Last step: the first failed job cancels the run. The fail-fast action runs `/usr/bin/bash`, which the Windows host
       # has not, so this is its call in Git Bash (the token goes to curl as a config on stdin).
       - name: Cancel the run
@@ -1018,7 +1011,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           printf 'header = "Authorization: token %s"\n' "$GITEA_TOKEN" |
-            curl -q -sS --max-time 30 -o /dev/null -w 'cancel run %{http_code}\n' -K - -X POST \
+            curl -q -fsS --max-time 30 -o /dev/null -w 'cancel run %{http_code}\n' -K - -X POST \
               "$API_URL/repos/$REPOSITORY/actions/runs/$RUN_ID/cancel" \
             || echo "::error::the run could not be cancelled (the token needs actions: write)"
 

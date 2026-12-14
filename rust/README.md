@@ -9,11 +9,14 @@ CI is Bazel (`.gitea/workflows/ci.yaml`); Cargo runs there only for what Bazel c
 layer script, the server crates built alone, the native library and the bundles).
 - `gate`: `bazel test //... --config=ci` on Linux, which includes `sde_avx512_vnni_test` of host-gemv: its tests under
   Intel SDE (a pinned release, `intel_sde` in `MODULE.bazel`), where the AVX-512 VNNI kernel runs and must be selected.
-- `windows`: on a local Windows VM, the tests tagged `windows` with `--platforms=@euhedral_build//platforms:windows_x86_64`,
-  and a build of `euhedral-server`. bazel-gen gives the tag to the unit tests of a library or binary whose `src/` or
-  `tests/unit/` names Windows in a `cfg` (`cfg(windows)`, `target_os = "windows"`, also under `not` or `any`), and to the
-  integration tests whose root or sibling files do. A new Windows code path joins by itself after `bazel run //:gazelle`.
-- GitHub runs only the NEON test of host-gemv, on an arm64 runner (`.github/workflows/rust.yaml`).
+- `windows`: on a local Windows VM, `--platforms=@euhedral_build//platforms:windows_x86_64 --config=ci`: a build and clippy of
+  the whole workspace (without the `gpu`, `exclusive` and `sde` tests), then the tests tagged `windows` on that build.
+  bazel-gen gives the tag to the unit tests of a library or binary whose `src/` or `tests/unit/` names Windows in a `cfg`
+  (`cfg(windows)`, `target_os = "windows"`, under `any` or `all`, not under `not`; comments and strings do not count), and
+  to the integration tests whose root or sibling files do. A new Windows code path joins by itself after
+  `bazel run //:gazelle`.
+- GitHub runs only the NEON test of host-gemv, on an arm64 runner (`.github/workflows/rust.yaml`). The `sde` tag marks the
+  tests that need Linux x86-64; runs elsewhere filter it out.
 
 ## Architecture rules
 

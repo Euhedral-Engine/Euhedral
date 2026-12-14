@@ -5,6 +5,11 @@
 # binaries. Exit: 0 when every test passes under SDE, the first failing test's status otherwise.
 set -euo pipefail
 
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+  echo "sde.sh: Intel SDE runs on Linux x86_64 only, this is $(uname -s) $(uname -m); filter the sde tag out of this run" >&2
+  exit 2
+fi
+
 sde="$TEST_SRCDIR/$1"
 export EUHEDRAL_EXPECT_ISA="$2"
 shift 2

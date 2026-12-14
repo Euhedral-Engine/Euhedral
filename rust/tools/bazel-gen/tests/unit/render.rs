@@ -266,7 +266,7 @@ fn device_test_does_not_carry_the_windows_tag() -> Result<(), String> {
 }
 
 #[test]
-fn sde_test_runs_the_package_tests_under_the_emulator_on_linux_x86_64_only() -> Result<(), String> {
+fn sde_test_runs_the_package_tests_under_the_emulator_and_is_tagged_sde() -> Result<(), String> {
     let sample = with_tests("euhedral-inference-host-gemv", &["bound", "contract", "twin"]);
     let workspace = Workspace {
         packages: Vec::new(),
@@ -284,8 +284,8 @@ fn sde_test_runs_the_package_tests_under_the_emulator_on_linux_x86_64_only() -> 
         "\"@intel_sde//:sde64\"",
         "\"avx512-vnni\"",
         "$(rlocationpath :twin_test)",
-        "\"@platforms//os:linux\"",
-        "\"@platforms//cpu:x86_64\"",
+        "tags = [\"sde\"]",
+        "size = \"large\"",
     ] {
         assert!(text.contains(needle), "{needle} in {text}");
     }

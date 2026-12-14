@@ -37,56 +37,165 @@ pub(crate) fn modules(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether the source holds a `cfg` condition (`#[cfg(..)]`, `cfg!(..)`, `cfg_attr(..)`) that names Windows: the word
-/// `windows` bare (`cfg(windows)`) or quoted (`target_os = "windows"`), also under `not` or `any`. Comment lines are skipped.
+/// A lexical token of Rust source that matters to the `cfg` search: comments and the contents of strings outside a `cfg`
+/// are not tokens of code.
+#[derive(Debug, PartialEq)]
+enum Token<'a> {
+    Ident(&'a str),
+    Str(&'a str),
+    Punct(char),
+}
+
+/// The tokens of `text`: identifiers, string literals (plain, byte and raw, with their contents), and single punctuation
+/// characters. Line comments, nested block comments, character literals and lifetimes are dropped.
+fn tokens(text: &str) -> Vec<Token<'_>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte == b'/' && bytes.get(at + 1) == Some(&b'/') {
+            at = text[at..].find('\n').map_or(bytes.len(), |end| at + end);
+        } else if byte == b'/' && bytes.get(at + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while at < bytes.len() {
+                if text[at..].starts_with("/*") {
+                    depth += 1;
+                    at += 2;
+                } else if text[at..].starts_with("*/") {
+                    depth -= 1;
+                    at += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    at += 1;
+                }
+            }
+        } else if byte == b'"' {
+            let (content, end) = plain_string(text, at + 1);
+            out.push(Token::Str(content));
+            at = end;
+        } else if byte == b'\'' {
+            at = quote(text, at);
+        } else if byte.is_ascii_alphabetic() || byte == b'_' {
+            let end = text[at..]
+                .find(|symbol: char| !(symbol.is_alphanumeric() || symbol == '_'))
+                .map_or(bytes.len(), |end| at + end);
+            let word = &text[at..end];
+            let raw_hashes = text[end..].bytes().take_while(|&hash| hash == b'#').count();
+            let raw_start = end + raw_hashes;
+            if matches!(word, "r" | "br" | "cr") && bytes.get(raw_start) == Some(&b'"') {
+                let closing = format!("\"{}", "#".repeat(raw_hashes));
+                let body = raw_start + 1;
+                let stop = text[body..].find(&closing).map_or(bytes.len(), |stop| body + stop);
+                out.push(Token::Str(&text[body..stop]));
+                at = (stop + closing.len()).min(bytes.len());
+            } else if matches!(word, "b" | "c") && bytes.get(end) == Some(&b'"') {
+                let (content, close) = plain_string(text, end + 1);
+                out.push(Token::Str(content));
+                at = close;
+            } else {
+                out.push(Token::Ident(word));
+                at = end;
+            }
+        } else {
+            let symbol = text[at..].chars().next().unwrap_or(' ');
+            if !symbol.is_whitespace() {
+                out.push(Token::Punct(symbol));
+            }
+            at += symbol.len_utf8();
+        }
+    }
+    out
+}
+
+/// The contents of the string that starts at `from` (after its opening quote) and the index after its closing quote.
+fn plain_string(text: &str, from: usize) -> (&str, usize) {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b'"' => return (&text[from..at], at + 1),
+            _ => at += 1,
+        }
+    }
+    (&text[from.min(bytes.len())..], bytes.len())
+}
+
+/// The index after the character literal or lifetime that starts at `at` (a `'`).
+fn quote(text: &str, at: usize) -> usize {
+    let rest = &text[at + 1..];
+    let mut symbols = rest.chars();
+    match (symbols.next(), symbols.next()) {
+        (Some('\\'), _) => rest.find('\'').map_or(text.len(), |end| at + 1 + end + 1),
+        (Some(first), Some('\'')) => at + 1 + first.len_utf8() + 1,
+        _ => at + 1,
+    }
+}
+
+/// Whether the source holds a `cfg` condition (`#[cfg(..)]`, `cfg!(..)`, `cfg_attr(..)`) that is true on Windows by naming
+/// it: the word `windows` bare (`cfg(windows)`) or quoted (`target_os = "windows"`), under `any` or `all`. Under `not` it
+/// does not count: the code that `cfg(not(windows))` guards is not built on Windows. Comments and string literals outside
+/// a condition are not read.
 pub(crate) fn mentions_windows(text: &str) -> bool {
-    let code: String = text
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .flat_map(|line| [line, "\n"])
-        .collect();
-    let mut rest = code.as_str();
-    while let Some(at) = rest.find("cfg") {
-        rest = &rest[at + 3..];
-        let after = rest
-            .strip_prefix('!')
-            .or_else(|| rest.strip_prefix("_attr"))
-            .unwrap_or(rest);
-        if let Some(args) = after.strip_prefix('(')
-            && has_word(parenthesised(args), "windows")
-        {
+    let found = tokens(text);
+    let mut at = 0;
+    while at < found.len() {
+        let is_cfg = matches!(found[at], Token::Ident("cfg" | "cfg_attr"));
+        at += 1;
+        if !is_cfg {
+            continue;
+        }
+        if found.get(at) == Some(&Token::Punct('!')) {
+            at += 1;
+        }
+        if found.get(at) != Some(&Token::Punct('(')) {
+            continue;
+        }
+        let body = &found[at + 1..];
+        let end = closing(body);
+        if names_windows(&body[..end]) {
             return true;
         }
+        at += 1;
     }
     false
 }
 
-/// The text of `args` up to the parenthesis that closes the one before it (all of it when none does).
-fn parenthesised(args: &str) -> &str {
+/// The index of the parenthesis that closes the one before `body` (its length when none does).
+fn closing(body: &[Token<'_>]) -> usize {
     let mut depth = 1usize;
-    for (at, symbol) in args.char_indices() {
-        match symbol {
-            '(' => depth += 1,
-            ')' => {
+    for (at, token) in body.iter().enumerate() {
+        match token {
+            Token::Punct('(') => depth += 1,
+            Token::Punct(')') => {
                 depth -= 1;
                 if depth == 0 {
-                    return &args[..at];
+                    return at;
                 }
             }
             _ => {}
         }
     }
-    args
+    body.len()
 }
 
-/// Whether `word` occurs in `text` with no identifier character on either side.
-fn has_word(text: &str, word: &str) -> bool {
-    let identifier = |symbol: char| symbol.is_alphanumeric() || symbol == '_';
-    text.match_indices(word).any(|(at, _)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + word.len()..].chars().next();
-        !before.is_some_and(identifier) && !after.is_some_and(identifier)
-    })
+/// Whether the condition `body` names Windows outside every `not(..)`.
+fn names_windows(body: &[Token<'_>]) -> bool {
+    let mut at = 0;
+    while at < body.len() {
+        match &body[at] {
+            Token::Ident("not") if body.get(at + 1) == Some(&Token::Punct('(')) => {
+                at += 2 + closing(&body[at + 2..]);
+            }
+            Token::Ident("windows") | Token::Str("windows") => return true,
+            _ => {}
+        }
+        at += 1;
+    }
+    false
 }
 
 /// `path` with `.` and `..` folded away, without touching the file system.

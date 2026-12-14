@@ -269,9 +269,7 @@ sh_test(
         ":contract_test",
         ":twin_test",
     ],
+    size = "large",
     srcs = ["tests/sde.sh"],
-    target_compatible_with = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
+    tags = ["sde"],
 )

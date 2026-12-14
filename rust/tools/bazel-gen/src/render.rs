@@ -53,10 +53,14 @@ const MIXED_DEVICE_TESTS: &[(&str, &str)] = &[("euhedral-inference-engine", "sta
 /// in an unoptimised build; a run alone takes 50 s, and a loaded runner several times that.
 const LARGE_TESTS: &[(&str, &str)] = &[("euhedral-inference-engine", "plan")];
 
+/// The tag of the SDE tests: the Intel emulator runs on Linux x86_64 only, so a run elsewhere filters them out.
+const SDE_TAG: &str = "sde";
+
 /// Integration tests that run again under Intel SDE (the emulator), for an instruction set no CI machine has: (package,
 /// instruction set as the tests name it in `EUHEDRAL_EXPECT_ISA`, the package's tests). Each entry is the `sh_test`
 /// `sde_<set>_test`, which runs `tests/sde.sh` of the package: the script runs each test binary under `@intel_sde//:sde64`
-/// with the Sapphire Rapids model (the archive's files and its launcher `sde64`). Linux x86-64 only.
+/// with the Sapphire Rapids model (the archive's files and its launcher `sde64`). Linux x86-64 only: the script refuses
+/// elsewhere, and a run on another platform filters the `sde` tag out. The size is `large`: the emulation takes minutes.
 const SDE_TESTS: &[(&str, &str, &[&str])] = &[(
     "euhedral-inference-host-gemv",
     "avx512-vnni",
@@ -656,10 +660,8 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         rule.list("srcs", vec!["tests/sde.sh".to_owned()])
             .list("args", args)
             .list("data", data)
-            .list(
-                "target_compatible_with",
-                vec!["@platforms//os:linux".to_owned(), "@platforms//cpu:x86_64".to_owned()],
-            );
+            .list("tags", vec![SDE_TAG.to_owned()])
+            .text("size", "large");
         rules.push((
             Some(format!(
                 "The tests above under Intel SDE, which emulates the {isa} kernel's instruction set."

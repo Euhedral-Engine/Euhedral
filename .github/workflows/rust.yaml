@@ -40,5 +40,12 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      # The image ships Bazelisk (it reads .bazelversion); this fails with a clear message if a runner image ever lacks it.
+      - name: Bazel is the version in .bazelversion
+        run: |
+          have=$(bazel --version)
+          test "$have" = "bazel $(cat .bazelversion)" || { echo "bazel is '$have', .bazelversion says $(cat .bazelversion)"; exit 1; }
+      # The `sde` tests run under Intel SDE, which is x86-64 only: the tag filter keeps them (and the device tests, which
+      # the default filter of .bazelrc would drop) out of this run.
       - name: Test the NEON kernel
-        run: bazel test --test_env=EUHEDRAL_EXPECT_ISA=neon-dotprod //rust/crates/host-gemv:all
+        run: bazel test --test_tag_filters=-sde,-gpu,-exclusive --test_env=EUHEDRAL_EXPECT_ISA=neon-dotprod //rust/crates/host-gemv:all
