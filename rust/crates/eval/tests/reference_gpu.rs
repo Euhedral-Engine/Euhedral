@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use test_support::host_settings;
+use test_host::host_settings;
 
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_eval::reference::{Forcer, Options, Written, partial::partial_path, tokenize, write};

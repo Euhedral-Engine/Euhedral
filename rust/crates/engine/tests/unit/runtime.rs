@@ -3,7 +3,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::thread;
-use test_support::host_settings;
+use test_host::host_settings;
 
 use euhedral_core::frames::FrameBox;
 

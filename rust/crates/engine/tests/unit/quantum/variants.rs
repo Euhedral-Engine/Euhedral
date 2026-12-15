@@ -4,7 +4,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use test_support::host_settings;
+use test_host::host_settings;
 
 use euhedral_graph::testing::{FakeTimeline, StepClock};
 use euhedral_graph::{

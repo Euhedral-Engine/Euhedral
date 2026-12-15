@@ -39,6 +39,7 @@ euhedral-gpu = { workspace = true, features = ["fake"] }
 euhedral-hardware-utils.workspace = true
 tempfile.workspace = true
 test-support = { path = "../test-support" }
+test-host = { path = "../test-host" }
 
 [lints]
 workspace = true

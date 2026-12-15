@@ -1,5 +1,5 @@
 {
-  "checksum": "06df3d325658b6021b10ad1d703884b99cfd98076e93fc95d5d44e4710473dc9",
+  "checksum": "1ba2dfb91c46d4d1d22965101edf5de87304b7106ae6b716058aa076d5993238",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -8712,6 +8712,29 @@
       ],
       "version": "3.27.0"
     },
+    "test-host 0.1.0": {
+      "common_attrs": {
+        "deps": [
+          {
+            "id": "euhedral-hardware-utils 0.1.0",
+            "target": "euhedral_hardware_utils"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "test_host",
+      "name": "test-host",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "test_host",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
     "test-support 0.1.0": {
       "common_attrs": {
         "deps": [
@@ -11071,6 +11094,7 @@
     "euhedral-inference-server 0.1.0": "rust/crates/server",
     "euhedral-inference-settings 0.1.0": "rust/crates/settings",
     "euhedral-inference-tokenizer 0.1.0": "rust/crates/tokenizer",
+    "test-host 0.1.0": "rust/crates/test-host",
     "test-support 0.1.0": "rust/crates/test-support",
     "xtask 0.1.0": "rust/xtask"
   }

@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::HashMap;
-use test_support::host_settings;
+use test_host::host_settings;
 
 use std::time::{Duration, Instant};
 

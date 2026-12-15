@@ -9,7 +9,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use test_support::host_settings;
+use test_host::host_settings;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
 use euhedral_gpu::{StreamOptions, open_shared_lanes};

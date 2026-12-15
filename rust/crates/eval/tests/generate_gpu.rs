@@ -22,7 +22,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use test_support::host_settings;
+use test_host::host_settings;
 
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{

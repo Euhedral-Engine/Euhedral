@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use test_support::host_settings;
+use test_host::host_settings;
 
 use euhedral_core::frames::DummyFrame;
 use euhedral_inference_quantization::calibrate::CalibrateError;

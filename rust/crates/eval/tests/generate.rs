@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use test_support::host_settings;
+use test_host::host_settings;
 
 use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationOutcome, GenerationRequest, HiddenSink, Speculation,

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
-use test_support::host_settings;
+use test_host::host_settings;
 
 use euhedral_gpu::cuda::CudaModule;
 use euhedral_inference_cuda::CudaLibrary;

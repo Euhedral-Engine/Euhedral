@@ -1,14 +1,12 @@
 [package]
 name = "test-support"
 version = "0.1.0"
-description = "Test-only helpers: machine settings for tests come from the environment, ~/.config/euhedral/test.properties or ~/.gradle/gradle.properties, and a host runtime's settings limited to a few CPUs."
+description = "Test-only helpers: machine settings for tests come from the environment, ~/.config/euhedral/test.properties or ~/.gradle/gradle.properties."
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-euhedral-hardware-utils.workspace = true
-euhedral-inference-settings = { path = "../settings" }
 java-properties.workspace = true
 
 [dev-dependencies]

@@ -12,7 +12,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use test_support::host_settings;
+use test_host::host_settings;
 
 use euhedral_gpu::fake::{FakeEnqueue, FakeGpu, FakeLaneEnqueue, FakeQueue};
 use euhedral_gpu::{GpuError, GraphHold, Lane, StreamOptions, open_shared_lanes};

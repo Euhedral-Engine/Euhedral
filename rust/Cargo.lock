@@ -636,6 +636,7 @@ dependencies = [
  "sha2",
  "smallvec",
  "tempfile",
+ "test-host",
  "test-support",
  "thiserror",
 ]
@@ -658,6 +659,7 @@ dependencies = [
  "euhedral-inference-tokenizer",
  "euhedral-io",
  "tempfile",
+ "test-host",
  "test-support",
  "thiserror",
 ]
@@ -723,6 +725,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "test-host",
  "test-support",
  "thiserror",
 ]
@@ -756,7 +759,6 @@ dependencies = [
  "euhedral-hardware-utils",
  "euhedral-inference-settings",
  "euhedral-io",
- "test-support",
 ]
 
 [[package]]
@@ -774,6 +776,7 @@ dependencies = [
  "signal-hook",
  "socket2",
  "tempfile",
+ "test-host",
  "test-support",
 ]
 
@@ -1886,11 +1889,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "test-support"
+name = "test-host"
 version = "0.1.0"
 dependencies = [
  "euhedral-hardware-utils",
  "euhedral-inference-settings",
+]
+
+[[package]]
+name = "test-support"
+version = "0.1.0"
+dependencies = [
  "java-properties",
  "tempfile",
 ]

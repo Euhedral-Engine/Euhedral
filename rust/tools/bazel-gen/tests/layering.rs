@@ -5,8 +5,8 @@
 //!
 //! An edge is a `[dependencies]`, `[build-dependencies]` or `[dev-dependencies]` entry (also in a `[target.*]` table
 //! and in a dotted `[dependencies.name]` table, named by its `package` key when it renames), or a `dep/feature` or
-//! `dep?/feature` entry of `[features]`. The edges that may point at the same layer are a dev-dependency of a crate
-//! on itself, which enables its own test features, and a dev-dependency on `test-support`. `scripts/check-layers.sh` checks the same table through
+//! `dep?/feature` entry of `[features]`. The one edge that may point at the same layer is a dev-dependency of a crate
+//! on itself, which enables its own test features. `scripts/check-layers.sh` checks the same table through
 //! `cargo metadata`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +16,8 @@ use std::mem::take;
 /// crate -> layer. Every member of `crates/` is placed here.
 const LAYERS: &[(&str, u8)] = &[
     ("euhedral-inference-hub-deps", 0),
-    ("test-support", 1),
+    ("test-support", 0),
+    ("test-host", 1),
     ("euhedral-inference-settings", 0),
     ("euhedral-inference-host-gemv", 0),
     ("euhedral-inference-edrl", 1),
@@ -33,10 +34,6 @@ const LAYERS: &[(&str, u8)] = &[
     ("euhedral-inference-quantize", 5),
     ("euhedral-inference-bench", 5),
 ];
-
-/// The test helper crate: any crate may have it as a dev-dependency whatever the layers, because it is never in a
-/// build that is not a test.
-const TEST_SUPPORT: &str = "test-support";
 
 /// The repository tools: outside the layers.
 const TOOLS: &[&str] = &["xtask", "bazel-gen"];
@@ -75,6 +72,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("crates/runtime", include_str!("../../../crates/runtime/Cargo.toml")),
     ("crates/server", include_str!("../../../crates/server/Cargo.toml")),
     ("crates/settings", include_str!("../../../crates/settings/Cargo.toml")),
+    ("crates/test-host", include_str!("../../../crates/test-host/Cargo.toml")),
     (
         "crates/test-support",
         include_str!("../../../crates/test-support/Cargo.toml"),
@@ -545,7 +543,7 @@ fn violations(manifest: &Manifest) -> Vec<String> {
         if dep == name && edge.kind == Kind::Dev {
             continue;
         }
-        if layer >= own && !(dep == TEST_SUPPORT && edge.kind == Kind::Dev) {
+        if layer >= own {
             let relation = if layer == own {
                 "the same layer"
             } else {

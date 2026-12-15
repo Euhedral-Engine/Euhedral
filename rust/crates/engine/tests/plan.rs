@@ -31,7 +31,7 @@ use euhedral_inference_model::weights::{Residence, WeightRef, object_key};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::TrellisKernelSettings;
 use euhedral_io::AsyncIoOptions;
-use test_support::host_settings;
+use test_host::host_settings;
 
 mod common;
 

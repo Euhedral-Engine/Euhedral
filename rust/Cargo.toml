@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/api-protocol", "crates/api-server", "crates/bench", "crates/cuda", "crates/edrl", "crates/engine", "crates/eval", "crates/host-gemv", "crates/hub-deps", "crates/model", "crates/quantization", "crates/quantize", "crates/runtime", "crates/server", "crates/settings", "crates/test-support", "crates/tokenizer", "tools/bazel-gen", "xtask"]
+members = ["crates/api-protocol", "crates/api-server", "crates/bench", "crates/cuda", "crates/edrl", "crates/engine", "crates/eval", "crates/host-gemv", "crates/hub-deps", "crates/model", "crates/quantization", "crates/quantize", "crates/runtime", "crates/server", "crates/settings", "crates/test-host", "crates/test-support", "crates/tokenizer", "tools/bazel-gen", "xtask"]
 resolver = "3"
 
 [workspace.package]

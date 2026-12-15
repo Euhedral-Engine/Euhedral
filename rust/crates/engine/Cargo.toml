@@ -41,6 +41,7 @@ euhedral-inference-tokenizer = { path = "../tokenizer" }
 sha2.workspace = true
 tempfile.workspace = true
 test-support = { path = "../test-support" }
+test-host = { path = "../test-host" }
 
 [lints]
 workspace = true

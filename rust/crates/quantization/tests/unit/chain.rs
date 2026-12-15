@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use test_support::host_settings;
+use test_host::host_settings;
 
 use euhedral_core::ingest::DeadLetterReason;
 use euhedral_gpu::fake::{FakeGpu, FakeStream};

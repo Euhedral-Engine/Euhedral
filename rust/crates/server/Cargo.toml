@@ -38,6 +38,7 @@ signal-hook.workspace = true
 euhedral-inference-server = { path = ".", features = ["scripted"] }
 tempfile.workspace = true
 test-support = { path = "../test-support" }
+test-host = { path = "../test-host" }
 
 [lints]
 workspace = true

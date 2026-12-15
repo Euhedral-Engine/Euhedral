@@ -15,8 +15,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::frames::FrameBox;
 use euhedral_hardware_utils::affinity;
-use euhedral_inference_settings::CpuList;
-use test_support::host_settings;
+use euhedral_inference_settings::{CpuList, ModelSettings};
 
 use super::*;
 use crate::Handoff;
@@ -29,8 +28,17 @@ fn far() -> Instant {
     Instant::now() + HANG
 }
 
+/// Settings of a model-less runtime with four workers, so it starts and closes in milliseconds. (The test-only helper
+/// that spreads such settings over the machine is above this crate's layer.)
 fn settings() -> Settings {
-    host_settings()
+    let mut settings = Settings::with_model(ModelSettings::default());
+    let cpus: Vec<String> = affinity::base_mask()
+        .iter()
+        .take(4)
+        .map(|cpu| cpu.to_string())
+        .collect();
+    settings.host.cpus = Auto::Value(CpuList::parse(&cpus.join(",")).expect("a CPU list"));
+    settings
 }
 
 /// A dead-letter handler that drops the frame, which tells its closure it never ran.

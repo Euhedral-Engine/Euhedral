@@ -22,7 +22,7 @@ use std::thread::{scope as scope_threads, spawn as spawn_thread};
 use std::time::Duration;
 
 use euhedral_inference_settings::Auto;
-use test_support::host_settings;
+use test_host::host_settings;
 
 use common::{HANG_GUARD, status, try_exchange};
 #[cfg(unix)]

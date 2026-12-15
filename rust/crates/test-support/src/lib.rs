@@ -13,10 +13,6 @@
 
 #![cfg_attr(not(test), warn(unreachable_pub))]
 
-mod host;
-
-pub use host::{TEST_HOST_CPUS, host_settings, limit_host_cpus};
-
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

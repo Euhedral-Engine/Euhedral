@@ -2,7 +2,7 @@
 
 use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_io::AsyncIoOptions;
-use test_support::host_settings;
+use test_host::host_settings;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 

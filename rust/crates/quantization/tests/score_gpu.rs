@@ -17,7 +17,7 @@ use std::f64::consts::TAU;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use test_support::host_settings;
+use test_host::host_settings;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{Gpu, StreamOptions};
