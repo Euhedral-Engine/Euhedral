@@ -1,8 +1,8 @@
 //! The owner of a runtime closes it when it is dropped, whatever handles to the teardown are still alive.
 
-use euhedral_inference_runtime::testing::host_settings;
 use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_io::AsyncIoOptions;
+use test_host::host_settings;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 

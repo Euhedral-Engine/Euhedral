@@ -17,6 +17,7 @@ use std::mem::take;
 const LAYERS: &[(&str, u8)] = &[
     ("euhedral-inference-hub-deps", 0),
     ("test-support", 0),
+    ("test-host", 1),
     ("euhedral-inference-settings", 0),
     ("euhedral-inference-host-gemv", 0),
     ("euhedral-inference-edrl", 1),
@@ -71,6 +72,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("crates/runtime", include_str!("../../../crates/runtime/Cargo.toml")),
     ("crates/server", include_str!("../../../crates/server/Cargo.toml")),
     ("crates/settings", include_str!("../../../crates/settings/Cargo.toml")),
+    ("crates/test-host", include_str!("../../../crates/test-host/Cargo.toml")),
     (
         "crates/test-support",
         include_str!("../../../crates/test-support/Cargo.toml"),

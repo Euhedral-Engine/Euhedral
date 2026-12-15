@@ -15,7 +15,6 @@
     reason = "a channel carries the run's result to the waiting test thread"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
@@ -23,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+use test_host::host_settings;
 
 use euhedral_core::generics::{AbstractExecutor, LatticeSource};
 use euhedral_core::impls::DefaultExecutor;

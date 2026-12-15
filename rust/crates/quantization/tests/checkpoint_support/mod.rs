@@ -9,12 +9,12 @@
     reason = "a test: it waits for its own hand-off and stops on a failed unwrap"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use test_host::host_settings;
 
 use euhedral_core::generics::{AbstractExecutor, LatticeSource};
 use euhedral_core::impls::DefaultExecutor;

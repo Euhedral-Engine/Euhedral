@@ -5,11 +5,11 @@
     clippy::disallowed_types,
     reason = "a test: the pump is the worker, a failed unwrap is the failure, and the reports are read after the chunks end"
 )]
-use euhedral_inference_runtime::testing::host_settings;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
+use test_host::host_settings;
 
 use euhedral_gpu::cuda::CudaModule;
 use euhedral_inference_cuda::CudaLibrary;

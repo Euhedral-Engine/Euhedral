@@ -10,7 +10,6 @@
     reason = "no-wait, waiting call: a test thread waits on the hand-off for the frames it started, and reads its files"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -18,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+use test_host::host_settings;
 
 use euhedral_core::frames::DummyFrame;
 use euhedral_inference_quantization::resume::{HEADER, Header, ResumeError, ResumeFile, Then};

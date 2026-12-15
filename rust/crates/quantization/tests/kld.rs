@@ -10,10 +10,10 @@
     reason = "no-wait, blocking I/O: a test writes the synthetic file"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
+use test_host::host_settings;
 
 use euhedral_inference_runtime::HostRuntime;
 use euhedral_io::AsyncIoOptions;

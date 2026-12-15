@@ -1,9 +1,9 @@
-use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::thread;
+use test_host::host_settings;
 
 use euhedral_core::frames::FrameBox;
 

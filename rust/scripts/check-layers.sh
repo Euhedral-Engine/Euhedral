@@ -43,6 +43,7 @@ QUANTIZATION = "euhedral-inference-quantization"
 QUANTIZE = "euhedral-inference-quantize"
 SERVER = "euhedral-inference-server"
 TEST_SUPPORT = "test-support"
+TEST_HOST = "test-host"
 XTASK = "xtask"
 BAZEL_GEN = "bazel-gen"
 HUB_DEPS = "euhedral-inference-hub-deps"
@@ -55,6 +56,7 @@ HUB_DEPS = "euhedral-inference-hub-deps"
 LAYERS = {
     HUB_DEPS: 0,
     TEST_SUPPORT: 0,
+    TEST_HOST: 1,
     SETTINGS: 0,
     HOST_GEMV: 0,
     EDRL: 1,
@@ -77,10 +79,11 @@ TOOLS = {XTASK, BAZEL_GEN}
 
 # Crates whose normal and build dependencies on workspace crates are exactly a fixed set (below the layer rule): the
 # crates with none, and those whose full set is fixed. Their dev-dependencies may name only the crate itself and
-# test-support (which the layer rule refuses for a layer-0 crate).
+# test-support and test-host (the layer rule refuses test-host for a layer-0 crate).
 WORKSPACE_DEPS = {
     HUB_DEPS: set(),
     TEST_SUPPORT: set(),
+    TEST_HOST: {SETTINGS},
     SETTINGS: set(),
     HOST_GEMV: set(),
     EDRL: set(),
@@ -90,7 +93,7 @@ WORKSPACE_DEPS = {
     SERVER: {SETTINGS, RUNTIME, API_SERVER},
 }
 # Crates that no crate may depend on except as a dev-dependency.
-DEV_ONLY = {TEST_SUPPORT}
+DEV_ONLY = {TEST_SUPPORT, TEST_HOST}
 # Binaries: their main thread may block, so they do not carry the no-wait clippy.toml. Every other crate does.
 BINARIES = {BENCH, QUANTIZE, SERVER, XTASK, BAZEL_GEN}
 
@@ -106,7 +109,7 @@ RUSTEE = {
     "euhedral-memory",
     "euhedral-net",
 }
-RUSTEE_OWNERS = {RUNTIME, CUDA, MODEL, ENGINE, QUANTIZATION, API_SERVER, EVAL, SERVER, QUANTIZE, BENCH}
+RUSTEE_OWNERS = {TEST_HOST, RUNTIME, CUDA, MODEL, ENGINE, QUANTIZATION, API_SERVER, EVAL, SERVER, QUANTIZE, BENCH}
 # Configuration is parsed in one place.
 YAML = "serde_yaml_ng"
 YAML_OWNERS = {SETTINGS}
@@ -170,7 +173,7 @@ def check(meta, clippy_texts):
                               f"that is {relation}, and a crate depends only on lower layers")
             if kind != "dev" and dep in DEV_ONLY:
                 errors.append(f"{name} depends on {dep}, which is a dev-dependency only")
-            permitted = WORKSPACE_DEPS.get(name, set()) | ({TEST_SUPPORT} if kind == "dev" else set())
+            permitted = WORKSPACE_DEPS.get(name, set()) | ({TEST_SUPPORT, TEST_HOST} if kind == "dev" else set())
             if name in WORKSPACE_DEPS and dep not in permitted and not errors_before(errors, name, dep):
                 allowed = sorted(permitted) or "no workspace crate"
                 errors.append(f"{name} may not have {how} on {dep}: it depends on {allowed} only")
@@ -373,6 +376,9 @@ def self_test(meta, texts):
     plant("an engine dependency on the API protocol", f"{ENGINE} (layer 3) may not have a dependency on {API_PROTOCOL}",
           edge=(ENGINE, API_PROTOCOL))
     plant("test-support as a normal dependency", "dev-dependency only", edge=(EDRL, TEST_SUPPORT))
+    plant("test-host as a normal dependency", "dev-dependency only", edge=(ENGINE, TEST_HOST))
+    plant("test-host with an extra workspace dependency", f"{TEST_HOST} (layer 1) may not have a dependency on {EDRL}",
+          edge=(TEST_HOST, EDRL))
     plant("signal-hook outside the server", f"may not depend on {SIGNALS}", edge=(EDRL, SIGNALS))
     plant("serde_yaml_ng outside settings", f"may not depend on {YAML}", edge=(EDRL, YAML))
     for rustee in sorted(RUSTEE):
@@ -428,6 +434,7 @@ def self_test(meta, texts):
     # result stays that of the unmodified workspace.
     allowed = (
         (EDRL, TEST_SUPPORT, "dev", "a dev-dependency on a lower layer"),
+        (ENGINE, TEST_HOST, "dev", "a dev-dependency on the host test helper from a higher layer"),
         (EDRL, EDRL, "dev", "a dev-dependency on the crate itself"),
         (SETTINGS, "serde_json", "dev", "a dev-dependency on an external crate"),
     )

@@ -1,10 +1,10 @@
 //! The chain's contract on the fake device: a stage runs only once the device retired the work before it, a chain
 //! holds an admission of the host while it is parked, and an arm that cannot be made parks the state in the lane.
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use test_host::host_settings;
 
 use euhedral_core::ingest::DeadLetterReason;
 use euhedral_gpu::fake::{FakeGpu, FakeStream};

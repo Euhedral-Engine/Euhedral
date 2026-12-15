@@ -3,11 +3,11 @@
     clippy::disallowed_methods,
     reason = "the test thread, not a worker, receives what the tasks tell"
 )]
-use euhedral_inference_runtime::testing::host_settings;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use test_host::host_settings;
 
 use euhedral_core::frames::{Failure, FrameBox, FrameHeader, TypedFrame};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};

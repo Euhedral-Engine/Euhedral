@@ -1,10 +1,10 @@
 //! The graphs of the captured variants run every quantum on its home lane, one graph for each variant, and a forced
 //! close ends them with the leases their quanta hold.
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use test_host::host_settings;
 
 use euhedral_graph::testing::{FakeTimeline, StepClock};
 use euhedral_graph::{

@@ -636,6 +636,7 @@ dependencies = [
  "sha2",
  "smallvec",
  "tempfile",
+ "test-host",
  "test-support",
  "thiserror",
 ]
@@ -658,6 +659,7 @@ dependencies = [
  "euhedral-inference-tokenizer",
  "euhedral-io",
  "tempfile",
+ "test-host",
  "test-support",
  "thiserror",
 ]
@@ -723,6 +725,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "test-host",
  "test-support",
  "thiserror",
 ]
@@ -754,7 +757,6 @@ dependencies = [
  "euhedral-data-structures",
  "euhedral-graph",
  "euhedral-hardware-utils",
- "euhedral-inference-runtime",
  "euhedral-inference-settings",
  "euhedral-io",
 ]
@@ -774,6 +776,7 @@ dependencies = [
  "signal-hook",
  "socket2",
  "tempfile",
+ "test-host",
  "test-support",
 ]
 
@@ -1883,6 +1886,14 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "test-host"
+version = "0.1.0"
+dependencies = [
+ "euhedral-hardware-utils",
+ "euhedral-inference-settings",
 ]
 
 [[package]]

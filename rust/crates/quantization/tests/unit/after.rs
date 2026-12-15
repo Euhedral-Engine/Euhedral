@@ -1,10 +1,10 @@
 //! The marker pool's contract on the fake device: work runs after its marker and not before, and it counts in the
 //! host while it is parked.
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use test_host::host_settings;
 
 use euhedral_gpu::fake::FakeGpu;
 use euhedral_gpu::{Lane, StreamOptions, open_shared_lanes};
