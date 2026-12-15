@@ -78,6 +78,7 @@ rust_test(
     crate_features = ["test-util"],
     edition = "2024",
     lint_config = ":lints",
+    tags = ["windows"],
     version = "0.1.0",
 )
 

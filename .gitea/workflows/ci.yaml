@@ -2,7 +2,8 @@
 # merge the target into the branch, add the label, wait for this run on that exact head, merge if green). A push to a pull
 # request starts nothing. Any other label event, a label removal included (Gitea maps both to `labeled`), does start a run, with
 # every job skipped (the `if:` of each job) except `land-guard`, which fails there; a skipped job counts as passing for a required
-# check, so `land-guard` (required) is what keeps such a run from showing the pull request green. Gitea's `pull_request`
+# check, so `land-guard` (required) is what keeps such a run from showing the pull request green. `land-guard` also needs
+# every other job and runs last, so a run in which a job failed or was cancelled never shows it green. Gitea's `pull_request`
 # payload carries no `label` object: the label added is in `github.event.changes.added_labels` (an array). The concurrency
 # group tells a land run from another label's run, so a label added during a land run cannot cancel it. No path filter: the
 # jobs are required checks, and a filtered pull request would never post its context; the job `changes` decides which groups
@@ -17,20 +18,22 @@
 # (require_run = ["ci.yaml"] in .gitea/rollover.toml: the latest run with event push, on the integration branch, for
 # the promoted commit, must be a success; a dispatched run does not count). A push to main starts nothing: promotion
 # moves main to the integration head that already passed, or to a merge commit that `landed` refuses until a land run tests it.
-# ARM and the Intel SDE step stay on GitHub, which runs them for the main pushes that forge-mirror sends; the Windows build
-# of a land run runs there too, dispatched by the `windows` job below.
+# Only the ARM NEON test of host-gemv runs on GitHub (`.github/workflows/rust.yaml`, for the main pushes that forge-mirror
+# sends): the rest of CI is here, through Bazel. The AVX-512 VNNI kernel runs under Intel SDE in `gate`
+# (`sde_avx512_vnni_test`, which `bazel test //...` includes). Windows is tested by the `windows` job on a local Windows VM.
 # By hand (workflow_dispatch) every group runs.
 # Sentinels for `pr-land --require-success`: `changes` and `land-guard`. The rules of the triggers are pinned by
 # scripts/lint-ci-triggers.py.
 #
 # It fails fast: the first job that fails cancels the whole run (the last step of each job, `.gitea/actions/fail-fast`).
-# The jobs that cannot run that step have a companion job that does: the two reusable Bazel workflows have no steps of ours
-# (`gate-failed`, `windows-failed`), and the jobs on the Bazel labels get no token (`<job>-failed`).
+# The jobs that cannot run that step have a companion job that does: the reusable Bazel gate has no steps of ours
+# (`gate-failed`), and the jobs on the Bazel labels get no token (`<job>-failed`).
 # A cancelled run is never green: the checks to require are `changes`, `land-guard`, `rust`, `native-package`, `device`,
 # `gate-ok` and `windows`, and the others are cancelled with it.
 # Every Rust check and every device test runs through Bazel (`bazel test //... --config=ci` in `gate`: tests, rustfmt and
-# clippy; `bazel test --config=gpu` in the device jobs); Cargo is left what Bazel cannot do: the CUDA bindings, the
-# layer check, the native library and the bundles.
+# clippy; `bazel test --config=gpu` in the device jobs; `windows`: build and clippy of the workspace on the Windows platform, and the tests tagged `windows`);
+# Cargo is left what Bazel cannot do today: the CUDA bindings, the layer check, the server crates built alone, the native
+# library and the bundles.
 #
 # The runner labels are listed below with the jobs that use them.
 # A push to an integration branch that is not vars.INTEGRATION_BRANCH fails at once.
@@ -119,11 +122,11 @@ jobs:
             ':(glob)BUILD.bazel' ':(glob)bazel/**' ':(glob)scripts/ci-device.py'
           )
 
-          # The Bazel gate: the workspace, the Bazel files, and the GitHub workflow the Windows leg runs.
+          # The Bazel gate: the workspace and the Bazel files.
           bazel_paths=(
             ':(glob)rust/**' ':(glob)MODULE.bazel' ':(glob)MODULE.bazel.lock' ':(glob).bazelrc' ':(glob).bazelversion'
             ':(glob).bazelignore' ':(glob)BUILD.bazel' ':(glob)bazel/**' ':(glob).gitattributes' ':(glob)mise.toml'
-            ':(glob).gitea/workflows/ci.yaml' ':(glob).github/workflows/ci.yml'
+            ':(glob).gitea/workflows/ci.yaml'
           )
 
           # Guard: an integration branch other than the current one runs nothing heavy.
@@ -215,8 +218,10 @@ jobs:
         if: failure()
         uses: ./.gitea/actions/fail-fast
 
-  # What Bazel cannot do: the CUDA bindings are current (bindgen), the layering of the crates holds, and the server crates
-  # build with their own features. Formatting, lints, the unit tests and the aarch64 build are Bazel's (`gate`, `arm-linux`).
+  # What Bazel cannot do today: the CUDA bindings are current (no Bazel target runs bindgen), the layering holds (Bazel's
+  # `layering_test` checks only the layer table; the script also checks the confined external crates, the no-wait clippy files
+  # and the test modules), and the server crates build with their own features. Formatting, lints, the unit tests and the
+  # aarch64 build are Bazel's (`gate`, `arm-linux`).
   rust:
     name: rust
     needs: changes
@@ -913,9 +918,10 @@ jobs:
       - name: Bundle the Rust server (linux-x64)
         working-directory: rust
         run: mise exec -- cargo xtask bundle --product linux-x64
-      # The Windows server bundle, cross-built here with zig as the linker (the Windows host the pull-request dispatch reaches
-      # runs only the Bazel test). The check refuses a native product that lacks its runtime DLLs or imports the wrong
-      # library, and the bundle refuses a missing or empty input, so a bad package fails the job.
+      # The Windows server bundle, cross-built here with zig as the linker (the `windows` job builds the workspace with Bazel on
+      # Windows and runs the Windows-specific tests, but packages nothing). The check refuses a native product that lacks its
+      # runtime DLLs or imports the wrong library, and the bundle refuses a missing or empty input, so a bad package fails the
+      # job.
       - name: Bundle the Rust server (windows-x64)
         working-directory: rust
         run: |
@@ -954,20 +960,63 @@ jobs:
       # Also read by the repo check's pin alignment (C5).
       forge-read-token: ${{ secrets.FORGE_READ_TOKEN }}
 
-  # The same test on the Windows platform: GitHub runs it, dispatched by the proxy, for a pull request only.
+  # The Windows-specific code, tested on the Windows platform on a local Windows VM (one fresh VM per job, label
+  # `arbiter-windows`, steps in Git Bash): a build and clippy of the whole workspace for Windows, and the tests tagged
+  # `windows` (bazel-gen tags the tests of the sources that name Windows in a `cfg`). The rest of the suite runs on Linux in
+  # `gate`. The VM asks no arbiter lease (its dispatcher holds the memory) and gets the job's token.
+  # Bazel's output base is on D:, the VM's data volume, with the short output paths: MSVC's link.exe and rustc open no path of
+  # 260 characters or more, and runfiles are copies on Windows. user.bazelrc is the machine's layer.
   windows:
+    name: windows
     needs: changes
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.bazel == 'true'
-    uses: euhedral/ci/.gitea/workflows/bazel-windows.yml@refs/tags/v14
-    with:
-      repo: Euhedral-Engine/Euhedral
-      permissions: contents:write,actions:write,workflows:write
-    secrets:
-      GH_APP_ID: ${{ secrets.GH_APP_ID }}
-      GH_APP_INSTALLATION_ID: ${{ secrets.GH_APP_INSTALLATION_ID }}
-      GH_APP_PRIVATE_KEY_B64: ${{ secrets.GH_APP_PRIVATE_KEY_B64 }}
+    runs-on: arbiter-windows
+    env:
+      MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Short output paths
+        shell: bash
+        run: |
+          {
+            echo "startup --output_base=D:/b"
+            echo "common --experimental_platform_in_output_dir"
+            echo "common --experimental_override_platform_cpu_name=@euhedral_build//platforms:windows_x86_64=w"
+            echo "common --compilation_mode=dbg"
+          } > user.bazelrc
+      # Every run of this job is cold (no Bazel cache on the VM), so it builds once. The build step compiles and lints the
+      # whole workspace for Windows (`--config=ci`: the rustfmt and clippy aspects, as `gate` runs them on Linux), minus the
+      # targets that cannot be built or run there (`gpu` and `exclusive` device tests, `sde` tests of the Linux emulator).
+      # The test step has the same flags and targets, so it only runs the `windows`-tagged tests on that build: its log has
+      # test results and no compile or link action. An empty selection is an error (Bazel exits 4).
+      - name: Build the workspace for Windows
+        shell: bash
+        run: |
+          bazel build --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde //...
+      - name: Test the Windows-specific code
+        shell: bash
+        run: |
+          bazel test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde \
+            --test_tag_filters=windows,-gpu,-exclusive,-sde //...
+      # Last step: the first failed job cancels the run. The fail-fast action runs `/usr/bin/bash`, which the Windows host
+      # has not, so this is its call in Git Bash (the token goes to curl as a config on stdin).
+      - name: Cancel the run
+        if: failure()
+        shell: bash
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          API_URL: ${{ github.api_url }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          printf 'header = "Authorization: token %s"\n' "$GITEA_TOKEN" |
+            curl -q -fsS --max-time 30 -o /dev/null -w 'cancel run %{http_code}\n' -K - -X POST \
+              "$API_URL/repos/$REPOSITORY/actions/runs/$RUN_ID/cancel" \
+            || echo "::error::the run could not be cancelled (the token needs actions: write)"
 
-  # A reusable-workflow job has no step of ours to end with, so these two cancel the run when the job they follow fails.
+  # A reusable-workflow job has no step of ours to end with, so this one cancels the run when the job it follows fails.
   gate-failed:
     name: gate-failed
     needs: gate
@@ -980,21 +1029,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.gitea/actions/fail-fast
 
-  windows-failed:
-    name: windows-failed
-    needs: windows
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.windows.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
-  # The one check to require for Bazel: a skipped gate or aarch64 build (a caller's `if:`) is a failure here, not a pass, unless no Bazel
-  # path changed. The Windows workflow runs only for a pull request, so on a push or a manual run its result is `skipped`,
-  # and only then (or when no Bazel path changed) is that accepted.
+  # The one check to require for Bazel: a skipped gate, aarch64 build or Windows job (an `if:`) is a failure here, not a pass, unless no
+  # Bazel path changed.
   gate-ok:
     name: gate-ok
     needs: [changes, gate, windows, arm-linux]
@@ -1006,7 +1042,6 @@ jobs:
         shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
         env:
           PATH: /usr/bin:/bin
-          EVENT: ${{ github.event_name }}
           CHANGES: ${{ needs.changes.result }}
           BAZEL: ${{ needs.changes.outputs.bazel }}
           GATE: ${{ needs.gate.result }}
@@ -1019,30 +1054,64 @@ jobs:
           fi
           test "$GATE" = success
           test "$AARCH64" = success
-          if test "$EVENT" = pull_request; then
-            test "$WINDOWS" = success
-          else
-            test "$WINDOWS" = success -o "$WINDOWS" = skipped
-          fi
+          test "$WINDOWS" = success
 
-  # The guard of the land rule. Gitea starts this workflow for every `labeled` event of a pull request, and a label removal counts
-  # as one (the removal of `land` after a land included): the jobs above are skipped for it, and a skipped job counts as passing
-  # for a required check, so a run for another label would show the pull request green. This job runs on every run and fails
-  # unless a pull request run is a land run (the label `land` is among the labels the event added); its context is required, so
-  # a run for another label is red here, and a later land run on the same head posts a newer success. `pr-land` requires it, and
-  # `changes`, to be `success`.
+  # The guard of the land rule, and the last check of a run. Gitea starts this workflow for every `labeled` event of a pull
+  # request, and a label removal counts as one (the removal of `land` after a land included): the jobs above are skipped for
+  # it, and a skipped job counts as passing for a required check, so a run for another label would show the pull request
+  # green. This job needs every other job and runs always, so it ends the run instead of starting it: it succeeds only for a
+  # land run (the label `land` is among the labels the event added) in which no job failed or was cancelled and `changes`
+  # passed. A job that was skipped passes: its group did not change (its `if:`), or an earlier job failed, and that one is
+  # the failure. A run cancelled before this job starts ends it cancelled (a job that waits on its needs is cancelled with the
+  # run); one cancelled while it runs fails here. Its context is required, so a run for another label is red here, and a
+  # later land run on the same head posts a newer success. `pr-land` requires it, and `changes`, to be `success`.
   land-guard:
     name: land-guard
+    needs:
+      - changes
+      - landed
+      - rust
+      - arm-linux
+      - arm-linux-failed
+      - device-native
+      - device-build
+      - device-build-failed
+      - device-kernels
+      - device-kernels-failed
+      - device-servers
+      - device-servers-failed
+      - device-engine-rig
+      - device-engine-rig-failed
+      - device-engine-small
+      - device-engine-small-failed
+      - device-engine-big
+      - device-engine-big-failed
+      - device-engine-draft
+      - device-engine-draft-failed
+      - device
+      - native-package
+      - gate
+      - windows
+      - gate-failed
+      - gate-ok
+    if: always()
     runs-on: arbiter-docker
     env:
       ARBITER_ARGS: "--mem 1G"
       ARBITER_EST: "60"
       EVENT: ${{ github.event_name }}
       LAND_ADDED: ${{ contains(github.event.changes.added_labels.*.name, 'land') }}
+      RESULTS: ${{ join(needs.*.result, ' ') }}
+      CHANGES: ${{ needs.changes.result }}
     steps:
-      - name: Fail unless a pull request run is a land run
+      - name: Succeed only for a land run in which no job failed
         shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
         env:
           PATH: /usr/bin:/bin
         run: |
           [ "$EVENT" != pull_request ] || [ "$LAND_ADDED" = true ] || { echo "not a land run: the label land was not added by this event"; exit 1; }
+          echo "results: $RESULTS"
+          case " $RESULTS " in
+            *" failure "*|*" cancelled "*) echo "a job failed or was cancelled"; exit 1 ;;
+          esac
+          [ "$CHANGES" = success ] || { echo "changes did not pass: $CHANGES"; exit 1; }

@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::iter;
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::scan::{includes, modules, normalize, rust_files};
+use crate::scan::{includes, mentions_windows, modules, normalize, rust_files};
 
 /// Where a dependency applies: everywhere, or only on one family of operating systems. `Unix` is every platform but
 /// Windows, `Linux` is Linux and Android only.
@@ -69,6 +70,11 @@ pub(crate) struct Package {
     pub test_only: BTreeMap<String, Vec<String>>,
     /// For each test, the sibling test files it declares with `mod` (`tests/common.rs` for `mod common;`).
     pub test_modules: BTreeMap<String, Vec<String>>,
+    /// Whether the library's or a binary's sources (`src/`, with the unit modules of `tests/unit/`) name Windows in a `cfg`:
+    /// the unit tests then carry the `windows` tag.
+    pub windows_unit: bool,
+    /// The tests whose root file or sibling test files name Windows in a `cfg`.
+    pub windows_tests: BTreeSet<String>,
 }
 
 /// The `[workspace.lints]` tables: lint name and level, sorted by name.
@@ -248,7 +254,10 @@ pub(crate) fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
         tests.sort_by(|a, b| a.name.cmp(&b.name));
         bins.sort_by(|a, b| a.name.cmp(&b.name));
         let (outside, test_only, test_modules) = scan_package(root, &dir, &tests)?;
+        let (windows_unit, windows_tests) = scan_windows(root, &dir, &tests, &test_modules)?;
         packages.push(Package {
+            windows_unit,
+            windows_tests,
             outside,
             test_only,
             test_modules,
@@ -378,6 +387,39 @@ fn scan_package(root: &Path, dir: &str, tests: &[Target]) -> Result<Scanned, Str
         }
     }
     Ok((outside.into_iter().collect(), test_only, modules_of))
+}
+
+/// Where the package's sources name Windows in a `cfg`: in its library and binaries (with their unit modules), and in
+/// each test's root file and sibling files. The files under `tests/` that no test names are not read: they are compiled
+/// only through the unit modules.
+fn scan_windows(
+    root: &Path,
+    dir: &str,
+    tests: &[Target],
+    test_modules: &BTreeMap<String, Vec<String>>,
+) -> Result<(bool, BTreeSet<String>), String> {
+    let package_dir = root.join(dir);
+    let names_windows = |file: &Path| -> Result<bool, String> {
+        let text = fs::read_to_string(file).map_err(|error| format!("read {}: {error}", file.display()))?;
+        Ok(mentions_windows(&text))
+    };
+    let mut unit = false;
+    for sub in ["src", "tests/unit"] {
+        for file in rust_files(&package_dir.join(sub))? {
+            unit = unit || names_windows(&file)?;
+        }
+    }
+    let mut named = BTreeSet::new();
+    for test in tests {
+        let siblings = test_modules.get(&test.name).map_or(&[][..], Vec::as_slice);
+        let files = iter::once(&test.root).chain(siblings);
+        for file in files {
+            if names_windows(&package_dir.join(file))? {
+                named.insert(test.name.clone());
+            }
+        }
+    }
+    Ok((unit, named))
 }
 
 fn dir_abs(manifest: &str) -> &str {

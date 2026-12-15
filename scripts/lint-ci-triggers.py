@@ -9,6 +9,8 @@ A workflow file fails when:
   - a job other than `land-guard` has no `if:` with the added label `land` as a top-level `&&` conjunct (or the whole condition);
     the conjunct may be `(github.event_name != 'pull_request' || <the label term>)`, which lets a push and a dispatch run;
     a job that runs only on a push (`github.event_name == 'push'` as such a conjunct) needs no label;
+  - `land-guard` lacks `if: always()` or does not `needs` every other job (it ends the run: a run in which a job failed or was
+    cancelled must not show it green);
   - it has no `land-guard` job, or its concurrency group does not tell a land run from another label's run, or the whole
     `concurrency:` block is over 200 characters (Gitea keeps it in a varchar(255); a longer one fails the insert of the run).
 Plain text is read, like scripts/lint-workflows.py: no YAML library.
@@ -87,6 +89,20 @@ def gated(line):
     return parts is not None and any(part in (LAND, PUSH, OTHER_EVENT) for part in parts)
 
 
+def needed(block):
+    """The job names in the `needs:` of a job block (a flow list or a block list)."""
+    names, inside = set(), False
+    for line in block:
+        if line.startswith("    needs:"):
+            inside = True
+            names.update(re.findall(r"[\w-]+", line.partition("needs:")[2]))
+        elif inside and (line.startswith("      ") or not line.strip()):
+            names.update(re.findall(r"[\w-]+", line))
+        elif inside:
+            break
+    return names
+
+
 def lint(text):
     lines = text.splitlines()
     problems = []
@@ -114,8 +130,12 @@ def lint(text):
         block = sub_block(jobs, name)
         condition = next((line for line in block if line.startswith("    if:")), "")
         if name == GUARD:
-            if condition or any(line.startswith("    needs:") for line in block):
-                problems.append(f"{GUARD} must have no `needs:` and no `if:`: it runs on every run")
+            if condition.partition("if:")[2].strip() != "always()":
+                problems.append(f"{GUARD} must have `if: always()`: it ends every run")
+            needs = needed(block)
+            missing = [other for other in names if other != GUARD and other not in needs]
+            if missing:
+                problems.append(f"{GUARD} must need every other job, not {', '.join(missing)}")
         elif not gated(condition):
             problems.append(f"job {name} has no `if:` with the added label land (or a push) as a top-level && conjunct")
     block = [line for line in (top_block(lines, "concurrency") or []) if line.strip() and not line.lstrip().startswith("#")]
