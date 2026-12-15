@@ -527,6 +527,17 @@ impl Raw {
         })
     }
 
+    /// Whether `kind` is how a closed or closing server refuses a connect or a write; a timeout is not.
+    pub fn is_refusal(kind: ErrorKind) -> bool {
+        matches!(
+            kind,
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+        )
+    }
+
     pub fn send(&mut self, bytes: &str) {
         self.try_send(bytes).expect("a write");
     }
@@ -555,7 +566,7 @@ impl Raw {
             Ok(0) => None,
             Ok(count) => Some(utf8_text(&mut self.held, &buffer[..count])),
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Some(String::new()),
-            Err(error) if error.kind() == ErrorKind::ConnectionReset => None,
+            Err(error) if matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => None,
             Err(error) => panic!("a read failed: {error}"),
         }
     }

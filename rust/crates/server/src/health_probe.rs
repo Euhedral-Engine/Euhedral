@@ -36,11 +36,17 @@ fn address_from(args: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Resu
     Ok(SocketAddr::new(host, settings.server.port))
 }
 
+/// Why a connection could not be opened.
+enum OpenError {
+    Connect(io::Error),
+    Timeouts(io::Error),
+}
+
 /// Connects to `address` with `timeout` on connecting, writing and reading.
-fn open(address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-    let stream = TcpStream::connect_timeout(&address, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+fn open(address: SocketAddr, timeout: Duration) -> Result<TcpStream, OpenError> {
+    let stream = TcpStream::connect_timeout(&address, timeout).map_err(OpenError::Connect)?;
+    stream.set_read_timeout(Some(timeout)).map_err(OpenError::Timeouts)?;
+    stream.set_write_timeout(Some(timeout)).map_err(OpenError::Timeouts)?;
     Ok(stream)
 }
 
@@ -50,9 +56,15 @@ fn check(address: SocketAddr, timeout: Duration) -> Result<(), String> {
 }
 
 /// Asks `GET /health` over the stream `connect` opens to `address`; `Ok` only for a `200` answer. A failed connect,
-/// write or read is an `Err` naming the step.
-fn check_over<S: Read + Write>(connect: impl FnOnce() -> io::Result<S>, address: SocketAddr) -> Result<(), String> {
-    let mut stream = connect().map_err(|error| format!("cannot connect: {error}"))?;
+/// timeout setting, write or read is an `Err` naming the step.
+fn check_over<S: Read + Write>(
+    connect: impl FnOnce() -> Result<S, OpenError>,
+    address: SocketAddr,
+) -> Result<(), String> {
+    let mut stream = connect().map_err(|error| match error {
+        OpenError::Connect(error) => format!("cannot connect: {error}"),
+        OpenError::Timeouts(error) => format!("cannot set the timeouts: {error}"),
+    })?;
     stream
         .write_all(format!("GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes())
         .map_err(|error| format!("cannot send the request: {error}"))?;

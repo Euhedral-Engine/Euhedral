@@ -1129,15 +1129,12 @@ fn time_limit_while_generating_ends_the_stream_with_an_error() {
     fx.backend.set_context_length(1 << 30);
     fx.backend.set_script(Script::Endless);
     let mut raws = Vec::new();
-    for (index, (target, body)) in [
-        (CHAT, chat_body(BIG)),
-        (
-            MESSAGES,
-            message_body("").replace(r#""max_tokens":64"#, r#""max_tokens":100000000"#),
-        ),
-    ]
-    .into_iter()
-    .enumerate()
+    let messages = message_body("");
+    let unbounded_messages = messages.replace(r#""max_tokens":64"#, r#""max_tokens":100000000"#);
+    assert_ne!(unbounded_messages, messages, "the messages budget was not replaced");
+    for (index, (target, body)) in [(CHAT, chat_body(BIG)), (MESSAGES, unbounded_messages.clone())]
+        .into_iter()
+        .enumerate()
     {
         let mut raw = Raw::connect(fx.addr);
         raw.send(&post_raw(target, &body));
