@@ -282,9 +282,11 @@ fn a_graceful_stop_finishes_the_stream_in_flight_and_refuses_new_requests() {
     }));
     // No new connection is served, and a new request on a connection that was open is not run.
     let mut late = Raw::connect(fx.addr);
-    late.send(&raw_post(CHAT, &body(CHAT, "")));
-    idle.send(&raw_post(CHAT, &body(CHAT, "")));
-    let refused = |raw: &mut Raw| raw.read_to_close().is_none_or(|seen| !seen.starts_with("HTTP/1.1 200"));
+    // A write the server's close already reset is the refusal; a write that went through must get no answer.
+    let refused = |raw: &mut Raw| {
+        raw.try_send(&raw_post(CHAT, &body(CHAT, ""))).is_err()
+            || raw.read_to_close().is_none_or(|seen| !seen.starts_with("HTTP/1.1 200"))
+    };
     assert!(refused(&mut late));
     assert!(refused(&mut idle));
     assert_eq!(fx.backend.generations().len(), 1);

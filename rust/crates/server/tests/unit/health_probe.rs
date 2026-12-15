@@ -39,22 +39,37 @@ fn a_reply_that_is_not_http_fails() {
     server.join().expect("server");
 }
 
+const PROBED: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1738);
+
+/// A connection that accepts the request and then fails every read with `kind`.
+struct FailingRead(io::ErrorKind);
+
+impl Read for FailingRead {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(self.0.into())
+    }
+}
+
+impl Write for FailingRead {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn a_refused_connection_fails() {
-    let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind")
-        .local_addr()
-        .expect("address");
-    // The listener is closed: nothing listens on the port now.
-    let error = check(address, TIMEOUT).expect_err("refused");
+    let error =
+        check_over::<FailingRead>(|| Err(io::ErrorKind::ConnectionRefused.into()), PROBED).expect_err("refused");
     assert!(error.contains("cannot connect"), "{error}");
 }
 
 #[test]
-fn a_silent_server_times_out() {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
-    let address = listener.local_addr().expect("address");
-    let error = check(address, Duration::from_millis(200)).expect_err("no answer");
+fn a_server_that_never_answers_fails_on_the_read() {
+    let error = check_over(|| Ok(FailingRead(io::ErrorKind::TimedOut)), PROBED).expect_err("no answer");
     assert!(error.contains("cannot read"), "{error}");
 }
 

@@ -523,7 +523,12 @@ impl Raw {
     }
 
     pub fn send(&mut self, bytes: &str) {
-        self.stream.write_all(bytes.as_bytes()).expect("a write");
+        self.try_send(bytes).expect("a write");
+    }
+
+    /// Writes `bytes`; an `Err` is a connection the server has already closed.
+    pub fn try_send(&mut self, bytes: &str) -> io::Result<()> {
+        self.stream.write_all(bytes.as_bytes())
     }
 
     /// Closes the sending side only: the client still reads, as one that has sent its whole request does.
