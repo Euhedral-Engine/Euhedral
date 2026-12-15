@@ -91,15 +91,15 @@ jobs:
           fetch-depth: 0
       - name: Test the workflow lint
         run: python3 -m unittest scripts/test_lint_workflows.py
-      - name: Lint the memory asked by the workflows
+      - name: Lint the memory asks
         run: python3 scripts/lint-workflows.py .gitea/workflows
-      - name: Test the trigger lint and the landed check
+      - name: Test the trigger lint
         run: python3 -m unittest scripts/test_lint_ci_triggers.py scripts/test_ci_landed.py scripts/test_ci_device.py
       - name: Check the device groups
         run: python3 scripts/ci-device.py check
       - name: Lint the triggers
         run: python3 scripts/lint-ci-triggers.py .gitea/workflows/ci.yaml
-      - name: Decide which groups changed
+      - name: Find the changed groups
         id: diff
         env:
           EVENT: ${{ github.event_name }}
@@ -207,7 +207,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: The commit is a landed pull request
+      - name: Check the landed pull request
         env:
           GITEA_TOKEN: ${{ github.token }}
           API_URL: ${{ github.api_url }}
@@ -228,7 +228,8 @@ jobs:
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.rust == 'true'
     runs-on: arbiter-docker-unconfined
     env:
-      ARBITER_ARGS: "--mem 8G"
+      # Measured over the last 29 runs: 1.25 GB of host memory at most; the ask is 1.3 times that, rounded up.
+      ARBITER_ARGS: "--mem 2G"
       ARBITER_EST: "1200"
       # local/ci-base trusts only its own build directory.
       MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
@@ -241,12 +242,12 @@ jobs:
         run: |
           eval "$(mise env -s bash)"
           cargo install bindgen-cli --version 0.72.1 --locked
-      - name: Check the CUDA bindings are current
+      - name: Check the CUDA bindings
         working-directory: rust
         run: |
           eval "$(mise env -s bash)"
           cargo xtask bindings --check
-      - name: Layers
+      - name: Check the crate layers
         working-directory: rust
         run: |
           eval "$(mise env -s bash)"
@@ -254,7 +255,7 @@ jobs:
       # A build of the server alone, which does not turn on the engine's test-only features that the workspace build does.
       # No Bazel target can check that: Bazel builds each crate with the features the whole workspace resolves to (the
       # engine library with `test-oracles`, which the dev-dependencies of the API server turn on).
-      - name: Check the server crates alone
+      - name: Check the server crates
         working-directory: rust
         run: |
           eval "$(mise env -s bash)"
@@ -273,7 +274,8 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      ARBITER_ARGS: "--threads 8 --mem 8G"
+      # Measured over the last 30 runs: 0.87 GB of host memory at most; the ask is 1.3 times that, rounded up.
+      ARBITER_ARGS: "--threads 8 --mem 2G"
       ARBITER_EST: "600"
     steps:
       - name: Copy the runner's checkout
@@ -314,7 +316,8 @@ jobs:
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
     runs-on: arbiter-docker-unconfined
     env:
-      ARBITER_ARGS: "--mem 12G"
+      # Measured over the last 29 runs: 0.48 GB of host memory at most; the ask is 1.3 times that, rounded up.
+      ARBITER_ARGS: "--mem 1G"
       ARBITER_EST: "900"
       APT_OPTS: "-o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::ForceIPv4=true"
       MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
@@ -331,7 +334,7 @@ jobs:
         working-directory: rust
         run: mise exec -- cargo xtask native --product linux-x64
       # The native library finds the CUDA runtime, the grammar library and the kernel sources beside it: the whole directory.
-      - name: Hand over the native library
+      - name: Check the native library
         run: |
           test -f build/native/linux-x64/lib/libeuhedral_cuda.so
       - name: Save the native library
@@ -354,7 +357,8 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      ARBITER_ARGS: "--threads 8 --mem 16G"
+      # Measured over the last 30 runs: 2.82 GB of host memory at most; the ask is 1.3 times that, rounded up.
+      ARBITER_ARGS: "--threads 8 --mem 4G"
       ARBITER_EST: "900"
     steps:
       - name: Copy the runner's checkout
@@ -363,7 +367,7 @@ jobs:
         run: |
           set -euo pipefail
           # shellcheck disable=SC2046 # the labels are words
-          bazel build --config=gpu --local_resources=memory=14336 $(python3 scripts/ci-device.py labels)
+          bazel build --config=gpu --local_resources=memory=3072 $(python3 scripts/ci-device.py labels)
       - name: Shut down Bazel
         if: always()
         run: bazel shutdown
@@ -388,9 +392,9 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
-      # Measured: 0.5 GB on the card, 0.5 GB of host memory; about 260 s with the quantization crate rebuilt, and slower when
-      # other jobs share the card.
+      # Measured over the last 29 runs: 1.12 GB on the card and 2.3 GB of host memory at most (the Bazel server and the
+      # compiler of the kernel tests; no engine starts). The ask is 1.3 times the host figure, rounded up, and the card's
+      # figure with 30% above. About 260 s with the quantization crate rebuilt, and slower when other jobs share the card.
       ARBITER_ARGS: "--gpu shared:1.5 --mem 3G --no-learned-cap"
       ARBITER_EST: "600"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
@@ -406,7 +410,7 @@ jobs:
           key: device-native-${{ github.sha }}
           fail-on-cache-miss: true
       # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Memory limits
+      - name: Print the memory limits
         run: |
           grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
           group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
@@ -420,7 +424,7 @@ jobs:
           done
       # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
       # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Device tests
+      - name: Run the device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
@@ -468,14 +472,15 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
-      # Measured: 12.7 GB on the card (one engine at a time), 5.4 GB of host memory; the tests take 350 s with other jobs on
-      # the card and up to 470 s, and the group's build adds up to 140 s when the cache misses.
-      ARBITER_ARGS: "--gpu shared:13.5 --mem 8G --no-learned-cap"
+      # Measured over the last 12 runs: 14.15 GB on the card (above the old ask of 13.5), 4.61 GB of host memory at most (the
+      # old ask was 8 GB, page cache not counted); the ask is 1.3 times the host figure, rounded up, and about 1.06 times the
+      # card. The tests state 2 GB of host memory for the engine's plan: the model fits on the card, and a stated limit
+      # above the memory the job has left is refused at the start.
+      ARBITER_ARGS: "--gpu shared:15 --mem 6G --no-learned-cap"
       ARBITER_EST: "900"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
       # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=6144"
+      BAZEL_FLAGS: "--local_resources=memory=4608"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
@@ -486,7 +491,7 @@ jobs:
           key: device-native-${{ github.sha }}
           fail-on-cache-miss: true
       # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Memory limits
+      - name: Print the memory limits
         run: |
           grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
           group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
@@ -500,7 +505,7 @@ jobs:
           done
       # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
       # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Device tests
+      - name: Run the device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
@@ -548,10 +553,10 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
-      # Measured: 5.4 GB on the card (a reduced model), 12.2 GB of host memory, 140 s alone and up to 360 s beside
-      # other device jobs on the card.
-      ARBITER_ARGS: "--gpu shared:6 --mem 14G --no-learned-cap"
+      # Measured since the group was split (4 runs): 9.39 to 10.21 GB of host memory, which is 1.3 times 10.21 rounded up, so
+      # the ask stays; 3.85 GB on the card and a spike of 9.12 GB once (the ask was 6 GB, below it): the ask is the spike with
+      # 10% above. The reduced-model tests start no engine, so no host limit is stated.
+      ARBITER_ARGS: "--gpu shared:10 --mem 14G --no-learned-cap"
       ARBITER_EST: "600"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
       # about 40 s with 2.4 GB at most).
@@ -566,7 +571,7 @@ jobs:
           key: device-native-${{ github.sha }}
           fail-on-cache-miss: true
       # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Memory limits
+      - name: Print the memory limits
         run: |
           grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
           group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
@@ -580,7 +585,7 @@ jobs:
           done
       # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
       # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Device tests
+      - name: Run the device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
@@ -628,14 +633,16 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
-      # Measured: 13.1 GB on the card (a 512 and an 8192 token engine), 2.6 GB of host memory, 57 to 141 s alone and
-      # past 300 s beside other device jobs on the card.
-      ARBITER_ARGS: "--gpu shared:14 --mem 6G --no-learned-cap"
+      # Measured over the last 12 runs: 13.16 GB on the card (the ask holds), 3.05 GB of host memory at most before the tests
+      # stated their host memory and 6.91 GB after (an engine of the group and the next one start side by side). The engine
+      # tests state `memory.host-limit` (the prefix cache they ask for, 1 GB, and 1.25 GB when they limit the card: at most
+      # 5 GB in this group), and a stated limit above what the job has left is refused at the start of an engine. The ask is
+      # that figure and the use of the engine still running, 12 GB; at 8 GB a start was refused with 5.5 GB left.
+      ARBITER_ARGS: "--gpu shared:14 --mem 12G --no-learned-cap"
       ARBITER_EST: "600"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
       # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=4608"
+      BAZEL_FLAGS: "--local_resources=memory=9216"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
@@ -646,7 +653,7 @@ jobs:
           key: device-native-${{ github.sha }}
           fail-on-cache-miss: true
       # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Memory limits
+      - name: Print the memory limits
         run: |
           grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
           group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
@@ -660,7 +667,7 @@ jobs:
           done
       # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
       # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Device tests
+      - name: Run the device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
@@ -708,14 +715,20 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
-      # Measured (the machine busy, the model cold in the page cache): 22.0 GB on the card, 21.8 GB of host memory, 335 s
-      # of tests. The hold keeps about 40% above that, the room of a cold load.
-      ARBITER_ARGS: "--gpu shared:22.5 --mem 28G --no-learned-cap"
+      # Measured since the group was split (2
+      # runs): 10.0 and 10.17 GB of host memory (12.3 to 13.1 GB before, with the older test set),
+      # 22.0 GB on the card (the ask holds), 335 s of tests. The ask is 1.3 times the host figure, rounded up, with room for
+      # the 6.25 GB the tests state for the plan (a 4 GB prefix cache, 1 GB, 1.25 GB when the card is limited). The engine tests
+      # state `memory.host-limit` (the prefix cache they ask for, 1 GB, and 1.25 GB when they limit the card), so the ask does
+      # not change what they test; the ask covers that figure and the job's own use, because a stated limit above the memory
+      # the job has left is refused at the start. The tests load the model more than once, and the job's page cache (13.0 GB
+      # at most) holds the model file between the loads: a smaller ask made the loads read it from the disk again and the job
+      # slower, so the ask is the host figure plus that page cache, rounded up.
+      ARBITER_ARGS: "--gpu shared:22.5 --mem 24G --no-learned-cap"
       ARBITER_EST: "480"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
       # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=22528"
+      BAZEL_FLAGS: "--local_resources=memory=11264"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
@@ -726,7 +739,7 @@ jobs:
           key: device-native-${{ github.sha }}
           fail-on-cache-miss: true
       # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Memory limits
+      - name: Print the memory limits
         run: |
           grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
           group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
@@ -740,7 +753,7 @@ jobs:
           done
       # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
       # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Device tests
+      - name: Run the device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
@@ -788,14 +801,17 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
-      # Measured (the machine busy, the model cold in the page cache): 14.2 GB on the card, 305 s of tests. The hold keeps
-      # about 40% above that, the room of a cold load.
+      # Measured over the last 2 runs: 8.91 GB of host memory at most, 14.16 GB on the card (the ask holds), 305 s of tests.
+      # The tests load the model more than once and the job's page cache (23 GB at most) holds the model file between the
+      # loads: a smaller ask made the loads read it from the disk again and the job slower, so the ask stays at the old 28 GB.
+      # The engine tests state `memory.host-limit` (the prefix cache they ask for, 1 GB, and 5 GB when they
+      # limit the card), so the ask does not change what they test; the ask covers that figure and the job's own use, because
+      # a stated limit above the memory the job has left is refused at the start.
       ARBITER_ARGS: "--gpu shared:15 --mem 28G --no-learned-cap"
       ARBITER_EST: "440"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
       # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=22528"
+      BAZEL_FLAGS: "--local_resources=memory=9728"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
@@ -806,7 +822,7 @@ jobs:
           key: device-native-${{ github.sha }}
           fail-on-cache-miss: true
       # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Memory limits
+      - name: Print the memory limits
         run: |
           grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
           group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
@@ -820,7 +836,7 @@ jobs:
           done
       # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
       # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Device tests
+      - name: Run the device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
@@ -868,14 +884,19 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
-      # Measured (the machine busy, the model cold in the page cache): 14.8 GB on the card, 369 s of tests. The hold keeps
-      # about 40% above that, the room of a cold load.
-      ARBITER_ARGS: "--gpu shared:16 --mem 28G --no-learned-cap"
+      # Measured over 2
+      # runs: 6.78 and 6.62 GB of host memory, 12.2 GB of page cache at most, 14.75 GB on the card (the ask holds), 369 s of
+      # tests. The tests load the model more than once and the page cache holds the model file between the loads: a smaller
+      # ask made the loads read it from the disk again and the job slower, so the ask is the host figure plus that page cache,
+      # rounded up (the old one was 28 GB).
+      # The engine tests state `memory.host-limit` (the prefix cache they ask for, 1 GB, and 1.25 GB when they limit the card),
+      # so the ask does not change what they test; the ask covers that figure and the job's own use, because a stated limit
+      # above the memory the job has left is refused at the start.
+      ARBITER_ARGS: "--gpu shared:16 --mem 20G --no-learned-cap"
       ARBITER_EST: "520"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
       # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=22528"
+      BAZEL_FLAGS: "--local_resources=memory=7168"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
@@ -886,7 +907,7 @@ jobs:
           key: device-native-${{ github.sha }}
           fail-on-cache-miss: true
       # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Memory limits
+      - name: Print the memory limits
         run: |
           grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
           group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
@@ -900,7 +921,7 @@ jobs:
           done
       # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
       # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Device tests
+      - name: Run the device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
@@ -948,13 +969,19 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
-      # Measured (the machine busy): 17.5 GB on the card, 130 s of tests (one cold load of the dflash2 artifact is 95 s of it).
+      # Measured over the last 4 runs with the current tests: 4.33 to 4.48 GB of host memory (6.5 GB before, with the older
+      # set), 14.3 GB of page cache at most, 17.56 GB on the card (the ask holds), 130 s of tests. The tests load the model
+      # file of 15.8 GB more than once and the page cache holds it between the loads: at 6 GB the job did not finish in 300 s
+      # (the loads read the file from the disk again; 2.13 GB of host memory and 4.38 GB of page cache at the stop), so the ask
+      # stays at the old 16 GB, which ran in 179 to 192 s. The
+      # engine tests state `memory.host-limit` (the prefix cache they ask for, 1 GB, and 1.25 GB when they limit the card), so
+      # the ask does not change what they test; the ask covers that figure and the job's own use, because a stated limit above
+      # the memory the job has left is refused at the start.
       ARBITER_ARGS: "--gpu shared:18 --mem 16G --no-learned-cap"
       ARBITER_EST: "240"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
       # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=14336"
+      BAZEL_FLAGS: "--local_resources=memory=4608"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
@@ -965,7 +992,7 @@ jobs:
           key: device-native-${{ github.sha }}
           fail-on-cache-miss: true
       # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Memory limits
+      - name: Print the memory limits
         run: |
           grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
           group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
@@ -979,7 +1006,7 @@ jobs:
           done
       # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
       # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Device tests
+      - name: Run the device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
@@ -1027,14 +1054,17 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # The engine sizes its host memory from the container headroom, so a learned cap starves it: limit to the full ask.
-      # Measured (the machine busy, the models cold in the page cache): 17.1 GB on the card, 414 s of tests. The hold keeps
-      # about 40% above that, the room of two cold loads.
+      # Measured over the last 2 runs: 5.08 GB of host memory at most, 17.12 GB on the card (the ask holds), 414 s of tests.
+      # The tests load the model more than once and the page cache (14.5 GB at most) holds the model file between the loads:
+      # a smaller ask made the loads read it from the disk again and the job slower, so the ask stays at the old 16 GB. The
+      # engine tests state `memory.host-limit` (the prefix cache they
+      # ask for, 1 GB, and 1.25 GB when they limit the card), so the ask does not change what they test; the ask covers that
+      # figure and the job's own use, because a stated limit above the memory the job has left is refused at the start.
       ARBITER_ARGS: "--gpu shared:18 --mem 16G --no-learned-cap"
       ARBITER_EST: "580"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
       # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=14336"
+      BAZEL_FLAGS: "--local_resources=memory=5632"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
@@ -1045,7 +1075,7 @@ jobs:
           key: device-native-${{ github.sha }}
           fail-on-cache-miss: true
       # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Memory limits
+      - name: Print the memory limits
         run: |
           grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
           group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
@@ -1059,7 +1089,7 @@ jobs:
           done
       # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
       # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Device tests
+      - name: Run the device tests
         env:
           EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
@@ -1105,8 +1135,11 @@ jobs:
     needs: [changes, device-native, device-build, device-kernels, device-servers, device-engine-rig, device-engine-small, device-engine-big, device-engine-lifecycle, device-engine-prefix, device-engine-draft, device-engine-cuts]
     if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land'))
     runs-on: arbiter-docker
+    env:
+      # Measured: 0.01 GB of host memory over the last 12 runs, a shell test of the results; the ask is the smallest.
+      ARBITER_ARGS: "--mem 1G"
     steps:
-      - name: Every device group passed
+      - name: Check that every device group passed
         shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
         env:
           PATH: /usr/bin:/bin
@@ -1130,7 +1163,8 @@ jobs:
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
     runs-on: arbiter-docker-unconfined
     env:
-      ARBITER_ARGS: "--mem 12G"
+      # Measured over the last 29 runs: 1.98 GB of host memory at most; the ask is 1.3 times that, rounded up.
+      ARBITER_ARGS: "--mem 3G"
       ARBITER_EST: "1800"
       APT_OPTS: "-o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::ForceIPv4=true"
       MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
@@ -1145,14 +1179,14 @@ jobs:
         run: mise install >/dev/null
       # Both CUDA products (linux-x64 and windows-x64), then the check of each built tree: the kernel sources, the binary
       # format and imports, the bundled runtime and headers, and files.sha256.
-      - name: Build and verify both CUDA products
+      - name: Build the CUDA products
         working-directory: rust
         run: |
           mise exec -- cargo xtask native
           mise exec -- cargo xtask native-verify
       # Host-only native tests (no card): the programmatic-launch wait rule over the kernel sources, and the product tests
       # (layout, hashes, ELF and PE targets and imports of both built products, so they run after the build above).
-      - name: Native host tests
+      - name: Run the native host tests
         working-directory: native/tests
         run: python3 -m unittest -v test_pdl_wait test_products
       # The Rust server bundle for linux-x64, from the native product just built.
@@ -1218,7 +1252,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Short output paths
+      - name: Set the short output paths
         shell: bash
         run: |
           {
@@ -1277,9 +1311,12 @@ jobs:
     needs: [changes, gate, windows, arm-linux]
     if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land'))
     runs-on: arbiter-docker
+    env:
+      # Measured: 0.01 GB of host memory over the last 12 runs, a shell test of the results; the ask is the smallest.
+      ARBITER_ARGS: "--mem 1G"
     steps:
       # The image's PATH starts with directories an earlier job can write: a planted `bash` could pass this step.
-      - name: The gate ran and passed
+      - name: Check that the gate passed
         shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
         env:
           PATH: /usr/bin:/bin
@@ -1351,7 +1388,7 @@ jobs:
       RESULTS: ${{ join(needs.*.result, ' ') }}
       CHANGES: ${{ needs.changes.result }}
     steps:
-      - name: Succeed only for a land run in which no job failed
+      - name: Check that every job passed
         shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
         env:
           PATH: /usr/bin:/bin

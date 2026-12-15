@@ -31,7 +31,7 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_engine::runtime::EngineRuntime;
 use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
-use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 use euhedral_inference_tokenizer::{Tokenizer, read_artifact_tokenizer};
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 use euhedral_net::Method;
@@ -214,6 +214,8 @@ fn a_greedy_chat_completion_matches_the_engine_and_a_cancel_frees_the_sequence()
         name: "qwen".to_owned(),
     });
     settings.context.max_tokens = 4096;
+    // Stated, so the plan does not follow the memory the job is given: the model fits on the card and needs none.
+    settings.memory.host_limit = Auto::Value(ByteSize::gib(2));
     let host = start(&settings, &machine.library, WAIT, None).expect("the engine starts");
     let backend = host.backend();
 
