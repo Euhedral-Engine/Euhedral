@@ -48,7 +48,7 @@ jobs:
     env:
       FORGE_URL: ${{ vars.FORGE_URL }}
     steps:
-      - name: Download rollover and check its sha256
+      - name: Download the rollover tool
         env:
           JOB_TOKEN: ${{ github.token }}
         run: |
@@ -95,7 +95,7 @@ jobs:
           chmod 0755 "$bin"
           mkdir -p "$GITHUB_WORKSPACE/.bin"
           mv "$bin" "$GITHUB_WORKSPACE/.bin/rollover"
-      - name: Promote
+      - name: Promote the integration branch
         env:
           NEXT_BRANCH: ${{ github.event.inputs.next_branch }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}

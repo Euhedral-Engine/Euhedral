@@ -566,6 +566,31 @@ pub fn note_load() {
     );
 }
 
+/// The host memory a device test's plan has beside the prefix cache, when the test states none: room for the pinned
+/// buffers and the arena's bookkeeping.
+const HOST_SLACK: u64 = 1 << 30;
+
+/// The host memory a plan has for the weights a test leaves on the host (`memory.gpu-limit` set): the embedding and the
+/// projections staged through the ring.
+const HOST_OFFLOAD: u64 = 5 << 30;
+
+/// `settings` with `memory.host-limit` stated, unless it is: the engine's host budget is otherwise what the container
+/// has left, so the plan, and the prefix cache it keeps, would follow the memory a job is given. The figure is the prefix
+/// cache the test asks for, [`HOST_SLACK`], and [`HOST_OFFLOAD`] when the test limits the device.
+pub fn with_stated_host_limit(settings: &Settings) -> Settings {
+    let mut stated = settings.clone();
+    if stated.memory.host_limit.value().is_none() {
+        let offload = if stated.memory.gpu_limit.value().is_some() {
+            HOST_OFFLOAD
+        } else {
+            0
+        };
+        let bytes = stated.prefix_cache.size.bytes() + HOST_SLACK + offload;
+        stated.memory.host_limit = Auto::Value(ByteSize(bytes));
+    }
+    stated
+}
+
 /// Starts an engine and waits for its latch, as `main` does, and counts the start: every engine of the device tests
 /// is started here, so the count in the log (`ENGINE LOAD n`) is the number of model loads of the run.
 pub fn start_engine(settings: &Settings, library: &Path) -> (Closer, Arc<EngineRuntime>) {
@@ -573,7 +598,7 @@ pub fn start_engine(settings: &Settings, library: &Path) -> (Closer, Arc<EngineR
     let _starting = doing("starting an engine");
     let began = EPOCH.elapsed();
     println!("ENGINE START at {:.1} s", began.as_secs_f64());
-    let (owner, ready) = EngineRuntime::start(settings, library);
+    let (owner, ready) = EngineRuntime::start(&with_stated_host_limit(settings), library);
     let runtime = ready
         .wait(START_WAIT)
         .unwrap_or_else(|_| {

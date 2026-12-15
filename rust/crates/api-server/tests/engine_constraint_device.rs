@@ -26,7 +26,7 @@ use euhedral_graph::Clock;
 use euhedral_inference_api_protocol::json::JsonValue;
 use euhedral_inference_api_server::engine_backend::{EngineHost, start};
 use euhedral_inference_api_server::{ApiConfig, ApiServer, Limits, RequestDefaults, start as start_server};
-use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 use euhedral_net::Method;
 
@@ -66,6 +66,8 @@ impl Served {
             name: "qwen".to_owned(),
         });
         settings.context.max_tokens = 4096;
+        // Stated, so the plan does not follow the memory the job is given: the model fits on the card and needs none.
+        settings.memory.host_limit = Auto::Value(ByteSize::gib(2));
         let host = start(&settings, &library, WAIT, None).expect("the engine starts");
         let io = AsyncIo::attached(host.lattice(), AsyncIoOptions::default()).expect("an AsyncIo");
         let config = ApiConfig {

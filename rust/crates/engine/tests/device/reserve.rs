@@ -111,7 +111,7 @@ fn the_device_loses_no_more_after_admission_than_the_reserve_the_claims_leave() 
     limit_gpu(&mut settings, limit);
 
     common::note_load();
-    let (owner, ready) = EngineRuntime::start(&settings, &library);
+    let (owner, ready) = EngineRuntime::start(&common::with_stated_host_limit(&settings), &library);
     let runtime = ready
         .wait(WAIT)
         .expect("the engine reports")
