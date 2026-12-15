@@ -570,9 +570,9 @@ pub fn note_load() {
 /// buffers and the arena's bookkeeping.
 const HOST_SLACK: u64 = 1 << 30;
 
-/// The host memory a plan has for the weights a test leaves on the host (`memory.gpu-limit` set): the embedding and the
-/// projections staged through the ring.
-const HOST_OFFLOAD: u64 = 5 << 30;
+/// The host memory a plan has for the weights a test leaves on the host (`memory.gpu-limit` set): the plans of these tests
+/// hold 1.07 GiB there (1 148 928 000 bytes, the most of the tests that limit the device).
+const HOST_OFFLOAD: u64 = 5 << 28;
 
 /// `settings` with `memory.host-limit` stated, unless it is: the engine's host budget is otherwise what the container
 /// has left, so the plan, and the prefix cache it keeps, would follow the memory a job is given. The figure is the prefix
