@@ -1129,7 +1129,10 @@ fn time_limit_while_generating_ends_the_stream_with_an_error() {
     fx.backend.set_context_length(1 << 30);
     fx.backend.set_script(Script::Endless);
     let mut raws = Vec::new();
-    for (index, (target, body)) in [(CHAT, chat_body("")), (MESSAGES, message_body(""))]
+    let messages = message_body("");
+    let unbounded_messages = messages.replace(r#""max_tokens":64"#, r#""max_tokens":100000000"#);
+    assert_ne!(unbounded_messages, messages, "the messages budget was not replaced");
+    for (index, (target, body)) in [(CHAT, chat_body(BIG)), (MESSAGES, unbounded_messages.clone())]
         .into_iter()
         .enumerate()
     {
@@ -1144,7 +1147,7 @@ fn time_limit_while_generating_ends_the_stream_with_an_error() {
         });
         raws.push((target, raw, head));
     }
-    // Both generations run; their limit passes now.
+    // Both generations run with a budget no run can use up, so only the limit can end them; it passes now.
     clock.advance(LIMIT);
     for (index, (target, mut raw, head)) in raws.into_iter().enumerate() {
         let seen = head + &raw.read_until(END);

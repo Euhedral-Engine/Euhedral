@@ -515,15 +515,36 @@ pub fn utf8_text(held: &mut Vec<u8>, fresh: &[u8]) -> String {
 
 impl Raw {
     pub fn connect(addr: SocketAddr) -> Raw {
-        let stream = TcpStream::connect_timeout(&addr, HANG_GUARD).expect("a connection");
-        Raw {
+        Raw::try_connect(addr).expect("a connection")
+    }
+
+    /// Connects to `addr`; an `Err` is a server that refuses or resets the connection.
+    pub fn try_connect(addr: SocketAddr) -> io::Result<Raw> {
+        let stream = TcpStream::connect_timeout(&addr, HANG_GUARD)?;
+        Ok(Raw {
             stream,
             held: Vec::new(),
-        }
+        })
+    }
+
+    /// Whether `kind` is how a closed or closing server refuses a connect or a write; a timeout is not.
+    pub fn is_refusal(kind: ErrorKind) -> bool {
+        matches!(
+            kind,
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+        )
     }
 
     pub fn send(&mut self, bytes: &str) {
-        self.stream.write_all(bytes.as_bytes()).expect("a write");
+        self.try_send(bytes).expect("a write");
+    }
+
+    /// Writes `bytes`; an `Err` is a connection the server has already closed.
+    pub fn try_send(&mut self, bytes: &str) -> io::Result<()> {
+        self.stream.write_all(bytes.as_bytes())
     }
 
     /// Closes the sending side only: the client still reads, as one that has sent its whole request does.
@@ -545,7 +566,7 @@ impl Raw {
             Ok(0) => None,
             Ok(count) => Some(utf8_text(&mut self.held, &buffer[..count])),
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Some(String::new()),
-            Err(error) if error.kind() == ErrorKind::ConnectionReset => None,
+            Err(error) if matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => None,
             Err(error) => panic!("a read failed: {error}"),
         }
     }

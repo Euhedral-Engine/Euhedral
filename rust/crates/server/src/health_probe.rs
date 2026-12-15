@@ -11,7 +11,7 @@
 
 use std::env::args_os;
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -36,16 +36,35 @@ fn address_from(args: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Resu
     Ok(SocketAddr::new(host, settings.server.port))
 }
 
+/// Why a connection could not be opened.
+enum OpenError {
+    Connect(io::Error),
+    Timeouts(io::Error),
+}
+
+/// Connects to `address` with `timeout` on connecting, writing and reading.
+fn open(address: SocketAddr, timeout: Duration) -> Result<TcpStream, OpenError> {
+    let stream = TcpStream::connect_timeout(&address, timeout).map_err(OpenError::Connect)?;
+    stream.set_read_timeout(Some(timeout)).map_err(OpenError::Timeouts)?;
+    stream.set_write_timeout(Some(timeout)).map_err(OpenError::Timeouts)?;
+    Ok(stream)
+}
+
 /// Asks `GET /health` of `address`; `Ok` only for a `200` answer.
 fn check(address: SocketAddr, timeout: Duration) -> Result<(), String> {
-    let mut stream =
-        TcpStream::connect_timeout(&address, timeout).map_err(|error| format!("cannot connect: {error}"))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|error| error.to_string())?;
+    check_over(|| open(address, timeout), address)
+}
+
+/// Asks `GET /health` over the stream `connect` opens to `address`; `Ok` only for a `200` answer. A failed connect,
+/// timeout setting, write or read is an `Err` naming the step.
+fn check_over<S: Read + Write>(
+    connect: impl FnOnce() -> Result<S, OpenError>,
+    address: SocketAddr,
+) -> Result<(), String> {
+    let mut stream = connect().map_err(|error| match error {
+        OpenError::Connect(error) => format!("cannot connect: {error}"),
+        OpenError::Timeouts(error) => format!("cannot set the timeouts: {error}"),
+    })?;
     stream
         .write_all(format!("GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes())
         .map_err(|error| format!("cannot send the request: {error}"))?;

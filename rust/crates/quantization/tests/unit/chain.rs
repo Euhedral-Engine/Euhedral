@@ -1,6 +1,7 @@
 //! The chain's contract on the fake device: a stage runs only once the device retired the work before it, a chain
 //! holds an admission of the host while it is parked, and an arm that cannot be made parks the state in the lane.
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -9,7 +10,6 @@ use euhedral_core::ingest::DeadLetterReason;
 use euhedral_gpu::fake::{FakeGpu, FakeStream};
 use euhedral_gpu::{Gpu, GpuError, StreamOptions};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use super::{ChainError, ChainPool, Finished, Next, Parts, Stage, Unsettled, chain_pool, start, submit};
@@ -76,14 +76,10 @@ fn rig() -> Rig {
     let letters = Handoff::new();
     let seen = Arc::clone(&letters);
     let host = Arc::new(
-        HostRuntime::start(
-            &Settings::with_model(ModelSettings::default()),
-            AsyncIoOptions::default(),
-            move |frame, reason| {
-                seen.send(reason);
-                drop(frame);
-            },
-        )
+        HostRuntime::start(&host_settings(), AsyncIoOptions::default(), move |frame, reason| {
+            seen.send(reason);
+            drop(frame);
+        })
         .unwrap(),
     );
     let pool = chain_pool::<FakeStream, _>(&host, &gpu, &lanes, 1).unwrap();

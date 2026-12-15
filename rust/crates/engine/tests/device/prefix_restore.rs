@@ -96,6 +96,21 @@ fn start_in(
     common::start_engine(&settings_in(machine, sequences, cache, format), &machine.library)
 }
 
+/// The tokens a request that holds a sequence for the length of a test may generate: the test ends it, so it never
+/// reaches this budget.
+const BUSY: u32 = 3000;
+
+/// Ends the request that held a sequence all test long: it was still running, and the cancel is what ended it.
+fn end_busy(stop: &CancelHandle, busy: Arc<Handoff<Recording>>) {
+    stop.cancel();
+    let busy = busy.wait(WAIT).expect("the long request reports");
+    assert_eq!(
+        busy.outcome.reason,
+        FinishReason::Cancelled,
+        "the long request was still running when the test ended it"
+    );
+}
+
 /// A prompt of `LENGTH` tokens whose first `shared` tokens are those of every prompt of `seed` 0 and whose others
 /// are `seed`'s own.
 fn prompt(seed: u64, shared: usize) -> Vec<u32> {
@@ -283,12 +298,13 @@ fn a_request_on_one_sequence_restores_what_another_captured() {
     assert_eq!(first.outcome.cached_prompt_tokens, 0);
     // A long decode takes the lowest idle sequence (the first, which captured the checkpoints); the next request runs
     // on the other one.
+    let stop_busy = CancelHandle::default();
     let busy = submit(
         &runtime,
         &prompt(7, 0)[..600],
-        1200,
+        BUSY,
         SamplingConfig::greedy(0),
-        &CancelHandle::default(),
+        &stop_busy,
     )
     .expect("the long request is admitted");
     let second = submit(
@@ -306,8 +322,7 @@ fn a_request_on_one_sequence_restores_what_another_captured() {
         "restored from the other sequence's capture"
     );
     assert_eq!(second.tokens, first.tokens);
-    let busy = busy.wait(WAIT).expect("the long request reports");
-    assert_eq!(busy.outcome.reason, FinishReason::Length);
+    end_busy(&stop_busy, busy);
     owner.shutdown(runtime).expect("the engine shuts down clean");
 }
 
@@ -380,12 +395,13 @@ fn cancel_on_a_fresh_sequence(point: Point) {
     let first = generate(&runtime, &shared, SamplingConfig::greedy(0));
     assert_eq!(first.outcome.cached_prompt_tokens, 0);
     // The long decode takes the first sequence (which captured), so the requests below run on the fresh one.
+    let stop_busy = CancelHandle::default();
     let busy = submit(
         &runtime,
         &prompt(7, 0)[..600],
-        3000,
+        BUSY,
         SamplingConfig::greedy(0),
-        &CancelHandle::default(),
+        &stop_busy,
     )
     .expect("the long request is admitted");
     let cancel = CancelHandle::default();
@@ -432,8 +448,7 @@ fn cancel_on_a_fresh_sequence(point: Point) {
     let next = generate(&runtime, &shared, SamplingConfig::greedy(0));
     assert_eq!(next.outcome.cached_prompt_tokens, 2560, "{point:?}");
     assert_eq!(next.tokens, first.tokens, "{point:?}");
-    let busy = busy.wait(WAIT).expect("the long request reports");
-    assert_eq!(busy.outcome.reason, FinishReason::Length);
+    end_busy(&stop_busy, busy);
     owner.shutdown(runtime).expect("the engine shuts down clean");
 }
 

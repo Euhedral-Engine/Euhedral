@@ -1,3 +1,4 @@
+use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -10,7 +11,7 @@ const HANG: Duration = Duration::from_secs(60);
 use euhedral_core::ingest::DeadLetterReason;
 use euhedral_graph::testing::{FakeTimeline, StepClock};
 use euhedral_graph::{Stage, StageCx, StageError, StageGraphSpec, StageSpec, Submitted};
-use euhedral_inference_settings::{Auto, ModelSettings};
+use euhedral_inference_settings::Auto;
 
 use super::*;
 use crate::composite::Replacement;
@@ -174,7 +175,7 @@ fn teardown_with_disk(bound: Duration) -> (Arc<Teardown>, DiskReader, Arc<Reads>
 fn host_and_tasks(
     dead_letter: impl Fn(FrameBox, DeadLetterReason) + Send + Sync + 'static,
 ) -> (Arc<HostRuntime>, Arc<Tasks>, Arc<StepClock>, Arc<FakeTimeline>) {
-    let settings = Settings::with_model(ModelSettings::default());
+    let settings = host_settings();
     let host =
         Arc::new(HostRuntime::start(&settings, AsyncIoOptions::default(), dead_letter).expect("the host starts"));
     let tasks = Tasks::attach(host.lattice(), 2, 1, host.dead_letters().clone(), || false)

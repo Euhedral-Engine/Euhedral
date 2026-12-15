@@ -187,6 +187,13 @@ class FailFastTest(unittest.TestCase):
         for name, lines in jobs.items():
             if name in self.AGGREGATES or name in reusable:
                 continue
+            if "    runs-on: arbiter-windows" in lines:
+                # The action runs `/usr/bin/bash`, which a Windows host has not: the job ends with its own call in Git Bash.
+                text = "\n".join(lines)
+                self.assertRegex(text, r"- name: Cancel the run\n        if: failure\(\)\n        shell: bash\n", name)
+                self.assertIn("/actions/runs/$RUN_ID/cancel", text, f"{name} does not cancel the run")
+                self.assertNotIn("- name:", text.split("- name: Cancel the run")[-1], f"{name}: the cancel is not the last step")
+                continue
             last = [line for line in lines if line.strip() and not line.startswith("  #")][-1]
             self.assertTrue(last.strip().endswith(self.ACTION), f"{name} does not end with the fail-fast step")
             if not name.endswith("-failed"):

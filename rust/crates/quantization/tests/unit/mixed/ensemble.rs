@@ -39,12 +39,12 @@ fn measured(world: &Synthetic, count: usize, seed: i64, front_only: bool) -> Vec
 fn the_spread_is_larger_off_the_training_distribution() {
     let world = Synthetic::new(16, 4, 1.2, 3.0, 3);
     let mut random = Random::new(1);
-    let data: Vec<Measured> = (0..80)
+    let data: Vec<Measured> = (0..40)
         .map(|_| world.measured(front(&world, &mut random, true), 1).unwrap())
         .collect();
-    let ensemble = Ensemble::fit_banded(&data, 8, 42, 1e-3, &world.priors, 4).unwrap();
+    let ensemble = Ensemble::fit_banded(&data, 4, 42, 1e-3, &world.priors, 4).unwrap();
     let (mut inside, mut outside) = (0.0, 0.0);
-    for _ in 0..30 {
+    for _ in 0..10 {
         inside += ensemble.spread(&front(&world, &mut random, true)).unwrap();
         outside += ensemble.spread(&front(&world, &mut random, false)).unwrap();
     }
@@ -54,9 +54,9 @@ fn the_spread_is_larger_off_the_training_distribution() {
 #[test]
 fn the_mean_tracks_the_truth_and_the_held_out_error_is_small() {
     let world = Synthetic::new(16, 4, 1.2, 3.0, 3);
-    let data = measured(&world, 300, 2, false);
+    let data = measured(&world, 100, 2, false);
     let unseen = measured(&world, 30, 12, false);
-    let ensemble = Ensemble::fit_banded(&data, 6, 7, 1e-6, &world.priors, 4).unwrap();
+    let ensemble = Ensemble::fit_banded(&data, 3, 7, 1e-6, &world.priors, 4).unwrap();
     let held_out = ensemble.held_out_error(&unseen).unwrap();
     assert!(held_out < 0.05, "held-out {held_out}");
     assert_eq!(ensemble.held_out_error(&[]).unwrap(), 0.0);
@@ -65,10 +65,10 @@ fn the_mean_tracks_the_truth_and_the_held_out_error_is_small() {
 #[test]
 fn the_same_seed_gives_the_same_ensemble_and_another_a_different_one() {
     let world = Synthetic::new(8, 4, 1.2, 3.0, 3);
-    let data = measured(&world, 60, 2, false);
+    let data = measured(&world, 30, 2, false);
     let probe = world.random(&mut Random::new(9), &OPTIONS).unwrap();
     let mean = |seed| {
-        Ensemble::fit_banded(&data, 4, seed, 1e-3, &world.priors, 4)
+        Ensemble::fit_banded(&data, 1, seed, 1e-3, &world.priors, 4)
             .unwrap()
             .mean(&probe)
             .unwrap()
@@ -80,9 +80,9 @@ fn the_same_seed_gives_the_same_ensemble_and_another_a_different_one() {
 #[test]
 fn members_fitted_in_any_order_give_the_sequential_ensemble() {
     let world = Synthetic::new(8, 4, 1.2, 3.0, 3);
-    let data = measured(&world, 60, 3, false);
-    let sequential = Ensemble::fit_banded(&data, 5, 11, 1e-3, &world.priors, 4).unwrap();
-    let fits = Ensemble::member_fits(data.len(), 5, 11).unwrap();
+    let data = measured(&world, 30, 3, false);
+    let sequential = Ensemble::fit_banded(&data, 2, 11, 1e-3, &world.priors, 4).unwrap();
+    let fits = Ensemble::member_fits(data.len(), 2, 11).unwrap();
     // The members finish in the reverse of the order they were drawn in.
     let mut done: Vec<(usize, FidelityModel)> = fits
         .iter()

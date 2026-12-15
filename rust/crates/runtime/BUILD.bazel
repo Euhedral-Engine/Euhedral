@@ -27,7 +27,7 @@ rust_lint_config(
     },
     rustc_check_cfg = {
         "docsrs": [],
-        "feature": [],
+        "feature": ["test-util"],
         "test": [],
     },
 )
@@ -43,6 +43,7 @@ rust_library(
         exclude = ["src/**/*.rs"],
         allow_empty = True,
     ),
+    crate_features = ["test-util"],
     crate_name = "euhedral_inference_runtime",
     crate_root = "src/lib.rs",
     deps = [
@@ -74,8 +75,10 @@ rust_test(
         allow_empty = True,
     ),
     crate = ":euhedral_inference_runtime",
+    crate_features = ["test-util"],
     edition = "2024",
     lint_config = ":lints",
+    tags = ["windows"],
     version = "0.1.0",
 )
 

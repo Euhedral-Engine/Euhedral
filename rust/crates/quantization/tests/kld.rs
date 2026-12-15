@@ -10,12 +10,12 @@
     reason = "no-wait, blocking I/O: a test writes the synthetic file"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use euhedral_inference_runtime::HostRuntime;
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use euhedral_inference_quantization::kld::{self, KldError, Reference, Row};
@@ -29,7 +29,7 @@ fn shut(lattice: Lattice) {
 }
 
 fn lattice() -> Lattice {
-    let settings = Settings::with_model(ModelSettings::default());
+    let settings = host_settings();
     let host =
         HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts");
     Lattice { host }

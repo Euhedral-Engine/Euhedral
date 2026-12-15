@@ -1,7 +1,7 @@
 //! The owner of a runtime closes it when it is dropped, whatever handles to the teardown are still alive.
 
+use euhedral_inference_runtime::testing::host_settings;
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -13,7 +13,7 @@ const HANG: Duration = Duration::from_secs(60);
 
 #[test]
 fn dropping_the_owner_closes_the_task_pool_and_the_lattice_whatever_handles_are_alive() {
-    let settings = Settings::with_model(ModelSettings::default());
+    let settings = host_settings();
     let host = Arc::new(
         HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _reason| drop(frame))
             .expect("the host starts"),
@@ -39,7 +39,7 @@ fn dropping_the_owner_closes_the_task_pool_and_the_lattice_whatever_handles_are_
 
 /// The teardown of a started host and its task pool.
 fn teardown_over_host(bound: Duration) -> (Arc<Teardown>, Arc<HostRuntime>) {
-    let settings = Settings::with_model(ModelSettings::default());
+    let settings = host_settings();
     let host = Arc::new(
         HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _reason| drop(frame))
             .expect("the host starts"),

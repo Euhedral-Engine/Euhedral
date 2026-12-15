@@ -1,6 +1,7 @@
 //! The marker pool's contract on the fake device: work runs after its marker and not before, and it counts in the
 //! host while it is parked.
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -9,7 +10,6 @@ use euhedral_gpu::fake::FakeGpu;
 use euhedral_gpu::{Lane, StreamOptions, open_shared_lanes};
 use euhedral_graph::{LaneId, Marker};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use super::AfterMarker;
@@ -27,14 +27,8 @@ struct Rig {
 fn rig() -> Rig {
     let gpu = FakeGpu::new();
     let lanes = open_shared_lanes(&gpu, &[("after", StreamOptions::default())]).unwrap();
-    let host = Arc::new(
-        HostRuntime::start(
-            &Settings::with_model(ModelSettings::default()),
-            AsyncIoOptions::default(),
-            |frame, _| drop(frame),
-        )
-        .unwrap(),
-    );
+    let host =
+        Arc::new(HostRuntime::start(&host_settings(), AsyncIoOptions::default(), |frame, _| drop(frame)).unwrap());
     let after = AfterMarker::new(&host, &gpu, &lanes.queues, 1).unwrap();
     let lane = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));
     let ((), marker) = lane.submit_marked(|_| Ok(())).unwrap();

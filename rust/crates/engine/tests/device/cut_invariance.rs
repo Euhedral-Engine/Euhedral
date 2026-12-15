@@ -41,8 +41,9 @@ const WAIT: Duration = Duration::from_secs(20 * 60);
 const PAGE: usize = 256;
 /// Tokens each request generates.
 const GENERATED: u32 = 16;
-/// The rows of each prompt before its tail: a whole number of pages.
-const BODY: usize = 3840;
+/// The rows of each prompt before its tail: nine whole pages, past DFlash2's 2048-row window and off the 512-row grid.
+/// At 2560 (a multiple of 512) the reference cuts the tail on its own, so it no longer meets the plans' separate tail.
+const BODY: usize = 2304;
 /// The rows each prompt has past its last grid mark.
 const TAILS: [usize; 7] = [1, 8, 9, 64, 65, 127, 128];
 

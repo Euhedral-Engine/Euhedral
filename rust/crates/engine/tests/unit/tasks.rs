@@ -3,6 +3,7 @@
     clippy::disallowed_methods,
     reason = "the test thread, not a worker, receives what the tasks tell"
 )]
+use euhedral_inference_runtime::testing::host_settings;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,7 +16,6 @@ use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, QueueIngestSink}
 use euhedral_graph::testing::{FakeTimeline, StepClock};
 use euhedral_graph::{WorkPool, WorkSource};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use super::*;
@@ -207,7 +207,7 @@ struct Live {
 
 impl Live {
     fn new() -> Live {
-        let settings = Settings::with_model(ModelSettings::default());
+        let settings = host_settings();
         let letters = Handoff::<DeadLetterReason>::new();
         let heard = Arc::clone(&letters);
         let host = HostRuntime::start(&settings, AsyncIoOptions::default(), move |frame, reason| {

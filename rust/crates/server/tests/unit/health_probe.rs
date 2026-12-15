@@ -39,22 +39,84 @@ fn a_reply_that_is_not_http_fails() {
     server.join().expect("server");
 }
 
+const PROBED: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1738);
+
+/// A connection that fails every read with `read` and every write with `write`, when set.
+struct FailingRead {
+    read: io::ErrorKind,
+    write: Option<io::ErrorKind>,
+}
+
+impl FailingRead {
+    /// Accepts the request, then fails every read with `kind`.
+    fn answering(kind: io::ErrorKind) -> FailingRead {
+        FailingRead {
+            read: kind,
+            write: None,
+        }
+    }
+}
+
+impl Read for FailingRead {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(self.read.into())
+    }
+}
+
+impl Write for FailingRead {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(kind) = self.write {
+            return Err(kind.into());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_opened_connection_carries_the_probes_read_and_write_timeouts() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let timeout = Duration::from_millis(1234);
+    let Ok(stream) = open(listener.local_addr().expect("address"), timeout) else {
+        panic!("the connection was not opened");
+    };
+    assert_eq!(stream.read_timeout().expect("read timeout"), Some(timeout));
+    assert_eq!(stream.write_timeout().expect("write timeout"), Some(timeout));
+}
+
 #[test]
 fn a_refused_connection_fails() {
-    let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind")
-        .local_addr()
-        .expect("address");
-    // The listener is closed: nothing listens on the port now.
-    let error = check(address, TIMEOUT).expect_err("refused");
+    let error = check_over::<FailingRead>(
+        || Err(OpenError::Connect(io::ErrorKind::ConnectionRefused.into())),
+        PROBED,
+    )
+    .expect_err("refused");
     assert!(error.contains("cannot connect"), "{error}");
 }
 
 #[test]
-fn a_silent_server_times_out() {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
-    let address = listener.local_addr().expect("address");
-    let error = check(address, Duration::from_millis(200)).expect_err("no answer");
+fn a_connection_that_fails_the_write_fails_on_the_send() {
+    let broken = FailingRead {
+        read: io::ErrorKind::TimedOut,
+        write: Some(io::ErrorKind::BrokenPipe),
+    };
+    let error = check_over(|| Ok(broken), PROBED).expect_err("no send");
+    assert!(error.contains("cannot send the request"), "{error}");
+}
+
+#[test]
+fn a_connection_whose_timeouts_cannot_be_set_fails_on_the_timeouts() {
+    let error = check_over::<FailingRead>(|| Err(OpenError::Timeouts(io::ErrorKind::InvalidInput.into())), PROBED)
+        .expect_err("no timeouts");
+    assert!(error.contains("cannot set the timeouts"), "{error}");
+}
+
+#[test]
+fn a_server_that_never_answers_fails_on_the_read() {
+    let error = check_over(|| Ok(FailingRead::answering(io::ErrorKind::TimedOut)), PROBED).expect_err("no answer");
     assert!(error.contains("cannot read"), "{error}");
 }
 

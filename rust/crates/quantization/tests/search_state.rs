@@ -11,6 +11,7 @@
     reason = "no-wait, waiting call: a test thread waits on the hand-off for the frames it started, and reads its files"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -24,7 +25,6 @@ use euhedral_inference_quantization::mixed::{
 };
 use euhedral_inference_quantization::resume::{HEADER, Header, ResumeError, ResumeFile, Then as ResumeThen};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 
 /// The longest a test waits for a call that must finish.
@@ -37,7 +37,7 @@ struct World {
 
 impl World {
     fn start() -> World {
-        let settings = Settings::with_model(ModelSettings::default());
+        let settings = host_settings();
         let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame));
         let host = Arc::new(host.expect("the host runtime starts"));
         World {

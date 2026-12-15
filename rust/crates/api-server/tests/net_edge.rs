@@ -268,6 +268,8 @@ fn a_graceful_stop_over_http2_waits_for_the_stream_in_flight_and_finishes_it() {
 #[test]
 fn a_graceful_stop_finishes_the_stream_in_flight_and_refuses_new_requests() {
     let fx = Fixture::with(limits(), Some(2));
+    // A free slot, so a request served wrongly after the stop would run at once instead of queueing.
+    fx.backend.set_max_active(2);
     fx.backend.set_script(Script::Hung);
     let mut stream = Raw::connect(fx.addr);
     stream.send(&raw_post(CHAT, &body(CHAT, r#","stream":true"#)));
@@ -281,12 +283,41 @@ fn a_graceful_stop_finishes_the_stream_in_flight_and_refuses_new_requests() {
         stopped.send(()).ok();
     }));
     // No new connection is served, and a new request on a connection that was open is not run.
-    let mut late = Raw::connect(fx.addr);
-    late.send(&raw_post(CHAT, &body(CHAT, "")));
-    idle.send(&raw_post(CHAT, &body(CHAT, "")));
-    let refused = |raw: &mut Raw| raw.read_to_close().is_none_or(|seen| !seen.starts_with("HTTP/1.1 200"));
-    assert!(refused(&mut late));
-    assert!(refused(&mut idle));
+    // The stream in flight stays held; a request served wrongly from here on answers at once instead of hanging.
+    fx.backend.set_script(Script::hello());
+    // A connect or a write the server refused or reset is the refusal; a request that went through must be answered
+    // by a close with no 200. `Connection: close` makes a wrongly served request close at once.
+    let request = raw_post(CHAT, &body(CHAT, "")).replacen("\r\nHost: t", "\r\nConnection: close\r\nHost: t", 1);
+    let refused = |raw: &mut Raw| match raw.try_send(&request) {
+        Err(error) => {
+            assert!(
+                Raw::is_refusal(error.kind()),
+                "the write failed other than by a refusal: {error}"
+            );
+            true
+        }
+        Ok(()) => {
+            let seen = raw
+                .read_to_close()
+                .expect("the server neither answered nor closed the connection");
+            !seen.starts_with("HTTP/1.1 200")
+        }
+    };
+    let late_refused = match Raw::try_connect(fx.addr) {
+        Ok(mut late) => refused(&mut late),
+        Err(error) => {
+            assert!(
+                Raw::is_refusal(error.kind()),
+                "the connect failed other than by a refusal: {error}"
+            );
+            true
+        }
+    };
+    assert!(late_refused, "a request after the stop was served on a new connection");
+    assert!(
+        refused(&mut idle),
+        "a request after the stop was served on a connection that was open"
+    );
     assert_eq!(fx.backend.generations().len(), 1);
     // The stream was not cut and the stop waits for it.
     assert!(reported.try_recv().is_err());

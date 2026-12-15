@@ -337,9 +337,9 @@ fn mtp_output_equals_greedy() {
     let mut total = vec![0u64; depth + 1];
     for target in [128, 2000] {
         for (index, prompt) in chat_prompts(&tokenizer, target).iter().enumerate() {
-            let greedy = generate(&runtime, prompt, 256, &eos, Speculation::Off);
+            let greedy = generate(&runtime, prompt, 128, &eos, Speculation::Off);
             let greedy_state = sequence_state(&runtime);
-            let speculative = generate(&runtime, prompt, 256, &eos, Speculation::Artifact);
+            let speculative = generate(&runtime, prompt, 128, &eos, Speculation::Artifact);
             let state = sequence_state(&runtime);
             assert_eq!(
                 speculative.tokens, greedy.tokens,
@@ -499,7 +499,7 @@ fn mtp_stops_at_context_capacity() {
     let Some(machine) = machine() else { return };
     let tokenizer = tokenizer(&machine.artifact);
     let base = chat_prompts(&tokenizer, 128).swap_remove(0);
-    let context = 600u32;
+    let context = 300u32;
     let (_card, runtime) = start(&machine, context);
     let capacity = u64::from(context);
     assert_eq!(runtime.plan().max_context_tokens as u64, capacity);

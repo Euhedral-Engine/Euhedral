@@ -36,7 +36,7 @@ use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr};
 use euhedral_inference_edrl::WeightFormat;
 use euhedral_inference_engine::error::EngineError;
 use euhedral_inference_engine::residency::loader::pieces;
-use euhedral_inference_engine::{EngineRuntime, RuntimeOwner};
+use euhedral_inference_engine::{EngineRuntime, RuntimeOwner, Teardown};
 use euhedral_inference_model::error::PlanError;
 use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
 use euhedral_inference_model::residency::placement::Tier;
@@ -92,206 +92,6 @@ fn read_file(path: &Path, offset: u64, length: usize) -> Vec<u8> {
 
 fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn startup_loads_rco_and_reports_ready() {
-    let Some(machine) = machine() else { return };
-    let _card = common::card();
-    let settings = settings(&machine.artifact, 8192);
-    let (runtime, owner) = start(&settings, &machine.library);
-    let runtime = runtime.expect("the engine starts");
-    let (plan, report) = (runtime.plan(), runtime.report());
-    println!(
-        "ready in {:.2} s: {:.2} GiB of {} objects uploaded in {:.2} s ({:.2} GB/s) as {} pieces on {} chains of up to {} MiB; \
-         {:.2} GiB allocated by the engine, {:.2} GiB in use on the device",
-        report.ready.as_secs_f64(),
-        report.uploaded_bytes as f64 / f64::from(1 << 30),
-        report.objects,
-        report.load.as_secs_f64(),
-        report.uploaded_bytes as f64 / report.load.as_secs_f64() / 1e9,
-        report.pieces,
-        report.chains,
-        report.piece_bytes >> 20,
-        report.allocated_bytes as f64 / f64::from(1 << 30),
-        report.device_bytes_in_use as f64 / f64::from(1 << 30),
-    );
-
-    // The modules that need only the engine's own buffers were launched once before ready.
-    println!(
-        "warmed {:?}, not warmed {:?}",
-        report.warmed.modules, report.warmed.failed
-    );
-    assert!(report.warmed.failed.is_empty(), "{:?}", report.warmed.failed);
-    for module in ["norm", "elementwise", "sampling", "embedding", "nvfp4"] {
-        assert!(report.warmed.modules.contains(&module), "{module} was not warmed");
-    }
-
-    // Every object of the plan was uploaded: the pieces account for every byte the plan copies.
-    let expected: u64 = pieces(plan, report.piece_bytes)
-        .iter()
-        .map(|piece| piece.len as u64)
-        .sum();
-    assert_eq!(report.uploaded_bytes, expected);
-    assert!(
-        report.uploaded_bytes + (1 << 20) > plan.weights_bytes,
-        "{} < {}",
-        report.uploaded_bytes,
-        plan.weights_bytes
-    );
-    assert_eq!(
-        report.objects, 1746,
-        "1745 objects, the packed projection as its two halves"
-    );
-    // 785 objects and the split make 786 tensors by layer and role; the trellis companions ride with their objects.
-    assert_eq!(runtime.weights().len(), 786);
-    assert_eq!(runtime.weights().device_bytes(), plan.arena_bytes);
-
-    // The device bytes in use are reported, and the working memory stays within the reserve the plan kept for it.
-    assert!(report.device_bytes_in_use >= report.allocated_bytes);
-    assert!(report.allocated_bytes >= plan.arena_bytes);
-    let working = report.allocated_bytes - plan.arena_bytes;
-    assert!(
-        working < DEFAULT_RUNTIME_RESERVE_BYTES,
-        "the workspace and the state take {working}, the reserve is {DEFAULT_RUNTIME_RESERVE_BYTES}"
-    );
-
-    // The staging ring is acquired before the upload and never grows: two loans per chain, and the pool allocated nothing
-    // while the chains ran. Beside the ring the pool holds only the cache's table staging.
-    let ring = 2 * report.chains as u64 * report.piece_bytes;
-    assert_eq!(report.pinned_growth_during_load, 0);
-    assert!(
-        report.pinned_staging_bytes >= ring,
-        "{} < {ring}",
-        report.pinned_staging_bytes
-    );
-    assert!(
-        report.pinned_staging_bytes <= ring + (1 << 20),
-        "{} > {ring} + 1 MiB",
-        report.pinned_staging_bytes
-    );
-    assert!(report.chains <= runtime.library().max_lanes() / 2);
-
-    // The model is addressable by layer and role.
-    let weights = runtime.weights();
-    let down = weights.get(LayerIndex(10), Role::Down).unwrap();
-    assert_eq!(down.format, WeightFormat::Trellis);
-    let parts = down.trellis.as_ref().expect("a trellis object carries its companions");
-    assert_eq!(parts.suh_rows, parts.segment_ends.len() as u64);
-    assert_eq!(parts.segment_ends.last().copied(), Some(5120));
-    assert!(
-        weights.get(LayerIndex(3), Role::QueryKey).is_some(),
-        "layer 3 is full attention"
-    );
-    assert!(weights.get(LayerIndex(3), Role::Qk).is_none());
-    assert!(
-        weights.get(LayerIndex(0), Role::Qk).is_some(),
-        "layer 0 is Gated DeltaNet"
-    );
-    assert!(
-        weights.get(LayerIndex(64), Role::GateValue).is_some(),
-        "the MTP layer follows layer 63"
-    );
-    assert!(weights.get(LayerIndex::GLOBAL, Role::Norm(NormKind::Final)).is_some());
-    assert_eq!(
-        weights.get(LayerIndex::GLOBAL, Role::DraftHead).unwrap().shape,
-        [131_072, 5120]
-    );
-
-    // The workspace and the state are there, sized for the plan.
-    let workspace = runtime.workspace();
-    assert_eq!(workspace.rows().rows, 512);
-    assert_eq!(workspace.view(512).unwrap().rows(), 512);
-    assert!(workspace.view(513).is_err());
-    assert!(workspace.buffer(BufferSlot::Logits).bytes() > 0);
-    runtime
-        .inspect_sequence(|sequence| {
-            assert_eq!(sequence.kv.layers(), 16);
-            assert_eq!(sequence.kv.planned_rows(), 8192);
-            assert_eq!(sequence.mtp_kv.as_ref().map(|kv| kv.layers()), Some(1));
-            assert!(sequence.device.gdn.layer(0).unwrap().speculative().is_some());
-            assert!(sequence.device.scratch.draft().is_some());
-        })
-        .expect("no generation holds the sequence");
-    owner.shutdown(runtime).unwrap();
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn uploaded_bytes_match_file_sha() {
-    let Some(machine) = machine() else { return };
-    let _card = common::card();
-    let settings = settings(&machine.artifact, 4096);
-    let (runtime, owner) = start(&settings, &machine.library);
-    let runtime = runtime.expect("the engine starts");
-    let library = Arc::clone(runtime.library());
-    let typed = Typed::plain(&library, 1, 4);
-    let plan = runtime.plan();
-    let base = runtime.weights().get(LayerIndex(10), Role::Down).unwrap().ptr.get()
-        - plan.placement("text/layers/10/mlp/down").unwrap().offset;
-
-    // Three whole objects of three formats: a trellis projection (and its input scale vectors), an NVFP4 head and a
-    // BF16 convolution kernel. The device bytes are the file's.
-    for name in [
-        "text/layers/10/mlp/down",
-        "text/layers/10/mlp/down.suh",
-        "text/draft_head",
-        "text/layers/0/gdn/convolution",
-    ] {
-        let placement = plan.placement(name).unwrap();
-        let on_device = typed.download(
-            DevicePtr::NULL.offset(base + placement.offset),
-            placement.bytes as usize,
-        );
-        let in_file = read_file(&machine.artifact, placement.file_offset, placement.bytes as usize);
-        assert_eq!(sha(&on_device), sha(&in_file), "{name}");
-    }
-
-    // The packed MTP projection became two halves: codes and scales cut by rows, the global scale shared.
-    let source = settings.model.artifact.clone();
-    let pack = "mtp/layer/attention/query_key_gate_value";
-    let (rows, k) = (14_336u64, 5120u64);
-    let half = rows / 2;
-    let layout = euhedral_inference_edrl::WeightLayout::RowSplitK128V1;
-    let pack_offset = {
-        let first = plan.placement("mtp/layer/attention/query_key").unwrap();
-        first.file_offset
-    };
-    let code = nvfp4::row_code_bytes(k);
-    let row_scale = nvfp4::row_scale_bytes(k, layout).unwrap();
-    for (name, first_row) in [
-        ("mtp/layer/attention/query_key", 0),
-        ("mtp/layer/attention/gate_value", half),
-    ] {
-        let placement = plan.placement(name).unwrap();
-        assert_eq!(placement.bytes, nvfp4::byte_size(half, k, layout).unwrap());
-        let device = |offset: u64, bytes: u64| {
-            typed.download(DevicePtr::NULL.offset(base + placement.offset + offset), bytes as usize)
-        };
-        let file = |offset: u64, bytes: u64| read_file(&source, pack_offset + offset, bytes as usize);
-        assert_eq!(
-            sha(&device(0, half * code)),
-            sha(&file(first_row * code, half * code)),
-            "{name}: codes"
-        );
-        assert_eq!(
-            sha(&device(nvfp4::scale_offset(half, k), half * row_scale)),
-            sha(&file(
-                nvfp4::scale_offset(rows, k) + first_row * row_scale,
-                half * row_scale
-            )),
-            "{name}: scales"
-        );
-        assert_eq!(
-            device(nvfp4::trailer_offset(half, k, layout).unwrap(), 4),
-            file(nvfp4::trailer_offset(rows, k, layout).unwrap(), 4),
-            "{name}: global scale"
-        );
-    }
-    let _ = pack;
-    drop(typed);
-    owner.shutdown(runtime).unwrap();
 }
 
 /// A truncated copy of the artifact, under the scratch directory, deleted when the guard drops.
@@ -552,34 +352,195 @@ fn a_nan_nvfp4_scale_stops_the_load_and_names_the_tensor() {
     assert_eq!(reason, "NVFP4 block scale at byte 1234 is NaN");
 }
 
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn startup_works_with_workers_that_poll_one_frame_at_a_time() {
-    let Some(machine) = machine() else { return };
-    let _card = common::card();
-    let mut settings = settings(&machine.artifact, 4096);
-    settings.host.max_batch_size = euhedral_inference_settings::Auto::Value(2);
-    let (runtime, owner) = start(&settings, &machine.library);
-    let runtime = runtime.expect("the engine starts in poll mode");
+/// What the engine reports at ready, and what it holds: the plan's objects, the pinned staging, the weights by layer and
+/// role, the workspace and the state.
+fn check_ready(runtime: &EngineRuntime) {
+    let (plan, report) = (runtime.plan(), runtime.report());
     println!(
-        "poll mode: ready in {:.2} s, upload {:.2} s",
-        runtime.report().ready.as_secs_f64(),
-        runtime.report().load.as_secs_f64()
+        "ready in {:.2} s: {:.2} GiB of {} objects uploaded in {:.2} s ({:.2} GB/s) as {} pieces on {} chains of up to {} MiB; \
+         {:.2} GiB allocated by the engine, {:.2} GiB in use on the device",
+        report.ready.as_secs_f64(),
+        report.uploaded_bytes as f64 / f64::from(1 << 30),
+        report.objects,
+        report.load.as_secs_f64(),
+        report.uploaded_bytes as f64 / report.load.as_secs_f64() / 1e9,
+        report.pieces,
+        report.chains,
+        report.piece_bytes >> 20,
+        report.allocated_bytes as f64 / f64::from(1 << 30),
+        report.device_bytes_in_use as f64 / f64::from(1 << 30),
     );
+
+    // The modules that need only the engine's own buffers were launched once before ready.
+    println!(
+        "warmed {:?}, not warmed {:?}",
+        report.warmed.modules, report.warmed.failed
+    );
+    assert!(report.warmed.failed.is_empty(), "{:?}", report.warmed.failed);
+    for module in ["norm", "elementwise", "sampling", "embedding", "nvfp4"] {
+        assert!(report.warmed.modules.contains(&module), "{module} was not warmed");
+    }
+
+    // Every object of the plan was uploaded: the pieces account for every byte the plan copies.
+    let expected: u64 = pieces(plan, report.piece_bytes)
+        .iter()
+        .map(|piece| piece.len as u64)
+        .sum();
+    assert_eq!(report.uploaded_bytes, expected);
+    assert!(
+        report.uploaded_bytes + (1 << 20) > plan.weights_bytes,
+        "{} < {}",
+        report.uploaded_bytes,
+        plan.weights_bytes
+    );
+    assert_eq!(
+        report.objects, 1746,
+        "1745 objects, the packed projection as its two halves"
+    );
+    // 785 objects and the split make 786 tensors by layer and role; the trellis companions ride with their objects.
     assert_eq!(runtime.weights().len(), 786);
-    owner.shutdown(runtime).unwrap();
+    assert_eq!(runtime.weights().device_bytes(), plan.arena_bytes);
+
+    // The device bytes in use are reported, and the working memory stays within the reserve the plan kept for it.
+    assert!(report.device_bytes_in_use >= report.allocated_bytes);
+    assert!(report.allocated_bytes >= plan.arena_bytes);
+    let working = report.allocated_bytes - plan.arena_bytes;
+    assert!(
+        working < DEFAULT_RUNTIME_RESERVE_BYTES,
+        "the workspace and the state take {working}, the reserve is {DEFAULT_RUNTIME_RESERVE_BYTES}"
+    );
+
+    // The staging ring is acquired before the upload and never grows: two loans per chain, and the pool allocated nothing
+    // while the chains ran. Beside the ring the pool holds only the cache's table staging.
+    let ring = 2 * report.chains as u64 * report.piece_bytes;
+    assert_eq!(report.pinned_growth_during_load, 0);
+    assert!(
+        report.pinned_staging_bytes >= ring,
+        "{} < {ring}",
+        report.pinned_staging_bytes
+    );
+    assert!(
+        report.pinned_staging_bytes <= ring + (1 << 20),
+        "{} > {ring} + 1 MiB",
+        report.pinned_staging_bytes
+    );
+    assert!(report.chains <= runtime.library().max_lanes() / 2);
+
+    // The model is addressable by layer and role.
+    let weights = runtime.weights();
+    let down = weights.get(LayerIndex(10), Role::Down).unwrap();
+    assert_eq!(down.format, WeightFormat::Trellis);
+    let parts = down.trellis.as_ref().expect("a trellis object carries its companions");
+    assert_eq!(parts.suh_rows, parts.segment_ends.len() as u64);
+    assert_eq!(parts.segment_ends.last().copied(), Some(5120));
+    assert!(
+        weights.get(LayerIndex(3), Role::QueryKey).is_some(),
+        "layer 3 is full attention"
+    );
+    assert!(weights.get(LayerIndex(3), Role::Qk).is_none());
+    assert!(
+        weights.get(LayerIndex(0), Role::Qk).is_some(),
+        "layer 0 is Gated DeltaNet"
+    );
+    assert!(
+        weights.get(LayerIndex(64), Role::GateValue).is_some(),
+        "the MTP layer follows layer 63"
+    );
+    assert!(weights.get(LayerIndex::GLOBAL, Role::Norm(NormKind::Final)).is_some());
+    assert_eq!(
+        weights.get(LayerIndex::GLOBAL, Role::DraftHead).unwrap().shape,
+        [131_072, 5120]
+    );
+
+    // The workspace and the state are there, sized for the plan.
+    let workspace = runtime.workspace();
+    assert_eq!(workspace.rows().rows, 512);
+    assert_eq!(workspace.view(512).unwrap().rows(), 512);
+    assert!(workspace.view(513).is_err());
+    assert!(workspace.buffer(BufferSlot::Logits).bytes() > 0);
+    runtime
+        .inspect_sequence(|sequence| {
+            assert_eq!(sequence.kv.layers(), 16);
+            assert_eq!(sequence.kv.planned_rows(), 8192);
+            assert_eq!(sequence.mtp_kv.as_ref().map(|kv| kv.layers()), Some(1));
+            assert!(sequence.device.gdn.layer(0).unwrap().speculative().is_some());
+            assert!(sequence.device.scratch.draft().is_some());
+        })
+        .expect("no generation holds the sequence");
 }
 
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn shutdown_reports_a_clean_leak_check() {
-    let Some(machine) = machine() else { return };
-    let _card = common::card();
-    let settings = settings(&machine.artifact, 4096);
-    let (runtime, owner) = start(&settings, &machine.library);
-    let runtime = runtime.expect("the engine starts");
-    let (closer, runtime) = (common::Closer::new(owner, &runtime), runtime);
-    let teardown = runtime.teardown();
+/// The device bytes of the plan's objects are the file's.
+fn check_uploaded(runtime: &EngineRuntime, machine: &Machine, settings: &Settings) {
+    let library = Arc::clone(runtime.library());
+    let typed = Typed::plain(&library, 1, 4);
+    let plan = runtime.plan();
+    let base = runtime.weights().get(LayerIndex(10), Role::Down).unwrap().ptr.get()
+        - plan.placement("text/layers/10/mlp/down").unwrap().offset;
+
+    // Three whole objects of three formats: a trellis projection (and its input scale vectors), an NVFP4 head and a
+    // BF16 convolution kernel. The device bytes are the file's.
+    for name in [
+        "text/layers/10/mlp/down",
+        "text/layers/10/mlp/down.suh",
+        "text/draft_head",
+        "text/layers/0/gdn/convolution",
+    ] {
+        let placement = plan.placement(name).unwrap();
+        let on_device = typed.download(
+            DevicePtr::NULL.offset(base + placement.offset),
+            placement.bytes as usize,
+        );
+        let in_file = read_file(&machine.artifact, placement.file_offset, placement.bytes as usize);
+        assert_eq!(sha(&on_device), sha(&in_file), "{name}");
+    }
+
+    // The packed MTP projection became two halves: codes and scales cut by rows, the global scale shared.
+    let source = settings.model.artifact.clone();
+    let pack = "mtp/layer/attention/query_key_gate_value";
+    let (rows, k) = (14_336u64, 5120u64);
+    let half = rows / 2;
+    let layout = euhedral_inference_edrl::WeightLayout::RowSplitK128V1;
+    let pack_offset = {
+        let first = plan.placement("mtp/layer/attention/query_key").unwrap();
+        first.file_offset
+    };
+    let code = nvfp4::row_code_bytes(k);
+    let row_scale = nvfp4::row_scale_bytes(k, layout).unwrap();
+    for (name, first_row) in [
+        ("mtp/layer/attention/query_key", 0),
+        ("mtp/layer/attention/gate_value", half),
+    ] {
+        let placement = plan.placement(name).unwrap();
+        assert_eq!(placement.bytes, nvfp4::byte_size(half, k, layout).unwrap());
+        let device = |offset: u64, bytes: u64| {
+            typed.download(DevicePtr::NULL.offset(base + placement.offset + offset), bytes as usize)
+        };
+        let file = |offset: u64, bytes: u64| read_file(&source, pack_offset + offset, bytes as usize);
+        assert_eq!(
+            sha(&device(0, half * code)),
+            sha(&file(first_row * code, half * code)),
+            "{name}: codes"
+        );
+        assert_eq!(
+            sha(&device(nvfp4::scale_offset(half, k), half * row_scale)),
+            sha(&file(
+                nvfp4::scale_offset(rows, k) + first_row * row_scale,
+                half * row_scale
+            )),
+            "{name}: scales"
+        );
+        assert_eq!(
+            device(nvfp4::trailer_offset(half, k, layout).unwrap(), 4),
+            file(nvfp4::trailer_offset(rows, k, layout).unwrap(), 4),
+            "{name}: global scale"
+        );
+    }
+    let _ = pack;
+    drop(typed);
+}
+
+/// The ledger of an engine at ready: every allocation is under the plan's reservation and holds its claim.
+fn check_ledger(runtime: &EngineRuntime, teardown: &Teardown) {
     assert_eq!(teardown.leaked_bytes(), None, "the check runs at shutdown");
     // The startup held every allocation under the plan's reservation.
     let admitted = runtime.report().admitted;
@@ -599,10 +560,45 @@ fn shutdown_reports_a_clean_leak_check() {
         "{trimmed} bytes of the host were given back, the prefix cache's grant is {}",
         runtime.plan().prefix_cache_bytes
     );
+}
+
+/// One engine, started once, shows what it reported at ready, that the bytes on the device are the file's, and that its
+/// ledger is whole at ready and empty after the shutdown.
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_started_engine_reports_its_plan_holds_the_files_bytes_and_leaks_nothing() {
+    let Some(machine) = machine() else { return };
+    let _card = common::card();
+    let settings = settings(&machine.artifact, 8192);
+    let (runtime, owner) = start(&settings, &machine.library);
+    let runtime = runtime.expect("the engine starts");
+    let closer = common::Closer::new(owner, &runtime);
+    let teardown = runtime.teardown();
+    check_ready(&runtime);
+    check_uploaded(&runtime, &machine, &settings);
+    check_ledger(&runtime, &teardown);
     closer.shutdown(runtime).unwrap();
     assert_eq!(
         teardown.leaked_bytes(),
         Some(0),
         "a claim was still held when the engine shut down"
     );
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn startup_works_with_workers_that_poll_one_frame_at_a_time() {
+    let Some(machine) = machine() else { return };
+    let _card = common::card();
+    let mut settings = settings(&machine.artifact, 4096);
+    settings.host.max_batch_size = euhedral_inference_settings::Auto::Value(2);
+    let (runtime, owner) = start(&settings, &machine.library);
+    let runtime = runtime.expect("the engine starts in poll mode");
+    println!(
+        "poll mode: ready in {:.2} s, upload {:.2} s",
+        runtime.report().ready.as_secs_f64(),
+        runtime.report().load.as_secs_f64()
+    );
+    assert_eq!(runtime.weights().len(), 786);
+    owner.shutdown(runtime).unwrap();
 }
