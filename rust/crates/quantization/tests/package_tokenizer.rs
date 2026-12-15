@@ -15,6 +15,7 @@
     reason = "a channel carries the run's result to the waiting test thread"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
@@ -33,7 +34,6 @@ use euhedral_inference_quantization::package_tokenizer::{PackageRequest, Package
 use euhedral_inference_quantization::tokenizer_files::TokenizerFiles;
 use euhedral_inference_quantization::tokenizer_files::read_checkpoint_tokenizer;
 use euhedral_inference_runtime::HostRuntime;
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -138,7 +138,7 @@ impl Run {
     }
 
     fn host() -> Arc<HostRuntime> {
-        let settings = Settings::with_model(ModelSettings::default());
+        let settings = host_settings();
         let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame));
         Arc::new(host.expect("the host runtime starts"))
     }

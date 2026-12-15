@@ -7,6 +7,7 @@
     reason = "a test helper: a failed unwrap is the failure"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ use euhedral_io::AsyncIoOptions;
 
 /// A host runtime whose lattice runs the frames of the graphs a test builds, and whose dead letters drop theirs.
 pub fn host() -> Arc<HostRuntime> {
-    let settings = Settings::with_model(ModelSettings::default());
+    let settings = host_settings();
     Arc::new(
         HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _reason| drop(frame))
             .expect("the host starts"),

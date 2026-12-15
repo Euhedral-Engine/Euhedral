@@ -53,6 +53,20 @@ const MIXED_DEVICE_TESTS: &[(&str, &str)] = &[("euhedral-inference-engine", "sta
 /// in an unoptimised build; a run alone takes 50 s, and a loaded runner several times that.
 const LARGE_TESTS: &[(&str, &str)] = &[("euhedral-inference-engine", "plan")];
 
+/// The tag of the SDE tests: the Intel emulator runs on Linux x86_64 only, so a run elsewhere filters them out.
+const SDE_TAG: &str = "sde";
+
+/// Integration tests that run again under Intel SDE (the emulator), for an instruction set no CI machine has: (package,
+/// instruction set as the tests name it in `EUHEDRAL_EXPECT_ISA`, the package's tests). Each entry is the `sh_test`
+/// `sde_<set>_test`, which runs `tests/sde.sh` of the package: the script runs each test binary under `@intel_sde//:sde64`
+/// with the Sapphire Rapids model (the archive's files and its launcher `sde64`). Linux x86-64 only: the script refuses
+/// elsewhere, and a run on another platform filters the `sde` tag out. The size is `small`: the smoke test takes seconds, also under emulation.
+const SDE_TESTS: &[(&str, &str, &[&str])] = &[("euhedral-inference-host-gemv", "avx512-vnni", &["smoke"])];
+
+/// The tag of the tests that run on the Windows platform in CI (`bazel test --test_tag_filters=windows`): the unit tests of a
+/// library or binary whose sources name Windows in a `cfg`, and the integration tests whose own files do.
+const WINDOWS_TAG: &str = "windows";
+
 /// Test data under `rust/` itself, in the `rust` package: (filegroup, glob from `rust/`).
 const RUST_DATA: &[(&str, &str)] = &[
     ("benchmark_configs", "resources/bench/configs/**"),
@@ -265,6 +279,16 @@ fn identifier(name: &str) -> String {
 
 /// Every file the generator writes, by path from the repository root.
 pub(crate) fn files(workspace: &Workspace) -> Result<BTreeMap<String, String>, String> {
+    for (package, _, tests) in SDE_TESTS {
+        for test in *tests {
+            let found = workspace.packages.iter().any(|candidate| {
+                candidate.name == *package && candidate.tests.iter().any(|target| target.name == *test)
+            });
+            if !found {
+                return Err(format!("the SDE test {package}/{test} is not a test of the workspace"));
+            }
+        }
+    }
     for (package, test) in DEVICE_TESTS.iter().chain(MIXED_DEVICE_TESTS) {
         let found = workspace
             .packages
@@ -469,6 +493,9 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         common(&mut rule);
         rule.text("crate", &format!(":{}", package.lib_name()))
             .set("compile_data", unit_test_files());
+        if package.windows_unit {
+            rule.list("tags", vec![WINDOWS_TAG.to_owned()]);
+        }
         if let Some(found) = deps(None, &dev) {
             rule.set("deps", found);
         }
@@ -518,6 +545,9 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         common(&mut rule);
         rule.text("crate", &format!(":{name}"))
             .set("compile_data", unit_test_files());
+        if package.windows_unit {
+            rule.list("tags", vec![WINDOWS_TAG.to_owned()]);
+        }
         if let Some(found) = deps(None, &dev) {
             rule.set("deps", found);
         }
@@ -544,6 +574,7 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
             let mut data: Vec<String> = Vec::new();
             let mut extra = Vec::new();
             let mut layout = false;
+            let mut tags: Vec<&str> = Vec::new();
             for bin in &package.bins {
                 data.push(format!(":{}", bin.name));
                 extra.push((
@@ -585,14 +616,18 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
                     )]),
                 );
                 // The gate's `stale-build: tested` input looks for this tag.
-                rule.list("tags", vec!["stale-build".to_owned()]);
+                tags.push("stale-build");
             }
             if listed(LARGE_TESTS) {
                 rule.text("size", "large");
             }
             if device {
-                rule.list("tags", vec!["gpu".to_owned(), "external".to_owned()]);
+                tags.extend(["gpu", "external"]);
             }
+            if !device && package.windows_tests.contains(&test.name) {
+                tags.push(WINDOWS_TAG);
+            }
+            rule.list("tags", tags.into_iter().map(str::to_owned).collect());
             let labels = if data.is_empty() {
                 String::new()
             } else {
@@ -606,9 +641,39 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         }
     }
 
+    for (owner, isa, tests) in SDE_TESTS {
+        if *owner != package.name {
+            continue;
+        }
+        let name = format!("sde_{}_test", isa.replace('-', "_"));
+        claim(&name)?;
+        let mut rule = Rule::new("sh_test", &name);
+        let labels: Vec<String> = tests.iter().map(|test| format!(":{test}_test")).collect();
+        let mut args = vec!["$(rlocationpath @intel_sde//:sde64)".to_owned(), (*isa).to_owned()];
+        args.extend(labels.iter().map(|label| format!("$(rlocationpath {label})")));
+        let mut data = vec!["@intel_sde//:sde64".to_owned(), "@intel_sde//:files".to_owned()];
+        data.extend(labels);
+        rule.list("srcs", vec!["tests/sde.sh".to_owned()])
+            .list("args", args)
+            .list("data", data)
+            .list("tags", vec![SDE_TAG.to_owned()])
+            .text("size", "small");
+        rules.push((
+            Some(format!(
+                "The tests above under Intel SDE, which emulates the {isa} kernel's instruction set."
+            )),
+            rule,
+        ));
+    }
+
     let mut out = format!(
-        "{GENERATED}\nload(\"@rules_rust//rust:defs.bzl\", {})\n\n# Read by the layout test of bazel-gen.\nexports_files({})\n",
+        "{GENERATED}\nload(\"@rules_rust//rust:defs.bzl\", {})\n{}\n# Read by the layout test of bazel-gen.\nexports_files({})\n",
         loads(&rules),
+        if rules.iter().any(|(_, rule)| rule.kind == "sh_test") {
+            "load(\"@rules_shell//shell:sh_test.bzl\", \"sh_test\")\n"
+        } else {
+            ""
+        },
         labels_at(&exported_files(workspace, package), 0)
     );
     for (comment, rule) in &rules {
@@ -659,7 +724,11 @@ fn lint_config(lints: &Lints, package: &Package) -> Rule {
 }
 
 fn loads(rules: &[(Option<String>, Rule)]) -> String {
-    let kinds: BTreeSet<&str> = rules.iter().map(|(_, rule)| rule.kind).collect();
+    let kinds: BTreeSet<&str> = rules
+        .iter()
+        .map(|(_, rule)| rule.kind)
+        .filter(|kind| *kind != "sh_test")
+        .collect();
     kinds.into_iter().map(quote).collect::<Vec<_>>().join(", ")
 }
 

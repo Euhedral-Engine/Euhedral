@@ -15,6 +15,7 @@
     reason = "no-wait, waiting call: a test thread waits on the hand-off for the frames it published, and reads and damages files"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -32,7 +33,7 @@ use euhedral_inference_eval::generate::{GenerateError, Prompt, Summary, answers_
 use euhedral_inference_quantization::corpus::{self, Entry, Sequence, Writer};
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_runtime::HostRuntime;
-use euhedral_inference_settings::{Auto, CpuList, ModelSettings, SamplingSettings, Settings};
+use euhedral_inference_settings::SamplingSettings;
 use euhedral_io::AsyncIoOptions;
 
 const WIDTH: usize = 2;
@@ -336,9 +337,7 @@ impl Rig {
 }
 
 fn rig() -> Rig {
-    let mut settings = Settings::with_model(ModelSettings::default());
-    // Two workers: a test host does not need a lattice worker per core, and starting and closing one does.
-    settings.host.cpus = Auto::Value(CpuList::parse("0-1").expect("a CPU list"));
+    let settings = host_settings();
     let host =
         HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts");
     Rig { host: Arc::new(host) }

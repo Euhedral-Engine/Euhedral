@@ -35,6 +35,12 @@ jobs:
     if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land'))
     runs-on: x
   land-guard:
+    needs:
+      - changes
+      - rust
+      - landed
+      - gate-ok
+    if: always()
     runs-on: x
 """
 
@@ -92,11 +98,20 @@ class LintCiTriggersTest(unittest.TestCase):
         self.assertEqual(broken("    if: " + land + "\n", "    if: ${{ " + land + " && true }}\n"), [])
 
     def test_a_missing_guard_fails(self):
-        self.assertEqual(len(broken("  land-guard:\n    runs-on: x\n", "")), 1)
+        self.assertEqual(len(broken('  land-guard:\n    needs:\n      - changes\n      - rust\n      - landed\n      - gate-ok\n    if: always()\n    runs-on: x\n', "")), 1)
 
-    def test_a_guard_with_needs_or_if_fails(self):
-        self.assertEqual(len(broken("  land-guard:\n    runs-on: x\n", "  land-guard:\n    needs: changes\n    runs-on: x\n")), 1)
-        self.assertEqual(len(broken("  land-guard:\n    runs-on: x\n", "  land-guard:\n    if: always()\n    runs-on: x\n")), 1)
+    def test_a_guard_must_end_the_run(self):
+        no_if = '  land-guard:\n    needs:\n      - changes\n      - rust\n      - landed\n      - gate-ok\n    if: always()\n    runs-on: x\n'.replace("    if: always()\n", "")
+        self.assertEqual(len(broken('  land-guard:\n    needs:\n      - changes\n      - rust\n      - landed\n      - gate-ok\n    if: always()\n    runs-on: x\n', no_if)), 1)
+        no_rust = '  land-guard:\n    needs:\n      - changes\n      - rust\n      - landed\n      - gate-ok\n    if: always()\n    runs-on: x\n'.replace("      - rust\n", "")
+        problems = broken('  land-guard:\n    needs:\n      - changes\n      - rust\n      - landed\n      - gate-ok\n    if: always()\n    runs-on: x\n', no_rust)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("rust", problems[0])
+        self.assertEqual(len(broken('  land-guard:\n    needs:\n      - changes\n      - rust\n      - landed\n      - gate-ok\n    if: always()\n    runs-on: x\n', '  land-guard:\n    needs:\n      - changes\n      - rust\n      - landed\n      - gate-ok\n    if: always()\n    runs-on: x\n'.replace("    needs:\n      - changes\n      - rust\n      - landed\n      - gate-ok\n", ""))), 1)
+
+    def test_a_guard_with_a_flow_list_of_needs_passes(self):
+        flow = "  land-guard:\n    needs: [changes, rust, landed, gate-ok]\n    if: always()\n    runs-on: x\n"
+        self.assertEqual(broken('  land-guard:\n    needs:\n      - changes\n      - rust\n      - landed\n      - gate-ok\n    if: always()\n    runs-on: x\n', flow), [])
 
     def test_a_long_concurrency_block_fails(self):
         self.assertEqual(len(broken("group: ${{", "group: " + "x" * 200 + "${{")), 1)

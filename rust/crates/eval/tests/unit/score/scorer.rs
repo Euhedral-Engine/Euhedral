@@ -5,6 +5,7 @@
     clippy::disallowed_types,
     reason = "a test: the pump is the worker, a failed unwrap is the failure, and the reports are read after the chunks end"
 )]
+use euhedral_inference_runtime::testing::host_settings;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
 use std::thread;
@@ -14,7 +15,6 @@ use euhedral_gpu::cuda::CudaModule;
 use euhedral_inference_cuda::CudaLibrary;
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome};
 
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use super::*;
@@ -89,14 +89,8 @@ fn rows_from_two_threads_all_land_through_one_lane_and_a_failed_group_poisons_it
     let mut modules = Modules::<CudaModule>::open(&gpu, ModuleOptions::beside(&library).unwrap()).unwrap();
     let kernels = ScoreKernels::load(&mut modules).unwrap();
     let (pool, mut streams) = gpu.open_lanes(&["score"], StreamOptions::default()).unwrap();
-    let host = Arc::new(
-        HostRuntime::start(
-            &Settings::with_model(ModelSettings::default()),
-            AsyncIoOptions::default(),
-            |frame, _| drop(frame),
-        )
-        .unwrap(),
-    );
+    let host =
+        Arc::new(HostRuntime::start(&host_settings(), AsyncIoOptions::default(), |frame, _| drop(frame)).unwrap());
     let chains = chain_pool(&host, &gpu, &pool, 1).unwrap();
 
     // A group of three: the fourteen rows below are at least five groups, so the lane goes away and comes back.

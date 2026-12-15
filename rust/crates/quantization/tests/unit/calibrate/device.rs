@@ -1,11 +1,11 @@
 use super::*;
+use euhedral_inference_runtime::testing::host_settings;
 use std::collections::HashMap;
 
 use std::time::{Duration, Instant};
 
 use euhedral_gpu::fake::FakeGpu;
 use euhedral_gpu::{StreamOptions, open_shared_lanes};
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use crate::recipe::Quantization;
@@ -166,14 +166,8 @@ struct Wait {
 fn wait() -> Wait {
     let gpu = FakeGpu::new();
     let lanes = open_shared_lanes(&gpu, &[("layer", StreamOptions::default())]).unwrap();
-    let host = Arc::new(
-        HostRuntime::start(
-            &Settings::with_model(ModelSettings::default()),
-            AsyncIoOptions::default(),
-            |frame, _| drop(frame),
-        )
-        .unwrap(),
-    );
+    let host =
+        Arc::new(HostRuntime::start(&host_settings(), AsyncIoOptions::default(), |frame, _| drop(frame)).unwrap());
     let after = AfterMarker::new(&host, &gpu, &lanes.queues, 1).unwrap();
     let lane = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));
     let ((), marker) = lane.submit_marked(|_| Ok(())).unwrap();

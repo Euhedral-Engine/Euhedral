@@ -89,6 +89,7 @@ rust_test(
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "//rust/crates/tokenizer:euhedral_inference_tokenizer",
         "@e//:crc32fast",
@@ -99,6 +100,7 @@ rust_test(
     ],
     edition = "2024",
     lint_config = ":lints",
+    tags = ["windows"],
     version = "0.1.0",
 )
 
@@ -110,6 +112,7 @@ rust_doc_test(
         "//rust/crates/cuda:euhedral_inference_cuda",
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/model:euhedral_inference_model",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "//rust/crates/tokenizer:euhedral_inference_tokenizer",
         "@e//:crc32fast",

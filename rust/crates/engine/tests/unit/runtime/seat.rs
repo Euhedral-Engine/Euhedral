@@ -10,8 +10,8 @@ use euhedral_graph::{
     Clock, DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, QuantumOutcome, RetryCounts, Stage, StageCx, StageError,
     StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
+use euhedral_inference_runtime::testing::host_settings;
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use super::*;
@@ -22,7 +22,7 @@ const LANES: [&str; 4] = ["a", "b", "transfer", "owner"];
 const COMPUTE: usize = 2;
 
 fn host() -> Arc<HostRuntime> {
-    let settings = Settings::with_model(ModelSettings::default());
+    let settings = host_settings();
     Arc::new(
         HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _reason| drop(frame))
             .expect("the host starts"),

@@ -19,7 +19,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Once, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -524,6 +524,8 @@ static STATE: Mutex<State> = Mutex::new(State {
 });
 static CHANGED: Condvar = Condvar::new();
 static LOADS: AtomicUsize = AtomicUsize::new(0);
+/// The time of the process's first use of the card, from which the log counts seconds.
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// The longest an engine start waits for its latch.
 const START_WAIT: Duration = Duration::from_secs(5 * 60);
@@ -557,7 +559,11 @@ fn host_memory() -> String {
 pub fn note_load() {
     require_free_card();
     let loads = LOADS.fetch_add(1, Ordering::Relaxed) + 1;
-    println!("ENGINE LOAD {loads} ({})", host_memory());
+    println!(
+        "ENGINE LOAD {loads} at {:.1} s ({})",
+        EPOCH.elapsed().as_secs_f64(),
+        host_memory()
+    );
 }
 
 /// Starts an engine and waits for its latch, as `main` does, and counts the start: every engine of the device tests
@@ -565,6 +571,8 @@ pub fn note_load() {
 pub fn start_engine(settings: &Settings, library: &Path) -> (Closer, Arc<EngineRuntime>) {
     require_free_card();
     let _starting = doing("starting an engine");
+    let began = EPOCH.elapsed();
+    println!("ENGINE START at {:.1} s", began.as_secs_f64());
     let (owner, ready) = EngineRuntime::start(settings, library);
     let runtime = ready
         .wait(START_WAIT)

@@ -9,6 +9,7 @@
     reason = "a test: it waits for its own hand-off and stops on a failed unwrap"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -261,6 +262,6 @@ impl World {
 
 /// A host runtime that drops the frames its pool refuses.
 pub fn started() -> HostRuntime {
-    let settings = Settings::with_model(ModelSettings::default());
+    let settings = host_settings();
     HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).unwrap()
 }

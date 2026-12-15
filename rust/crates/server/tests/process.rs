@@ -21,6 +21,9 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread::{scope as scope_threads, spawn as spawn_thread};
 use std::time::Duration;
 
+use euhedral_inference_runtime::testing::host_settings;
+use euhedral_inference_settings::Auto;
+
 use common::{HANG_GUARD, status, try_exchange};
 #[cfg(unix)]
 use common::{chat, closed_by_server, idle_connection, started_stream};
@@ -82,12 +85,29 @@ fn free_port() -> u16 {
     }
 }
 
+/// The `host` section line that gives a server of these tests a few CPUs, so that starting and closing one is quick.
+fn cpus_line() -> String {
+    match host_settings().host.cpus {
+        Auto::Value(cpus) => {
+            let ids: Vec<String> = cpus.ids().map(|id| id.to_string()).collect();
+            format!("  cpus: \"{}\"\n", ids.join(","))
+        }
+        Auto::Auto => String::new(),
+    }
+}
+
 fn config(directory: &Path, port: u16, extra: &str) -> PathBuf {
+    config_with_host(directory, port, extra, "")
+}
+
+/// A configuration whose `host` section has `host_extra` (indented lines) beside the CPUs.
+fn config_with_host(directory: &Path, port: u16, extra: &str, host_extra: &str) -> PathBuf {
     let file = directory.join("config.yaml");
+    let cpus = cpus_line();
     write(
         &file,
         format!(
-            "model:\n  artifact: /m.edrl\n  name: n\nserver:\n  port: {port}\n  requests:\n    max-queued: 1\n{extra}"
+            "model:\n  artifact: /m.edrl\n  name: n\nhost:\n{cpus}{host_extra}server:\n  port: {port}\n  requests:\n    max-queued: 1\n{extra}"
         ),
     )
     .expect("a file");
@@ -209,8 +229,8 @@ fn a_backend_that_does_not_start_exits_with_one_and_says_why() {
 fn a_missing_cuda_library_exits_with_one_and_gives_the_driver_message() {
     let directory = tempfile::tempdir().expect("a directory");
     let cache = directory.path().join("native");
-    let extra = format!("host:\n  native-cache: {}\n", cache.display());
-    let file = config(directory.path(), free_port(), &extra);
+    let host_extra = format!("  native-cache: {}\n", cache.display());
+    let file = config_with_host(directory.path(), free_port(), "", &host_extra);
     let mut server = spawn(&["--config", file.to_str().expect("a path")]);
     assert_eq!(exit_code(&mut server, HANG_GUARD), 1);
     let text = stderr_of(&mut server);

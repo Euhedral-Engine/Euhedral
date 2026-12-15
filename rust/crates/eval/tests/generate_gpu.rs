@@ -18,6 +18,7 @@
     reason = "no-wait, waiting call: a test thread waits on the hand-off for the run it started, and reads its files"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -41,7 +42,7 @@ const MAX_TOKENS: u32 = 12;
 
 /// The host runtime of the run's own work: the engine keeps its own.
 fn host() -> Arc<HostRuntime> {
-    let settings = Settings::with_model(ModelSettings::default());
+    let settings = host_settings();
     Arc::new(HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _| drop(frame)).expect("the host starts"))
 }
 

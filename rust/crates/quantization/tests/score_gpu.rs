@@ -13,6 +13,7 @@
     reason = "a test file: the pump is the worker, and a failed unwrap is the failure"
 )]
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::f64::consts::TAU;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +27,6 @@ use euhedral_inference_quantization::kernels::{ModuleOptions, Modules};
 use euhedral_inference_quantization::score::device::{Finished, Geometry, Refused, ScoreKernels, ScoreLane, ScoreRow};
 use euhedral_inference_quantization::score::summary::FIELDS;
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 const VOCABULARY: usize = 1001;
@@ -184,12 +184,8 @@ fn rows_match_the_host_arithmetic_and_a_reused_lane_leaves_nothing_behind() {
         .open_lanes(&["score"], StreamOptions::default())
         .expect("a lane opens");
     let host = Arc::new(
-        HostRuntime::start(
-            &Settings::with_model(ModelSettings::default()),
-            AsyncIoOptions::default(),
-            |frame, _| drop(frame),
-        )
-        .expect("the host runtime starts"),
+        HostRuntime::start(&host_settings(), AsyncIoOptions::default(), |frame, _| drop(frame))
+            .expect("the host runtime starts"),
     );
     let chains = chain_pool(&host, &gpu, &pool, 1).expect("the chain pool attaches");
     let geometry = Geometry {

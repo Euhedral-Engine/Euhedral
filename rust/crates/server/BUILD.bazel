@@ -86,11 +86,13 @@ rust_test(
     crate = ":euhedral_inference_server",
     crate_features = ["scripted"],
     deps = [
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "@e//:tempfile",
     ],
     edition = "2024",
     lint_config = ":lints",
+    tags = ["windows"],
     version = "0.1.0",
 )
 
@@ -99,6 +101,7 @@ rust_doc_test(
     name = "doc_test",
     crate = ":euhedral_inference_server",
     deps = [
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "@e//:tempfile",
     ],
@@ -151,11 +154,13 @@ rust_test(
     crate = ":euhedral-health-probe",
     crate_features = ["scripted"],
     deps = [
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "@e//:tempfile",
     ],
     edition = "2024",
     lint_config = ":lints",
+    tags = ["windows"],
     version = "0.1.0",
 )
 
@@ -206,11 +211,13 @@ rust_test(
     crate = ":euhedral-server",
     crate_features = ["scripted"],
     deps = [
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "@e//:tempfile",
     ],
     edition = "2024",
     lint_config = ":lints",
+    tags = ["windows"],
     version = "0.1.0",
 )
 
@@ -474,6 +481,7 @@ rust_test(
         ],
         allow_empty = True,
     ),
+    tags = ["windows"],
     version = "0.1.0",
 )
 

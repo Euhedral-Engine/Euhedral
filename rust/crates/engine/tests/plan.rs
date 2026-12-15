@@ -10,6 +10,7 @@
 )]
 
 use std::collections::{BTreeSet, HashMap};
+use std::mem::take;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -27,8 +28,9 @@ use euhedral_inference_model::config::{LayerKind, ModelConfig};
 use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
 use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency};
 use euhedral_inference_model::weights::{Residence, WeightRef, object_key};
+use euhedral_inference_runtime::testing::host_settings;
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings, TrellisKernelSettings};
+use euhedral_inference_settings::TrellisKernelSettings;
 use euhedral_io::AsyncIoOptions;
 
 mod common;
@@ -545,7 +547,7 @@ fn placed_by_rustee(plan: &Plan, view: View) -> Vec<u16> {
             }) as Arc<dyn Stage<()>>
         })
         .collect();
-    let settings = Settings::with_model(ModelSettings::default());
+    let settings = host_settings();
     let host = HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _reason| drop(frame)).unwrap();
     let names: Vec<String> = (0..plan.fan_out_width()).map(|lane| format!("lane {lane}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -584,13 +586,25 @@ const VIEWS: [View; 6] = [
     View::CatchUp { rows: 9 },
 ];
 
+/// The lane RustEE gives each stage of each of [`VIEWS`], run once for the tests of this file: every test reads the same
+/// placement, so the runtime and the graph of a view are started once.
+fn placements() -> &'static [Vec<u16>] {
+    static PLACED: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
+    PLACED.get_or_init(|| {
+        VIEWS
+            .iter()
+            .map(|view| placed_by_rustee(&built().plan, *view))
+            .collect()
+    })
+}
+
 #[test]
 fn rustee_places_every_fan_out_on_distinct_lanes_and_every_stage_on_its_chain() {
     let plan = &built().plan;
-    for view in VIEWS {
-        let placed = placed_by_rustee(plan, view);
+    for (view, placed) in VIEWS.into_iter().zip(placements()) {
         let path = plan.path_predecessors(view).unwrap();
         let edges = plan.edges(view).unwrap();
+        let order = Order::new(edges);
         assert_eq!(placed[0], 0, "{view:?}: the root runs on the home lane");
         for (stage, predecessor) in path.iter().enumerate() {
             if let Some(predecessor) = predecessor {
@@ -606,7 +620,7 @@ fn rustee_places_every_fan_out_on_distinct_lanes_and_every_stage_on_its_chain() 
             let successors: Vec<usize> = (0..edges.len()).filter(|&s| edges[s].contains(&producer)).collect();
             for (i, &a) in successors.iter().enumerate() {
                 for &b in &successors[i + 1..] {
-                    if !reaches(edges, a, b) && !reaches(edges, b, a) {
+                    if !order.reaches(a, b) && !order.reaches(b, a) {
                         siblings_seen += 1;
                         assert_ne!(
                             placed[a], placed[b],
@@ -626,12 +640,12 @@ fn rustee_places_every_fan_out_on_distinct_lanes_and_every_stage_on_its_chain() 
 #[test]
 fn no_view_reaches_the_fallback_that_makes_two_stages_that_can_overlap_share_a_lane() {
     let plan = &built().plan;
-    for view in VIEWS {
-        let placed = placed_by_rustee(plan, view);
+    for (view, placed) in VIEWS.into_iter().zip(placements()) {
         let edges = plan.edges(view).unwrap();
+        let order = Order::new(edges);
         for a in 0..edges.len() {
             for b in a + 1..edges.len() {
-                if !reaches(edges, a, b) {
+                if !order.reaches(a, b) {
                     assert_ne!(
                         placed[a], placed[b],
                         "{view:?}: stages {a} and {b} can overlap and share a lane"
@@ -642,35 +656,65 @@ fn no_view_reaches_the_fallback_that_makes_two_stages_that_can_overlap_share_a_l
     }
 }
 
-/// Whether `from` comes before `to` by a chain of `edges` (`edges[node]` lists the nodes before it).
-fn reaches(edges: &[Vec<usize>], from: usize, to: usize) -> bool {
-    let mut stack = vec![to];
-    let mut seen = vec![false; edges.len()];
-    while let Some(node) = stack.pop() {
-        for &before in &edges[node] {
-            if before == from {
-                return true;
-            }
-            if !seen[before] {
-                seen[before] = true;
-                stack.push(before);
-            }
-        }
-    }
-    false
+/// The stages that come before each stage by a chain of edges.
+struct Order {
+    /// `before[to]` has the bit of every stage that comes before `to`.
+    before: Vec<Vec<u64>>,
 }
 
+impl Order {
+    /// The closure of `edges` (`edges[node]` lists the nodes before it).
+    fn new(edges: &[Vec<usize>]) -> Order {
+        let words = edges.len().div_ceil(64);
+        let mut before = vec![vec![0u64; words]; edges.len()];
+        let mut done = vec![false; edges.len()];
+        for root in 0..edges.len() {
+            // Depth first: an entry `(node, next)` has merged the nodes before `node` up to its edge `next - 1`.
+            let mut stack = vec![(root, 0usize)];
+            while let Some((node, next)) = stack.pop() {
+                if done[node] && next == 0 {
+                    continue;
+                }
+                if next > 0 {
+                    let direct = edges[node][next - 1];
+                    let mut merged = take(&mut before[node]);
+                    merged[direct / 64] |= 1 << (direct % 64);
+                    for (word, other) in merged.iter_mut().zip(&before[direct]) {
+                        *word |= other;
+                    }
+                    before[node] = merged;
+                }
+                let Some(&direct) = edges[node].get(next) else {
+                    done[node] = true;
+                    continue;
+                };
+                stack.push((node, next + 1));
+                if !done[direct] {
+                    stack.push((direct, 0));
+                }
+            }
+        }
+        Order { before }
+    }
+
+    /// Whether `from` comes before `to`.
+    fn reaches(&self, from: usize, to: usize) -> bool {
+        self.before[to][from / 64] & (1 << (from % 64)) != 0
+    }
+}
+
+/// A second run of each view gives the placement of the first: RustEE places a stage by the shape of the graph alone (its
+/// tests `a_longer_branch_continues_the_lane_whatever_its_place_in_the_edge_order` and
+/// `a_fixed_placement_is_a_function_of_the_stage_and_overrides_the_continued_lane` in `euhedral-graph`), so one repeat of
+/// the plan's own graphs is enough.
 #[test]
 fn no_view_uses_more_lanes_than_the_fan_out_width_and_placement_is_the_same_every_call() {
     let plan = &built().plan;
-    for view in VIEWS {
-        let width = plan.fan_out_width() as u16;
-        let first = placed_by_rustee(plan, view);
+    let width = plan.fan_out_width() as u16;
+    for (view, first) in VIEWS.into_iter().zip(placements()) {
         let used: BTreeSet<u16> = first.iter().copied().collect();
         assert!(used.iter().all(|lane| *lane < width), "{view:?}: {used:?} of {width}");
-        for _ in 0..5 {
-            assert_eq!(placed_by_rustee(plan, view), first, "{view:?}: placement varied");
-        }
+        assert_eq!(&placed_by_rustee(plan, view), first, "{view:?}: placement varied");
     }
 }
 

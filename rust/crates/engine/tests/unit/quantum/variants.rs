@@ -1,6 +1,7 @@
 //! The graphs of the captured variants run every quantum on its home lane, one graph for each variant, and a forced
 //! close ends them with the leases their quanta hold.
 
+use euhedral_inference_runtime::testing::host_settings;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +12,6 @@ use euhedral_graph::{
     Submitted,
 };
 use euhedral_inference_runtime::{Handoff, HostRuntime};
-use euhedral_inference_settings::{ModelSettings, Settings};
 use euhedral_io::AsyncIoOptions;
 
 use super::*;
@@ -65,7 +65,7 @@ impl Stage<Probe> for Waits {
 }
 
 fn host_and_tasks() -> (Arc<HostRuntime>, Arc<Tasks>) {
-    let settings = Settings::with_model(ModelSettings::default());
+    let settings = host_settings();
     let host = Arc::new(
         HostRuntime::start(&settings, AsyncIoOptions::default(), |frame, _reason| drop(frame))
             .expect("the host starts"),

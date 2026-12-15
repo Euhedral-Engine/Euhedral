@@ -101,6 +101,7 @@ rust_test(
     crate_features = ["test-hooks"],
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "@e//:tempfile",
         "@euhedral_rustee//euhedral-gpu:euhedral_gpu_cuda_testing",
@@ -108,6 +109,7 @@ rust_test(
     ],
     edition = "2024",
     lint_config = ":lints",
+    tags = ["windows"],
     version = "0.1.0",
 )
 
@@ -117,6 +119,7 @@ rust_doc_test(
     crate = ":euhedral_inference_quantization",
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
+        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "@e//:tempfile",
         "@euhedral_rustee//euhedral-gpu:euhedral_gpu_cuda_testing",
@@ -197,6 +200,7 @@ rust_test(
         ],
         allow_empty = True,
     ),
+    tags = ["windows"],
     version = "0.1.0",
 )
 
@@ -1968,6 +1972,7 @@ rust_test(
         ],
         allow_empty = True,
     ),
+    tags = ["windows"],
     version = "0.1.0",
 )
 
