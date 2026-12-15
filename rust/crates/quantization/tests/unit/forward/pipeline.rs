@@ -8,11 +8,11 @@
     reason = "a test: the calls record what they were given under a mutex the test reads once the pass has ended"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use test_support::host_settings;
 
 use euhedral_gpu::fake::{FakeEnqueue, FakeGpu, FakeLaneEnqueue, FakeQueue};
 use euhedral_gpu::{GpuError, GraphHold, Lane, StreamOptions, open_shared_lanes};

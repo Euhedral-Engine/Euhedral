@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 use euhedral_core::frames::FrameBox;
 use euhedral_hardware_utils::affinity;
 use euhedral_inference_settings::CpuList;
+use test_support::host_settings;
 
 use super::*;
 use crate::Handoff;
-use crate::testing::host_settings;
 
 /// The longest a test waits for work that must finish; a miss means the work never happened.
 const HANG: Duration = Duration::from_secs(60);

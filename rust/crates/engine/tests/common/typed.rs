@@ -7,9 +7,9 @@
     reason = "a test helper: a failed unwrap is the failure"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use test_support::host_settings;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
 use euhedral_gpu::{StreamOptions, open_shared_lanes};

@@ -83,7 +83,6 @@ rust_test(
     ),
     crate = ":euhedral_inference_eval",
     deps = [
-        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "@e//:tempfile",
         "@euhedral_rustee//euhedral-gpu:euhedral_gpu_cuda_testing",
@@ -98,7 +97,6 @@ rust_doc_test(
     name = "doc_test",
     crate = ":euhedral_inference_eval",
     deps = [
-        "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/test-support:test_support",
         "@e//:tempfile",
         "@euhedral_rustee//euhedral-gpu:euhedral_gpu_cuda_testing",

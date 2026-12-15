@@ -17,8 +17,6 @@ mod handoff;
 mod host;
 pub mod java_random;
 mod once;
-#[cfg(feature = "test-util")]
-pub mod testing;
 
 pub use config::{fragment_config, lattice_config};
 pub use file::raw_file;

@@ -48,13 +48,13 @@ BAZEL_GEN = "bazel-gen"
 HUB_DEPS = "euhedral-inference-hub-deps"
 
 # Every edge counts: normal, build and dev dependencies, in every target section. A crate depends only on crates of a
-# lower layer; no peers, and no dev-dependency on a higher layer. The one other edge is a dev-dependency on the crate
-# itself, which enables its own test features.
+# lower layer; no peers, and no dev-dependency on a higher layer. The other edges are a dev-dependency on the crate
+# itself, which enables its own test features, and a dev-dependency on test-support.
 #
 # crate -> layer.
 LAYERS = {
     HUB_DEPS: 0,
-    TEST_SUPPORT: 0,
+    TEST_SUPPORT: 1,
     SETTINGS: 0,
     HOST_GEMV: 0,
     EDRL: 1,
@@ -77,10 +77,10 @@ TOOLS = {XTASK, BAZEL_GEN}
 
 # Crates whose normal and build dependencies on workspace crates are exactly a fixed set (below the layer rule): the
 # crates with none, and those whose full set is fixed. Their dev-dependencies may name only the crate itself and
-# test-support (which the layer rule refuses for a layer-0 crate).
+# test-support (a dev-dependency on it is exempt from the layer rule: it is in no build that is not a test).
 WORKSPACE_DEPS = {
     HUB_DEPS: set(),
-    TEST_SUPPORT: set(),
+    TEST_SUPPORT: {SETTINGS},
     SETTINGS: set(),
     HOST_GEMV: set(),
     EDRL: set(),
@@ -106,7 +106,7 @@ RUSTEE = {
     "euhedral-memory",
     "euhedral-net",
 }
-RUSTEE_OWNERS = {RUNTIME, CUDA, MODEL, ENGINE, QUANTIZATION, API_SERVER, EVAL, SERVER, QUANTIZE, BENCH}
+RUSTEE_OWNERS = {TEST_SUPPORT, RUNTIME, CUDA, MODEL, ENGINE, QUANTIZATION, API_SERVER, EVAL, SERVER, QUANTIZE, BENCH}
 # Configuration is parsed in one place.
 YAML = "serde_yaml_ng"
 YAML_OWNERS = {SETTINGS}
@@ -164,7 +164,7 @@ def check(meta, clippy_texts):
                 continue  # the entry of that crate reports it
             if dep == name and kind == "dev":
                 continue
-            if LAYERS[dep] >= LAYERS[name]:
+            if LAYERS[dep] >= LAYERS[name] and not (dep == TEST_SUPPORT and kind == "dev"):
                 relation = "the same layer" if LAYERS[dep] == LAYERS[name] else "a higher layer"
                 errors.append(f"{name} (layer {LAYERS[name]}) may not have {how} on {dep} (layer {LAYERS[dep]}): "
                               f"that is {relation}, and a crate depends only on lower layers")

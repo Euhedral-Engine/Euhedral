@@ -23,7 +23,6 @@ euhedral-io.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-euhedral-inference-runtime = { path = "../runtime", features = ["test-util"] }
 euhedral-gpu = { workspace = true, features = ["fake"] }
 tempfile.workspace = true
 test-support = { path = "../test-support" }

@@ -754,9 +754,9 @@ dependencies = [
  "euhedral-data-structures",
  "euhedral-graph",
  "euhedral-hardware-utils",
- "euhedral-inference-runtime",
  "euhedral-inference-settings",
  "euhedral-io",
+ "test-support",
 ]
 
 [[package]]
@@ -1889,6 +1889,8 @@ dependencies = [
 name = "test-support"
 version = "0.1.0"
 dependencies = [
+ "euhedral-hardware-utils",
+ "euhedral-inference-settings",
  "java-properties",
  "tempfile",
 ]

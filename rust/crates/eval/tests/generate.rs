@@ -15,7 +15,6 @@
     reason = "no-wait, waiting call: a test thread waits on the hand-off for the frames it published, and reads and damages files"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -24,6 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use test_support::host_settings;
 
 use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationOutcome, GenerationRequest, HiddenSink, Speculation,

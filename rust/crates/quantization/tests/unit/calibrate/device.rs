@@ -1,6 +1,6 @@
 use super::*;
-use euhedral_inference_runtime::testing::host_settings;
 use std::collections::HashMap;
+use test_support::host_settings;
 
 use std::time::{Duration, Instant};
 

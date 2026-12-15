@@ -8,13 +8,13 @@
     reason = "a test: a failed unwrap is the failure, and the test thread waits for the frames it started"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::mem::discriminant;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use test_support::host_settings;
 
 use euhedral_inference_runtime::HostRuntime;
 use euhedral_io::{AsyncIo, AsyncIoOptions, OwnedFile};

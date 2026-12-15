@@ -11,13 +11,13 @@
     reason = "no-wait, waiting call: a test thread waits on the hand-off for the frames it started, and reads its files"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use test_support::host_settings;
 
 use euhedral_core::frames::DummyFrame;
 use euhedral_inference_quantization::mixed::{

@@ -11,12 +11,12 @@
     reason = "a channel carries each answer to the waiting test thread, under a deadline that names what never arrived"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+use test_support::host_settings;
 
 use euhedral_inference_quantization::weight_cache::{Backend, HostFrames, Key, LoadError, WeightCache};
 use euhedral_inference_runtime::HostRuntime;

@@ -28,10 +28,10 @@ use euhedral_inference_model::config::{LayerKind, ModelConfig};
 use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
 use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency};
 use euhedral_inference_model::weights::{Residence, WeightRef, object_key};
-use euhedral_inference_runtime::testing::host_settings;
 use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_inference_settings::TrellisKernelSettings;
 use euhedral_io::AsyncIoOptions;
+use test_support::host_settings;
 
 mod common;
 
@@ -703,18 +703,16 @@ impl Order {
     }
 }
 
-/// A second run of each view gives the placement of the first: RustEE places a stage by the shape of the graph alone (its
-/// tests `a_longer_branch_continues_the_lane_whatever_its_place_in_the_edge_order` and
-/// `a_fixed_placement_is_a_function_of_the_stage_and_overrides_the_continued_lane` in `euhedral-graph`), so one repeat of
-/// the plan's own graphs is enough.
+/// No view puts a stage on a lane at or past the fan-out width. Whether a placement is the same on every call is
+/// RustEE's behavior, covered by its tests `a_longer_branch_continues_the_lane_whatever_its_place_in_the_edge_order` and
+/// `a_fixed_placement_is_a_function_of_the_stage_and_overrides_the_continued_lane` in `euhedral-graph`.
 #[test]
-fn no_view_uses_more_lanes_than_the_fan_out_width_and_placement_is_the_same_every_call() {
+fn no_view_uses_more_lanes_than_the_fan_out_width() {
     let plan = &built().plan;
     let width = plan.fan_out_width() as u16;
-    for (view, first) in VIEWS.into_iter().zip(placements()) {
-        let used: BTreeSet<u16> = first.iter().copied().collect();
+    for (view, placed) in VIEWS.into_iter().zip(placements()) {
+        let used: BTreeSet<u16> = placed.iter().copied().collect();
         assert!(used.iter().all(|lane| *lane < width), "{view:?}: {used:?} of {width}");
-        assert_eq!(&placed_by_rustee(plan, view), first, "{view:?}: placement varied");
     }
 }
 

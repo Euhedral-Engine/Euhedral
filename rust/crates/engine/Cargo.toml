@@ -30,7 +30,6 @@ smallvec.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-euhedral-inference-runtime = { path = "../runtime", features = ["test-util"] }
 crc32fast.workspace = true
 euhedral-inference-engine = { path = ".", features = ["test-oracles"] }
 euhedral-gpu = { workspace = true, features = ["cuda", "fake"] }

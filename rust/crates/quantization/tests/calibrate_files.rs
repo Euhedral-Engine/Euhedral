@@ -12,13 +12,13 @@
     reason = "no-wait, waiting call: a test thread waits on the hand-off for the frames it started; the fake records in a mutex"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use test_support::host_settings;
 
 use euhedral_core::frames::DummyFrame;
 use euhedral_inference_quantization::calibrate::CalibrateError;

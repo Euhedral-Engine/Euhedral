@@ -1,8 +1,8 @@
-use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use test_support::host_settings;
 
 use euhedral_io::AsyncIoOptions;
 

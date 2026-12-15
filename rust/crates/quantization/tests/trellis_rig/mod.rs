@@ -9,11 +9,11 @@
 )]
 #![allow(dead_code, reason = "each test file uses part of the rig")]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::f64::consts::TAU;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use test_support::host_settings;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_gpu::{Gpu, Stream, StreamOptions};

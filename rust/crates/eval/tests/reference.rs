@@ -11,13 +11,13 @@
     reason = "no-wait, waiting call: a test thread waits on the hand-off for the run it started, and reads its files"
 )]
 
-use euhedral_inference_runtime::testing::host_settings;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+use test_support::host_settings;
 
 use euhedral_inference_engine::generation::{FinishReason, GenerationOutcome, LogitsSink};
 use euhedral_inference_eval::reference::{

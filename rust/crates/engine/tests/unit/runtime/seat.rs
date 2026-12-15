@@ -10,9 +10,9 @@ use euhedral_graph::{
     Clock, DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, QuantumOutcome, RetryCounts, Stage, StageCx, StageError,
     StageGraph, StageGraphSpec, StageSpec, Submitted,
 };
-use euhedral_inference_runtime::testing::host_settings;
 use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_io::AsyncIoOptions;
+use test_support::host_settings;
 
 use super::*;
 
