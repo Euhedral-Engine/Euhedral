@@ -13,7 +13,7 @@
       Prints every target of the groups once, for the build that warms the cache before the groups run.
 
 A group is a list of (label, modules); no modules means the whole target. The engine binary is one target shared by the
-three engine groups, which pick their tests by module (a libtest filter is a substring, so a module whose name ends with
+seven engine groups, which pick their tests by module (a libtest filter is a substring, so a module whose name ends with
 another group's module name is skipped by name).
 """
 
