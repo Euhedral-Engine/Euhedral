@@ -26,7 +26,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::common;
@@ -372,7 +372,7 @@ fn greedy_tokens_repeat_on_a_reset_sequence_and_replay_the_graphs() {
     let Some(machine) = machine() else { return };
     let eos = tokenizer(&machine.artifact).eos_ids().to_vec();
     let (_card, runtime) = shared_engine(&machine);
-    let reference = greedy_reference(&runtime);
+    let reference = reference_on(&runtime);
 
     // Twice on one engine: the second request resets the sequence and replays the graphs the first recorded.
     for round in 0..2 {
@@ -428,10 +428,7 @@ fn greedy_tokens_repeat_on_a_reset_sequence_and_replay_the_graphs() {
 #[ignore = "needs a GPU, the native library, the RCO artifact and the prompt"]
 fn greedy_tokens_when_staged_equal_those_of_a_resident_engine() {
     let Some(machine) = machine() else { return };
-    let reference = {
-        let (_resident, runtime) = start(&machine, 2048);
-        greedy_reference(&runtime)
-    };
+    let reference = resident_reference(&machine);
     let eos = tokenizer(&machine.artifact).eos_ids().to_vec();
     let mut engine = settings(&machine.artifact, 2048);
     let limit = common::limit_to_stage(&machine.library, &engine, STAGED_SHORT);
@@ -460,7 +457,7 @@ fn greedy_tokens_when_staged_equal_those_of_a_resident_engine() {
 fn a_stop_token_ends_the_generation_and_leaves_no_overshoot_in_the_sequence() {
     let Some(machine) = machine() else { return };
     let (_card, runtime) = shared_engine(&machine);
-    let reference = greedy_reference(&runtime);
+    let reference = reference_on(&runtime);
     let prompt_rows = reference.prompt.len() as u64;
 
     // The token selected sixth ends the generation when it is a stop token: the quantum that already
@@ -601,7 +598,7 @@ fn sampled_requests_select_on_the_host_and_agree_with_greedy_at_top_k_one() {
     let Some(machine) = machine() else { return };
     let tokens = 32;
     let (_card, runtime) = shared_engine(&machine);
-    let reference = greedy_reference(&runtime);
+    let reference = reference_on(&runtime);
     let expected = &reference.generated[..tokens as usize];
 
     // Temperature 0 is greedy: the device selects, no row is copied.
@@ -776,6 +773,8 @@ fn two_sequences_start_hold_a_spare_generate_the_same_tokens_and_shut_down_clean
 /// Four requests at once on four sequences: each produces the tokens it produces alone.
 const SEQUENCES: usize = 4;
 const CONCURRENT_TOKENS: u32 = 48;
+/// The tokens each request of the staged and disk-tier runs generates: the disk tier decodes at about 10 tokens a second.
+const STAGED_TOKENS: u32 = 16;
 const CONCURRENT_PROMPTS: [&str; SEQUENCES] = [
     "The capital of France is",
     "Write a short poem about the sea and the lighthouse keeper.",
@@ -1312,9 +1311,21 @@ fn disk_settings(machine: &Machine, sequences: u32) -> (Settings, u64) {
 }
 
 /// The prompt and the tokens a resident engine selects after it: what a run with weights in the file must also give.
-fn resident_reference(machine: &Machine) -> Greedy {
+fn resident_reference(machine: &Machine) -> &'static Greedy {
+    if let Some(reference) = RESIDENT.get() {
+        return reference;
+    }
     let (_card, runtime) = shared_engine(machine);
-    greedy_reference(&runtime)
+    reference_on(&runtime)
+}
+
+/// The reference of the process, generated once on the first resident engine that asks: each caller goes on to start
+/// its own engine or to use this one, so a repeat would cost a reload or a generation.
+static RESIDENT: OnceLock<Greedy> = OnceLock::new();
+
+/// The process's reference, generated on `runtime` when no test has yet.
+fn reference_on(runtime: &EngineRuntime) -> &'static Greedy {
+    RESIDENT.get_or_init(|| greedy_reference(runtime))
 }
 
 /// The logits rows of 64 teacher-forced steps with part of the weights read from the artifact file through the window
@@ -1505,7 +1516,7 @@ fn concurrent_through(machine: &Machine, count: usize, disk: bool) {
         let alone: Vec<Recording> = prompts
             .iter()
             .map(|prompt| {
-                submit(&runtime, prompt, CONCURRENT_TOKENS, &[], speculation, greedy, None)
+                submit(&runtime, prompt, STAGED_TOKENS, &[], speculation, greedy, None)
                     .expect("the request is admitted")
                     .wait(wait)
                     .expect("the generation reports")
@@ -1514,14 +1525,14 @@ fn concurrent_through(machine: &Machine, count: usize, disk: bool) {
         let running: Vec<_> = prompts
             .iter()
             .map(|prompt| {
-                submit(&runtime, prompt, CONCURRENT_TOKENS, &[], speculation, greedy, None)
+                submit(&runtime, prompt, STAGED_TOKENS, &[], speculation, greedy, None)
                     .expect("a sequence is idle for the request")
             })
             .collect();
         let refused = submit(
             &runtime,
             &prompts[0],
-            CONCURRENT_TOKENS,
+            STAGED_TOKENS,
             &[],
             Speculation::Off,
             greedy,
@@ -1544,7 +1555,7 @@ fn concurrent_through(machine: &Machine, count: usize, disk: bool) {
             );
             assert_eq!(
                 alone.tokens.len(),
-                CONCURRENT_TOKENS as usize,
+                STAGED_TOKENS as usize,
                 "{speculation:?}: request {index} alone"
             );
             assert_eq!(

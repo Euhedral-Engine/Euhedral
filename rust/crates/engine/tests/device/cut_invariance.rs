@@ -42,7 +42,7 @@ const PAGE: usize = 256;
 /// Tokens each request generates.
 const GENERATED: u32 = 16;
 /// The rows of each prompt before its tail: a whole number of pages.
-const BODY: usize = 3840;
+const BODY: usize = 2560;
 /// The rows each prompt has past its last grid mark.
 const TAILS: [usize; 7] = [1, 8, 9, 64, 65, 127, 128];
 

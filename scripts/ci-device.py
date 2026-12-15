@@ -35,12 +35,15 @@ RIG_MODULES = [
     "stages", "state",
 ]
 SMALL_ENGINE_MODULES = ["constraint", "hidden", "reserve", "sampled_mtp"]
-BIG_ENGINE_MODULES = [
-    "cancel", "capture_fault", "composite", "generation", "loader", "mtp", "prefix_mtp", "prefix_restore",
-]
-# The modules that load the dflash2 artifact (the second model on the card, beside which `cut_invariance` also loads the
-# RCO one).
-DFLASH2_ENGINE_MODULES = ["cut_invariance", "dflash2", "prefix_dflash2"]
+# The modules that load the model with a long context, in three groups so that no job runs for long: the generation
+# tests, the tests of a start, a fault and a close, and the tests of the speculative layer and the prefix cache.
+BIG_ENGINE_MODULES = ["generation"]
+LIFECYCLE_ENGINE_MODULES = ["cancel", "capture_fault", "composite", "loader"]
+PREFIX_ENGINE_MODULES = ["mtp", "prefix_mtp", "prefix_restore"]
+# The modules that load the dflash2 artifact (the second model on the card), and the cut-invariance module, which loads it
+# and the RCO one and has a job of its own: each of its tests starts an engine of its own settings.
+DFLASH2_ENGINE_MODULES = ["dflash2", "prefix_dflash2"]
+CUTS_ENGINE_MODULES = ["cut_invariance"]
 
 GROUPS = {
     "kernels": [
@@ -62,7 +65,10 @@ GROUPS = {
     ],
     "engine-small": [(ENGINE_DEVICE, SMALL_ENGINE_MODULES)],
     "engine-big": [(ENGINE_DEVICE, BIG_ENGINE_MODULES)],
+    "engine-lifecycle": [(ENGINE_DEVICE, LIFECYCLE_ENGINE_MODULES)],
+    "engine-prefix": [(ENGINE_DEVICE, PREFIX_ENGINE_MODULES)],
     "engine-draft": [(ENGINE_DEVICE, DFLASH2_ENGINE_MODULES)],
+    "engine-cuts": [(ENGINE_DEVICE, CUTS_ENGINE_MODULES)],
 }
 
 # A test that prints `skipped:` (or `skipped,` after what it skipped) did not run. These lines are expected: two
@@ -150,7 +156,7 @@ def run(group):
 
 def check():
     claimed = {}
-    for name in ("engine-rig", "engine-small", "engine-big", "engine-draft"):
+    for name in ("engine-rig", "engine-small", "engine-big", "engine-lifecycle", "engine-prefix", "engine-draft", "engine-cuts"):
         for _, modules in GROUPS[name]:
             for module in modules or []:
                 if module in claimed:
