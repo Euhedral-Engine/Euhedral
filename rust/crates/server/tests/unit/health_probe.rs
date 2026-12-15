@@ -61,6 +61,15 @@ impl Write for FailingRead {
 }
 
 #[test]
+fn an_opened_connection_gives_up_on_a_silent_server_after_the_timeout() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let timeout = Duration::from_millis(1234);
+    let stream = open(listener.local_addr().expect("address"), timeout).expect("open");
+    assert_eq!(stream.read_timeout().expect("read timeout"), Some(timeout));
+    assert_eq!(stream.write_timeout().expect("write timeout"), Some(timeout));
+}
+
+#[test]
 fn a_refused_connection_fails() {
     let error =
         check_over::<FailingRead>(|| Err(io::ErrorKind::ConnectionRefused.into()), PROBED).expect_err("refused");

@@ -515,11 +515,16 @@ pub fn utf8_text(held: &mut Vec<u8>, fresh: &[u8]) -> String {
 
 impl Raw {
     pub fn connect(addr: SocketAddr) -> Raw {
-        let stream = TcpStream::connect_timeout(&addr, HANG_GUARD).expect("a connection");
-        Raw {
+        Raw::try_connect(addr).expect("a connection")
+    }
+
+    /// Connects to `addr`; an `Err` is a server that refuses or resets the connection.
+    pub fn try_connect(addr: SocketAddr) -> io::Result<Raw> {
+        let stream = TcpStream::connect_timeout(&addr, HANG_GUARD)?;
+        Ok(Raw {
             stream,
             held: Vec::new(),
-        }
+        })
     }
 
     pub fn send(&mut self, bytes: &str) {
