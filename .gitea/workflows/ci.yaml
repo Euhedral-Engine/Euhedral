@@ -707,7 +707,7 @@ jobs:
       # Measured before the dflash2 modules moved to `device-engine-draft`: 22.1 GB on the card, 23.4 GB of host memory,
       # 582 s; the disk-tier and forced-row tests added since take it to about 700 s, so the hold leaves room above that.
       ARBITER_ARGS: "--gpu shared:22.5 --mem 28G --no-learned-cap"
-      ARBITER_EST: "1000"
+      ARBITER_EST: "1500"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
       # about 40 s with 2.4 GB at most).
       BAZEL_FLAGS: "--local_resources=memory=22528"
