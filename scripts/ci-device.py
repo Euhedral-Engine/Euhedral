@@ -31,7 +31,7 @@ ENGINE_MODULES = ROOT / "rust/crates/engine/tests/device/main.rs"
 # The modules whose tests use the card without an engine of the model (the rig tests, with a reduced model), and the
 # modules that start engines, by the settings they start with.
 RIG_MODULES = [
-    "batched", "bf16", "capture", "capture_exact", "flash", "formats", "formats_oracle", "peer_allocation", "prefix_copy", "retire",
+    "batched", "bf16", "capture", "capture_exact", "flash", "formats", "formats_oracle", "prefix_copy", "retire",
     "stages", "state",
 ]
 SMALL_ENGINE_MODULES = ["constraint", "hidden", "sampled_mtp"]

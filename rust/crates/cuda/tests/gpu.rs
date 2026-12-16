@@ -13,11 +13,26 @@
     clippy::disallowed_methods,
     reason = "no-wait, waiting calls: a test copies synchronously to check results"
 )]
+#![allow(
+    clippy::disallowed_types,
+    reason = "a test lock keeps the tests that count device buffers apart"
+)]
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use euhedral_graph::LaneId;
+use euhedral_inference_cuda::lanes::{LaneTable, open_device, open_lane_set};
+use euhedral_inference_cuda::launch::load::{KernelSources, load};
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, HostWeightsArena, PinnedBuffer, PinnedPool};
+
+/// Held by each test that allocates device buffers: `DeviceBuffer::live_bytes` counts the whole process, so no other test
+/// of this binary may allocate or free one while a test reads it.
+static DEVICE_BUFFERS: Mutex<()> = Mutex::new(());
+
+fn exclusive_device_buffers() -> MutexGuard<'static, ()> {
+    DEVICE_BUFFERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The loaded library. The tests run in parallel on one device.
 fn library() -> Option<Arc<CudaLibrary>> {
@@ -35,6 +50,7 @@ fn download(buffer: &DeviceBuffer) -> Vec<u8> {
 #[ignore = "needs a GPU and the native library"]
 fn alloc_copy_roundtrip() {
     let Some(library) = library() else { return };
+    let _only = exclusive_device_buffers();
     let device = library.device();
     assert!(device.sm_count > 0, "{device}");
     assert!(device.compute_capability.0 >= 5, "{device}");
@@ -62,6 +78,59 @@ fn alloc_copy_roundtrip() {
     assert_eq!(arena.as_ptr() as usize % (2 << 20), 0, "2 MiB aligned");
     // SAFETY: no kernel reads the arena.
     assert_ne!(unsafe { arena.device_address() }.expect("mapped").get(), 0);
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library and NVRTC"]
+fn live_bytes_follow_this_process_buffers_from_allocation_to_free() {
+    const SIZE: usize = 4 << 20;
+    let Some(library) = library() else { return };
+    let _only = exclusive_device_buffers();
+    let base = DeviceBuffer::live_bytes();
+
+    let plain = DeviceBuffer::alloc(&library, SIZE).expect("device allocation");
+    assert_eq!(
+        DeviceBuffer::live_bytes(),
+        base + SIZE as u64,
+        "a plain allocation raises the count"
+    );
+    drop(plain);
+    assert_eq!(DeviceBuffer::live_bytes(), base, "its drop lowers the count");
+
+    let beyond = usize::try_from(library.device().total_bytes).expect("a size") * 2;
+    assert!(
+        DeviceBuffer::alloc(&library, beyond).is_err(),
+        "an allocation beyond the device is refused"
+    );
+    assert_eq!(
+        DeviceBuffer::live_bytes(),
+        base,
+        "a refused allocation leaves the count"
+    );
+
+    let gpu = open_device(&library).expect("the device opens through RustEE");
+    let sources = KernelSources::beside(&library).expect("the product directory");
+    let kernels = Arc::new(load(&gpu, &sources).expect("every module compiles and loads"));
+    let lanes = open_lane_set(&gpu, 1, 8, 1, 4).expect("the lanes open").lanes;
+    let queue = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));
+    let table = LaneTable::new(lanes.pool, kernels, Arc::clone(&library)).expect("distinct queues");
+    let (ordered, _) = table
+        .submit_ops(&queue, false, |ops| ops.alloc_async(SIZE))
+        .expect("the lane takes the allocation");
+    assert_eq!(
+        DeviceBuffer::live_bytes(),
+        base + SIZE as u64,
+        "a stream-ordered allocation raises the count"
+    );
+    table
+        .submit_ops(&queue, false, |ops| ops.free_async(ordered))
+        .expect("the lane takes the free");
+    library.synchronize().expect("the lane's work ends");
+    assert_eq!(
+        DeviceBuffer::live_bytes(),
+        base,
+        "the stream-ordered free returns the count to where it was"
+    );
 }
 
 #[test]
