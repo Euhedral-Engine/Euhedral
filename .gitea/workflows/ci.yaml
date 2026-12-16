@@ -706,85 +706,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.gitea/actions/fail-fast
 
-  device-engine-reserve:
-    name: device-engine-reserve
-    needs: [changes, device-native, device-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
-    runs-on: arbiter-gpu-bazel
-    container:
-      image: local/ci-bazel:latest
-    env:
-      # The test of the reserve reads the card's free memory, which any other job on it moves, so it holds the card alone: the
-      # arbiter grants it when no other device job runs, and runs no other until it ends. Its host memory is the 12 GB the
-      # engine-small group asks for one engine of the model.
-      ARBITER_ARGS: "--gpu exclusive --mem 12G --no-learned-cap"
-      ARBITER_EST: "600"
-      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
-      # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=9216"
-    steps:
-      - name: Copy the runner's checkout
-        run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
-      # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Print the memory limits
-        run: |
-          grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
-          group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
-          while [ "${#group}" -ge 14 ]; do
-            echo "== $group"
-            for file in memory.max memory.current; do
-              echo "$file: $(cat "$group/$file" 2>&1)"
-            done
-            grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
-            group="${group%/*}"
-          done
-      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
-      # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Run the device tests
-        env:
-          EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
-          EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
-          EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
-        run: |
-          set -euo pipefail
-          test -n "$EUHEDRAL_NVRTC_DIR"
-          export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
-          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          # The dflash2 artifact is beside the RCO one.
-          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
-            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
-          fi
-          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
-          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name:-}" ] || unset "$name"
-          done
-          python3 scripts/ci-device.py run engine-reserve
-      # The server is shut down last, so the caches are collected and the lease released.
-      - name: Shut down Bazel
-        if: always()
-        run: bazel shutdown
-
-  device-engine-reserve-failed:
-    name: device-engine-reserve-failed
-    needs: device-engine-reserve
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-engine-reserve.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
   # The engine binary, the generation tests: the model with a long context.
   device-engine-big:
     name: device-engine-big
@@ -1211,7 +1132,7 @@ jobs:
   # cancelled) is a failure here, not a pass; only a run that touched no native path skips everything.
   device:
     name: device
-    needs: [changes, device-native, device-build, device-kernels, device-servers, device-engine-rig, device-engine-small, device-engine-reserve, device-engine-big, device-engine-lifecycle, device-engine-prefix, device-engine-draft, device-engine-cuts]
+    needs: [changes, device-native, device-build, device-kernels, device-servers, device-engine-rig, device-engine-small, device-engine-big, device-engine-lifecycle, device-engine-prefix, device-engine-draft, device-engine-cuts]
     if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land'))
     runs-on: arbiter-docker
     env:
@@ -1226,7 +1147,7 @@ jobs:
           NATIVE: ${{ needs.changes.outputs.native }}
           RESULTS: >-
             ${{ needs.device-native.result }} ${{ needs.device-build.result }} ${{ needs.device-kernels.result }} ${{ needs.device-servers.result }}
-            ${{ needs.device-engine-rig.result }} ${{ needs.device-engine-small.result }} ${{ needs.device-engine-reserve.result }} ${{ needs.device-engine-big.result }} ${{ needs.device-engine-lifecycle.result }} ${{ needs.device-engine-prefix.result }} ${{ needs.device-engine-draft.result }} ${{ needs.device-engine-cuts.result }}
+            ${{ needs.device-engine-rig.result }} ${{ needs.device-engine-small.result }} ${{ needs.device-engine-big.result }} ${{ needs.device-engine-lifecycle.result }} ${{ needs.device-engine-prefix.result }} ${{ needs.device-engine-draft.result }} ${{ needs.device-engine-cuts.result }}
         run: |
           test "$CHANGES" = success
           if test "$NATIVE" != true; then
@@ -1441,8 +1362,6 @@ jobs:
       - device-engine-rig-failed
       - device-engine-small
       - device-engine-small-failed
-      - device-engine-reserve
-      - device-engine-reserve-failed
       - device-engine-big
       - device-engine-big-failed
       - device-engine-lifecycle

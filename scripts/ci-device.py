@@ -13,7 +13,7 @@
       Prints every target of the groups once, for the build that warms the cache before the groups run.
 
 A group is a list of (label, modules); no modules means the whole target. The engine binary is one target shared by the
-eight engine groups, which pick their tests by module (a libtest filter is a substring, so a module whose name ends with
+seven engine groups, which pick their tests by module (a libtest filter is a substring, so a module whose name ends with
 another group's module name is skipped by name).
 """
 
@@ -34,9 +34,7 @@ RIG_MODULES = [
     "batched", "bf16", "capture", "capture_exact", "flash", "formats", "formats_oracle", "prefix_copy", "retire",
     "stages", "state",
 ]
-SMALL_ENGINE_MODULES = ["constraint", "hidden", "sampled_mtp"]
-# The module whose test reads the free memory of the whole card, so its group holds the card alone.
-RESERVE_ENGINE_MODULES = ["reserve"]
+SMALL_ENGINE_MODULES = ["constraint", "hidden", "reserve", "sampled_mtp"]
 # The modules that load the model with a long context, in three groups so that no job runs for long: the generation
 # tests, the tests of a start, a fault and a close, and the tests of the speculative layer and the prefix cache.
 BIG_ENGINE_MODULES = ["generation"]
@@ -66,7 +64,6 @@ GROUPS = {
         (ENGINE_DEVICE, RIG_MODULES),
     ],
     "engine-small": [(ENGINE_DEVICE, SMALL_ENGINE_MODULES)],
-    "engine-reserve": [(ENGINE_DEVICE, RESERVE_ENGINE_MODULES)],
     "engine-big": [(ENGINE_DEVICE, BIG_ENGINE_MODULES)],
     "engine-lifecycle": [(ENGINE_DEVICE, LIFECYCLE_ENGINE_MODULES)],
     "engine-prefix": [(ENGINE_DEVICE, PREFIX_ENGINE_MODULES)],
@@ -159,7 +156,7 @@ def run(group):
 
 def check():
     claimed = {}
-    for name in ("engine-rig", "engine-small", "engine-reserve", "engine-big", "engine-lifecycle", "engine-prefix", "engine-draft", "engine-cuts"):
+    for name in ("engine-rig", "engine-small", "engine-big", "engine-lifecycle", "engine-prefix", "engine-draft", "engine-cuts"):
         for _, modules in GROUPS[name]:
             for module in modules or []:
                 if module in claimed:
