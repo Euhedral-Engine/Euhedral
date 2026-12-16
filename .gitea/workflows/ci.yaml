@@ -1226,7 +1226,7 @@ jobs:
   gate:
     needs: changes
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.bazel == 'true'
-    uses: euhedral/ci/.gitea/workflows/bazel-gate.yml@refs/tags/v15
+    uses: euhedral/ci/.gitea/workflows/bazel-gate.yml@refs/tags/v16
     with:
       stale-build: gazelle
       bazel-mem: 16
