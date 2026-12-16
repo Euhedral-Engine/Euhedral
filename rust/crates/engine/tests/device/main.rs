@@ -35,6 +35,7 @@ mod generation;
 mod hidden;
 mod loader;
 mod mtp;
+mod peer_allocation;
 mod prefix_copy;
 mod prefix_dflash2;
 mod prefix_mtp;

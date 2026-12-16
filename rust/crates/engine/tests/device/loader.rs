@@ -32,7 +32,7 @@ use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr};
+use euhedral_inference_cuda::{DeviceBuffer, DevicePtr};
 use euhedral_inference_edrl::WeightFormat;
 use euhedral_inference_engine::error::EngineError;
 use euhedral_inference_engine::residency::loader::pieces;
@@ -173,8 +173,9 @@ fn startup_fails_before_device_alloc_on_corrupt_artifact() {
     let Some(machine) = machine() else { return };
     let _card = common::card();
     let truncated = truncated_copy(&machine.artifact, 64 << 20);
-    let library = CudaLibrary::load(&machine.library).unwrap();
-    let before = library.free_bytes().unwrap();
+    // The bytes of this process's own device buffers: the card's free memory also moves with every other job on it. The
+    // exclusive card keeps the other tests of this binary from allocating between the readings.
+    let before = DeviceBuffer::live_bytes();
 
     // The artifact ends inside its payloads: the table names tensors the file does not hold.
     let (outcome, _guard) = start(&settings(&truncated.0, 4096), &machine.library);
@@ -188,10 +189,10 @@ fn startup_fails_before_device_alloc_on_corrupt_artifact() {
         "{message}"
     );
     // Nothing was allocated on the device: the 12 GiB arena would show.
-    let after = library.free_bytes().unwrap();
-    assert!(
-        before.abs_diff(after) < (256 << 20),
-        "free memory moved from {before} to {after}"
+    assert_eq!(
+        DeviceBuffer::live_bytes(),
+        before,
+        "the refused start left device buffers allocated"
     );
 
     // A file that is not an artifact at all.
