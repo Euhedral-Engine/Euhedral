@@ -493,8 +493,6 @@ pub struct StartupReport {
     pub admitted: LocationBytes,
     /// Bytes in use on the device when the model became ready (the whole device's, every process).
     pub device_bytes_in_use: u64,
-    /// The device's free bytes when the plan was made, before any allocation of the startup.
-    pub free_at_plan: u64,
     /// Pinned bytes the staging pool holds at ready: the upload's ring and the cache's table staging.
     pub pinned_staging_bytes: u64,
     /// Pinned bytes the pool had to allocate while the upload ran; 0, because the ring is acquired before it.
