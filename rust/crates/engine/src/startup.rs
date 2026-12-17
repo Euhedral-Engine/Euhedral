@@ -112,8 +112,6 @@ struct Startup {
     /// The plan's admitted reservation, once it is made: the allocations take their claims from it, and the engine
     /// keeps what is left of it.
     reservation: Option<PlanReservation>,
-    /// The device's free bytes when the plan was made.
-    free_at_plan: u64,
     /// The objects taken from other artifacts; empty for a model loaded from its artifact alone.
     composite: Composite,
 }
@@ -173,7 +171,6 @@ pub(crate) fn run(core: Arc<Core>, ready: ReadyHandoff, composite: Composite) {
         core,
         ready: Some(ready),
         reservation: None,
-        free_at_plan: 0,
         composite,
     };
     startup.then(open);
@@ -750,8 +747,6 @@ fn plan_residency(
     settings: &Settings,
 ) {
     let core = Arc::clone(&startup.core);
-    // The figure the plan is made from: the free memory after the lanes opened.
-    startup.free_at_plan = inputs.device_free;
     let planned = plan_with(
         &artifact.config,
         &artifact.table,
@@ -1098,7 +1093,6 @@ fn assemble(
         };
         let (warmed, marker) = warmup::run(&startup.core, &artifact.config, &weights, &workspace);
         let core = Arc::clone(&startup.core);
-        let free_at_plan = startup.free_at_plan;
         // The report and the latch wait for the lane to reach the warm-up's last launch: a completion, not a wait.
         let tasks = Arc::clone(&core.tasks);
         let ready = step(Kind::Startup, 0, move || {
@@ -1141,7 +1135,6 @@ fn assemble(
                 allocated_bytes: allocated,
                 admitted,
                 device_bytes_in_use: in_use,
-                free_at_plan,
                 pinned_staging_bytes: core.pool.allocated_bytes(),
                 pinned_growth_during_load: stats.pinned_growth,
                 warmed,
