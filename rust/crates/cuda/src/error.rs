@@ -59,6 +59,15 @@ pub enum CudaError {
     #[error("RustEE found no device of the library's compute capability {}.{}", .compute_capability.0, .compute_capability.1)]
     DeviceNotFound { compute_capability: (u32, u32) },
 
+    /// No device's process list holds this process: it has no context, or the driver lists it under a pid this
+    /// process does not know (another pid namespace).
+    #[error("the driver does not list process {pid} among those using the device")]
+    ProcessNotListed { pid: u32 },
+
+    /// The driver lists this process without the memory it holds.
+    #[error("the driver does not report the device memory of process {pid}")]
+    ProcessMemoryUnavailable { pid: u32 },
+
     /// An argument the call cannot take.
     #[error("{0}")]
     Argument(String),
