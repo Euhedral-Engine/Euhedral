@@ -128,11 +128,12 @@ fn the_process_takes_no_more_of_the_device_after_start_than_the_reserve_the_clai
     let limit = limit_below_need(&library, &settings, 0);
     limit_gpu(&mut settings, limit);
 
-    // The engine plans on a context that already exists: the test makes it, and what the process takes from here is
-    // the claim. The probe buffer is counted by the buffers, so it is not part of the figure.
+    // The probe buffer makes this process's context before the engine starts, so the figure below holds the context
+    // and not the engine's own start. The buffer is counted by the buffers, so it is not part of the figure. The
+    // probe is the driver's allocation granularity.
     let before_start = {
         let loaded = CudaLibrary::load(&library).expect("the library loads");
-        let _probe = DeviceBuffer::alloc(&loaded, 1 << 20).expect("the probe allocates and creates the context");
+        let _probe = DeviceBuffer::alloc(&loaded, 2 << 20).expect("the probe allocates and creates the context");
         untracked_bytes(&memory)
     };
     common::note_load();
