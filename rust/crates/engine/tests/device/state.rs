@@ -282,11 +282,13 @@ fn host_pages_are_read_and_written_through_the_device_region() {
 #[test]
 #[ignore = "needs a GPU and the native library"]
 fn gdn_state_is_zeroed_and_as_large_as_the_planner_says() {
-    let _light = common::light();
+    // The exclusive card: `live_bytes` counts the whole process, so no other test of this binary may allocate or free a
+    // device buffer between the two readings.
+    let _card = common::card();
     let Some(library) = library() else { return };
     let lane = lane(&library);
     let config = config();
-    let before = library.free_bytes().unwrap();
+    let before = DeviceBuffer::live_bytes();
     let (states, _) = run(&lane, |ops| GdnStates::allocate(&library, &config, 5, ops));
     assert_eq!(states.device_bytes(), footprint::gdn_bytes(&config, 5));
     assert!(states.layer(3).is_none(), "layer 3 is full attention");
@@ -298,8 +300,11 @@ fn gdn_state_is_zeroed_and_as_large_as_the_planner_says() {
     state.convolution().copy_to_host(0, &mut convolution).unwrap();
     assert!(convolution.iter().all(|byte| *byte == 0));
     assert_eq!(state.speculative().unwrap().capacity, 8, "at least 8 rows");
-    let used = before - library.free_bytes().unwrap();
-    assert!(used >= states.device_bytes(), "{used} < {}", states.device_bytes());
+    assert_eq!(
+        DeviceBuffer::live_bytes() - before,
+        states.device_bytes(),
+        "the bytes the allocation took on the device"
+    );
 
     let (plain, _) = run(&lane, |ops| GdnStates::allocate(&library, &config, 0, ops));
     let state = plain.layer(0).unwrap();

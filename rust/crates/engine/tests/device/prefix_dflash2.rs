@@ -41,6 +41,8 @@ const GENERATED: u32 = 96;
 /// The prompt's length: a checkpoint falls at 1280 (the last granule boundary before the end), and the prompt with its
 /// generated tokens stays inside the drafter's window, so no row of the rings is overwritten by a later position.
 const LENGTH: usize = 1300;
+/// The rows of the rings a run of the prompt writes: the prompt's and its generated tokens'.
+const WRITTEN: usize = LENGTH + GENERATED as usize;
 /// The position the second run of the prompt is expected to restore.
 const RESTORED: usize = 1280;
 
@@ -222,6 +224,7 @@ fn a_prefix_hit_restores_the_drafters_rings_and_drafts_as_a_cold_run() {
     let first = generate(&runtime, &shared);
     assert_eq!(first.outcome.cached_prompt_tokens, 0);
     assert_eq!(first.tokens, cold.tokens);
+    let first_rings = ring_rows(&runtime, &lane, WRITTEN);
     // Another prompt leaves its own rings in the sequence's buffers, so a restore that did not copy the drafter's
     // state would find the wrong rows there (the same prompt's would pass for the restored ones).
     generate(&runtime, &prompt(99, 900));
@@ -231,11 +234,8 @@ fn a_prefix_hit_restores_the_drafters_rings_and_drafts_as_a_cold_run() {
         "the prompt hits the checkpoint"
     );
     assert_eq!(warm.tokens, cold.tokens, "tokens after the hit equal the cold run's");
-    assert_eq!(
-        warm.counts(),
-        cold.counts(),
-        "every verification after the hit drafts and accepts as the cold run's"
-    );
+    // The rings are compared before the counts, so a failed run says which of the two differs. The restored rows are
+    // the cold prefill's; every row the run wrote is the one the first run of the prompt, chunked as this one, left.
     let warm_rings = ring_rows(&runtime, &lane, RESTORED);
     assert_eq!(warm_rings.len(), cold_rings.len());
     for (ring, (warm, cold)) in warm_rings.iter().zip(&cold_rings).enumerate() {
@@ -244,6 +244,16 @@ fn a_prefix_hit_restores_the_drafters_rings_and_drafts_as_a_cold_run() {
             "ring {ring}: the restored rows differ from the cold prefill's"
         );
     }
+    assert!(
+        ring_rows(&runtime, &lane, WRITTEN) == first_rings,
+        "the rings after the hit differ from the first run's"
+    );
+    assert_eq!(
+        warm.counts(),
+        cold.counts(),
+        "every verification after the hit drafts and accepts as the cold run's (the first run's: {:?})",
+        first.counts()
+    );
     drop(lane);
     owner.shutdown(runtime).expect("the engine shuts down clean");
 }
