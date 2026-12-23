@@ -9,7 +9,6 @@
 
 mod trellis_rig;
 
-
 use euhedral_inference_quantization::memory::{Claims, Device};
 use euhedral_inference_quantization::trellis::{CHOLESKY_RETRIES, QuantizeError, Rate, TrellisSettings};
 use trellis_rig::{Rig, bf16, f16, gaussians, halves, hessian, request, rig, to_bf16};
