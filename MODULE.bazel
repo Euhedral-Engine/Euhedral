@@ -149,3 +149,34 @@ http_file(
     sha256 = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
     urls = ["https://huggingface.co/Qwen/Qwen3.8-27B/resolve/8c0b3d30f3ae96f5c7f774de704bf0ada83e422a/chat_template.jinja"],
 )
+
+# The native library's build (`//native/bazel`): the Zig compiler, and the CUDA archives that `native/native-products.json`
+# pins, fetched with their hashes and handed to `cargo xtask native-pinned` (the same description `cargo xtask native`
+# builds from). Both are fetched only by a build that needs them.
+http_archive(
+    name = "zig_linux_x86_64",
+    build_file_content = """
+exports_files(["zig"])
+
+filegroup(
+    name = "files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00",
+    strip_prefix = "zig-x86_64-linux-0.16.0",
+    urls = ["https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz"],
+)
+
+cuda_redist = use_repo_rule("//native/bazel:redist.bzl", "cuda_redist")
+
+cuda_redist(
+    name = "cuda_linux_x86_64",
+    platform = "linux-x86_64",
+)
+
+cuda_redist(
+    name = "cuda_windows_x86_64",
+    platform = "windows-x86_64",
+)

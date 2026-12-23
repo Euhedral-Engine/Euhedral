@@ -12,21 +12,35 @@
 )]
 #![allow(clippy::print_stdout, reason = "the measurements are the test's output")]
 
-use std::fs::create_dir_all;
-use std::path::PathBuf;
+use std::fs::{read_dir, read_to_string};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use euhedral_gpu::cuda::CudaGpu;
+use euhedral_gpu::Module as _;
+use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_graph::{LaneId, LanePool, Timeline};
 use euhedral_inference_cuda::CudaLibrary;
 use euhedral_inference_cuda::lanes::{LaneTable, LaneTableError, open_device, open_lane_set};
 use euhedral_inference_cuda::launch::catalog::{KERNELS, MAX_ARGUMENTS, MAX_TENSOR_MAPS};
-use euhedral_inference_cuda::launch::load::{KernelSources, KernelTable, Slot, Unavailable, load};
+use euhedral_inference_cuda::launch::images::{KernelImages, modules};
+use euhedral_inference_cuda::launch::load::{
+    DEFAULT_COMPILE_STACK_BYTES, KernelSources, KernelTable, Slot, Unavailable, load, on_compile_stack,
+};
 
 fn library() -> Option<Arc<CudaLibrary>> {
     let path = test_support::require_property("euhedral.cuda.library")?;
     Some(CudaLibrary::load(&PathBuf::from(path)).expect("the CUDA library loads"))
+}
+
+/// The sources beside the library, with the prebuilt kernel images the build provides (`euhedral.kernel.images`) when
+/// it does: a test that is not about compiling loads them instead.
+fn sources(library: &CudaLibrary) -> KernelSources {
+    let sources = KernelSources::beside(library).expect("the product directory");
+    match test_support::test_setting("euhedral.kernel.images") {
+        Some(manifest) => sources.with_images(KernelImages::read(Path::new(&manifest)).expect("the kernel images")),
+        None => sources,
+    }
 }
 
 /// Whether the bundled compiler `load` requires is beside the library; a test that compiles skips without it.
@@ -50,40 +64,20 @@ fn every_catalog_kernel_resolves_with_the_parameters_a_plan_passes() {
         return;
     }
     let gpu = CudaGpu::open(0).expect("the device opens through RustEE");
-    let cache = test_support::test_setting("euhedral.kernel.cache").map(|directory| {
-        let cache = PathBuf::from(directory).join("kernel-module-cache");
-        create_dir_all(&cache).expect("the cache directory");
-        cache
-    });
-
-    // Cold: no cache.
-    let sources = KernelSources::beside(&library).expect("the product directory");
+    let sources = sources(&library);
     let total = Instant::now();
-    let table = load(&gpu, &sources).expect("every module compiles and loads");
-    let cold = total.elapsed();
+    let table = load(&gpu, &sources).expect("every module loads");
     println!(
-        "modules compiled and loaded without a cache: {:.0} ms in total, on the compile thread (the largest module included)",
-        millis(cold)
+        "modules loaded {}: {:.0} ms in total",
+        if sources.images().is_some() {
+            "from prebuilt images"
+        } else {
+            "compiled"
+        },
+        millis(total.elapsed())
     );
     for timing in table.timings() {
         println!("  {:<28} {:>8.1} ms", timing.module.root(), millis(timing.elapsed));
-    }
-
-    // With the module cache RustEE provides: a first load fills it, the second reads it.
-    if let Some(cache) = cache {
-        let cached = sources.clone().with_cache_dir(cache);
-        let fill = Instant::now();
-        load(&gpu, &cached).expect("the cache fills");
-        let fill = fill.elapsed();
-        let warm = Instant::now();
-        load(&gpu, &cached).expect("the cache is read");
-        println!(
-            "with the module cache: first {:.0} ms (fills it), second {:.0} ms",
-            millis(fill),
-            millis(warm.elapsed())
-        );
-    } else {
-        println!("with the module cache: skipped, set euhedral.kernel.cache to a directory for it");
     }
 
     // Every catalog kernel resolves (the architecture-specific modules on a compute capability 12.x device only, as in
@@ -196,5 +190,58 @@ fn a_lane_table_refuses_one_queue_held_as_two_lanes() {
             second: LaneId(1),
             queue: Timeline::id(&*queue),
         }
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library and NVRTC"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the test reads its own temporary cache directory"
+)]
+fn the_module_cache_holds_what_one_module_compiles_and_gives_it_back() {
+    let Some(library) = library() else { return };
+    if !compiler_available(&library) {
+        println!("skipped: no bundled NVRTC beside the library");
+        return;
+    }
+    let gpu = open_device(&library).expect("the device opens through RustEE");
+    let directory = tempfile::tempdir().expect("a temporary cache directory");
+    let sources = KernelSources::beside(&library)
+        .expect("the product directory")
+        .with_cache_dir(directory.path().to_path_buf());
+    let cache = sources
+        .cache_path()
+        .expect("the product has a manifest that names the cache");
+    // One small module, never the catalog.
+    let module = modules()
+        .into_iter()
+        .find(|module| module.root() == "norm/kernels.cu")
+        .expect("the catalog has the norm module");
+    let options = sources.options(module);
+    let text = read_to_string(sources.share().join(module.root())).expect("the module's source");
+    let load = || {
+        on_compile_stack(DEFAULT_COMPILE_STACK_BYTES, || {
+            CudaModule::from_source(&gpu, &text, &options)
+        })
+        .expect("the compile thread starts")
+        .expect("the module compiles and loads")
+    };
+    let entries = || read_dir(&cache).map_or(0, Iterator::count);
+
+    let first = load();
+    let filled = entries();
+    let second = load();
+
+    assert!(filled > 0, "the first load left nothing in the cache directory");
+    assert_eq!(
+        entries(),
+        filled,
+        "the second load added entries instead of reading the cache"
+    );
+    assert_eq!(
+        second.image_bytes(),
+        first.image_bytes(),
+        "the cache gave another image than the compile"
     );
 }

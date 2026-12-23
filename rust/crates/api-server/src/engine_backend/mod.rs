@@ -31,9 +31,12 @@ use crate::endpoint::Endpoint;
 use crate::frames::once_or_refused;
 use crate::refusals::sampling_problem;
 use crate::report::EngineReport;
+pub use euhedral_inference_engine::KernelImages;
 use grammar::Grammars;
 use relay::{Hand, Relay, Shape};
-pub use start::{EngineHost, EngineStarting, StartError, begin_start, start};
+pub use start::{
+    EngineHost, EngineStarting, StartError, begin_start, begin_start_with_images, start, start_with_images,
+};
 
 /// What the backend needs of the engine.
 pub trait Engine: Send + Sync + 'static {

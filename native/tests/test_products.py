@@ -2,14 +2,17 @@
 
 import hashlib
 import json
+import os
 import pathlib
+import re
 import struct
 import sys
 import unittest
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
+# Under Bazel the checkout is the test's runfiles and the products are the build's outputs beside it.
+ROOT = pathlib.Path(os.environ.get("EUHEDRAL_NATIVE_ROOT") or pathlib.Path(__file__).resolve().parents[2])
 MANIFEST = ROOT / "native" / "native-products.json"
-OUTPUT = ROOT / "build" / "native"
+OUTPUT = pathlib.Path(os.environ.get("EUHEDRAL_NATIVE_OUTPUT") or ROOT / "build" / "native")
 
 
 def elf_needed(data):
@@ -85,6 +88,13 @@ def pe_imports(data):
 
 
 class NativeProductsTest(unittest.TestCase):
+    def test_the_kernel_images_pin_the_compiler_the_manifest_pins(self):
+        """The `compiler` of the kernel images is the major.minor of `cudaVersion`."""
+        cuda_version = json.loads(MANIFEST.read_text())["cudaVersion"]
+        build = (ROOT / "native" / "bazel" / "BUILD.bazel").read_text()
+        pinned = re.findall(r'^\s*compiler = "([^"]+)",$', build, re.MULTILINE)
+        self.assertEqual(pinned, [".".join(cuda_version.split(".")[:2])])
+
     def test_product_layout_lists_every_file_with_its_hash(self):
         for product in json.loads(MANIFEST.read_text(encoding="utf-8"))["products"]:
             prefix = OUTPUT / product["id"]

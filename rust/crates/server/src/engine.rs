@@ -5,7 +5,7 @@ use std::env::current_exe;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use euhedral_inference_api_server::engine_backend::start;
+use euhedral_inference_api_server::engine_backend::{KernelImages, start_with_images};
 use euhedral_inference_api_server::{EngineHost, StartError as EngineStartError};
 use euhedral_inference_settings::{Auto, Settings};
 
@@ -66,6 +66,12 @@ fn start_error(error: &EngineStartError) -> StartError {
 /// Starts the engine of `settings` and waits for it. The CUDA library is checked first, so a missing library reports
 /// the driver message before the artifact is read.
 pub fn start_engine(settings: &Settings) -> Result<Started, StartError> {
+    start_engine_with_images(settings, None)
+}
+
+/// [`start_engine`] with prebuilt kernel `images` for a dense engine, which loads them instead of compiling its
+/// kernels. Only the test build of the binary passes some (the `test-kernel-images` feature).
+pub fn start_engine_with_images(settings: &Settings, images: Option<KernelImages>) -> Result<Started, StartError> {
     let executable = current_exe().ok();
     let library = library_path(settings, executable.as_deref());
     if !library.is_file() {
@@ -76,8 +82,14 @@ pub fn start_engine(settings: &Settings) -> Result<Started, StartError> {
         let missing = EngineStartError::Driver(format!("{} is not there", tried.join(" or ")));
         return Err(start_error(&missing));
     }
-    let host = start(settings, &library, START_LIMIT, Some(settings.server.shutdown_timeout))
-        .map_err(|error| start_error(&error))?;
+    let host = start_with_images(
+        settings,
+        &library,
+        START_LIMIT,
+        Some(settings.server.shutdown_timeout),
+        images,
+    )
+    .map_err(|error| start_error(&error))?;
     Ok(started(host))
 }
 

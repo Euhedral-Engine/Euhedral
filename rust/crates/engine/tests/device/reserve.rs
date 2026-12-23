@@ -137,7 +137,7 @@ fn the_process_takes_no_more_of_the_device_after_start_than_the_reserve_the_clai
         untracked_bytes(&memory)
     };
     common::note_load();
-    let (owner, ready) = EngineRuntime::start(&common::with_stated_host_limit(&settings), &library);
+    let (owner, ready) = common::start_runtime(&settings, &library);
     let runtime = ready
         .wait(WAIT)
         .expect("the engine reports")

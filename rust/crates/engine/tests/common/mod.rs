@@ -24,6 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use euhedral_inference_cuda::CudaLibrary;
+use euhedral_inference_cuda::launch::images::KernelImages;
 use euhedral_inference_model::error::PlanError;
 use euhedral_inference_model::residency::offload::{EMBEDDING, mapped};
 use euhedral_inference_model::residency::planner::{PlanInputs, plan_with};
@@ -34,7 +35,7 @@ use euhedral_inference_edrl::{
     TokenizerFooter, content_end,
 };
 use euhedral_inference_engine::error::EngineError;
-use euhedral_inference_engine::{EngineRuntime, RuntimeOwner};
+use euhedral_inference_engine::{Composite, EngineRuntime, ReadyHandoff, RuntimeOwner};
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::dflash2::Dflash2Config;
 use euhedral_inference_settings::{ModelSettings, Settings};
@@ -598,7 +599,7 @@ pub fn start_engine(settings: &Settings, library: &Path) -> (Closer, Arc<EngineR
     let _starting = doing("starting an engine");
     let began = EPOCH.elapsed();
     println!("ENGINE START at {:.1} s", began.as_secs_f64());
-    let (owner, ready) = EngineRuntime::start(&with_stated_host_limit(settings), library);
+    let (owner, ready) = start_runtime(settings, library);
     let runtime = ready
         .wait(START_WAIT)
         .unwrap_or_else(|_| {
@@ -689,6 +690,24 @@ pub fn card() -> Card {
         retire(held, &card.before);
     }
     card
+}
+
+/// The prebuilt kernel images the build names (`euhedral.kernel.images`), when it names some: a test starts its engine
+/// with them instead of compiling the catalog.
+pub fn kernel_images() -> Option<KernelImages> {
+    let manifest = test_support::test_setting("euhedral.kernel.images").filter(|path| !path.is_empty())?;
+    Some(KernelImages::read(Path::new(&manifest)).expect("the kernel images the build names"))
+}
+
+/// Starts an engine for a test, with the prebuilt kernel images when the build names some.
+pub fn start_runtime(settings: &Settings, library: &Path) -> (RuntimeOwner, ReadyHandoff) {
+    EngineRuntime::start_composite_with_images(
+        &with_stated_host_limit(settings),
+        library,
+        None,
+        Composite::default(),
+        kernel_images(),
+    )
 }
 
 /// Takes the card for a test that runs on an engine started with `settings`: the one the tests before it left running

@@ -26,12 +26,17 @@ The rules are enforced by the compiler toolchain, not by review. Each is checked
   is byte-identical to it. A library crate is every crate except `xtask` and the binaries (`bench`, `quantize`), whose main thread
   may block. `test-support` counts as a library: it keeps the same file and excepts itself in its source.
 - **lint**: `[workspace.lints]` in `Cargo.toml`, inherited by every crate through `[lints] workspace = true`.
-- **layer check**: `scripts/check-layers.sh` reads `cargo metadata` (no build). `--self-test` plants a violation of each
-  kind and fails unless the check catches it. The layer rules count normal, build and dev
-  dependencies; the denied-crate, YAML, signal and cuda external-crate rules count normal and build dependencies only. Every rule covers every target section. A crate
-  that is not in the table at the top of the script fails the check until it is placed. `tools/bazel-gen/tests/layering.rs`
-  (`layering_test`) holds the same layer table and enforces it from the manifests under Bazel, with `[features]` entries
-  (`dep/feature`) counted as edges too; a change to the layers is made in both.
+- **layer check**: two tests of `tools/bazel-gen`, run by `bazel test //rust/tools/bazel-gen:layering_test
+  //rust/tools/bazel-gen:sources_test` and by `cargo test -p bazel-gen --test layering --test sources` (mise task
+  `rust-layers`). `layering` reads every member's manifest (embedded with `include_str!`, so it needs no file at run
+  time) and holds the layer table: normal, build and dev dependencies (and `dep/feature` entries of `[features]`) point
+  to a lower layer, the crates with a fixed set of workspace dependencies keep it, `test-support` and `test-host` are
+  dev-dependencies only, RustEE crates are confined to their owners, `serde_yaml_ng` to settings, `signal-hook` to the
+  server, `cuda` has its own external list, and the denied crates are refused. The denied-crate, YAML, signal and cuda
+  rules count normal and build dependencies only. Every rule covers every target section. A crate that is not in the
+  tables fails the test until it is placed. `sources` reads the crates' files (its data under Bazel): every library
+  crate's `clippy.toml` is byte-identical to `clippy-no-wait.toml`, and no source defines an inline `#[cfg(test)]`
+  module. Each rule has a test that plants its violation and fails unless the check catches it.
 
 | Rule | Enforced by |
 | --- | --- |
@@ -67,11 +72,11 @@ fn read_file(file: &Path) { /* ... */ }
 
 - A call that has no non-blocking form (startup, shutdown, a test fixture) gets the allow where it is called, never a
   crate-wide one. A test file may carry a file-level allow for its fixtures.
-- Never edit one crate's `clippy.toml` to loosen it: the layer check fails on any difference. To change a ban, change
+- Never edit one crate's `clippy.toml` to loosen it: the `sources` test fails on any difference. To change a ban, change
   `clippy-no-wait.toml` and copy it to every library crate.
 - A new library crate gets a copy of `clippy-no-wait.toml` as its `clippy.toml` and `[lints] workspace = true`, and a
-  row in the table of `scripts/check-layers.sh`. A new binary is added to `BINARIES` there.
-- A layer or external-dependency exception is a change to the table in `scripts/check-layers.sh`, reviewed as a change
+  row in the layer table of `tools/bazel-gen/tests/layering.rs`. A new binary is added to `BINARIES` in `tools/bazel-gen/tests/sources.rs`.
+- A layer or external-dependency exception is a change to the tables in `tools/bazel-gen/tests/layering.rs`, reviewed as a change
   to the architecture.
 
 ## Kernel launches through RustEE

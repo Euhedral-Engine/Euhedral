@@ -101,6 +101,7 @@ class PickTest(unittest.TestCase):
         for path in [
             "MODULE.bazel", ".bazelrc", "rust/Cargo.toml", "rust/Cargo.lock", "mise.toml", "bazel/defs.bzl", "BUILD.bazel",
             ".gitea/workflows/ci.yaml", "scripts/ci-device-groups.json", "native/src/x.zig", "rust/kernels/a.cu",
+            "native/src/embedding/kernels.cu", "native/src/common/pdl.cuh", "native/native-products.json",
             "rust/rust-toolchain.toml", "rust/crates/engine/Cargo.toml",
         ]:
             with self.subTest(path=path):

@@ -32,7 +32,7 @@
 # `gate-ok` and `windows`, and the others are cancelled with it.
 # Every Rust check and every device test runs through Bazel (`bazel test //... --config=ci` in `gate`: tests, rustfmt and
 # clippy; `bazel test --config=gpu` in the device jobs; `windows`: build and clippy of the workspace on the Windows platform, and the tests tagged `windows`);
-# Cargo is left what Bazel cannot do today: the CUDA bindings, the layer check, the server crates built alone, the native
+# Cargo is left what Bazel cannot do today: the CUDA bindings, the server crates built alone, the native
 # library and the bundles.
 #
 # The runner labels are listed below with the jobs that use them.
@@ -214,9 +214,7 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: python3 scripts/ci-landed.py "$GITHUB_SHA"
 
-  # What Bazel cannot do today: the CUDA bindings are current (no Bazel target runs bindgen), the layering holds (Bazel's
-  # `layering_test` checks only the layer table; the script also checks the confined external crates, the no-wait clippy files
-  # and the test modules), and the server crates build with their own features. Formatting, lints, the unit tests and the
+  # What Bazel cannot do today: the CUDA bindings are current (no Bazel target runs bindgen), and the server crates build with their own features. Formatting, lints, the unit tests and the
   # aarch64 build are Bazel's (`gate`, `arm-linux`).
   rust:
     name: rust
@@ -243,11 +241,6 @@ jobs:
         run: |
           eval "$(mise env -s bash)"
           cargo xtask bindings --check
-      - name: Check the crate layers
-        working-directory: rust
-        run: |
-          eval "$(mise env -s bash)"
-          scripts/check-layers.sh --self-test
       # A build of the server alone, which does not turn on the engine's test-only features that the workspace build does.
       # No Bazel target can check that: Bazel builds each crate with the features the whole workspace resolves to (the
       # engine library with `test-oracles`, which the dev-dependencies of the API server turn on).
@@ -282,8 +275,10 @@ jobs:
   # targets; `bazel-gen` writes a test target per group of the engine's device binary from it, and `scripts/ci-device.py`
   # runs a job's targets in one `bazel test`, one test at a time, and fails a run in which a test skipped, a target ran no test
   # or a module of a group ran no test. A job asks the arbiter for the card once, for its largest group.
-  # `device-native` builds the native library without the card and hands it over through the actions cache. `card-build`
-  # builds every target of the card jobs once, without the card, so a compile error ends the run before a job holds the card.
+  # `card-build` builds every target of the card jobs once, without the card (the native library and the kernel images
+  # included, which each device test takes through its own runfiles), so a compile error ends the run before a job holds the
+  # card. It also runs `//native/bazel:products_test`, which builds both native products with the pinned Zig: here the products
+  # are already built, and `gate` and `windows` exclude the tag `linux-x64-host`, so the test runs in this job alone.
   # A pull request's Bazel commands of these jobs share the repository's disk cache in /cache (`ci-device.py flags`: only for a
   # pull request, only where /cache is writable, bounded at 30G), so the card jobs take the build job's outputs and compile
   # nothing, and the next run finds them too. The card tests are `external` and `no-cache`: no test result enters it.
@@ -297,39 +292,6 @@ jobs:
   # the job, and so does any test that skips:
   #   EUHEDRAL_TEST_QWEN_RCO_ARTIFACT              the model artifact (the dflash2 artifact is looked for beside it)
   #   EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES    the directory with the CUDA math libraries
-  device-native:
-    name: device-native
-    needs: changes
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
-    runs-on: arbiter-docker-unconfined
-    env:
-      # Measured over the last 29 runs: 0.48 GB of host memory at most; the ask is 1.3 times that, rounded up.
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "900"
-      APT_OPTS: "-o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::ForceIPv4=true"
-      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
-      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/native/.zig-global-cache
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install system packages
-        run: |
-          # shellcheck disable=SC2086 # APT_OPTS is a list of options
-          apt-get $APT_OPTS update -qq && apt-get $APT_OPTS install -y -qq llvm xz-utils curl ca-certificates python3-pip gcc libc6-dev >/dev/null
-      - name: Install the toolchains
-        run: mise install >/dev/null
-      - name: Build the native library
-        working-directory: rust
-        run: mise exec -- cargo xtask native --product linux-x64
-      # The native library finds the CUDA runtime, the grammar library and the kernel sources beside it: the whole directory.
-      - name: Check the native library
-        run: |
-          test -f build/native/linux-x64/lib/libeuhedral_cuda.so
-      - name: Save the native library
-        uses: actions/cache/save@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-
   card-build:
     name: card-build
     needs: changes
@@ -366,6 +328,13 @@ jobs:
           set -euo pipefail
           # shellcheck disable=SC2046 # the flags and the labels are words
           bazel build --config=gpu --local_resources=memory=4096 $(python3 scripts/ci-device.py flags) $(python3 scripts/ci-device.py labels)
+      - name: Test the native products
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2046 # the flags are words
+          bazel test --compilation_mode=opt --local_resources=memory=4096 $(python3 scripts/ci-device.py flags) --test_tag_filters=linux-x64-host //native/bazel:products_test
       - name: Shut down Bazel
         if: always()
         run: bazel shutdown
@@ -373,7 +342,7 @@ jobs:
   # The CUDA crate kernels, the quantization kernels and the rig. Card: the 3.85 GB peak of the rig and 1.5 GB more. Host: the rig's 9.24 GB held by its processes and a quarter (page cache not counted, as above). Est: twice the holds of its groups, about 300 s.
   card-light:
     name: card-light
-    needs: [changes, device-native, card-build]
+    needs: [changes, card-build]
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true' && needs.card-build.outputs.card-light != 'none'
     runs-on: arbiter-gpu-bazel
     container:
@@ -384,12 +353,6 @@ jobs:
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
       - name: Run the device tests
         env:
           EVENT: ${{ github.event_name }}
@@ -402,7 +365,7 @@ jobs:
   # The engine groups that load the model artifact: small, big, lifecycle and prefix. Card: the 22.0 GB peak of big and 1.5 GB more. Host: the 10.2 GB the processes hold and a quarter. Est: twice the holds of its four groups, about 1350 s.
   card-rco:
     name: card-rco
-    needs: [changes, device-native, card-build]
+    needs: [changes, card-build]
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true' && needs.card-build.outputs.card-rco != 'none'
     runs-on: arbiter-gpu-bazel
     container:
@@ -413,12 +376,6 @@ jobs:
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
       - name: Run the device tests
         env:
           EVENT: ${{ github.event_name }}
@@ -431,7 +388,7 @@ jobs:
   # The DFlash2 and cut groups of the engine, and the server, API server and tokenizer tests, which start their own engine. Card: the 17.56 GB peak of draft and 1.5 GB more. Host: the largest of its groups, 6.6 GB, and a quarter. Est: twice the holds of its three groups, about 750 s. Marked for one more pass once the test branches are merged.
   card-draft:
     name: card-draft
-    needs: [changes, device-native, card-build]
+    needs: [changes, card-build]
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true' && needs.card-build.outputs.card-draft != 'none'
     runs-on: arbiter-gpu-bazel
     container:
@@ -442,12 +399,6 @@ jobs:
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
       - name: Run the device tests
         env:
           EVENT: ${{ github.event_name }}
@@ -461,7 +412,7 @@ jobs:
   # cancelled) is a failure here, not a pass; only a run that touched no native path skips everything.
   device:
     name: device
-    needs: [changes, device-native, card-build, card-light, card-rco, card-draft]
+    needs: [changes, card-build, card-light, card-rco, card-draft]
     if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land'))
     runs-on: arbiter-docker
     env:
@@ -474,7 +425,7 @@ jobs:
           PATH: /usr/bin:/bin
           CHANGES: ${{ needs.changes.result }}
           NATIVE: ${{ needs.changes.outputs.native }}
-          BUILD: ${{ needs.device-native.result }} ${{ needs.card-build.result }}
+          BUILD: ${{ needs.card-build.result }}
           LIGHT: ${{ needs.card-light.result }}
           RCO: ${{ needs.card-rco.result }}
           DRAFT: ${{ needs.card-draft.result }}
@@ -521,18 +472,14 @@ jobs:
           apt-get $APT_OPTS update -qq && apt-get $APT_OPTS install -y -qq llvm xz-utils python3-pip gcc libc6-dev >/dev/null
       - name: Install the toolchains
         run: mise install >/dev/null
-      # Both CUDA products (linux-x64 and windows-x64), then the check of each built tree: the kernel sources, the binary
+      # Both CUDA products (linux-x64 and windows-x64), built here by `cargo xtask native` because `cargo xtask bundle` reads
+      # `build/native/<id>` (the Bazel targets of `//native/bazel` build the same products for the tests), then the check of each built tree: the kernel sources, the binary
       # format and imports, the bundled runtime and headers, and files.sha256.
       - name: Build the CUDA products
         working-directory: rust
         run: |
           mise exec -- cargo xtask native
           mise exec -- cargo xtask native-verify
-      # Host-only native tests (no card): the programmatic-launch wait rule over the kernel sources, and the product tests
-      # (layout, hashes, ELF and PE targets and imports of both built products, so they run after the build above).
-      - name: Run the native host tests
-        working-directory: native/tests
-        run: python3 -m unittest -v test_pdl_wait test_products
       # The Rust server bundle for linux-x64, from the native product just built.
       - name: Bundle the Rust server (linux-x64)
         working-directory: rust
@@ -609,12 +556,12 @@ jobs:
       - name: Build the workspace for Windows
         shell: bash
         run: |
-          bazel build --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde //...
+          bazel build --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde,-linux-x64-host //...
       - name: Test the Windows-specific code
         shell: bash
         run: |
-          bazel test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde \
-            --test_tag_filters=windows,-gpu,-exclusive,-sde //...
+          bazel test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde,-linux-x64-host \
+            --test_tag_filters=windows,-gpu,-exclusive,-sde,-linux-x64-host //...
 
   # The one check to require for Bazel: a skipped gate, aarch64 build or Windows job (an `if:`) is a failure here, not a pass, unless no
   # Bazel path changed.
@@ -662,7 +609,6 @@ jobs:
       - landed
       - rust
       - arm-linux
-      - device-native
       - card-build
       - card-light
       - card-rco

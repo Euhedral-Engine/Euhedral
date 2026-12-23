@@ -68,6 +68,25 @@ const TOKENIZER_TESTS: &[(&str, &str)] = &[
     ("euhedral-inference-server", "engine_device"),
 ];
 
+/// What a card test runs against: the native product of the host and the kernel images compiled from its sources.
+const DEVICE_DATA: &[&str] = &[
+    "//native/bazel:linux-x64",
+    "//native/bazel:kernel_images",
+    "//native/bazel:images/manifest.txt",
+];
+
+/// The environment that names them (`test-support` reads the first as the setting `euhedral.cuda.library`).
+const DEVICE_ENV: &[(&str, &str)] = &[
+    (
+        "EUHEDRAL_TEST_CUDA_LIBRARY",
+        "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+    ),
+    (
+        "EUHEDRAL_TEST_KERNEL_IMAGES",
+        "$(rootpath //native/bazel:images/manifest.txt)",
+    ),
+];
+
 /// The tests with host tests and `#[ignore]`d device tests in one file: (package, test). The gate runs the test as is; the
 /// device tests are the `gpu` target `<test>_device_test`, built from the same sources.
 const MIXED_DEVICE_TESTS: &[(&str, &str)] = &[("euhedral-inference-engine", "staging_plan")];
@@ -399,11 +418,12 @@ fn shared_files(workspace: &Workspace) -> BTreeSet<&str> {
 
 fn rust_file(workspace: &Workspace) -> String {
     let mut out = format!(
-        "{GENERATED}\nload(\"@bazel_skylib//rules:copy_file.bzl\", \"copy_file\")\n\n# The files crate_universe reads, the ones the layout test checks, and the setting of the rustfmt aspect.\nexports_files([\n    \"BUILD.bazel\",\n    \"Cargo.lock\",\n    \"cargo-bazel-lock.json\",\n    \"Cargo.toml\",\n    \"rust-toolchain.toml\",\n    \"rustfmt.toml\",\n])\n"
+        "{GENERATED}\nload(\"@bazel_skylib//rules:copy_file.bzl\", \"copy_file\")\n\n# The files crate_universe reads, the ones the layout test checks, and the setting of the rustfmt aspect.\nexports_files([\n    \"BUILD.bazel\",\n    \"Cargo.lock\",\n    \"cargo-bazel-lock.json\",\n    \"Cargo.toml\",\n    \"rust-toolchain.toml\",\n    \"rustfmt.toml\",\n    \"clippy-no-wait.toml\",\n])\n"
     );
     // A file that every package exports is not exported a second time.
-    const EXPORTED: [&str; 6] = [
+    const EXPORTED: [&str; 7] = [
         "BUILD.bazel",
+        "clippy-no-wait.toml",
         "Cargo.lock",
         "cargo-bazel-lock.json",
         "Cargo.toml",
@@ -465,6 +485,16 @@ fn root_file(workspace: &Workspace) -> Result<String, String> {
         .list("visibility", vec!["//visibility:public".to_owned()]);
     out.push('\n');
     out.push_str(&rule.render());
+    out.push_str(
+        "\n# What the native build (//native/bazel) reads: the Zig project, its sources and the pinned products.\n",
+    );
+    for (name, include, exclude) in NATIVE_DATA {
+        let mut rule = Rule::new("filegroup", name);
+        rule.set("srcs", glob(include, exclude, false))
+            .list("visibility", vec!["//visibility:public".to_owned()]);
+        out.push('\n');
+        out.push_str(&rule.render());
+    }
     Ok(out)
 }
 
@@ -485,6 +515,22 @@ fn tokenizer_env() -> Value {
             .collect(),
     )
 }
+
+/// The filegroups of the native sources that the root package holds (`native/` has no package of its own, so its files
+/// stay addressable as `//:native/...`): name, includes, excludes.
+const NATIVE_DATA: [(&str, &[&str], &[&str]); 3] = [
+    (
+        "native_build_inputs",
+        &["native/**"],
+        &["native/tests/**", "native/README.md"],
+    ),
+    (
+        "native_kernel_sources",
+        &["native/src/**/*.cu", "native/src/**/*.cuh"],
+        &[],
+    ),
+    ("native_host_tests", &["native/tests/*.py"], &[]),
+];
 
 fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]) -> Result<String, String> {
     let mut names = BTreeSet::new();
@@ -548,6 +594,15 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
                 .to_owned(),
         ),
         lint_config(&workspace.lints, package),
+    ));
+    claim("rust_sources")?;
+    let mut sources_rule = Rule::new("filegroup", "rust_sources");
+    sources_rule
+        .set("srcs", glob(&["src/**/*.rs"], &[], true))
+        .list("visibility", vec!["//visibility:public".to_owned()]);
+    rules.push((
+        Some("The sources, which the `sources` test of bazel-gen reads.".to_owned()),
+        sources_rule,
     ));
 
     if let Some(lib) = &package.lib {
@@ -667,6 +722,19 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
                     format!("$(rootpath :{})", bin.name),
                 ));
             }
+            if package.name == "bazel-gen" && test.name == "sources" {
+                // Every crate's sources, and the clippy.toml of each crate that has one, beside the canonical file.
+                for other in &workspace.packages {
+                    data.push(format!("//{}:rust_sources", other.dir));
+                    if other.dir != package.dir {
+                        data.push(format!("//{}:Cargo.toml", other.dir));
+                    }
+                    if other.no_wait {
+                        data.push(format!("//{}:clippy.toml", other.dir));
+                    }
+                }
+                data.push("//rust:clippy-no-wait.toml".to_owned());
+            }
             if package.name == "bazel-gen" && test.name == "layout" {
                 data.extend(
                     layout_data
@@ -715,6 +783,18 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
             }
             if device {
                 tags.extend(["gpu", "external", "no-cache"]);
+                // The card tests take the native library and the prebuilt kernel images from the build, not from the
+                // machine: the paths are the test's own runfiles.
+                data.extend(DEVICE_DATA.iter().map(|label| (*label).to_owned()));
+                rule.set(
+                    "env",
+                    Value::Map(
+                        DEVICE_ENV
+                            .iter()
+                            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                            .collect(),
+                    ),
+                );
             }
             if !device && package.windows_tests.contains(&test.name) {
                 tags.push(WINDOWS_TAG);
@@ -830,8 +910,20 @@ fn exported_files(workspace: &Workspace, package: &Package) -> Vec<String> {
             names.insert(inside.to_owned());
         }
     }
+    if package.no_wait {
+        names.insert("clippy.toml".to_owned());
+    }
+    for (dir, file) in NATIVE_READS {
+        if package.dir == *dir {
+            names.insert((*file).to_owned());
+        }
+    }
     names.into_iter().collect()
 }
+
+/// Files of the crates that the native host tests read (the catalog of kernel modules, for the PDL wait check): the
+/// package directory and the file in it.
+const NATIVE_READS: &[(&str, &str)] = &[("rust/crates/cuda", "src/launch/catalog.rs")];
 
 /// The `rust_lint_config` of the workspace's lints. Cargo declares the cfg names `feature` (with the package's features as
 /// its values), `test` and `docsrs`; Bazel's rustc does not, so the table names them. The clippy aspect has one
@@ -862,7 +954,7 @@ fn loads(rules: &[(Option<String>, Rule)]) -> String {
     let kinds: BTreeSet<&str> = rules
         .iter()
         .map(|(_, rule)| rule.kind)
-        .filter(|kind| *kind != "sh_test")
+        .filter(|kind| !matches!(*kind, "sh_test" | "filegroup"))
         .collect();
     kinds.into_iter().map(quote).collect::<Vec<_>>().join(", ")
 }

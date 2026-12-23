@@ -6,6 +6,7 @@ load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_lint_c
 exports_files([
     "BUILD.bazel",
     "Cargo.toml",
+    "clippy.toml",
 ])
 
 # The workspace's [lints] tables, which Cargo applies to this package, and the cfg names Cargo declares.
@@ -30,6 +31,18 @@ rust_lint_config(
         "feature": ["test-hooks"],
         "test": [],
     },
+)
+
+# The sources, which the `sources` test of bazel-gen reads.
+filegroup(
+    name = "rust_sources",
+    srcs = glob(
+        [
+            "src/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
 )
 
 # The library.
@@ -472,6 +485,9 @@ rust_test(
         allow_empty = True,
     ) + [
         "//rust:gptq_fixture",
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
     ],
     deps = [
         ":euhedral_inference_quantization",
@@ -500,6 +516,10 @@ rust_test(
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/quantization",
@@ -1170,7 +1190,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
     deps = [
         ":euhedral_inference_quantization",
         "//rust/crates/cuda:euhedral_inference_cuda",
@@ -1198,6 +1222,10 @@ rust_test(
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/quantization",
@@ -1483,7 +1511,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
     deps = [
         ":euhedral_inference_quantization",
         "//rust/crates/cuda:euhedral_inference_cuda",
@@ -1511,6 +1543,10 @@ rust_test(
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/quantization",
@@ -1644,6 +1680,9 @@ rust_test(
         allow_empty = True,
     ) + [
         "//rust:gptq_fixture",
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
     ],
     deps = [
         ":euhedral_inference_quantization",
@@ -1672,6 +1711,10 @@ rust_test(
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/quantization",
@@ -1726,7 +1769,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
     deps = [
         ":euhedral_inference_quantization",
         "//rust/crates/cuda:euhedral_inference_cuda",
@@ -1754,6 +1801,10 @@ rust_test(
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/quantization",
@@ -2197,7 +2248,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
     deps = [
         ":euhedral_inference_quantization",
         "//rust/crates/cuda:euhedral_inference_cuda",
@@ -2225,6 +2280,10 @@ rust_test(
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/quantization",
@@ -2356,7 +2415,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
     deps = [
         ":euhedral_inference_quantization",
         "//rust/crates/cuda:euhedral_inference_cuda",
@@ -2384,6 +2447,10 @@ rust_test(
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/quantization",
@@ -2438,7 +2505,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
     deps = [
         ":euhedral_inference_quantization",
         "//rust/crates/cuda:euhedral_inference_cuda",
@@ -2466,6 +2537,10 @@ rust_test(
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/quantization",
@@ -2520,7 +2595,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
     deps = [
         ":euhedral_inference_quantization",
         "//rust/crates/cuda:euhedral_inference_cuda",
@@ -2548,6 +2627,10 @@ rust_test(
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/quantization",
@@ -2602,7 +2685,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
     deps = [
         ":euhedral_inference_quantization",
         "//rust/crates/cuda:euhedral_inference_cuda",
@@ -2630,6 +2717,10 @@ rust_test(
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/quantization",
@@ -2761,7 +2852,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
     deps = [
         ":euhedral_inference_quantization",
         "//rust/crates/cuda:euhedral_inference_cuda",
@@ -2789,6 +2884,10 @@ rust_test(
         "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/quantization",

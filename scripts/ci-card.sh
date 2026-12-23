@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Runs the device tests of one card job: prints the job's memory limits, points the tests at the native library and the model
-# artifacts, and runs `scripts/ci-device.py run JOB`. Shuts Bazel down at the end, whatever the result.
+# Runs the device tests of one card job: prints the job's memory limits, points the tests at the model artifacts, and runs `scripts/ci-device.py run JOB`. Shuts Bazel down at the end, whatever the result.
 # Argument: the job name of scripts/ci-device-groups.json. Environment: EVENT (the workflow's event), BAZEL_MEMORY_MB (what Bazel plans its actions within), and the Actions variables the tests read
-# (EUHEDRAL_TEST_QWEN_RCO_ARTIFACT, EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES). The native library is under build/native.
+# (EUHEDRAL_TEST_QWEN_RCO_ARTIFACT, EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES).
 # Exit: the run's.
 set -euo pipefail
 
@@ -27,15 +26,11 @@ while [ "${#group}" -ge 14 ]; do
   group="${group%/*}"
 done
 
-export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
 # The dflash2 artifact is beside the RCO one.
 if [ -n "${EUHEDRAL_TEST_QWEN_RCO_ARTIFACT:-}" ]; then
   EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
   export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT
 fi
-# The compiled kernel modules of the kernel tests are cached in a directory of the job.
-export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
-mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
 for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
   [ -n "${!name:-}" ] || unset "$name"
 done

@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "cudaVersion": "13.1.80",
+  "downloadRoot": "https://developer.download.nvidia.com/compute/cuda/redist/",
   "products": [
     {
       "id": "linux-x64",
