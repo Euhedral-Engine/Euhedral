@@ -98,6 +98,10 @@ fn a_manifest_reads_back_what_it_renders_and_refuses_what_it_does_not_understand
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the test builds a source tree in a temporary directory"
+)]
 fn the_source_digest_follows_every_source_and_header_and_nothing_else() {
     let directory = tempdir().expect("directory");
     let share = directory.path();

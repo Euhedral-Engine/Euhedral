@@ -153,9 +153,7 @@ fn external_violations(name: &str, edge: &Edge, tool: bool) -> Vec<String> {
         return refused;
     }
     if dep.starts_with(RUSTEE_PREFIX) && !tool && !RUSTEE_OWNERS.contains(&name) {
-        refused.push(format!(
-            "{name} may not depend on ['{dep}']: only {RUSTEE_OWNERS:?} do"
-        ));
+        refused.push(format!("{name} may not depend on ['{dep}']: only {RUSTEE_OWNERS:?} do"));
     }
     if edge.kind == Kind::Dev {
         return refused;
@@ -172,7 +170,6 @@ fn external_violations(name: &str, edge: &Edge, tool: bool) -> Vec<String> {
     }
     refused
 }
-
 
 /// member path -> manifest.
 const MANIFESTS: &[(&str, &str)] = &[
@@ -1085,7 +1082,10 @@ fn a_fixed_set_allows_its_members_and_the_test_helpers() {
             "[dependencies]\n{SETTINGS} = {{ path = \"x\" }}\n{EDRL} = {{ path = \"x\" }}\n{CUDA} = {{ path = \"x\" }}\n[dev-dependencies]\n{TEST_SUPPORT} = {{ path = \"x\" }}\n{TEST_HOST} = {{ path = \"x\" }}\n"
         ),
     );
-    allowed(EDRL, &format!("[dev-dependencies]\n{TEST_SUPPORT} = {{ path = \"x\" }}\n"));
+    allowed(
+        EDRL,
+        &format!("[dev-dependencies]\n{TEST_SUPPORT} = {{ path = \"x\" }}\n"),
+    );
 }
 
 #[test]
@@ -1119,16 +1119,32 @@ fn a_crate_outside_the_owners_of_an_external_crate_is_refused() {
         }
     }
     allowed(RUNTIME, "[dependencies]\neuhedral-hashing = \"1\"\n");
-    refused(EDRL, "[dependencies]\nsignal-hook = \"1\"\n", "may not depend on signal-hook");
-    refused(EDRL, "[dependencies]\nserde_yaml_ng = \"1\"\n", "may not depend on serde_yaml_ng");
+    refused(
+        EDRL,
+        "[dependencies]\nsignal-hook = \"1\"\n",
+        "may not depend on signal-hook",
+    );
+    refused(
+        EDRL,
+        "[dependencies]\nserde_yaml_ng = \"1\"\n",
+        "may not depend on serde_yaml_ng",
+    );
     allowed(SERVER, "[dependencies]\nsignal-hook = \"1\"\n");
     allowed(SETTINGS, "[dependencies]\nserde_yaml_ng = \"1\"\n");
 }
 
 #[test]
 fn a_denied_external_crate_is_refused() {
-    refused(EDRL, "[dependencies]\nlevel-zero-sys = \"1\"\n", "may not depend on level-zero-sys");
-    refused(SETTINGS, "[build-dependencies]\ncore_affinity = \"1\"\n", "may not depend on core_affinity");
+    refused(
+        EDRL,
+        "[dependencies]\nlevel-zero-sys = \"1\"\n",
+        "may not depend on level-zero-sys",
+    );
+    refused(
+        SETTINGS,
+        "[build-dependencies]\ncore_affinity = \"1\"\n",
+        "may not depend on core_affinity",
+    );
     refused(ENGINE, "[dependencies]\nopencl3 = \"1\"\n", "may not depend on opencl3");
     refused(ENGINE, "[dependencies]\nocl = \"1\"\n", "may not depend on ocl");
     allowed(ENGINE, "[dependencies]\nserde_json = \"1\"\n");
@@ -1141,5 +1157,8 @@ fn the_cuda_crate_refuses_an_external_crate_outside_its_list() {
         "[dependencies]\nserde_json = \"1\"\n",
         &format!("{CUDA} may depend externally only on"),
     );
-    allowed(CUDA, "[dependencies]\nthiserror = \"1\"\nlibloading = \"1\"\neuhedral-gpu = \"1\"\n[dev-dependencies]\nserde_json = \"1\"\n");
+    allowed(
+        CUDA,
+        "[dependencies]\nthiserror = \"1\"\nlibloading = \"1\"\neuhedral-gpu = \"1\"\n[dev-dependencies]\nserde_json = \"1\"\n",
+    );
 }

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::mem;
 use std::path::{Path, PathBuf};
 
 /// The crates whose main thread may block, which do not carry the no-wait `clippy.toml`.
@@ -30,7 +31,8 @@ fn read(path: &Path) -> String {
 
 /// The directories of `directory`, by name.
 fn subdirectories(directory: &Path) -> Vec<PathBuf> {
-    let entries = fs::read_dir(directory).unwrap_or_else(|error| panic!("{} does not list: {error}", directory.display()));
+    let entries =
+        fs::read_dir(directory).unwrap_or_else(|error| panic!("{} does not list: {error}", directory.display()));
     let mut found: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -72,7 +74,7 @@ fn test_only_cfg(attribute: &str) -> bool {
     let mut parts = Vec::new();
     for ch in inner.chars() {
         match ch {
-            ',' if depth == 0 => parts.push(std::mem::take(&mut part)),
+            ',' if depth == 0 => parts.push(mem::take(&mut part)),
             '(' => {
                 depth += 1;
                 part.push(ch);
@@ -230,7 +232,10 @@ fn every_library_crate_carries_the_no_wait_clippy_rules() {
 }
 
 fn refused_in(text: &str) -> Vec<String> {
-    source_violations(&BTreeMap::from([("crates/x/src/planted.rs".to_owned(), text.to_owned())]))
+    source_violations(&BTreeMap::from([(
+        "crates/x/src/planted.rs".to_owned(),
+        text.to_owned(),
+    )]))
 }
 
 fn expect(text: &str, expected: &str) {
@@ -260,7 +265,10 @@ fn an_inline_test_module_after_a_multi_line_attribute_is_refused() {
 #[test]
 fn the_one_line_and_visibility_forms_are_refused() {
     expect("#[cfg(test)] mod tests {\n    fn planted() {}\n}\n", "planted.rs:1:");
-    expect("#[cfg(test)] pub(crate) mod fake {\n}\n", "planted.rs:1: the inline test module fake");
+    expect(
+        "#[cfg(test)] pub(crate) mod fake {\n}\n",
+        "planted.rs:1: the inline test module fake",
+    );
 }
 
 #[test]

@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use euhedral_gpu::cuda::CudaGpu;
 use euhedral_gpu::Kernel;
+use euhedral_gpu::cuda::CudaGpu;
 use euhedral_graph::{LaneId, LanePool, Timeline};
 use euhedral_inference_cuda::CudaLibrary;
 use euhedral_inference_cuda::lanes::{LaneTable, LaneTableError, open_device, open_lane_set};

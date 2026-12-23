@@ -34,6 +34,18 @@ rust_lint_config(
     },
 )
 
+# The sources, which the `sources` test of bazel-gen reads.
+filegroup(
+    name = "rust_sources",
+    srcs = glob(
+        [
+            "src/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
 # The library.
 rust_library(
     name = "euhedral_inference_quantize",

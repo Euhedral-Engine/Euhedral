@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{read, read_dir, read_to_string};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -226,7 +227,7 @@ pub fn target_name(arch: (i32, i32)) -> String {
 )]
 pub fn source_digest(share: &Path) -> Result<u64, ImageError> {
     fn walk(directory: &Path, prefix: &str, found: &mut Vec<(String, PathBuf)>) -> Result<(), ImageError> {
-        let unreadable = |path: &Path, error: std::io::Error| ImageError::Unreadable {
+        let unreadable = |path: &Path, error: io::Error| ImageError::Unreadable {
             path: path.to_path_buf(),
             reason: error.to_string(),
         };

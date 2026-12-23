@@ -28,7 +28,7 @@ use thiserror::Error;
 
 use crate::CudaLibrary;
 use crate::launch::catalog::{KERNELS, KernelId, Module, TensorMapPlan, ids};
-use crate::launch::images::{Expected, ImageError, KernelImages, source_digest, target_name};
+use crate::launch::images::{Expected, ImageError, KernelImages, modules, source_digest, target_name};
 use crate::types::Dispatch;
 
 /// The stack of the thread that compiles a module, in bytes unless the caller sets another: the native loader's own
@@ -557,7 +557,7 @@ fn load_images(
         compiler: bundled_version(bundled).ok_or(ImageError::CompilerUnknown)?,
         target: target_name(gpu.arch()),
     };
-    let needed = crate::launch::images::modules()
+    let needed = modules()
         .into_iter()
         .filter(|module| module_gate(*module, architecture_target).is_none());
     images.verify(&expected, needed.map(Module::root))?;

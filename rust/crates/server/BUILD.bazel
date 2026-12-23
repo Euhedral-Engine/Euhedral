@@ -34,6 +34,18 @@ rust_lint_config(
     },
 )
 
+# The sources, which the `sources` test of bazel-gen reads.
+filegroup(
+    name = "rust_sources",
+    srcs = glob(
+        [
+            "src/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
 # The library.
 rust_library(
     name = "euhedral_inference_server",
@@ -313,6 +325,8 @@ rust_test(
     ) + [
         ":euhedral-health-probe",
         ":euhedral-server",
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
     ],
     deps = [
         ":euhedral_inference_server",
@@ -334,6 +348,10 @@ rust_test(
         ],
     }),
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_BIN_EXE_euhedral-health-probe": "$(rootpath :euhedral-health-probe)",

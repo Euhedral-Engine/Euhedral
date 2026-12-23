@@ -34,6 +34,18 @@ rust_lint_config(
     },
 )
 
+# The sources, which the `sources` test of bazel-gen reads.
+filegroup(
+    name = "rust_sources",
+    srcs = glob(
+        [
+            "src/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
 rust_binary(
     name = "bazel-gen",
     crate_name = "bazel_gen",
@@ -105,7 +117,6 @@ rust_test(
         "//rust/crates/test-host:Cargo.toml",
         "//rust/crates/test-support:Cargo.toml",
         "//rust/crates/tokenizer:Cargo.toml",
-        "//rust:scripts/check-layers.sh",
         "//rust/xtask:Cargo.toml",
     ],
     crate_name = "layering",
@@ -237,5 +248,88 @@ rust_test(
         allow_empty = True,
     ),
     tags = ["stale-build"],
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "sources_test",
+    compile_data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "sources",
+    crate_root = "tests/sources.rs",
+    data = glob(
+        [
+            "tests/**",
+            "src/**",
+            "Cargo.toml",
+            "README.md",
+        ],
+        exclude = ["tests/**/*.rs", "src/**/*.rs"],
+        allow_empty = True,
+    ) + [
+        ":bazel-gen",
+        "//rust/crates/api-protocol:rust_sources",
+        "//rust/crates/api-protocol:clippy.toml",
+        "//rust/crates/api-server:rust_sources",
+        "//rust/crates/api-server:clippy.toml",
+        "//rust/crates/bench:rust_sources",
+        "//rust/crates/bench:clippy.toml",
+        "//rust/crates/cuda:rust_sources",
+        "//rust/crates/cuda:clippy.toml",
+        "//rust/crates/edrl:rust_sources",
+        "//rust/crates/edrl:clippy.toml",
+        "//rust/crates/engine:rust_sources",
+        "//rust/crates/engine:clippy.toml",
+        "//rust/crates/eval:rust_sources",
+        "//rust/crates/eval:clippy.toml",
+        "//rust/crates/host-gemv:rust_sources",
+        "//rust/crates/host-gemv:clippy.toml",
+        "//rust/crates/hub-deps:rust_sources",
+        "//rust/crates/hub-deps:clippy.toml",
+        "//rust/crates/model:rust_sources",
+        "//rust/crates/model:clippy.toml",
+        "//rust/crates/quantization:rust_sources",
+        "//rust/crates/quantization:clippy.toml",
+        "//rust/crates/quantize:rust_sources",
+        "//rust/crates/runtime:rust_sources",
+        "//rust/crates/runtime:clippy.toml",
+        "//rust/crates/server:rust_sources",
+        "//rust/crates/settings:rust_sources",
+        "//rust/crates/settings:clippy.toml",
+        "//rust/crates/test-host:rust_sources",
+        "//rust/crates/test-host:clippy.toml",
+        "//rust/crates/test-support:rust_sources",
+        "//rust/crates/test-support:clippy.toml",
+        "//rust/crates/tokenizer:rust_sources",
+        "//rust/crates/tokenizer:clippy.toml",
+        "//rust/tools/bazel-gen:rust_sources",
+        "//rust/xtask:rust_sources",
+        "//rust:clippy-no-wait.toml",
+    ],
+    deps = [
+        "@e//:serde_json",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_BIN_EXE_bazel-gen": "$(rootpath :bazel-gen)",
+        "CARGO_MANIFEST_DIR": "rust/tools/bazel-gen",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/sources.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
     version = "0.1.0",
 )
