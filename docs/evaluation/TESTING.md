@@ -25,8 +25,9 @@ Settings are looked up in this order: `EUHEDRAL_TEST_<KEY>` in the environment (
 The device tests are Bazel targets tagged `gpu` (and `external`), and CI runs them with `bazel test --config=gpu`,
 which runs the `#[ignore]`d tests optimised, with debug assertions and overflow checks on, and prints the output of
 each. The settings above reach them through the environment of the command (`EUHEDRAL_TEST_CUDA_LIBRARY`,
-`EUHEDRAL_NVRTC` as the path of `libnvrtc.so.13`, `LD_LIBRARY_PATH`, `EUHEDRAL_TEST_QWEN_RCO_ARTIFACT`,
-`EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES`): the home directory is not visible to a Bazel test.
+`EUHEDRAL_TEST_QWEN_RCO_ARTIFACT`, `EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES`): the home directory is not visible to a
+Bazel test. On a machine whose loader does not find NVRTC, also set `EUHEDRAL_NVRTC` to the path of `libnvrtc.so.13` and
+add its directory to `LD_LIBRARY_PATH`.
 
 ```bash
 bazel test --config=gpu //rust/crates/engine:device_test --test_arg=cancel::
