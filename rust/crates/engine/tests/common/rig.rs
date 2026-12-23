@@ -11,6 +11,13 @@
 //! prefix cache: a repeated prompt is prefilled again, whole, so a count of chunks is the prompt's. The prefix cache has
 //! its own tests.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper: a failed unwrap is the failure"
+)]
+#![allow(clippy::print_stdout, reason = "a skipped test says why")]
+
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;

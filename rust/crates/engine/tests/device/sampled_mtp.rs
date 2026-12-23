@@ -20,7 +20,7 @@
 
 use std::mem;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::rig::{self, WAIT, machine, tokenizer};
 use euhedral_inference_tokenizer::Tokenizer;

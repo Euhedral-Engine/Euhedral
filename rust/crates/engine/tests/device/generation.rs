@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use crate::common;
 use crate::rig::{self, Gate, Kind, Machine, WAIT, machine, tokenizer};
 
 use euhedral_inference_engine::EngineRuntime;
