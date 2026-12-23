@@ -131,6 +131,8 @@ pub struct Run {
     started: usize,
     base_next: u64,
     mtp_next: u64,
+    /// The row of the seed rows a draft reads: the last row of the last prompt quantum, which no cut moves.
+    seed_row: u64,
     /// Rows each GDN layer replays first, from a partial acceptance.
     replay: Vec<u32>,
     ids: DeviceBuffer,
@@ -174,6 +176,7 @@ impl Run {
             started: 0,
             base_next: 0,
             mtp_next: 0,
+            seed_row: 0,
             replay: Vec::new(),
             ids,
             replayed: [0; 3],
@@ -260,9 +263,12 @@ impl Run {
             quantum = quantum.seeding_draft().unwrap();
         }
         if drafting {
-            // A recursive draft seeds from the same rows every time, so its key repeats.
+            // A recursive draft seeds from the same row every time, so its key repeats.
+            let row_bytes = config.hidden_size as u64 * 2;
             quantum = quantum
-                .with_draft_seed(DraftSeed::Address(draft.seed_rows.ptr()))
+                .with_draft_seed(DraftSeed::Address(
+                    draft.seed_rows.ptr().offset(self.seed_row * row_bytes),
+                ))
                 .unwrap()
                 .with_draft_token_write(DraftTokenWrite {
                     slot: 1,
@@ -341,6 +347,7 @@ impl Run {
             Step::Prefill(rows) => {
                 self.sequence.kv.commit(rows as u64).unwrap();
                 self.base_next += rows as u64;
+                self.seed_row = rows as u64 - 1;
             }
             Step::Decode => {
                 self.sequence.kv.commit(1).unwrap();
