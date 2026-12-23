@@ -1,14 +1,15 @@
 //! The chain's contract on the fake device: a stage runs only once the device retired the work before it, a chain
 //! holds an admission of the host while it is parked, and an arm that cannot be made parks the state in the lane.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use test_host::host_settings;
 
 use euhedral_core::ingest::DeadLetterReason;
 use euhedral_gpu::fake::{FakeGpu, FakeStream};
 use euhedral_gpu::{Gpu, GpuError, StreamOptions};
+use euhedral_graph::LanePool;
 use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_io::AsyncIoOptions;
 
@@ -62,6 +63,7 @@ type Ended = (FakeStream, LaneParts, Result<u32, Failure>);
 
 struct Rig {
     gpu: Arc<FakeGpu>,
+    lanes: Weak<LanePool>,
     host: Arc<HostRuntime>,
     pool: Arc<ChainPool<FakeStream>>,
     stream: Option<FakeStream>,
@@ -85,6 +87,7 @@ fn rig() -> Rig {
     let pool = chain_pool::<FakeStream, _>(&host, &gpu, &lanes).unwrap();
     Rig {
         gpu,
+        lanes: Arc::downgrade(&lanes),
         host,
         pool: Arc::clone(&pool),
         stream: Some(streams.remove(0)),
@@ -234,19 +237,27 @@ fn a_pool_that_refuses_the_retirement_ends_the_chain_with_the_failure_and_parks_
 }
 
 #[test]
-fn dropping_the_chain_pool_ends_its_pool() {
-    let Rig { pool, parts, host, .. } = rig();
-    let retire = Arc::clone(&pool.retire);
+fn dropping_the_chain_pool_ends_its_pool_and_releases_its_lanes() {
+    let Rig {
+        pool,
+        parts,
+        host,
+        lanes,
+        ..
+    } = rig();
     let ended = Handoff::new();
     let tell = Arc::clone(&ended);
-    assert!(retire.on_complete(Box::new(move || tell.send(()))).is_ok());
-    assert!(!retire.is_closing(), "a pool in use is open");
+    let retire = Arc::downgrade(&pool.retire);
+    assert!(pool.retire.on_complete(Box::new(move || tell.send(()))).is_ok());
+    assert!(!pool.retire.is_closing(), "a pool in use is open");
+    assert!(lanes.upgrade().is_some(), "a pool in use holds its lanes");
     drop(parts);
     drop(pool);
     ended.wait(HANG).expect("the pool never ended");
     assert!(
-        retire.is_complete(),
-        "the pool must end with the last holder of the chain pool"
+        lanes.upgrade().is_none(),
+        "the lanes must be released once the pool reports complete"
     );
+    assert!(retire.upgrade().is_none(), "the pool must be released with its lanes");
     drop(host);
 }

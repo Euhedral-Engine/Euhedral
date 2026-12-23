@@ -1559,8 +1559,9 @@ where
     Q: LaneEnqueue<Kernel = CudaKernel> + LaneStream<Raw = *mut c_void>,
 {
     /// Runs `call` with the C library's stream selected for the calling thread to the stream the lane lends, and clears
-    /// the selection after. The lent stream is private to the submission and the operations enqueued after the lend go
-    /// to it too, so the call is ordered with everything enqueued before it and after it.
+    /// the selection after. The lent stream is the lane's own stream, held exclusively until `call` returns, and the
+    /// operations enqueued after the lend go to it too, so the call is ordered with everything enqueued before it and
+    /// after it. `call` must not submit to the same lane: that submission waits for the hold and never starts.
     pub fn on_lent_stream<R>(&self, call: impl FnOnce(&Arc<CudaLibrary>) -> R) -> Result<R, CudaError> {
         with_lent_stream(self.lane_library()?, &*self.queue, call)
     }
