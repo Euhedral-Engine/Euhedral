@@ -1,7 +1,7 @@
 //! Constrained requests on a GPU: the host selects the best allowed token at each step, the request never speculates,
 //! and a constraint that fails ends the request with an error and leaves the sequence free. The tests are `#[ignore]`d
 //! and run locally on the resident engine of the rig, through the system arbiter:
-//! `system-run --gpu shared:18 --mem 24G --est 600 --who <name> -- <device binary> --ignored constraint::`.
+//! `system-run --gpu shared:18 --mem 17G --est 600 --who <name> -- <device binary> --ignored constraint::`.
 //!
 //! The artifact comes from `euhedral.qwen.rco-artifact` and the library from `euhedral.cuda.library`.
 

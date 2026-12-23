@@ -1,7 +1,7 @@
 //! Hidden rows on a GPU: a generation hands the post-final-norm hidden state of every row it runs to a sink, with the
 //! logits of the rows that select. The tests are `#[ignore]`d and run locally on the resident engine of the rig,
 //! through the system arbiter:
-//! `system-run --gpu shared:18 --mem 24G --est 300 --who <name> -- <device binary> --ignored hidden::`.
+//! `system-run --gpu shared:18 --mem 17G --est 300 --who <name> -- <device binary> --ignored hidden::`.
 //!
 //! The artifact comes from `euhedral.qwen.rco-artifact` and the library from `euhedral.cuda.library`.
 

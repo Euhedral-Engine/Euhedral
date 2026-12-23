@@ -1,6 +1,6 @@
 //! Cancelling a generation on a GPU. The tests are `#[ignore]`d and run locally on the resident engine of the rig,
 //! through the system arbiter:
-//! `system-run --gpu shared:18 --mem 24G --est 300 --who <name> -- <device binary> --ignored cancel::`.
+//! `system-run --gpu shared:18 --mem 17G --est 300 --who <name> -- <device binary> --ignored cancel::`.
 //!
 //! A generation is cancelled at a point its listener sees (a token, a prompt chunk's quantum) or from the test's
 //! thread.
