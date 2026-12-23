@@ -76,6 +76,7 @@ struct Component {
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     cuda_version: String,
+    download_root: String,
     products: Vec<Product>,
     redistributables: BTreeMap<String, BTreeMap<String, Component>>,
 }
@@ -369,7 +370,13 @@ fn prepare_download(
             .get(name)
             .ok_or_else(|| format!("{PRODUCTS} lists no {name} for {}", product.cuda_platform))?;
         println!("native: {} {name}", product.id);
-        let archive = redist::fetch(cache, &component.path, &component.sha256, download)?;
+        let archive = redist::fetch(
+            cache,
+            &manifest.download_root,
+            &component.path,
+            &component.sha256,
+            download,
+        )?;
         redist::unpack(&archive, &inputs.unpacked, product.host_os, &manifest.cuda_version)?;
     }
     if product.host_os == Platform::Linux {
@@ -378,16 +385,29 @@ fn prepare_download(
     Ok(())
 }
 
+/// The Zig program and, when a build system owns the writable places, the directory its caches go to.
+#[derive(Clone, Copy)]
+struct Zig<'a> {
+    program: &'a OsStr,
+    cache: Option<&'a Path>,
+}
+
 /// Runs `zig <arguments>` in `directory`.
-fn run_zig(zig: &OsStr, directory: &Path, arguments: &[OsString]) -> Result<(), String> {
-    let status = Command::new(zig)
+fn run_zig(zig: Zig, directory: &Path, arguments: &[OsString]) -> Result<(), String> {
+    let mut command = Command::new(zig.program);
+    if let Some(cache) = zig.cache {
+        command
+            .env("ZIG_GLOBAL_CACHE_DIR", cache.join("global"))
+            .env("ZIG_LOCAL_CACHE_DIR", cache.join("local"));
+    }
+    let status = command
         .current_dir(directory)
         .args(arguments)
         .status()
         .map_err(|error| {
             format!(
                 "cannot run {} ({error}); install Zig with `mise install` or set ZIG",
-                zig.to_string_lossy()
+                zig.program.to_string_lossy()
             )
         })?;
     if status.success() {
@@ -402,7 +422,7 @@ fn run_zig(zig: &OsStr, directory: &Path, arguments: &[OsString]) -> Result<(), 
 }
 
 /// Generates the Windows import libraries of the driver and the runtime with `zig dlltool`.
-fn generate_import_libraries(root: &Path, zig: &OsStr, imports: &Path) -> Result<(), String> {
+fn generate_import_libraries(root: &Path, zig: Zig, imports: &Path) -> Result<(), String> {
     fs::create_dir_all(imports).map_err(|error| format!("cannot create {}: {error}", imports.display()))?;
     for stem in ["nvcuda", "cudart"] {
         let definition = root.join(format!("native/{stem}.def"));
@@ -420,15 +440,16 @@ fn generate_import_libraries(root: &Path, zig: &OsStr, imports: &Path) -> Result
     Ok(())
 }
 
-/// Builds `product` into `build/native/<id>` from `inputs`, which `check_inputs` has accepted.
+/// Builds `product` into `prefix` from `inputs`, which `check_inputs` has accepted; the sources are those of the
+/// repository at `root`.
 fn build_product(
     root: &Path,
+    prefix: &Path,
     manifest: &Manifest,
     product: &Product,
     inputs: &Inputs,
-    zig: &OsStr,
+    zig: Zig,
 ) -> Result<(), String> {
-    let prefix = root.join("build/native").join(&product.id);
     // Zig installs but never removes: clear the trees it owns so that a deleted source leaves no stale copy.
     for stale in ["share/euhedral_cuda", "cuda"] {
         let path = prefix.join(stale);
@@ -444,7 +465,7 @@ fn build_product(
         format!("-Dcuda-lib-dir={}", inputs.library.display()).into(),
         format!("-Dcuda-driver-lib-dir={}", inputs.driver.display()).into(),
         "--prefix".into(),
-        prefix.clone().into(),
+        prefix.into(),
     ];
     println!("native: {} zig build", product.id);
     run_zig(zig, &root.join("native"), &arguments)?;
@@ -457,7 +478,7 @@ fn build_product(
             .map_err(|error| format!("cannot copy {} to {}: {error}", from.display(), lib.display()))?;
     }
     copy_files(&inputs.include, &prefix.join("cuda/include"))?;
-    fs::write(prefix.join(HASHES), file_hashes(&prefix)?).map_err(|error| format!("cannot write {HASHES}: {error}"))
+    fs::write(prefix.join(HASHES), file_hashes(prefix)?).map_err(|error| format!("cannot write {HASHES}: {error}"))
 }
 
 /// Copies the regular files below `from` to the same relative paths below `to`.
@@ -518,8 +539,12 @@ pub(crate) fn run(arguments: &[&str]) -> Result<(), String> {
         .iter()
         .map(|product| Inputs::plan(&root, product, toolkit_home(product, options.force_download).as_deref()))
         .collect();
-    let zig = zig_program();
-    require_tool(&zig, "version", "install Zig with `mise install` or set ZIG")?;
+    let program = zig_program();
+    let zig = Zig {
+        program: &program,
+        cache: None,
+    };
+    require_tool(zig.program, "version", "install Zig with `mise install` or set ZIG")?;
     if plans.iter().any(|inputs| inputs.source == Source::Download) {
         require_tool(
             OsStr::new("curl"),
@@ -533,16 +558,91 @@ pub(crate) fn run(arguments: &[&str]) -> Result<(), String> {
             prepare_download(&manifest, product, inputs, &cache, &redist::download_with_curl)?;
         }
         if product.host_os == Platform::Windows {
-            generate_import_libraries(&root, &zig, &inputs.imports)?;
+            generate_import_libraries(&root, zig, &inputs.imports)?;
         }
         check_inputs(inputs, product.host_os)?;
-        build_product(&root, &manifest, product, inputs, &zig)?;
-        println!(
-            "native: built {}",
-            root.join("build/native").join(&product.id).display()
-        );
+        let prefix = root.join("build/native").join(&product.id);
+        build_product(&root, &prefix, &manifest, product, inputs, zig)?;
+        println!("native: built {}", prefix.display());
     }
     Ok(())
+}
+
+/// The arguments of `native-pinned`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PinnedOptions {
+    product: String,
+    source: PathBuf,
+    archives: PathBuf,
+    work: PathBuf,
+    prefix: PathBuf,
+}
+
+fn parse_pinned(arguments: &[&str]) -> Result<PinnedOptions, String> {
+    let (mut product, mut source, mut archives, mut work, mut prefix) = (None, None, None, None, None);
+    let mut remaining = arguments.iter();
+    while let Some(&flag) = remaining.next() {
+        let slot = match flag {
+            "--product" => &mut product,
+            "--source" => &mut source,
+            "--archives" => &mut archives,
+            "--work" => &mut work,
+            "--prefix" => &mut prefix,
+            other => return Err(format!("unknown argument {other:?}")),
+        };
+        *slot = Some((*remaining.next().ok_or_else(|| format!("{flag} needs a value"))?).to_string());
+    }
+    let need = |value: Option<String>, flag: &str| value.ok_or_else(|| format!("native-pinned needs {flag}"));
+    Ok(PinnedOptions {
+        product: need(product, "--product")?,
+        source: PathBuf::from(need(source, "--source")?),
+        archives: PathBuf::from(need(archives, "--archives")?),
+        work: PathBuf::from(need(work, "--work")?),
+        prefix: PathBuf::from(need(prefix, "--prefix")?),
+    })
+}
+
+/// `cargo xtask native-pinned --product <id> --source <repository> --archives <dir> --work <dir> --prefix <dir>`:
+/// the build of `native` from archives that are already in `archives` (a build system fetched them with the
+/// manifest's checksums), never from an installed toolkit and never from the network. The product tree is written to
+/// `prefix`; `work` holds the unpacked inputs.
+pub(crate) fn run_pinned(arguments: &[&str]) -> Result<(), String> {
+    let options = parse_pinned(arguments)?;
+    for directory in [&options.work, &options.prefix] {
+        fs::create_dir_all(directory).map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+    }
+    // Zig runs in another directory: every place it is given is absolute.
+    let absolute = |path: &Path| {
+        path.canonicalize()
+            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))
+    };
+    let (source, archives) = (absolute(&options.source)?, absolute(&options.archives)?);
+    let (work, prefix) = (absolute(&options.work)?, absolute(&options.prefix)?);
+    let manifest = Manifest::load(&source)?;
+    let products = manifest.select(Some(&options.product))?;
+    let product = products.first().ok_or("no product selected")?;
+    let inputs = Inputs::plan(&work, product, None);
+    let mut program = zig_program();
+    if Path::new(&program).components().count() > 1 {
+        program = absolute(Path::new(&program))?.into_os_string();
+    }
+    let zig = Zig {
+        program: &program,
+        cache: Some(&work.join("zig-cache")),
+    };
+    require_tool(zig.program, "version", "pass the pinned Zig as ZIG")?;
+    let missing = |url: &str, _: &Path| -> Result<(), String> {
+        Err(format!(
+            "{url} is not among the pinned archives in {}",
+            archives.display()
+        ))
+    };
+    prepare_download(&manifest, product, &inputs, &archives, &missing)?;
+    if product.host_os == Platform::Windows {
+        generate_import_libraries(&source, zig, &inputs.imports)?;
+    }
+    check_inputs(&inputs, product.host_os)?;
+    build_product(&source, &prefix, &manifest, product, &inputs, zig)
 }
 
 /// `cargo xtask native-verify [--product <id>]`.

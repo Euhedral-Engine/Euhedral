@@ -4,9 +4,9 @@ rust = { version = "1.99.1", targets = "x86_64-unknown-linux-gnu,x86_64-pc-windo
 "cargo:cargo-zigbuild" = "0.23.4"
 
 [tasks."rust-layers"]
-description = "Check the Rust workspace's dependency layers and clippy.toml copies, proving the check fails on planted violations."
+description = "Check the Rust workspace's dependency layers, clippy.toml copies and inline test modules (the layering and sources tests of bazel-gen, with their planted violations)."
 dir = "rust"
-run = "scripts/check-layers.sh --self-test"
+run = "cargo test -p bazel-gen --test layering --test sources"
 
 [tasks."rust-check"]
 description = "Check Rust layers, formatting and lints, then run the CPU Rust tests."

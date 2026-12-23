@@ -19,7 +19,6 @@ use zip::ZipArchive;
 
 use crate::native::Platform;
 
-const DOWNLOAD_ROOT: &str = "https://developer.download.nvidia.com/compute/cuda/redist/";
 const UNIX_FILE_TYPE: u32 = 0o170_000;
 const UNIX_REGULAR: u32 = 0o100_000;
 const WINDOWS_LINK_LIBRARIES: [&str; 3] = ["cuda.lib", "cudart.lib", "nvrtc.lib"];
@@ -52,9 +51,15 @@ pub(crate) fn download_with_curl(url: &str, destination: &Path) -> Result<(), St
     }
 }
 
-/// The archive `relative` (a path under the redistributable root) in `cache`, downloaded when the cache does not hold
+/// The archive `relative` (a path under the download root `root`) in `cache`, downloaded when the cache does not hold
 /// a file with the checksum `sha256`. A download that does not match is deleted and refused.
-pub(crate) fn fetch(cache: &Path, relative: &str, sha256: &str, download: Download) -> Result<PathBuf, String> {
+pub(crate) fn fetch(
+    cache: &Path,
+    root: &str,
+    relative: &str,
+    sha256: &str,
+    download: Download,
+) -> Result<PathBuf, String> {
     fs::create_dir_all(cache).map_err(|error| format!("cannot create {}: {error}", cache.display()))?;
     let name = relative.rsplit('/').next().unwrap_or(relative);
     let archive = cache.join(name);
@@ -62,7 +67,7 @@ pub(crate) fn fetch(cache: &Path, relative: &str, sha256: &str, download: Downlo
         return Ok(archive);
     }
     let partial = cache.join(format!("{name}.part"));
-    let url = format!("{DOWNLOAD_ROOT}{relative}");
+    let url = format!("{root}{relative}");
     let outcome = download(&url, &partial).and_then(|()| {
         let actual = sha256_hex(&partial)?;
         if actual == sha256 {

@@ -13,20 +13,32 @@
 #![allow(clippy::print_stdout, reason = "the measurements are the test's output")]
 
 use std::fs::create_dir_all;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use euhedral_gpu::cuda::CudaGpu;
+use euhedral_gpu::Kernel;
 use euhedral_graph::{LaneId, LanePool, Timeline};
 use euhedral_inference_cuda::CudaLibrary;
 use euhedral_inference_cuda::lanes::{LaneTable, LaneTableError, open_device, open_lane_set};
 use euhedral_inference_cuda::launch::catalog::{KERNELS, MAX_ARGUMENTS, MAX_TENSOR_MAPS};
-use euhedral_inference_cuda::launch::load::{KernelSources, Slot, Unavailable, load};
+use euhedral_inference_cuda::launch::images::KernelImages;
+use euhedral_inference_cuda::launch::load::{KernelSources, KernelTable, Slot, Unavailable, load};
 
 fn library() -> Option<Arc<CudaLibrary>> {
     let path = test_support::require_property("euhedral.cuda.library")?;
     Some(CudaLibrary::load(&PathBuf::from(path)).expect("the CUDA library loads"))
+}
+
+/// The sources beside the library, with the prebuilt kernel images the build provides (`euhedral.kernel.images`) when
+/// it does: a test that is not about compiling loads them instead.
+fn sources(library: &CudaLibrary) -> KernelSources {
+    let sources = KernelSources::beside(library).expect("the product directory");
+    match test_support::test_setting("euhedral.kernel.images") {
+        Some(manifest) => sources.with_images(KernelImages::read(Path::new(&manifest)).expect("the kernel images")),
+        None => sources,
+    }
 }
 
 /// Whether the bundled compiler `load` requires is beside the library; a test that compiles skips without it.
@@ -179,7 +191,7 @@ fn a_lane_table_refuses_one_queue_held_as_two_lanes() {
         return;
     }
     let gpu = open_device(&library).expect("the device opens through RustEE");
-    let sources = KernelSources::beside(&library).expect("the product directory");
+    let sources = sources(&library);
     let kernels = Arc::new(load(&gpu, &sources).expect("every module compiles and loads"));
     let queue = Arc::clone(
         open_lane_set(&gpu, 1, 8, 1, 4)
@@ -201,4 +213,50 @@ fn a_lane_table_refuses_one_queue_held_as_two_lanes() {
             queue: Timeline::id(&*queue),
         }
     );
+}
+
+/// Every kernel of the catalog as a comparison sees it: availability, name, local memory, parameters and shared limit.
+fn description(table: &KernelTable) -> Vec<String> {
+    table
+        .iter()
+        .map(|(id, slot)| match slot {
+            Slot::Ready(resolved) => {
+                let kernel = resolved.kernel();
+                format!(
+                    "{id:?} {} local {} parameters {:?} shared {:?}",
+                    kernel.name(),
+                    kernel.local_bytes_per_thread(),
+                    kernel.parameter_sizes(),
+                    kernel.max_dynamic_shared_bytes()
+                )
+            }
+            Slot::Unavailable(reason) => format!("{id:?} unavailable: {reason}"),
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library, NVRTC and the prebuilt kernel images"]
+fn the_prebuilt_images_hold_the_kernels_the_product_compiles() {
+    let Some(library) = library() else { return };
+    let Some(manifest) = test_support::require_property("euhedral.kernel.images") else {
+        return;
+    };
+    let gpu = CudaGpu::open(0).expect("the device opens through RustEE");
+    // The product's own path: the sources beside the library, compiled by the bundled NVRTC.
+    let compiled = load(&gpu, &KernelSources::beside(&library).expect("the product directory"))
+        .expect("every module compiles and loads");
+    let images = KernelImages::read(Path::new(&manifest)).expect("the kernel images");
+    let prebuilt = load(
+        &gpu,
+        &KernelSources::beside(&library)
+            .expect("the product directory")
+            .with_images(images),
+    )
+    .expect("every image loads");
+    assert!(
+        compiled.iter().any(|(_, slot)| matches!(slot, Slot::Ready(_))),
+        "some kernel is ready"
+    );
+    assert_eq!(description(&prebuilt), description(&compiled));
 }

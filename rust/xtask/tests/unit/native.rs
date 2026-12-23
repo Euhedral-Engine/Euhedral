@@ -9,6 +9,7 @@ use super::*;
 use crate::imports::tests::{elf, pe};
 
 const VERSION: &str = "13.1.80";
+const ROOT: &str = "https://example.invalid/redist/";
 
 fn layout(name: &str, platform: Platform) -> Result<Option<String>, String> {
     redist::layout_path(name, platform, VERSION)
@@ -184,7 +185,8 @@ fn a_download_with_the_wrong_checksum_is_refused_and_not_cached() {
     let cache = tempdir().expect("directory");
     let expected = sha_of(b"right");
     let download = |_: &str, destination: &Path| fs::write(destination, b"wrong").map_err(|error| error.to_string());
-    let error = redist::fetch(cache.path(), "cuda_x/linux-x86_64/x.tar.xz", &expected, &download).expect_err("refused");
+    let error =
+        redist::fetch(cache.path(), ROOT, "cuda_x/linux-x86_64/x.tar.xz", &expected, &download).expect_err("refused");
     assert!(
         error.contains("cuda_x/linux-x86_64/x.tar.xz")
             && error.contains(&expected)
@@ -208,8 +210,9 @@ fn a_download_with_the_right_checksum_is_cached_and_not_fetched_again() {
         assert!(url.ends_with("/cuda_x/linux-x86_64/x.tar.xz"), "{url}");
         fs::write(destination, b"right").map_err(|error| error.to_string())
     };
-    let first = redist::fetch(cache.path(), "cuda_x/linux-x86_64/x.tar.xz", &expected, &download).expect("fetch");
-    let second = redist::fetch(cache.path(), "cuda_x/linux-x86_64/x.tar.xz", &expected, &download).expect("cached");
+    let first = redist::fetch(cache.path(), ROOT, "cuda_x/linux-x86_64/x.tar.xz", &expected, &download).expect("fetch");
+    let second =
+        redist::fetch(cache.path(), ROOT, "cuda_x/linux-x86_64/x.tar.xz", &expected, &download).expect("cached");
     assert_eq!((first, calls.get()), (second, 1));
 }
 
@@ -218,7 +221,7 @@ fn a_cached_file_with_the_wrong_checksum_is_replaced_by_a_download() {
     let cache = tempdir().expect("directory");
     fs::write(cache.path().join("x.zip"), b"stale").expect("stale");
     let download = |_: &str, destination: &Path| fs::write(destination, b"fresh").map_err(|error| error.to_string());
-    let archive = redist::fetch(cache.path(), "p/x.zip", &sha_of(b"fresh"), &download).expect("fetch");
+    let archive = redist::fetch(cache.path(), ROOT, "p/x.zip", &sha_of(b"fresh"), &download).expect("fetch");
     assert_eq!(fs::read(archive).expect("read"), b"fresh");
 }
 
@@ -300,7 +303,10 @@ fn a_missing_zig_is_refused_with_its_name() {
         "{error}"
     );
     let error = run_zig(
-        OsStr::new("/nonexistent/zig-for-test"),
+        Zig {
+            program: OsStr::new("/nonexistent/zig-for-test"),
+            cache: None,
+        },
         Path::new("."),
         &["build".into()],
     )
@@ -396,6 +402,7 @@ fn product_tree(root: &Path, sources: &[&str], installed: &[&str]) -> (Manifest,
     fs::write(library, b"\x7fELF").expect("library");
     let manifest = Manifest {
         cuda_version: VERSION.to_string(),
+        download_root: ROOT.to_string(),
         products: Vec::new(),
         redistributables: BTreeMap::new(),
     };
@@ -651,6 +658,7 @@ fn manifest_with(components: &[&str]) -> Manifest {
         .collect();
     Manifest {
         cuda_version: VERSION.to_string(),
+        download_root: ROOT.to_string(),
         products: Vec::new(),
         redistributables: BTreeMap::from([("linux-x86_64".to_string(), archives)]),
     }
@@ -769,4 +777,28 @@ fn a_hash_manifest_that_lists_other_files_is_refused_naming_both_sides() {
         "{error}"
     );
     assert!(error.contains("lib/ghost.so"), "{error}");
+}
+
+#[test]
+fn the_pinned_build_needs_every_place_and_refuses_unknown_arguments() {
+    let all = [
+        "--product",
+        "linux-x64",
+        "--source",
+        "s",
+        "--archives",
+        "a",
+        "--work",
+        "w",
+        "--prefix",
+        "p",
+    ];
+    let options = parse_pinned(&all).expect("parsed");
+    assert_eq!(
+        (options.product.as_str(), options.prefix),
+        ("linux-x64", PathBuf::from("p"))
+    );
+    let error = parse_pinned(&all[..8]).expect_err("no prefix");
+    assert!(error.contains("--prefix"), "{error}");
+    assert!(parse_pinned(&["--force-download"]).is_err());
 }

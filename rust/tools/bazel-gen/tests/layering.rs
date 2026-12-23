@@ -6,8 +6,11 @@
 //! An edge is a `[dependencies]`, `[build-dependencies]` or `[dev-dependencies]` entry (also in a `[target.*]` table
 //! and in a dotted `[dependencies.name]` table, named by its `package` key when it renames), or a `dep/feature` or
 //! `dep?/feature` entry of `[features]`. The one edge that may point at the same layer is a dev-dependency of a crate
-//! on itself, which enables its own test features. `scripts/check-layers.sh` checks the same table through
-//! `cargo metadata`.
+//! on itself, which enables its own test features.
+//!
+//! The same table holds the rules of which crates may depend on which: the crates whose workspace dependencies are a
+//! fixed set, the helper crates that only a dev-dependency may name, the crates that own an external crate, the
+//! external crates of `cuda` and the ones no crate may use.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -43,8 +46,133 @@ const RUSTEE_PREFIX: &str = "euhedral-";
 
 const ROOT: &str = include_str!("../../../Cargo.toml");
 
-/// The script that checks the same layers from the shell; its table must agree with `LAYERS` and `TOOLS`.
-const SCRIPT: &str = include_str!("../../../scripts/check-layers.sh");
+const SETTINGS: &str = "euhedral-inference-settings";
+const RUNTIME: &str = "euhedral-inference-runtime";
+const MODEL: &str = "euhedral-inference-model";
+const API_SERVER: &str = "euhedral-inference-api-server";
+const SERVER: &str = "euhedral-inference-server";
+const HOST_GEMV: &str = "euhedral-inference-host-gemv";
+const HUB_DEPS: &str = "euhedral-inference-hub-deps";
+const TEST_SUPPORT: &str = "test-support";
+const TEST_HOST: &str = "test-host";
+
+/// Crates whose dependencies on workspace crates (normal and build) are exactly this set, which is below the layer
+/// rule: the crates with none, and those whose full set is fixed. Their dev-dependencies may add only the crate itself
+/// and the two test helpers (the layer rule refuses `test-host` for a layer-0 crate).
+const WORKSPACE_DEPS: &[(&str, &[&str])] = &[
+    (HUB_DEPS, &[]),
+    (TEST_SUPPORT, &[]),
+    (TEST_HOST, &[SETTINGS]),
+    (SETTINGS, &[]),
+    (HOST_GEMV, &[]),
+    (EDRL, &[]),
+    (CUDA, &[]),
+    (TOKENIZER, &[EDRL, RUNTIME]),
+    (MODEL, &[SETTINGS, EDRL, CUDA]),
+    (SERVER, &[SETTINGS, RUNTIME, API_SERVER]),
+];
+
+/// Crates that no crate may depend on except as a dev-dependency.
+const DEV_ONLY: &[&str] = &[TEST_SUPPORT, TEST_HOST];
+
+/// The crates that may depend on a RustEE crate.
+const RUSTEE_OWNERS: &[&str] = &[
+    TEST_HOST,
+    RUNTIME,
+    CUDA,
+    MODEL,
+    ENGINE,
+    "euhedral-inference-quantization",
+    API_SERVER,
+    "euhedral-inference-eval",
+    SERVER,
+    "euhedral-inference-quantize",
+    "euhedral-inference-bench",
+];
+
+/// An external crate and the only crates that may depend on it.
+const CONFINED: &[(&str, &[&str])] = &[
+    // Configuration is parsed in one place.
+    ("serde_yaml_ng", &[SETTINGS]),
+    // Signal handling belongs to the server binary: nothing else installs handlers.
+    ("signal-hook", &[SERVER]),
+];
+
+/// A crate and the only external crates it may depend on (normal and build).
+const EXTERNAL_ONLY: &[(&str, &[&str])] = &[(
+    CUDA,
+    &[
+        "euhedral-data-structures",
+        "euhedral-gpu",
+        "euhedral-graph",
+        "euhedral-io",
+        "libloading",
+        "thiserror",
+    ],
+)];
+
+/// External crates no crate may depend on: a name or a `prefix*` pattern, and the rule it protects.
+const DENIED: &[(&str, &str)] = &[
+    (
+        "level-zero*",
+        "hardware agnosticism: no Intel iGPU-specific code; integrated-GPU compute goes through a vendor-neutral API chosen at run time",
+    ),
+    (
+        "opencl3",
+        "hardware agnosticism: no OpenCL; compute goes through CUDA or a vendor-neutral API",
+    ),
+    (
+        "ocl",
+        "hardware agnosticism: no OpenCL; compute goes through CUDA or a vendor-neutral API",
+    ),
+    (
+        "core_affinity",
+        "worker CPUs are never pinned or restricted; RustEE places the threads",
+    ),
+];
+
+fn matches_pattern(pattern: &str, name: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => pattern == name,
+    }
+}
+
+fn fixed_set(name: &str) -> Option<&'static [&'static str]> {
+    WORKSPACE_DEPS
+        .iter()
+        .find(|(crate_name, _)| *crate_name == name)
+        .map(|(_, set)| *set)
+}
+
+/// Why `edge` of `name`, an external crate, is refused by the rules on external crates.
+fn external_violations(name: &str, edge: &Edge, tool: bool) -> Vec<String> {
+    let dep = edge.dep.as_str();
+    let mut refused = Vec::new();
+    if edge.kind == Kind::Feature {
+        return refused;
+    }
+    if dep.starts_with(RUSTEE_PREFIX) && !tool && !RUSTEE_OWNERS.contains(&name) {
+        refused.push(format!(
+            "{name} may not depend on ['{dep}']: only {RUSTEE_OWNERS:?} do"
+        ));
+    }
+    if edge.kind == Kind::Dev {
+        return refused;
+    }
+    for (confined, owners) in CONFINED {
+        if dep == *confined && !owners.contains(&name) {
+            refused.push(format!("{name} may not depend on {dep}: only {owners:?} do"));
+        }
+    }
+    for (pattern, why) in DENIED {
+        if matches_pattern(pattern, dep) {
+            refused.push(format!("{name} may not depend on {dep}: {why}"));
+        }
+    }
+    refused
+}
+
 
 /// member path -> manifest.
 const MANIFESTS: &[(&str, &str)] = &[
@@ -515,10 +643,17 @@ fn violations(manifest: &Manifest) -> Vec<String> {
         return vec![format!("{name} is placed in neither LAYERS nor TOOLS")];
     }
     let mut refused = Vec::new();
+    let mut external: BTreeSet<&str> = BTreeSet::new();
     for edge in &manifest.edges {
         let dep = edge.dep.as_str();
         let in_workspace = layer_of(dep).is_some() || is_tool(dep);
         let rustee = !in_workspace && dep.starts_with(RUSTEE_PREFIX);
+        if !in_workspace {
+            refused.extend(external_violations(name, edge, own.is_none()));
+            if matches!(edge.kind, Kind::Normal | Kind::Build) {
+                external.insert(dep);
+            }
+        }
         let Some(own) = own else {
             if in_workspace {
                 refused.push(format!(
@@ -543,6 +678,7 @@ fn violations(manifest: &Manifest) -> Vec<String> {
         if dep == name && edge.kind == Kind::Dev {
             continue;
         }
+        let mut by_layer = false;
         if layer >= own {
             let relation = if layer == own {
                 "the same layer"
@@ -552,6 +688,30 @@ fn violations(manifest: &Manifest) -> Vec<String> {
             refused.push(format!(
                 "{name} (layer {own}) may not have {edge} (layer {layer}): that is {relation}, and a crate depends only on lower layers"
             ));
+            by_layer = true;
+        }
+        if matches!(edge.kind, Kind::Normal | Kind::Build) && DEV_ONLY.contains(&dep) {
+            refused.push(format!("{name} depends on {dep}, which is a dev-dependency only"));
+            by_layer = true;
+        }
+        if let Some(fixed) = fixed_set(name)
+            && edge.kind != Kind::Feature
+            && !by_layer
+            && !fixed.contains(&dep)
+            && !(edge.kind == Kind::Dev && DEV_ONLY.contains(&dep))
+        {
+            let allowed = if fixed.is_empty() {
+                "no workspace crate".to_owned()
+            } else {
+                format!("{fixed:?}")
+            };
+            refused.push(format!("{name} may not have {edge}: it depends on {allowed} only"));
+        }
+    }
+    if let Some((_, only)) = EXTERNAL_ONLY.iter().find(|(crate_name, _)| *crate_name == name) {
+        let extra: Vec<&str> = external.iter().copied().filter(|dep| !only.contains(dep)).collect();
+        if !extra.is_empty() {
+            refused.push(format!("{name} may depend externally only on {only:?}, has {extra:?}"));
         }
     }
     refused
@@ -898,100 +1058,88 @@ fn a_workspace_dependency_renamed_in_the_root_is_refused_by_its_package() {
     assert!(found.iter().any(|why| why.contains(TOKENIZER)), "got {found:?}");
 }
 
-/// The `NAME = "value"` constants, the `LAYERS` table and the `TOOLS` set of `check-layers.sh`.
-fn script_tables(script: &str) -> Result<(BTreeMap<String, u8>, BTreeSet<String>), String> {
-    let mut names: BTreeMap<String, String> = BTreeMap::new();
-    let mut layers = BTreeMap::new();
-    let mut tools = BTreeSet::new();
-    let mut in_layers = false;
-    for line in script.lines().map(str::trim) {
-        if in_layers {
-            if line == "}" {
-                in_layers = false;
-                continue;
-            }
-            let (key, layer) = line
-                .trim_end_matches(',')
-                .split_once(':')
-                .ok_or_else(|| format!("`{line}` is not a `NAME: layer` row"))?;
-            let name = names
-                .get(key.trim())
-                .ok_or_else(|| format!("`{key}` is not a named crate"))?;
-            let layer = layer
-                .trim()
-                .parse()
-                .map_err(|_| format!("`{line}` has no layer number"))?;
-            layers.insert(name.clone(), layer);
-        } else if line == "LAYERS = {" {
-            in_layers = true;
-        } else if let Some(set) = line.strip_prefix("TOOLS = {").and_then(|rest| rest.strip_suffix('}')) {
-            for key in set.split(',') {
-                let name = names
-                    .get(key.trim())
-                    .ok_or_else(|| format!("`{key}` is not a named crate"))?;
-                tools.insert(name.clone());
-            }
-        } else if let Some((key, value)) = line.split_once(" = ")
-            && key.chars().all(|ch| ch.is_ascii_uppercase() || ch == '_')
-            && value.starts_with('"')
-        {
-            names.insert(key.to_owned(), value.trim_matches('"').to_owned());
-        }
-    }
-    Ok((layers, tools))
-}
-
-/// The differences between the script's tables and this test's.
-fn table_differences(script: &str) -> Result<Vec<String>, String> {
-    let (layers, tools) = script_tables(script)?;
-    let mine: BTreeMap<String, u8> = LAYERS
-        .iter()
-        .map(|(name, layer)| ((*name).to_owned(), *layer))
-        .collect();
-    let my_tools: BTreeSet<String> = TOOLS.iter().map(|name| (*name).to_owned()).collect();
-    let mut found = Vec::new();
-    for (name, layer) in &mine {
-        match layers.get(name) {
-            Some(other) if other == layer => {}
-            Some(other) => found.push(format!("{name}: layer {layer} here, {other} in check-layers.sh")),
-            None => found.push(format!("{name}: placed here, not in check-layers.sh")),
-        }
-    }
-    for name in layers.keys().filter(|name| !mine.contains_key(*name)) {
-        found.push(format!("{name}: placed in check-layers.sh, not here"));
-    }
-    if tools != my_tools {
-        found.push(format!("tools differ: {my_tools:?} here, {tools:?} in check-layers.sh"));
-    }
-    Ok(found)
+#[test]
+fn a_crate_with_a_fixed_workspace_set_refuses_another_crate() {
+    refused(
+        TOKENIZER,
+        &format!("[dependencies]\n{SETTINGS} = {{ path = \"../settings\" }}\n"),
+        &format!("{TOKENIZER} may not have a dependency on {SETTINGS}: it depends on"),
+    );
+    refused(
+        SERVER,
+        &format!("[build-dependencies]\n{ENGINE} = {{ path = \"../engine\" }}\n"),
+        &format!("{SERVER} may not have a build dependency on {ENGINE}"),
+    );
+    refused(
+        EDRL,
+        &format!("[dev-dependencies]\n{HUB_DEPS} = {{ path = \"../hub-deps\" }}\n"),
+        &format!("{EDRL} may not have a dev-dependency on {HUB_DEPS}"),
+    );
 }
 
 #[test]
-fn the_script_and_this_test_hold_the_same_layers() {
-    match table_differences(SCRIPT) {
-        Ok(found) => assert!(found.is_empty(), "the layer tables disagree:\n{}", found.join("\n")),
-        Err(why) => panic!("check-layers.sh does not read: {why}"),
-    }
+fn a_fixed_set_allows_its_members_and_the_test_helpers() {
+    allowed(
+        MODEL,
+        &format!(
+            "[dependencies]\n{SETTINGS} = {{ path = \"x\" }}\n{EDRL} = {{ path = \"x\" }}\n{CUDA} = {{ path = \"x\" }}\n[dev-dependencies]\n{TEST_SUPPORT} = {{ path = \"x\" }}\n{TEST_HOST} = {{ path = \"x\" }}\n"
+        ),
+    );
+    allowed(EDRL, &format!("[dev-dependencies]\n{TEST_SUPPORT} = {{ path = \"x\" }}\n"));
 }
 
 #[test]
-fn a_script_table_that_differs_is_refused() {
-    let moved = SCRIPT.replace("    EDRL: 1,", "    EDRL: 2,");
-    let dropped: String = SCRIPT
-        .lines()
-        .filter(|line| line.trim() != "BENCH: 5,")
-        .map(|line| format!("{line}\n"))
-        .collect();
-    let tools = SCRIPT.replace("TOOLS = {XTASK, BAZEL_GEN}", "TOOLS = {XTASK}");
-    for (text, expected) in [
-        (moved, "layer 1 here, 2"),
-        (dropped, "placed here, not in"),
-        (tools, "tools differ"),
-    ] {
-        let found = table_differences(&text).expect("the edited script still reads");
-        assert!(
-            found.iter().any(|why| why.contains(expected)),
-            "expected `{expected}`, got {found:?}"
-        );
+fn a_helper_crate_as_a_normal_or_build_dependency_is_refused() {
+    refused(
+        EDRL,
+        &format!("[dependencies]\n{TEST_SUPPORT} = {{ path = \"x\" }}\n"),
+        "which is a dev-dependency only",
+    );
+    refused(
+        ENGINE,
+        &format!("[build-dependencies]\n{TEST_HOST} = {{ path = \"x\" }}\n"),
+        "which is a dev-dependency only",
+    );
+    refused(
+        TEST_HOST,
+        &format!("[dependencies]\n{EDRL} = {{ path = \"x\" }}\n"),
+        &format!("{TEST_HOST} (layer 1) may not have a dependency on {EDRL}"),
+    );
+}
+
+#[test]
+fn a_crate_outside_the_owners_of_an_external_crate_is_refused() {
+    for external in ["euhedral-hashing", "euhedral-gpu", "euhedral-net"] {
+        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            refused(
+                SETTINGS,
+                &format!("[{section}]\n{external} = \"1\"\n"),
+                &format!("may not depend on ['{external}']"),
+            );
+        }
     }
+    allowed(RUNTIME, "[dependencies]\neuhedral-hashing = \"1\"\n");
+    refused(EDRL, "[dependencies]\nsignal-hook = \"1\"\n", "may not depend on signal-hook");
+    refused(EDRL, "[dependencies]\nserde_yaml_ng = \"1\"\n", "may not depend on serde_yaml_ng");
+    allowed(SERVER, "[dependencies]\nsignal-hook = \"1\"\n");
+    allowed(SETTINGS, "[dependencies]\nserde_yaml_ng = \"1\"\n");
+}
+
+#[test]
+fn a_denied_external_crate_is_refused() {
+    refused(EDRL, "[dependencies]\nlevel-zero-sys = \"1\"\n", "may not depend on level-zero-sys");
+    refused(SETTINGS, "[build-dependencies]\ncore_affinity = \"1\"\n", "may not depend on core_affinity");
+    refused(ENGINE, "[dependencies]\nopencl3 = \"1\"\n", "may not depend on opencl3");
+    refused(ENGINE, "[dependencies]\nocl = \"1\"\n", "may not depend on ocl");
+    allowed(ENGINE, "[dependencies]\nserde_json = \"1\"\n");
+}
+
+#[test]
+fn the_cuda_crate_refuses_an_external_crate_outside_its_list() {
+    refused(
+        CUDA,
+        "[dependencies]\nserde_json = \"1\"\n",
+        &format!("{CUDA} may depend externally only on"),
+    );
+    allowed(CUDA, "[dependencies]\nthiserror = \"1\"\nlibloading = \"1\"\neuhedral-gpu = \"1\"\n[dev-dependencies]\nserde_json = \"1\"\n");
 }

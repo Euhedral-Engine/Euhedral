@@ -28,6 +28,7 @@ use thiserror::Error;
 
 use crate::CudaLibrary;
 use crate::launch::catalog::{KERNELS, KernelId, Module, TensorMapPlan, ids};
+use crate::launch::images::{Expected, ImageError, KernelImages, source_digest, target_name};
 use crate::types::Dispatch;
 
 /// The stack of the thread that compiles a module, in bytes unless the caller sets another: the native loader's own
@@ -269,6 +270,8 @@ pub enum LoadError {
     CompilerNotBundled { cause: String },
     #[error("the NVRTC loaded is version {}.{} and the bundled one is {}.{}", loaded.0, loaded.1, bundled.0, bundled.1)]
     CompilerVersion { loaded: (i32, i32), bundled: (i32, i32) },
+    #[error(transparent)]
+    Images(#[from] ImageError),
     #[error("the compile thread failed: {0}")]
     CompileThread(String),
     #[error("the compiler targets PTX for this device, not its machine code")]
@@ -288,6 +291,8 @@ pub struct KernelSources {
     dispatch: Dispatch,
     /// The digest of the installed tree's manifest (every source and header), which names the cache directory.
     manifest: Option<u64>,
+    /// Prebuilt images that [`load`] uses in place of compiling, once it has checked them.
+    images: Option<KernelImages>,
 }
 
 impl KernelSources {
@@ -296,15 +301,21 @@ impl KernelSources {
     pub fn beside(library: &CudaLibrary) -> Result<Self, LoadError> {
         let lib = library.path().parent().ok_or(LoadError::Product)?;
         let product = lib.parent().ok_or(LoadError::Product)?;
-        Ok(Self {
+        Ok(Self::in_product(product, Dispatch::measured(library.device().sm_count)))
+    }
+
+    /// The sources of the product directory `product`: what [`KernelSources::beside`] finds from the library in it.
+    pub fn in_product(product: &Path, dispatch: Dispatch) -> Self {
+        Self {
             share: product.join("share").join("euhedral_cuda"),
             include: product.join("cuda").join("include"),
-            compiler: bundled_compiler(lib),
+            compiler: bundled_compiler(&product.join("lib")),
             cache_dir: None,
             compile_stack: DEFAULT_COMPILE_STACK_BYTES,
-            dispatch: Dispatch::measured(library.device().sm_count),
+            dispatch,
             manifest: manifest_digest(product),
-        })
+            images: None,
+        }
     }
 
     /// Sources at explicit places.
@@ -318,7 +329,32 @@ impl KernelSources {
             compile_stack: DEFAULT_COMPILE_STACK_BYTES,
             dispatch,
             manifest,
+            images: None,
         }
+    }
+
+    /// Loads `images` in place of compiling the sources: [`load`] refuses them unless they were compiled from these
+    /// sources, by the compiler bundled here, for the device's target, and hold every module the device can run. A test
+    /// seam; the engine compiles its sources at start.
+    #[must_use]
+    pub fn with_images(mut self, images: KernelImages) -> Self {
+        self.images = Some(images);
+        self
+    }
+
+    /// The prebuilt images that will be loaded, when there are some.
+    pub fn images(&self) -> Option<&KernelImages> {
+        self.images.as_ref()
+    }
+
+    /// The `(major, minor)` version of the bundled compiler, which its builtins library's file name carries.
+    pub fn compiler_version(&self) -> Option<(i32, i32)> {
+        bundled_version(self.compiler()?)
+    }
+
+    /// The directory of the kernel sources (`share/euhedral_cuda`).
+    pub fn share(&self) -> &Path {
+        &self.share
     }
 
     /// The stack of the compile thread, in bytes (the engine's `kernels.compile.stack`).
@@ -373,7 +409,8 @@ impl KernelSources {
         self.compiler.as_deref()
     }
 
-    fn options(&self, module: Module) -> CompileOptions {
+    /// The options a module is compiled with: the one definition the loader and the tool that builds the images share.
+    pub fn options(&self, module: Module) -> CompileOptions {
         let root = module.root();
         // The order of the native loader: the CUDA headers, the source's directory, the kernel root.
         let domain = root.rsplit_once('/').map_or("", |(directory, _)| directory);
@@ -479,6 +516,9 @@ mod platform {
 pub fn load(gpu: &Arc<CudaGpu>, sources: &KernelSources) -> Result<KernelTable, LoadError> {
     // The bundled compiler, and no other: the native library compiles with it, and the two must agree.
     let bundled = sources.compiler().ok_or(LoadError::CompilerMissing)?;
+    if let Some(images) = &sources.images {
+        return load_images(gpu, sources, images, bundled);
+    }
     let nvrtc = Nvrtc::shared(Some(bundled)).map_err(|error| match error {
         GpuError::Invalid(cause) => LoadError::CompilerNotBundled { cause },
         other => LoadError::Gpu(other),
@@ -499,7 +539,40 @@ pub fn load(gpu: &Arc<CudaGpu>, sources: &KernelSources) -> Result<KernelTable, 
     // The architecture-specific modules need a compute capability 12.x device (block-scaled FP4 `mma.sync`) and a compiler
     // that lists its `sm_XYa` target; without either only those modules are unavailable, as in the native loader.
     let architecture_target = gpu.arch().0 == 12 && nvrtc.arch_specific_target_for(gpu.arch()).is_ok();
-    let (modules, timings) = compile_all(gpu, sources, architecture_target)?;
+    let (modules, timings) = compile_all(gpu, sources, architecture_target, None)?;
+    resolve(gpu, sources, modules, timings, architecture_target)
+}
+
+/// [`load`] with prebuilt images: the compiler is not run, and it need not load; the bundled one names the version the
+/// images must have been compiled by.
+fn load_images(
+    gpu: &Arc<CudaGpu>,
+    sources: &KernelSources,
+    images: &KernelImages,
+    bundled: &Path,
+) -> Result<KernelTable, LoadError> {
+    let architecture_target = gpu.arch().0 == 12;
+    let expected = Expected {
+        digest: source_digest(&sources.share)?,
+        compiler: bundled_version(bundled).ok_or(ImageError::CompilerUnknown)?,
+        target: target_name(gpu.arch()),
+    };
+    let needed = crate::launch::images::modules()
+        .into_iter()
+        .filter(|module| module_gate(*module, architecture_target).is_none());
+    images.verify(&expected, needed.map(Module::root))?;
+    let (modules, timings) = compile_all(gpu, sources, architecture_target, Some(images))?;
+    resolve(gpu, sources, modules, timings, architecture_target)
+}
+
+/// The table of the catalog's kernels in `modules`.
+fn resolve(
+    gpu: &Arc<CudaGpu>,
+    sources: &KernelSources,
+    modules: Vec<(Module, Compiled)>,
+    timings: Vec<ModuleTiming>,
+    architecture_target: bool,
+) -> Result<KernelTable, LoadError> {
     let mut slots = Vec::with_capacity(KERNELS.len());
     for spec in &KERNELS {
         let compiled = modules
@@ -560,6 +633,7 @@ fn compile_all(
     gpu: &Arc<CudaGpu>,
     sources: &KernelSources,
     architecture_target: bool,
+    images: Option<&KernelImages>,
 ) -> Result<Compilations, LoadError> {
     on_compile_stack(sources.compile_stack, || -> Result<Compilations, LoadError> {
         let mut modules: Vec<(Module, Compiled)> = Vec::new();
@@ -569,7 +643,7 @@ fn compile_all(
                 continue;
             }
             let started = Instant::now();
-            let compiled = compile(gpu, sources, spec.module, architecture_target)?;
+            let compiled = compile(gpu, sources, spec.module, architecture_target, images)?;
             if matches!(compiled, Compiled::Module(_)) {
                 timings.push(ModuleTiming {
                     module: spec.module,
@@ -618,9 +692,14 @@ fn compile(
     sources: &KernelSources,
     module: Module,
     architecture_target: bool,
+    images: Option<&KernelImages>,
 ) -> Result<Compiled, LoadError> {
     if let Some(reason) = module_gate(module, architecture_target) {
         return Ok(Compiled::Unavailable(reason));
+    }
+    if let Some(images) = images {
+        let image = images.image(module.root())?;
+        return Ok(Compiled::Module(CudaModule::from_image(gpu, &image)?));
     }
     let path = sources.share.join(module.root());
     let text = read_to_string(&path).map_err(|source| LoadError::Source { path, source })?;

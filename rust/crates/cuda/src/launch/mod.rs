@@ -8,6 +8,7 @@ pub mod embedding;
 pub mod flash_kernels;
 pub mod flash_ops;
 pub mod gdn;
+pub mod images;
 pub mod load;
 pub mod moe_ops;
 pub mod nvfp4;

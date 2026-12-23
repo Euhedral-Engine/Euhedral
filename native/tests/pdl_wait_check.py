@@ -35,11 +35,12 @@ pointers reaching a kernel through __constant__ globals or struct parameters are
 euhedral_pdl_begin() is checked only if the catalog registers it.
 
 Usage: pdl_wait_check.py [native/src directory] [rust catalog.rs]. Prints one line per violation; exit 1 on any."""
+import os
 import pathlib
 import re
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
+ROOT = pathlib.Path(os.environ.get("EUHEDRAL_NATIVE_ROOT") or pathlib.Path(__file__).resolve().parents[2])
 SOURCES = ROOT / "native" / "src"
 CATALOG = ROOT / "rust" / "crates" / "cuda" / "src" / "launch" / "catalog.rs"
 WAIT = "euhedral_pdl_begin"

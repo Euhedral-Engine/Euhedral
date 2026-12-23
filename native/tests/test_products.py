@@ -2,14 +2,16 @@
 
 import hashlib
 import json
+import os
 import pathlib
 import struct
 import sys
 import unittest
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
+# Under Bazel the checkout is the test's runfiles and the products are the build's outputs beside it.
+ROOT = pathlib.Path(os.environ.get("EUHEDRAL_NATIVE_ROOT") or pathlib.Path(__file__).resolve().parents[2])
 MANIFEST = ROOT / "native" / "native-products.json"
-OUTPUT = ROOT / "build" / "native"
+OUTPUT = pathlib.Path(os.environ.get("EUHEDRAL_NATIVE_OUTPUT") or ROOT / "build" / "native")
 
 
 def elf_needed(data):

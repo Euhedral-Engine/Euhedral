@@ -18,17 +18,28 @@
     reason = "a test lock keeps the tests that count device buffers apart"
 )]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use euhedral_graph::LaneId;
 use euhedral_inference_cuda::lanes::{LaneTable, open_device, open_lane_set};
+use euhedral_inference_cuda::launch::images::KernelImages;
 use euhedral_inference_cuda::launch::load::{KernelSources, load};
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, HostWeightsArena, PinnedBuffer, PinnedPool, ProcessMemory};
 
 /// Held by each test that allocates device buffers: `DeviceBuffer::live_bytes` counts the whole process, so no other test
 /// of this binary may allocate or free one while a test reads it.
 static DEVICE_BUFFERS: Mutex<()> = Mutex::new(());
+
+/// The sources beside the library, with the prebuilt kernel images the build provides (`euhedral.kernel.images`) when
+/// it does: a test that is not about compiling loads them instead.
+fn sources(library: &CudaLibrary) -> KernelSources {
+    let sources = KernelSources::beside(library).expect("the product directory");
+    match test_support::test_setting("euhedral.kernel.images") {
+        Some(manifest) => sources.with_images(KernelImages::read(Path::new(&manifest)).expect("the kernel images")),
+        None => sources,
+    }
+}
 
 fn exclusive_device_buffers() -> MutexGuard<'static, ()> {
     DEVICE_BUFFERS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -109,7 +120,7 @@ fn live_bytes_follow_this_process_buffers_from_allocation_to_free() {
     );
 
     let gpu = open_device(&library).expect("the device opens through RustEE");
-    let sources = KernelSources::beside(&library).expect("the product directory");
+    let sources = sources(&library);
     let kernels = Arc::new(load(&gpu, &sources).expect("every module compiles and loads"));
     let lanes = open_lane_set(&gpu, 1, 8, 1, 4).expect("the lanes open").lanes;
     let queue = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));

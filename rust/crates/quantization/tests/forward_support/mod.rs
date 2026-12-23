@@ -12,7 +12,7 @@
 )]
 
 use std::f64::consts::TAU;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use euhedral_gpu::cuda::{CudaGpu, CudaModule, CudaQueue};
 use euhedral_gpu::{GpuError, Lane, SharedLanes, StreamOptions, open_shared_lanes};
 use euhedral_graph::{LaneId, Marker, Timeline};
+use euhedral_inference_cuda::launch::images::KernelImages;
 use euhedral_inference_cuda::launch::load::{KernelSources, KernelTable, load};
 use euhedral_inference_cuda::launch::ops::RusteeOps;
 use euhedral_inference_cuda::math::{LaneHandles, MathLibraries};
@@ -50,7 +51,13 @@ pub fn rig() -> Rig {
     let library = CudaLibrary::load(&PathBuf::from(path)).expect("the CUDA library loads");
     let math = MathLibraries::load(&PathBuf::from(math_directory)).expect("the math libraries load");
     let gpu = CudaGpu::open(0).expect("the device opens");
-    let table = load(&gpu, &KernelSources::beside(&library).expect("the kernel sources")).expect("the kernels load");
+    let sources = KernelSources::beside(&library).expect("the kernel sources");
+    // The prebuilt images the build provides, when it does: the kernels of the catalog are not what these tests check.
+    let sources = match test_support::test_setting("euhedral.kernel.images") {
+        Some(manifest) => sources.with_images(KernelImages::read(Path::new(&manifest)).expect("the kernel images")),
+        None => sources,
+    };
+    let table = load(&gpu, &sources).expect("the kernels load");
     let mut modules =
         Modules::<CudaModule>::open(&gpu, ModuleOptions::beside(&library).expect("the product directory"))
             .expect("the compiler gives machine code");
