@@ -113,17 +113,6 @@ fn device_test_carries_the_gpu_and_external_tags() -> Result<(), String> {
 }
 
 #[test]
-fn mixed_test_keeps_its_host_target_and_gains_a_device_one() -> Result<(), String> {
-    let sample = || with_tests("euhedral-inference-engine", &["staging_plan"]);
-    let host = rule(sample(), "staging_plan_test")?;
-    assert!(!host.contains("\"gpu\""), "{host}");
-    let device = rule(sample(), "staging_plan_device_test")?;
-    assert!(device.contains("\"gpu\","), "{device}");
-    assert!(device.contains("\"external\","), "{device}");
-    Ok(())
-}
-
-#[test]
 fn device_table_entry_that_is_not_a_test_of_the_workspace_is_refused() {
     let workspace = Workspace {
         packages: Vec::new(),

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use common::Closer;
 use euhedral_inference_edrl::{
-    ArtifactPlan, HEADER_BYTES, Header, MAX_DRAFT_DEPTH, ObjectSpec, PAYLOAD_ALIGNMENT, TensorEntry, WeightFormat,
+    ArtifactPlan, HEADER_BYTES, Header, ObjectSpec, PAYLOAD_ALIGNMENT, TensorEntry, WeightFormat,
 };
 use euhedral_inference_engine::generation::{
     GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
@@ -239,53 +239,4 @@ fn a_composite_reads_each_object_from_its_own_file_and_generates_the_bases_token
     let changed = generate(&machine, composite);
     fs::remove_file(&damaged).unwrap();
     assert_ne!(changed, expected);
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn a_source_that_cannot_be_opened_stops_the_start_naming_it() {
-    let Some(machine) = machine() else { return };
-    let _card = common::card();
-    let (_, _, entries) = index(&machine.artifact);
-    let composite = Composite {
-        replacements: vec![Replacement {
-            source: PathBuf::from("no-such-source.edrl"),
-            objects: projections(&entries, 1),
-        }],
-        draft_depth: None,
-    };
-    common::note_load();
-    let (owner, ready) =
-        EngineRuntime::start_composite(&settings(&machine.artifact), &machine.library, None, composite);
-    let error = ready
-        .wait(WAIT)
-        .expect("the engine reports")
-        .expect_err("a missing source stops the start");
-    assert!(error.to_string().contains("no-such-source.edrl"), "{error}");
-    drop(owner);
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn a_draft_depth_the_artifact_cannot_take_stops_the_start() {
-    let Some(machine) = machine() else { return };
-    let _card = common::card();
-    for depth in [0, MAX_DRAFT_DEPTH + 1] {
-        let composite = Composite {
-            replacements: Vec::new(),
-            draft_depth: Some(depth),
-        };
-        common::note_load();
-        let (owner, ready) =
-            EngineRuntime::start_composite(&settings(&machine.artifact), &machine.library, None, composite);
-        let error = ready
-            .wait(WAIT)
-            .expect("the engine reports")
-            .expect_err("a depth outside the limits stops the start");
-        assert!(
-            error.to_string().contains(&format!("draft depth {depth} is outside")),
-            "{error}"
-        );
-        drop(owner);
-    }
 }

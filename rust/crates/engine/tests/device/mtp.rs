@@ -46,7 +46,7 @@ use typed::Typed;
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
-use euhedral_inference_settings::{ByteSize, ModelSettings, Settings};
+use euhedral_inference_settings::{ByteSize, GdnPromptRecurrence, ModelSettings, Settings};
 use euhedral_inference_tokenizer::Tokenizer;
 
 /// Rows of a page of the caches.
@@ -539,13 +539,18 @@ struct LongRun {
 }
 
 fn long_run(machine: &Machine, prompt: &[u32], graphs: bool) -> LongRun {
-    // The engine is the test's own: graphs are switched off on it for good, and the first round records them.
-    let _card = common::card();
-    let (owner, runtime) = common::start_engine(&settings(machine, 4096, ByteSize(0)), &machine.library);
-    let depth = runtime.plan().draft_depth;
-    if !graphs {
+    // The run with graphs takes the engine the tests above share; the one without has an engine of its own, which has the
+    // graphs switched off for good and closes at the end.
+    let (_card, owner, runtime) = if graphs {
+        let (card, runtime) = shared_engine(machine);
+        (card, None, runtime)
+    } else {
+        let card = common::card();
+        let (owner, runtime) = common::start_engine(&settings(machine, 4096, ByteSize(0)), &machine.library);
         assert!(runtime.disable_graphs_for_tests());
-    }
+        (card, Some(owner), runtime)
+    };
+    let depth = runtime.plan().draft_depth;
     // A first round records the graphs of the keys it sees twice; the second is the one measured.
     let warm = generate(&runtime, prompt, 256, &[], Speculation::Artifact);
     let recording = generate(&runtime, prompt, 256, &[], Speculation::Artifact);
@@ -557,7 +562,9 @@ fn long_run(machine: &Machine, prompt: &[u32], graphs: bool) -> LongRun {
     let lane = snapshot_lane(&runtime);
     let snapshot = snapshot(&runtime, &lane);
     drop(lane);
-    owner.shutdown(runtime).unwrap();
+    if let Some(owner) = owner {
+        owner.shutdown(runtime).unwrap();
+    }
     LongRun {
         recording,
         snapshot,
@@ -628,4 +635,14 @@ fn captured_mtp_equals_uncaptured() {
         captured.snapshot == plain.snapshot,
         "base pages, MTP pages and GDN state are the same"
     );
+}
+
+/// The full model leaves the same state under the cuts of a plan as under its own, on the engine of the tests above:
+/// the rig tests of `cut_invariance` run the same cuts on four layers; this one keeps the real chunk routes and heads.
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_cut_prompt_leaves_the_state_of_the_uncut_one() {
+    let Some(machine) = machine() else { return };
+    let (_card, runtime) = shared_engine(&machine);
+    crate::cut_invariance::assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, &[1, 65]);
 }

@@ -44,7 +44,7 @@ struct Machine {
     artifact: PathBuf,
     library: PathBuf,
     /// The prompt recurrence the engines of a test run.
-    route: GdnPromptRecurrence,
+    route: Auto<GdnPromptRecurrence>,
 }
 
 fn machine() -> Option<Machine> {
@@ -57,7 +57,7 @@ fn machine() -> Option<Machine> {
     Some(Machine {
         artifact,
         library,
-        route: GdnPromptRecurrence::Rows,
+        route: Auto::Value(GdnPromptRecurrence::Rows),
     })
 }
 
@@ -72,7 +72,7 @@ fn settings_in(machine: &Machine, sequences: u32, cache: ByteSize, format: Auto<
     settings.kernels.graphs.captures_per_view = 8;
     settings.batching.max_sequences = sequences;
     settings.prefix_cache.size = cache;
-    settings.kernels.gdn_prompt_recurrence = Auto::Value(machine.route);
+    settings.kernels.gdn_prompt_recurrence = machine.route;
     settings
 }
 
@@ -81,19 +81,9 @@ fn cold_in(machine: &Machine, format: Auto<KvFormat>) -> (common::Card, Arc<Engi
     common::engine(&settings_in(machine, 1, ByteSize(0), format), &machine.library)
 }
 
-/// Starts the engine with `sequences` sequences and a prefix cache of `cache` bytes (0: off).
+/// Starts an engine of its own with `sequences` sequences and a prefix cache of `cache` bytes (0: off).
 fn start(machine: &Machine, sequences: u32, cache: ByteSize) -> (Closer, Arc<EngineRuntime>) {
-    start_in(machine, sequences, cache, Auto::Auto)
-}
-
-/// [`start`] over an attention cache of `format`.
-fn start_in(
-    machine: &Machine,
-    sequences: u32,
-    cache: ByteSize,
-    format: Auto<KvFormat>,
-) -> (Closer, Arc<EngineRuntime>) {
-    common::start_engine(&settings_in(machine, sequences, cache, format), &machine.library)
+    common::start_engine(&settings_in(machine, sequences, cache, Auto::Auto), &machine.library)
 }
 
 /// The tokens a request that holds a sequence for the length of a test may generate: the test ends it, so it never
@@ -231,28 +221,23 @@ fn cases() -> Vec<(&'static str, Vec<u32>, SamplingConfig, usize)> {
     ]
 }
 
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn a_restored_prefix_gives_the_tokens_of_a_cold_run() {
-    restored_prefix_equals_cold(Auto::Auto, GdnPromptRecurrence::Rows);
-}
-
 /// The captured checkpoint pages and the restore copy move the FP8 rows and scales whole.
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_restored_prefix_gives_the_tokens_of_a_cold_run_over_an_fp8_cache() {
-    restored_prefix_equals_cold(Auto::Value(KvFormat::Fp8), GdnPromptRecurrence::Rows);
+    restored_prefix_equals_cold(Auto::Value(KvFormat::Fp8), Auto::Value(GdnPromptRecurrence::Rows));
 }
 
 /// The checkpoints a prompt leaves lie on the chunked recurrence's grid: a prefix restored from them continues to the
-/// tokens of the uncut cold run.
+/// tokens of the uncut cold run. The recurrence is left at `auto`, which is the chunked one: the cold engine is the one
+/// the `mtp` tests share, and the warm one is theirs with a prefix cache.
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_restored_prefix_gives_the_tokens_of_a_cold_run_under_the_chunked_recurrence() {
-    restored_prefix_equals_cold(Auto::Auto, GdnPromptRecurrence::Chunked);
+    restored_prefix_equals_cold(Auto::Auto, Auto::Auto);
 }
 
-fn restored_prefix_equals_cold(format: Auto<KvFormat>, route: GdnPromptRecurrence) {
+fn restored_prefix_equals_cold(format: Auto<KvFormat>, route: Auto<GdnPromptRecurrence>) {
     let Some(mut machine) = machine() else { return };
     machine.route = route;
     // The cold references: the cache is off.
@@ -268,9 +253,8 @@ fn restored_prefix_equals_cold(format: Auto<KvFormat>, route: GdnPromptRecurrenc
     }
     drop(runtime);
     drop(card);
-    let _card = common::card();
 
-    let (owner, runtime) = start_in(&machine, 1, ByteSize::gib(2), format);
+    let (_card, runtime) = common::engine(&settings_in(&machine, 1, ByteSize::gib(2), format), &machine.library);
     for ((name, prompt, sampling, restored), cold) in cases().iter().zip(&cold) {
         let warm = generate(&runtime, prompt, *sampling);
         assert_eq!(warm.outcome.reason, FinishReason::Length, "{name}");
@@ -284,94 +268,7 @@ fn restored_prefix_equals_cold(format: Auto<KvFormat>, route: GdnPromptRecurrenc
         );
         println!("{name}: restored {restored} tokens, tokens equal the cold run's");
     }
-    owner.shutdown(runtime).expect("the engine shuts down clean");
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn a_request_on_one_sequence_restores_what_another_captured() {
-    let Some(machine) = machine() else { return };
-    let _card = common::card();
-    let (owner, runtime) = start(&machine, 2, ByteSize::gib(2));
-    let shared = prompt(0, LENGTH);
-    let first = generate(&runtime, &shared, SamplingConfig::greedy(0));
-    assert_eq!(first.outcome.cached_prompt_tokens, 0);
-    // A long decode takes the lowest idle sequence (the first, which captured the checkpoints); the next request runs
-    // on the other one.
-    let stop_busy = CancelHandle::default();
-    let busy = submit(
-        &runtime,
-        &prompt(7, 0)[..600],
-        BUSY,
-        SamplingConfig::greedy(0),
-        &stop_busy,
-    )
-    .expect("the long request is admitted");
-    let second = submit(
-        &runtime,
-        &shared,
-        GENERATED,
-        SamplingConfig::greedy(0),
-        &CancelHandle::default(),
-    )
-    .expect("the second sequence takes the request");
-    let second = second.wait(WAIT).expect("the generation reports");
-    assert_eq!(second.outcome.reason, FinishReason::Length);
-    assert_eq!(
-        second.outcome.cached_prompt_tokens, 2560,
-        "restored from the other sequence's capture"
-    );
-    assert_eq!(second.tokens, first.tokens);
-    end_busy(&stop_busy, busy);
-    owner.shutdown(runtime).expect("the engine shuts down clean");
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn a_request_cancelled_while_its_restore_runs_leaves_the_sequence_clean() {
-    let Some(machine) = machine() else { return };
-    let _card = common::card();
-    let (owner, runtime) = start(&machine, 1, ByteSize::gib(2));
-    let shared = prompt(0, LENGTH);
-    let first = generate(&runtime, &shared, SamplingConfig::greedy(0));
-    // The hook cancels the request the moment its restore's job is in flight.
-    let cancel = CancelHandle::default();
-    let armed = Arc::new(AtomicBool::new(false));
-    let target = Arc::new(Mutex::new(None::<CancelHandle>));
-    {
-        let (armed, target) = (Arc::clone(&armed), Arc::clone(&target));
-        runtime.on_copy_admitted_for_tests(move |restore| {
-            if restore
-                && armed.swap(false, Ordering::AcqRel)
-                && let Some(handle) = target.lock().unwrap().as_ref()
-            {
-                handle.cancel();
-            }
-        });
-    }
-    *target.lock().unwrap() = Some(cancel.clone());
-    armed.store(true, Ordering::Release);
-    let cancelled = submit(&runtime, &shared, GENERATED, SamplingConfig::greedy(0), &cancel)
-        .expect("the request is admitted")
-        .wait(WAIT)
-        .expect("the generation reports");
-    assert!(!armed.load(Ordering::Acquire), "the restore's job was admitted");
-    assert_eq!(cancelled.outcome.reason, FinishReason::Cancelled);
-    assert!(
-        cancelled.tokens.is_empty(),
-        "nothing was generated: {:?}",
-        cancelled.tokens
-    );
-    // The lease came back with nothing in flight.
-    let state = runtime
-        .inspect_sequence(|sequence| sequence.in_flight())
-        .expect("the sequence is idle once the request ended");
-    assert_eq!(state, 0, "no quantum or copy still holds the sequence");
-    // The next request on the sequence is unaffected: it restores the same checkpoint and generates the same tokens.
-    let next = generate(&runtime, &shared, SamplingConfig::greedy(0));
-    assert_eq!(next.outcome.cached_prompt_tokens, 2560);
-    assert_eq!(next.tokens, first.tokens);
-    owner.shutdown(runtime).expect("the engine shuts down clean");
+    println!("prefix cache after the cases: {:?}", runtime.prefix_cache_stats());
 }
 
 /// Where the request that runs on a fresh sequence is cancelled.
@@ -385,110 +282,214 @@ enum Point {
     ChunkAdmitted,
 }
 
-/// A request that restores on a sequence no request has used (so its reservation grows the cache, and the page-table
-/// upload reads pinned staging) is cancelled at `point`: the sequence the next request gets back is clean.
-fn cancel_on_a_fresh_sequence(point: Point) {
+/// The hooks of the engine are set once, so the engine gets one of each that dispatches to the cell of the step that runs.
+#[derive(Default)]
+struct Hooks {
+    copy: Arc<Mutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>>,
+    reserved: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    quantum: Arc<Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>>,
+}
+
+impl Hooks {
+    fn install(runtime: &EngineRuntime) -> Hooks {
+        let hooks = Hooks::default();
+        let cell = Arc::clone(&hooks.copy);
+        runtime.on_copy_admitted_for_tests(move |restore| {
+            let hook = cell.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(restore);
+            }
+        });
+        let cell = Arc::clone(&hooks.reserved);
+        runtime.on_restore_reserved_for_tests(move || {
+            let hook = cell.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+        let cell = Arc::clone(&hooks.quantum);
+        runtime.on_quantum_admitted_for_tests(move |start| {
+            let hook = cell.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(start);
+            }
+        });
+        hooks
+    }
+
+    fn clear(&self) {
+        *self.copy.lock().unwrap() = None;
+        *self.reserved.lock().unwrap() = None;
+        *self.quantum.lock().unwrap() = None;
+    }
+}
+
+/// The long requests that hold the lowest `count` sequences until [`release`].
+fn occupy(runtime: &EngineRuntime, count: usize) -> Vec<(CancelHandle, Arc<Handoff<Recording>>)> {
+    (0..count)
+        .map(|index| {
+            let stop = CancelHandle::default();
+            let busy = submit(
+                runtime,
+                &prompt(7 + index as u64, 0)[..600],
+                BUSY,
+                SamplingConfig::greedy(0),
+                &stop,
+            )
+            .expect("the long request is admitted");
+            (stop, busy)
+        })
+        .collect()
+}
+
+fn release(held: Vec<(CancelHandle, Arc<Handoff<Recording>>)>) {
+    for (stop, busy) in held {
+        end_busy(&stop, busy);
+    }
+}
+
+/// Sequences of the lifecycle engine: the fresh ones the cancel points use, one each, and the one that captures.
+const SEQUENCES: u32 = 5;
+
+/// One request captures a prompt's checkpoints on the first sequence of an engine of several; then a request on another
+/// sequence restores them, a request cancelled in the middle of its restore leaves its sequence clean, a request on a
+/// sequence no request has used is cancelled at each of three points of its restore and leaves it clean too, and the
+/// engine closes within its bound while a capture runs. The steps run in this order on one engine: the hooks are set once.
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_restore_cancelled_at_any_point_leaves_its_sequence_clean_and_the_engine_closes_during_a_capture() {
     let Some(machine) = machine() else { return };
     let _card = common::card();
-    let (owner, runtime) = start(&machine, 2, ByteSize::gib(2));
+    let (owner, runtime) = start(&machine, SEQUENCES, ByteSize::gib(2));
+    let hooks = Hooks::install(&runtime);
     let shared = prompt(0, LENGTH);
     let first = generate(&runtime, &shared, SamplingConfig::greedy(0));
     assert_eq!(first.outcome.cached_prompt_tokens, 0);
-    // The long decode takes the first sequence (which captured), so the requests below run on the fresh one.
-    let stop_busy = CancelHandle::default();
-    let busy = submit(
-        &runtime,
-        &prompt(7, 0)[..600],
-        BUSY,
-        SamplingConfig::greedy(0),
-        &stop_busy,
-    )
-    .expect("the long request is admitted");
-    let cancel = CancelHandle::default();
-    let armed = Arc::new(AtomicBool::new(true));
-    let fire = {
-        let (armed, cancel) = (Arc::clone(&armed), cancel.clone());
-        Arc::new(move || {
-            if armed.swap(false, Ordering::AcqRel) {
-                cancel.cancel();
-            }
-        })
-    };
-    match point {
-        Point::Reserved => {
-            let fire = Arc::clone(&fire);
-            runtime.on_restore_reserved_for_tests(move || fire());
-        }
-        Point::JobAdmitted => {
-            let fire = Arc::clone(&fire);
-            runtime.on_copy_admitted_for_tests(move |restore| {
-                if restore {
-                    fire();
+    let fresh = |index: usize| runtime.inspect_sequence_at(index, |sequence| sequence.kv.device_pages());
+    assert_eq!(fresh(1), Some(0), "the second sequence is one no request has used");
+
+    // A long decode takes the lowest idle sequence (the first, which captured the checkpoints); the next request runs on
+    // the second, which restores what the first captured.
+    let held = occupy(&runtime, 1);
+    let second = generate(&runtime, &shared, SamplingConfig::greedy(0));
+    assert_eq!(second.outcome.reason, FinishReason::Length);
+    assert_eq!(
+        second.outcome.cached_prompt_tokens, 2560,
+        "restored from the other sequence's capture"
+    );
+    assert_eq!(second.tokens, first.tokens);
+    release(held);
+
+    // The hook cancels the request the moment its restore's job is in flight.
+    {
+        let cancel = CancelHandle::default();
+        let armed = Arc::new(AtomicBool::new(true));
+        let fire = {
+            let (armed, cancel) = (Arc::clone(&armed), cancel.clone());
+            Arc::new(move |restore: bool| {
+                if restore && armed.swap(false, Ordering::AcqRel) {
+                    cancel.cancel();
                 }
-            });
-        }
-        Point::ChunkAdmitted => {
-            let fire = Arc::clone(&fire);
-            runtime.on_quantum_admitted_for_tests(move |start| {
-                if start == 2560 {
-                    fire();
-                }
-            });
-        }
+            })
+        };
+        *hooks.copy.lock().unwrap() = Some(fire);
+        let cancelled = submit(&runtime, &shared, GENERATED, SamplingConfig::greedy(0), &cancel)
+            .expect("the request is admitted")
+            .wait(WAIT)
+            .expect("the generation reports");
+        hooks.clear();
+        assert!(!armed.load(Ordering::Acquire), "the restore's job was admitted");
+        assert_eq!(cancelled.outcome.reason, FinishReason::Cancelled);
+        assert!(
+            cancelled.tokens.is_empty(),
+            "nothing was generated: {:?}",
+            cancelled.tokens
+        );
+        // The lease came back with nothing in flight.
+        let state = runtime
+            .inspect_sequence(|sequence| sequence.in_flight())
+            .expect("the sequence is idle once the request ended");
+        assert_eq!(state, 0, "no quantum or copy still holds the sequence");
+        // The next request on the sequence is unaffected: it restores the same checkpoint and generates the same tokens.
+        let next = generate(&runtime, &shared, SamplingConfig::greedy(0));
+        assert_eq!(next.outcome.cached_prompt_tokens, 2560);
+        assert_eq!(next.tokens, first.tokens);
     }
-    let cancelled = submit(&runtime, &shared, GENERATED, SamplingConfig::greedy(0), &cancel)
-        .expect("the request is admitted")
-        .wait(WAIT)
-        .expect("the generation reports");
-    assert!(!armed.load(Ordering::Acquire), "{point:?}: the hook ran");
-    assert_eq!(cancelled.outcome.reason, FinishReason::Cancelled, "{point:?}");
-    assert!(cancelled.tokens.is_empty(), "{point:?}: {:?}", cancelled.tokens);
-    // The pinned staging of the reservation may be reused now: a request that runs on the same sequence (the long one
-    // still holds the other) restores the checkpoint and gives the cold run's tokens.
-    let next = generate(&runtime, &shared, SamplingConfig::greedy(0));
-    assert_eq!(next.outcome.cached_prompt_tokens, 2560, "{point:?}");
-    assert_eq!(next.tokens, first.tokens, "{point:?}");
-    end_busy(&stop_busy, busy);
-    owner.shutdown(runtime).expect("the engine shuts down clean");
-}
 
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn a_request_cancelled_before_the_cache_plans_its_restore_leaves_a_fresh_sequence_clean() {
-    cancel_on_a_fresh_sequence(Point::Reserved);
-}
+    // A request that restores on a sequence no request has used (so its reservation grows the cache, and the page-table
+    // upload reads pinned staging) is cancelled at `point`: the sequence the next request gets back is clean. The long
+    // requests hold the sequences before it.
+    for (index, point) in [Point::Reserved, Point::JobAdmitted, Point::ChunkAdmitted]
+        .into_iter()
+        .enumerate()
+    {
+        let fresh_index = index + 2;
+        let held = occupy(&runtime, fresh_index);
+        assert_eq!(
+            fresh(fresh_index),
+            Some(0),
+            "{point:?}: the sequence is one no request has used"
+        );
+        let cancel = CancelHandle::default();
+        let armed = Arc::new(AtomicBool::new(true));
+        let fire = {
+            let (armed, cancel) = (Arc::clone(&armed), cancel.clone());
+            Arc::new(move || {
+                if armed.swap(false, Ordering::AcqRel) {
+                    cancel.cancel();
+                }
+            })
+        };
+        match point {
+            Point::Reserved => {
+                *hooks.reserved.lock().unwrap() = Some(fire);
+            }
+            Point::JobAdmitted => {
+                *hooks.copy.lock().unwrap() = Some(Arc::new(move |restore| {
+                    if restore {
+                        fire();
+                    }
+                }));
+            }
+            Point::ChunkAdmitted => {
+                *hooks.quantum.lock().unwrap() = Some(Arc::new(move |start| {
+                    if start == 2560 {
+                        fire();
+                    }
+                }));
+            }
+        }
+        let cancelled = submit(&runtime, &shared, GENERATED, SamplingConfig::greedy(0), &cancel)
+            .expect("the request is admitted")
+            .wait(WAIT)
+            .expect("the generation reports");
+        hooks.clear();
+        assert!(!armed.load(Ordering::Acquire), "{point:?}: the hook ran");
+        assert_eq!(cancelled.outcome.reason, FinishReason::Cancelled, "{point:?}");
+        assert!(cancelled.tokens.is_empty(), "{point:?}: {:?}", cancelled.tokens);
+        // The pinned staging of the reservation may be reused now: a request that runs on the same sequence (the long
+        // ones still hold the others) restores the checkpoint and gives the cold run's tokens.
+        let next = generate(&runtime, &shared, SamplingConfig::greedy(0));
+        assert_eq!(next.outcome.cached_prompt_tokens, 2560, "{point:?}");
+        assert_eq!(next.tokens, first.tokens, "{point:?}");
+        release(held);
+    }
+    println!("prefix cache after the cancels: {:?}", runtime.prefix_cache_stats());
 
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn a_request_cancelled_as_its_restore_is_admitted_leaves_a_fresh_sequence_clean() {
-    cancel_on_a_fresh_sequence(Point::JobAdmitted);
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn a_request_cancelled_with_its_first_chunk_behind_the_restore_leaves_a_fresh_sequence_clean() {
-    cancel_on_a_fresh_sequence(Point::ChunkAdmitted);
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn closing_the_engine_while_a_capture_runs_ends_within_its_bound() {
-    let Some(machine) = machine() else { return };
-    let _card = common::card();
-    let (owner, runtime) = start(&machine, 1, ByteSize::gib(2));
+    // The close, last: the engine ends with a capture in flight.
     let started = Handoff::new();
     let once = Arc::new(AtomicBool::new(false));
     {
         let (started, once) = (Arc::clone(&started), Arc::clone(&once));
-        runtime.on_copy_admitted_for_tests(move |restore| {
+        *hooks.copy.lock().unwrap() = Some(Arc::new(move |restore| {
             if !restore && !once.swap(true, Ordering::AcqRel) {
                 started.send(());
             }
-        });
+        }));
     }
     let done = submit(
         &runtime,
-        &prompt(0, LENGTH),
+        &prompt(31, 0),
         GENERATED,
         SamplingConfig::greedy(0),
         &CancelHandle::default(),

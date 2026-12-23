@@ -1039,14 +1039,13 @@ const OVERLAP_REPEATS: usize = 20;
 
 /// Checks that the multi-row attention of `m` rows at `start`, on the verification's row-exact route and on the
 /// draft route (the same twins without the row-exact mode), equals `m` one-row attentions bit for bit.
-fn check_row_twins(format: KvFormat, start: u64, m: usize) {
-    let Some(rig) = rig() else { return };
+fn check_row_twins(rig: &Rig, format: KvFormat, start: u64, m: usize) {
     let config = config(vec![LayerType::GatedDeltaNet, LayerType::FullAttention]);
     let (sequence, _retained) = rig.sequence(&config, 1, format, start + m as u64);
     let sequence = Arc::new(sequence);
     let workspace = rig.workspace(&config, 512, 8, &[]);
     let mut rng = Rng(0xdead_beef_cafe_f00d ^ start);
-    fill_cache(&rig, &config, &workspace, &sequence, &mut rng, 0, start);
+    fill_cache(rig, &config, &workspace, &sequence, &mut rng, 0, start);
 
     // The rows of the step: appended once, then attended to by the twins and by the singles.
     let qk = bf16_values(&bf16_bytes(&rng.values(m * ATTENTION_ROW, 1.0)));
@@ -1126,12 +1125,13 @@ fn check_row_twins(format: KvFormat, start: u64, m: usize) {
 #[ignore = "needs a GPU and the native library"]
 fn attention_row_twins_equal_single_rows() {
     let _light = common::light();
+    let Some(rig) = rig() else { return };
     for format in [KvFormat::Nvfp4, KvFormat::Bf16] {
         // Below 2048 keys, the per-head kernel; above, the three-warp one; and a step that crosses 2048.
-        check_row_twins(format, 1000, 5);
-        check_row_twins(format, 2100, 8);
-        check_row_twins(format, 2044, 8);
-        check_row_twins(format, 300, 2);
+        check_row_twins(&rig, format, 1000, 5);
+        check_row_twins(&rig, format, 2100, 8);
+        check_row_twins(&rig, format, 2044, 8);
+        check_row_twins(&rig, format, 300, 2);
     }
 }
 
@@ -1574,6 +1574,7 @@ impl Stage<DenseQuantum> for ReadSelection {
 #[test]
 #[ignore = "needs a GPU and the native library"]
 fn a_completion_edge_after_the_argmax_finds_its_keys_on_the_host() {
+    let _light = common::light();
     let Some(rig) = rig() else { return };
     let config = config(vec![LayerType::GatedDeltaNet, LayerType::FullAttention]);
     let (sequence, _retained) = rig.sequence(&config, 0, KvFormat::Nvfp4, 0);

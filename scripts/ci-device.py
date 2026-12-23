@@ -40,8 +40,8 @@ SMALL_ENGINE_MODULES = ["constraint", "hidden", "reserve", "sampled_mtp"]
 BIG_ENGINE_MODULES = ["generation"]
 LIFECYCLE_ENGINE_MODULES = ["cancel", "capture_fault", "composite", "loader"]
 PREFIX_ENGINE_MODULES = ["mtp", "prefix_mtp", "prefix_restore"]
-# The modules that load the dflash2 artifact (the second model on the card), and the cut-invariance module, which loads it
-# and the RCO one and has a job of its own: each of its tests starts an engine of its own settings.
+# The modules that load the dflash2 artifact (the second model on the card), and the cut-invariance module, which runs on
+# the reduced model of the rig and keeps its job of its own.
 DFLASH2_ENGINE_MODULES = ["dflash2", "prefix_dflash2"]
 CUTS_ENGINE_MODULES = ["cut_invariance"]
 
@@ -60,7 +60,6 @@ GROUPS = {
         ("//rust/crates/tokenizer:real_vocabulary_test", None),
     ],
     "engine-rig": [
-        ("//rust/crates/engine:staging_plan_device_test", None),
         (ENGINE_DEVICE, RIG_MODULES),
     ],
     "engine-small": [(ENGINE_DEVICE, SMALL_ENGINE_MODULES)],

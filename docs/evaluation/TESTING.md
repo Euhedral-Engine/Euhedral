@@ -44,6 +44,14 @@ Stop any serving container before running a device test.
 ### Keeping the suite fast
 
 - Load once, then reuse; an artifact load is several seconds.
+- Take the reduced model first. The rig (`rust/crates/engine/tests/device/rig.rs`) is layers 0 to 3 of the RCO artifact with
+  its heads and the MTP layer, and it takes the chunk, the cache format and the prompt recurrence as options: a test of
+  the cuts, the capture or the batch needs no engine of the whole model. The engine refuses a model of other than 64
+  layers, so a test that needs one of the engine's own starts is a full-model test; keep one of those for each artifact,
+  on an engine another test already starts.
+- Engines are shared by their `Settings` (`common::engine`): tests that ask for equal settings follow each other and
+  start once. A test that needs a hook (the engine takes each once), or a clean cache, starts its own engine, or
+  takes prompts no other test uses.
 - Time before cutting: a scalar CPU reference over the whole model, or a sweep over many row counts, costs far more
   than the check it supports. Keep a representative case for each boundary the test is about, and say in a comment
   why the reduced case still covers it.

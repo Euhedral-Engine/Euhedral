@@ -125,8 +125,8 @@ ring is the smaller of the two that restore without arithmetic.
   - against the FP32 reference the engine (final hidden 1.7%, logits 1.25%) is as close as the BF16 reference (1.7%, 1.2%);
   - its top-16 sets equal the FP32 reference's, and its proposal equals both references'.
 - `dflash2_output_equals_greedy` (`rust/crates/engine/tests/device/dflash2.rs`): DFlash2 generations equal ordinary greedy decode in
-  tokens. No automated check compares the KV and GDN state after a DFlash2 generation. `dflash2_replayed_drafter_graphs_equal_the_eager_run`
-  in the same file checks the captured drafter against the eager one.
+  tokens, and the same test, last, switches the engine's graphs off and checks the captured drafter against the eager one.
+  No automated check compares the KV and GDN state after a DFlash2 generation.
 - `a_prefix_hit_restores_the_drafters_rings_and_drafts_as_a_cold_run` (`rust/crates/engine/tests/device/prefix_dflash2.rs`): a
   restored generation equals a cold one in tokens and verification counts, and the restored drafter rings equal a cold run's. No
   automated check compares the target state, evicts a small cache or cancels a DFlash2 generation.

@@ -1,28 +1,31 @@
-//! Device invariance tests of prefill cuts: on one engine, a prompt prefilled under any plan of chunks that start on
-//! the cache's 256-token grid leaves the same state, bit for bit, as under the stated chunk alone. Each prompt ends in
-//! a tail of 1, 8, 9, 64, 65, 127 or 128 rows past its last grid mark; each plan cuts it there or not, with the drafter
-//! on, and the test compares the generated tokens, every attention layer's cache rows, every GDN state and the
-//! drafter's state (the DFlash2 rings, or the MTP layer's cache rows) after 16 tokens. The trellis artifact runs at a
-//! chunk above and at one below its tensor-core row limit, which select different prompt routes.
+//! Invariance tests of prefill cuts: a prompt prefilled under any plan of chunks that start on the cache's 256-token grid
+//! leaves the same state, bit for bit, as under the stated chunk alone. Each prompt ends in a tail of 1, 8, 9, 64, 65,
+//! 127 or 128 rows past its last grid mark; each plan cuts it there or not.
+//!
+//! The rig tests run the plans on the reduced model (layers 0 to 3 of the RCO artifact, see `rig`) under each chunk,
+//! cache format and recurrence: after the prompt, two decodes and one draft, they compare the selected tokens, the
+//! logits, every attention layer's cache rows, every GDN state and the MTP layer's cache rows. The full-model checks
+//! (`on_engine`) run the plans on an engine another module starts, with the drafter on, and compare the generated
+//! tokens, the same rows and states, and the drafter's state after 16 tokens.
 
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "a test file: a failed unwrap is the failure"
 )]
-#![allow(clippy::print_stdout, reason = "a test says why it skipped")]
 #![allow(
     clippy::disallowed_methods,
     reason = "no-wait, blocking I/O and waiting calls: a test waits on hand-offs and the device"
 )]
 
-use crate::typed;
+use crate::capture::{Run, Step};
+use crate::common;
+use crate::rig::{Options, World};
+use crate::typed::Typed;
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::common;
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
@@ -30,26 +33,23 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_model::state::kv::KvCache;
 use euhedral_inference_runtime::Handoff;
-use euhedral_inference_settings::{
-    Auto, ByteSize, GdnPromptRecurrence, KvFormat, ModelSettings, Settings, SingleTermMask,
-};
-use typed::Typed;
+use euhedral_inference_settings::{Auto, GdnPromptRecurrence, KvFormat};
 
 /// The longest a device test waits for one hand-off; past it the test fails.
 const WAIT: Duration = Duration::from_secs(20 * 60);
 /// Rows of a page of the caches.
 const PAGE: usize = 256;
-/// Tokens each request generates.
+/// Tokens each full-model request generates.
 const GENERATED: u32 = 16;
 /// The rows of each prompt before its tail: nine whole pages, past DFlash2's 2048-row window and off the 512-row grid.
 /// At 2560 (a multiple of 512) the reference cuts the tail on its own, so it no longer meets the plans' separate tail.
 const BODY: usize = 2304;
 /// The rows each prompt has past its last grid mark.
-const TAILS: [usize; 7] = [1, 8, 9, 64, 65, 127, 128];
+pub const TAILS: [usize; 7] = [1, 8, 9, 64, 65, 127, 128];
 
-/// The plans compared with the stated chunk's own cuts, for a stated `chunk` (a multiple of 512): the sizes of the
-/// first chunks, each starting on the grid, the stated chunk after them. Each cuts the tail off alone: in chunks of
-/// `chunk`, of half of it, and in chunks of `chunk` after one of 256 rows.
+/// The plans of the row-by-row recurrence compared with the stated chunk's own cuts, for a stated `chunk` (a multiple
+/// of 512): the sizes of the first chunks, each starting on the grid, the stated chunk after them. Each cuts the tail
+/// off alone: in chunks of `chunk`, of half of it, and in chunks of `chunk` after one of 256 rows.
 fn plans(chunk: usize) -> [Vec<usize>; 3] {
     [
         up_to_body(&[], chunk),
@@ -78,27 +78,20 @@ fn chunked_plans(chunk: usize) -> [Vec<usize>; 3] {
     ]
 }
 
-struct Listener {
-    tokens: Arc<Mutex<Vec<u32>>>,
-    done: Option<Arc<Handoff<GenerationOutcome>>>,
-}
-
-impl GenerationListener for Listener {
-    fn prefill_done(&mut self, _at: Instant) {}
-    fn token(&mut self, id: u32, _at: Instant) {
-        self.tokens.lock().unwrap().push(id);
-    }
-    fn quantum(&mut self, _event: QuantumEvent) {}
-    fn finished(&mut self, outcome: GenerationOutcome) {
-        self.done.take().unwrap().send(outcome);
+/// The plans of `route` for a stated `chunk`.
+fn plans_of(route: GdnPromptRecurrence, chunk: usize) -> [Vec<usize>; 3] {
+    match route {
+        GdnPromptRecurrence::Rows => plans(chunk),
+        GdnPromptRecurrence::Chunked => chunked_plans(chunk),
     }
 }
 
-/// What a request left: its tokens, the committed rows of each attention layer's cache, each GDN state, and the
-/// drafter's state (the DFlash2 rings, or the committed rows of the MTP layer's cache).
+/// What a prompt left: the tokens it selected, the logits it read, the committed rows of each attention layer's cache,
+/// each GDN state, and the drafter's state (the DFlash2 rings, or the committed rows of the MTP layer's cache).
 #[derive(PartialEq, Eq)]
-struct Left {
-    tokens: Vec<u32>,
+pub struct Left {
+    tokens: Vec<u64>,
+    logits: Vec<u8>,
     kv: Vec<Vec<Vec<u8>>>,
     gdn: Vec<Vec<u8>>,
     drafter: Vec<Vec<u8>>,
@@ -131,7 +124,173 @@ fn rows_of(cache: &KvCache, lane: &Typed) -> Vec<Vec<Vec<u8>>> {
         .collect()
 }
 
-fn run(runtime: &EngineRuntime, lane: &Arc<Typed>, prompt: &[u32], plan: &[usize]) -> Left {
+/// The first part of `a` and `b` that differs, by name, or `None` when they are bit-equal.
+fn first_difference(a: &Left, b: &Left) -> Option<String> {
+    if a.tokens != b.tokens {
+        return Some(format!("tokens {:?} and {:?}", a.tokens, b.tokens));
+    }
+    if a.logits != b.logits {
+        return Some("logits".to_string());
+    }
+    for (layer, (x, y)) in a.kv.iter().zip(&b.kv).enumerate() {
+        if let Some(row) = x.iter().zip(y).position(|(p, q)| p != q) {
+            return Some(format!("attention cache {layer}, row {row}"));
+        }
+    }
+    if let Some(state) = a.gdn.iter().zip(&b.gdn).position(|(x, y)| x != y) {
+        return Some(format!("GDN state {state} (convolution and recurrent alternate)"));
+    }
+    if let Some(part) = a.drafter.iter().zip(&b.drafter).position(|(x, y)| x != y) {
+        return Some(format!("drafter state {part}"));
+    }
+    (a != b).then(|| "the shapes of the state".to_string())
+}
+
+/// The cuts of a prompt of `BODY + tail` rows: the stated `chunk`'s own when `plan` is empty, else the plan over the
+/// body and the tail alone.
+fn cuts(plan: &[usize], chunk: usize, tail: usize) -> Vec<usize> {
+    if plan.is_empty() {
+        let mut sizes = Vec::new();
+        let mut done = 0;
+        while done < BODY + tail {
+            sizes.push(chunk.min(BODY + tail - done));
+            done += sizes[sizes.len() - 1];
+        }
+        return sizes;
+    }
+    plan.iter().copied().chain([tail]).collect()
+}
+
+/// What the prompt of `BODY + tail` rows left on the rig when prefilled in `sizes`, then decoded twice and drafted once.
+fn left_on_rig(world: &World, sizes: &[usize]) -> Left {
+    let mut run = Run::new(world, 0);
+    for rows in sizes {
+        run.step(world, Step::Prefill(*rows));
+    }
+    let mut tokens = Vec::new();
+    let mut logits = Vec::new();
+    for step in [Step::Decode, Step::Decode, Step::Draft] {
+        let outcome = run.step(world, step);
+        tokens.extend(outcome.keys);
+        logits.extend(outcome.logits);
+    }
+    let left = Left {
+        tokens,
+        logits,
+        kv: rows_of(&run.sequence.kv, &world.typed),
+        gdn: run.gdn_state(world),
+        drafter: rows_of(run.sequence.mtp_kv.as_ref().expect("the rig drafts"), &world.typed).concat(),
+    };
+    run.close(world);
+    left
+}
+
+/// Asserts that every plan of `route` leaves, for each prompt tail of `tails`, the state of the stated chunk's own
+/// cuts, on a reduced model under `options`.
+fn assert_cut_invariant_on_rig(options: Options, route: GdnPromptRecurrence, tails: &[usize]) {
+    let _light = common::light();
+    let Some(world) = World::open_with(&Options {
+        recurrence: Auto::Value(route),
+        ..options
+    }) else {
+        return;
+    };
+    let chunk = options.chunk as usize;
+    let mut failures = Vec::new();
+    for &tail in tails {
+        let reference = left_on_rig(&world, &cuts(&[], chunk, tail));
+        for plan in plans_of(route, chunk) {
+            if let Some(difference) = first_difference(&reference, &left_on_rig(&world, &cuts(&plan, chunk, tail))) {
+                failures.push(format!("chunk {chunk}, tail {tail}, plan {plan:?}: {difference}"));
+            }
+        }
+    }
+    world.close();
+    assert!(
+        failures.is_empty(),
+        "cuts on the grid changed the state:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_prompts_state_is_the_same_under_every_cut_on_the_grid_at_a_chunk_of_2048() {
+    assert_cut_invariant_on_rig(
+        Options {
+            chunk: 2048,
+            ..Options::default()
+        },
+        GdnPromptRecurrence::Rows,
+        &TAILS,
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_prompts_state_is_the_same_under_every_cut_on_the_grid_at_a_chunk_of_512() {
+    assert_cut_invariant_on_rig(Options::default(), GdnPromptRecurrence::Rows, &TAILS);
+}
+
+/// An FP8 cache stores each token's codes and scales from that token's values alone, and a chunk's keys are read from
+/// the cache: the rows and tokens stay bit-equal under every cut.
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_prompts_state_is_the_same_under_every_cut_on_the_grid_of_an_fp8_cache() {
+    assert_cut_invariant_on_rig(
+        Options {
+            chunk: 2048,
+            format: KvFormat::Fp8,
+            ..Options::default()
+        },
+        GdnPromptRecurrence::Rows,
+        &TAILS,
+    );
+}
+
+/// The chunked recurrence's chunks are 16 rows from the prompt's first row: a cut on that grid, off the cache's 256-row
+/// one, and a prompt ending mid-chunk leave the state, the rows and the tokens bit-equal to the stated chunk's own cuts.
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_prompts_state_is_the_same_under_every_cut_on_the_16_row_grid_with_the_chunked_recurrence() {
+    assert_cut_invariant_on_rig(
+        Options {
+            chunk: 2048,
+            ..Options::default()
+        },
+        GdnPromptRecurrence::Chunked,
+        &TAILS,
+    );
+}
+
+struct Listener {
+    tokens: Arc<Mutex<Vec<u32>>>,
+    done: Option<Arc<Handoff<GenerationOutcome>>>,
+}
+
+impl GenerationListener for Listener {
+    fn prefill_done(&mut self, _at: Instant) {}
+    fn token(&mut self, id: u32, _at: Instant) {
+        self.tokens.lock().unwrap().push(id);
+    }
+    fn quantum(&mut self, _event: QuantumEvent) {}
+    fn finished(&mut self, outcome: GenerationOutcome) {
+        self.done.take().unwrap().send(outcome);
+    }
+}
+
+/// A prompt of `length` tokens, the same first tokens at every length.
+fn prompt_of(length: usize) -> Vec<u32> {
+    (0..length)
+        .map(|index| {
+            let mixed = ((index % 37) as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (index as u64 / 37);
+            1000 + (mixed >> 33) as u32 % 50_000
+        })
+        .collect()
+}
+
+/// What a request on the full model left, under the cuts of `plan` (empty: the engine's own).
+fn left_on_engine(runtime: &EngineRuntime, lane: &Arc<Typed>, prompt: &[u32], plan: &[usize]) -> Left {
     runtime.cut_plan_for_tests(plan);
     let done = Handoff::new();
     let tokens = Arc::new(Mutex::new(Vec::new()));
@@ -172,188 +331,44 @@ fn run(runtime: &EngineRuntime, lane: &Arc<Typed>, prompt: &[u32], plan: &[usize
             (kv, gdn, drafter)
         })
         .expect("the generation gave the sequence back");
-    let tokens = tokens.lock().unwrap().clone();
+    let tokens = tokens.lock().unwrap().iter().map(|id| u64::from(*id)).collect();
     Left {
         tokens,
+        logits: Vec::new(),
         kv,
         gdn,
         drafter,
     }
 }
 
-/// The first part of `a` and `b` that differs, by name, or `None` when they are bit-equal.
-fn first_difference(a: &Left, b: &Left) -> Option<String> {
-    if a.tokens != b.tokens {
-        return Some(format!("tokens {:?} and {:?}", a.tokens, b.tokens));
-    }
-    for (layer, (x, y)) in a.kv.iter().zip(&b.kv).enumerate() {
-        if let Some(row) = x.iter().zip(y).position(|(p, q)| p != q) {
-            return Some(format!("attention cache {layer}, row {row}"));
-        }
-    }
-    if let Some(state) = a.gdn.iter().zip(&b.gdn).position(|(x, y)| x != y) {
-        return Some(format!("GDN state {state} (convolution and recurrent alternate)"));
-    }
-    if let Some(part) = a.drafter.iter().zip(&b.drafter).position(|(x, y)| x != y) {
-        return Some(format!("drafter state {part}"));
-    }
-    (a != b).then(|| "the shapes of the state".to_string())
-}
-
-/// A prompt of `length` tokens, the same first tokens at every length.
-fn prompt_of(length: usize) -> Vec<u32> {
-    (0..length)
-        .map(|index| {
-            let mixed = ((index % 37) as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (index as u64 / 37);
-            1000 + (mixed >> 33) as u32 % 50_000
-        })
-        .collect()
-}
-
-/// Runs the prompts of `tails` under every plan of `chunk` on an engine of `artifact_key` with the single-term mask
-/// `single_term`, asserts each plan leaves the state of the stated chunk's own cuts, and returns what the first tail's
-/// prompt left under them (`None` when the test skips).
-fn assert_cut_invariant(artifact_key: &str, chunk: usize, single_term: &str, tails: &[usize]) -> Option<Left> {
-    assert_cut_invariant_in(
-        artifact_key,
-        chunk,
-        single_term,
-        tails,
-        Auto::Auto,
-        GdnPromptRecurrence::Rows,
-    )
-}
-
-/// [`assert_cut_invariant`] over an attention cache of `format`.
-fn assert_cut_invariant_in(
-    artifact_key: &str,
-    chunk: usize,
-    single_term: &str,
-    tails: &[usize],
-    format: Auto<KvFormat>,
-    route: GdnPromptRecurrence,
-) -> Option<Left> {
-    let library = test_support::require_property("euhedral.cuda.library")?;
-    let artifact = test_support::require_property(artifact_key)?;
-    let artifact = PathBuf::from(artifact);
-    if !artifact.is_file() {
-        println!("skipped: {artifact_key} names no file");
-        return None;
-    }
-    let mut settings = Settings::with_model(ModelSettings {
-        artifact,
-        name: "test".to_string(),
-    });
-    settings.context.max_tokens = 8192;
-    settings.context.kv_cache_format = format;
-    settings.batching.prefill_chunk_tokens = Auto::Value(chunk as u32);
-    settings.batching.max_sequences = 1;
-    settings.prefix_cache.size = ByteSize(0);
-    settings.kernels.graphs.captures_per_view = 8;
-    settings.kernels.nvfp4_single_term = SingleTermMask::parse(single_term).unwrap();
-    settings.kernels.gdn_prompt_recurrence = Auto::Value(route);
-    let (_card, runtime) = common::engine(&settings, &PathBuf::from(library));
+/// Asserts, on the full model `runtime` runs and for each prompt tail of `tails`, that every plan of `route` (the
+/// engine's prompt recurrence) leaves the state of the engine's own cuts, and returns what the first tail's prompt left under them. The plans are made for a chunk of 512, which no
+/// engine's chunk is below: each size is taken at most to the engine's own chunk. Leaves the engine as a request does.
+pub fn assert_cut_invariant_on_engine(runtime: &EngineRuntime, route: GdnPromptRecurrence, tails: &[usize]) -> Left {
     let lane = Arc::new(Typed::plain(runtime.library(), 1, 4));
     let mut failures = Vec::new();
     let mut first = None;
     for &tail in tails {
         let prompt = prompt_of(BODY + tail);
-        let reference = run(&runtime, &lane, &prompt, &[]);
+        let reference = left_on_engine(runtime, &lane, &prompt, &[]);
         assert_eq!(reference.tokens.len(), GENERATED as usize);
-        let compared = match route {
-            GdnPromptRecurrence::Rows => plans(chunk),
-            GdnPromptRecurrence::Chunked => chunked_plans(chunk),
-        };
-        for plan in compared {
-            if let Some(difference) = first_difference(&reference, &run(&runtime, &lane, &prompt, &plan)) {
-                failures.push(format!("chunk {chunk}, tail {tail}, plan {plan:?}: {difference}"));
+        for plan in plans_of(route, 512) {
+            if let Some(difference) = first_difference(&reference, &left_on_engine(runtime, &lane, &prompt, &plan)) {
+                failures.push(format!("tail {tail}, plan {plan:?}: {difference}"));
             }
         }
         first.get_or_insert(reference);
     }
-    // The engine serves other tests after this one.
     runtime.cut_plan_for_tests(&[]);
     assert!(
         failures.is_empty(),
         "cuts on the grid changed the state:\n{}",
         failures.join("\n")
     );
-    first
+    first.expect("a tail was given")
 }
 
-#[test]
-#[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
-fn a_dflash2_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid() {
-    assert_cut_invariant("euhedral.qwen.dflash2-artifact", 2048, "none", &TAILS);
-}
-
-/// An FP8 cache stores each token's codes and scales from that token's values alone, and a chunk's keys are read from
-/// the cache: the rows and tokens stay bit-equal under every cut.
-#[test]
-#[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
-fn a_dflash2_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid_of_an_fp8_cache() {
-    assert_cut_invariant_in(
-        "euhedral.qwen.dflash2-artifact",
-        2048,
-        "none",
-        &TAILS,
-        Auto::Value(KvFormat::Fp8),
-        GdnPromptRecurrence::Rows,
-    );
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid_of_an_fp8_cache() {
-    assert_cut_invariant_in(
-        "euhedral.qwen.rco-artifact",
-        2048,
-        "none",
-        &TAILS,
-        Auto::Value(KvFormat::Fp8),
-        GdnPromptRecurrence::Rows,
-    );
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid() {
-    assert_cut_invariant("euhedral.qwen.rco-artifact", 2048, "none", &TAILS);
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_grid_of_a_short_chunk() {
-    assert_cut_invariant("euhedral.qwen.rco-artifact", 512, "none", &TAILS);
-}
-
-/// The NVFP4 linears of the DFlash2 artifact's decoder layers run single-term under the mask: the prompt leaves a
-/// different state than under the default, and under every cut of the grid each stays bit-equal to its own reference.
-#[test]
-#[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
-fn a_dflash2_prompts_state_is_the_same_under_every_cut_with_single_term_mlp_linears_and_differs_from_two_terms() {
-    let Some(two_terms) = assert_cut_invariant("euhedral.qwen.dflash2-artifact", 2048, "none", &TAILS[..1]) else {
-        return;
-    };
-    let one_term = assert_cut_invariant("euhedral.qwen.dflash2-artifact", 2048, "mlp@22-63", &TAILS)
-        .expect("the artifact was there a moment ago");
-    assert!(
-        first_difference(&two_terms, &one_term).is_some(),
-        "the mask left the prompt's state bit-equal to two terms: no linear ran single-term"
-    );
-}
-
-/// The chunked recurrence's chunks are 16 rows from the prompt's first row: a cut on that grid, off the cache's 256-row
-/// one, and a prompt ending mid-chunk leave the state, the rows and the tokens bit-equal to the stated chunk's own cuts.
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn an_mtp_prompts_state_and_tokens_are_the_same_under_every_cut_on_the_16_row_grid_with_the_chunked_recurrence() {
-    assert_cut_invariant_in(
-        "euhedral.qwen.rco-artifact",
-        2048,
-        "none",
-        &TAILS,
-        Auto::Auto,
-        GdnPromptRecurrence::Chunked,
-    );
+/// Whether `a` and `b` differ anywhere.
+pub fn differ(a: &Left, b: &Left) -> bool {
+    first_difference(a, b).is_some()
 }

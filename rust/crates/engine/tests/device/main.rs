@@ -41,6 +41,8 @@ mod prefix_mtp;
 mod prefix_restore;
 mod reserve;
 mod retire;
+#[path = "rig.rs"]
+mod rig;
 mod sampled_mtp;
 mod stages;
 mod state;

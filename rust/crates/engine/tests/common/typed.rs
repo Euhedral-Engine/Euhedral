@@ -65,9 +65,13 @@ impl Typed {
 
     /// Opens `total` lanes of `ring` markers each, none reserved, with ids from 0: for a test that picks each lane's use.
     pub fn plain(library: &Arc<CudaLibrary>, total: usize, ring: usize) -> Typed {
+        Typed::plain_in(library, total, ring, &Settings::with_model(ModelSettings::default()))
+    }
+
+    /// As `plain`, with the kernels loaded under `settings`.
+    pub fn plain_in(library: &Arc<CudaLibrary>, total: usize, ring: usize, settings: &Settings) -> Typed {
         let gpu = open_device(library).expect("the device opens through RustEE");
-        let settings = Settings::with_model(ModelSettings::default());
-        let sources = kernel_sources(library, &settings).expect("kernel sources");
+        let sources = kernel_sources(library, settings).expect("kernel sources");
         let kernels = Arc::new(load(&gpu, &sources).expect("the kernels load"));
         let options = StreamOptions {
             markers: ring as u32,
