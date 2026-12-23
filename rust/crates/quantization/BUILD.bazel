@@ -470,7 +470,9 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//rust:gptq_fixture",
+    ],
     deps = [
         ":euhedral_inference_quantization",
         "//rust/crates/cuda:euhedral_inference_cuda",
@@ -1637,7 +1639,9 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "//rust:gptq_fixture",
+    ],
     deps = [
         ":euhedral_inference_quantization",
         "//rust/crates/cuda:euhedral_inference_cuda",

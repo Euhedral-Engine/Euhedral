@@ -10,6 +10,7 @@
 //! has a slot claimed but not yet published hides what is behind it, so a look that finds nothing is not a reason to
 //! look again until `signals` moves: the publisher of that slot counts it when it lands.
 
+use std::any::Any;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -27,12 +28,94 @@ use euhedral_inference_runtime::HostRuntime;
 use super::chunk::ChunkScore;
 use euhedral_inference_quantization::kernels::{ModuleOptions, Modules};
 use euhedral_inference_quantization::score::device::{
-    Finished, Geometry, ScoreError, ScoreKernels, ScoreLane, ScoreRow,
+    Finished, Geometry, Refused, ScoreError, ScoreKernels, ScoreLane, ScoreRow,
 };
 use euhedral_inference_quantization::score::summary::FIELDS;
 
 /// The jobs and lanes a queue holds per chunk of storage.
 const CHUNK: usize = 64;
+
+/// A group that ended: the lane, free again, the values of every row ([`FIELDS`] each) or why the group failed, and
+/// what the group's memory is held by, which the scorer drops last.
+pub struct GroupEnd<L> {
+    pub lane: L,
+    pub result: Result<Vec<f64>, String>,
+    pub held: Box<dyn Any + Send>,
+}
+
+impl<L> Debug for GroupEnd<L> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("GroupEnd")
+            .field("result", &self.result)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A group that did not start: the lane comes back untouched.
+pub struct Refusal<L> {
+    pub lane: L,
+    pub why: String,
+}
+
+impl<L> Debug for Refusal<L> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("Refusal")
+            .field("why", &self.why)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the scorer needs of the lane it scores on: the rows of a group, scoring one, and closing.
+pub trait GroupLane: Sized + Send + 'static {
+    /// The most rows one group holds.
+    fn group(&self) -> usize;
+
+    /// Starts scoring `rows` and returns at once; `done` runs, in the frame that retires the group, with the lane and
+    /// [`FIELDS`] values for each row, or the failure. `Err` when the group did not start.
+    fn score(self, rows: Vec<ScoreRow>, done: Box<dyn FnOnce(GroupEnd<Self>) + Send>)
+    -> Result<(), Box<Refusal<Self>>>;
+
+    /// Waits for the lane's work and frees its memory.
+    fn close(self);
+}
+
+impl GroupLane for ScoreLane {
+    fn group(&self) -> usize {
+        self.geometry().group
+    }
+
+    fn score(
+        self,
+        rows: Vec<ScoreRow>,
+        done: Box<dyn FnOnce(GroupEnd<Self>) + Send>,
+    ) -> Result<(), Box<Refusal<Self>>> {
+        ScoreLane::score(
+            self,
+            rows,
+            Box::new(move |finished: Finished| {
+                let Finished { lane, scratch, result } = finished;
+                done(GroupEnd {
+                    lane,
+                    result: result.map_err(|error| error.to_string()),
+                    held: Box::new(scratch),
+                });
+            }),
+        )
+        .map_err(|refused| {
+            let Refused { lane, error } = *refused;
+            Box::new(Refusal {
+                lane,
+                why: error.to_string(),
+            })
+        })
+    }
+
+    fn close(self) {
+        ScoreLane::close(self);
+    }
+}
 
 /// One row of one chunk.
 pub(crate) struct Job {
@@ -41,19 +124,19 @@ pub(crate) struct Job {
     pub(crate) row: ScoreRow,
 }
 
-struct Hub {
+struct Hub<L> {
     /// The lane, while it is here: it is away while a group runs.
-    lane: Option<ScoreLane>,
+    lane: Option<L>,
     jobs: Consumer<Job, Single>,
-    returned: Consumer<ScoreLane, Single>,
+    returned: Consumer<L, Single>,
 }
 
 /// Scores rows on a lane, in groups.
-pub struct Scorer {
+pub struct Scorer<L: GroupLane = ScoreLane> {
     group: usize,
-    hub: ClaimCell<Hub>,
+    hub: ClaimCell<Hub<L>>,
     jobs: Producer<Job, Multi>,
-    returned: Producer<ScoreLane, Multi>,
+    returned: Producer<L, Multi>,
     signals: AtomicUsize,
     /// Why the lane can score no more, once a group has failed: its staging may still be written by that group.
     poisoned: OnceLock<String>,
@@ -61,7 +144,7 @@ pub struct Scorer {
     _open: Option<(Arc<CudaGpu>, Arc<LanePool>)>,
 }
 
-impl Debug for Scorer {
+impl<L: GroupLane> Debug for Scorer<L> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("Scorer")
@@ -71,29 +154,6 @@ impl Debug for Scorer {
 }
 
 impl Scorer {
-    /// A scorer over `lane`.
-    pub fn new(lane: ScoreLane) -> Arc<Scorer> {
-        Scorer::with(lane, None)
-    }
-
-    fn with(lane: ScoreLane, open: Option<(Arc<CudaGpu>, Arc<LanePool>)>) -> Arc<Scorer> {
-        let group = lane.geometry().group;
-        let (jobs, returned) = (MpscQueue::<Job>::new(CHUNK), MpscQueue::<ScoreLane>::new(CHUNK));
-        Arc::new(Scorer {
-            group,
-            hub: ClaimCell::new(Hub {
-                lane: Some(lane),
-                jobs: jobs.consumer(),
-                returned: returned.consumer(),
-            }),
-            jobs: jobs.producer(),
-            returned: returned.producer(),
-            signals: AtomicUsize::new(0),
-            poisoned: OnceLock::new(),
-            _open: open,
-        })
-    }
-
     /// Opens a lane of its own on the engine's device, compiles the score kernel and has `host` deliver the lane's
     /// retirements; a graceful close of `host` waits for the groups in flight. Waits for the compiler: call it at
     /// startup, once the engine is ready.
@@ -114,6 +174,31 @@ impl Scorer {
         let chains = chain_pool(host, &gpu, &pool, 1).map_err(|error| ScoreError::Request(error.to_string()))?;
         let lane = ScoreLane::new(stream, kernels, library, geometry, chains)?;
         Ok(Scorer::with(lane, Some((gpu, pool))))
+    }
+}
+
+impl<L: GroupLane> Scorer<L> {
+    /// A scorer over `lane`.
+    pub fn new(lane: L) -> Arc<Scorer<L>> {
+        Scorer::with(lane, None)
+    }
+
+    fn with(lane: L, open: Option<(Arc<CudaGpu>, Arc<LanePool>)>) -> Arc<Scorer<L>> {
+        let group = lane.group();
+        let (jobs, returned) = (MpscQueue::<Job>::new(CHUNK), MpscQueue::<L>::new(CHUNK));
+        Arc::new(Scorer {
+            group,
+            hub: ClaimCell::new(Hub {
+                lane: Some(lane),
+                jobs: jobs.consumer(),
+                returned: returned.consumer(),
+            }),
+            jobs: jobs.producer(),
+            returned: returned.producer(),
+            signals: AtomicUsize::new(0),
+            poisoned: OnceLock::new(),
+            _open: open,
+        })
     }
 
     /// Offers a row to the scorer. Never waits.
@@ -170,7 +255,7 @@ impl Scorer {
     }
 
     /// Starts `jobs` on `lane`. Returns true when the lane went back at once, so the caller looks again.
-    fn start(self: &Arc<Self>, lane: ScoreLane, jobs: Vec<Job>) -> bool {
+    fn start(self: &Arc<Self>, lane: L, jobs: Vec<Job>) -> bool {
         if let Some(why) = self.poisoned.get() {
             for job in &jobs {
                 job.chunk.fail(why.clone());
@@ -182,8 +267,12 @@ impl Scorer {
             jobs.into_iter().map(|job| (job.row, (job.chunk, job.step))).unzip();
         let held: Vec<Arc<ChunkScore>> = owners.iter().map(|(chunk, _)| Arc::clone(chunk)).collect();
         let scorer = Arc::clone(self);
-        let done = Box::new(move |finished: Finished| {
-            let Finished { lane, scratch, result } = finished;
+        let done = Box::new(move |ended: GroupEnd<L>| {
+            let GroupEnd {
+                lane,
+                result,
+                held: memory,
+            } = ended;
             match result {
                 Ok(values) => {
                     for ((chunk, step), row) in owners.iter().zip(values.as_chunks::<FIELDS>().0) {
@@ -202,12 +291,12 @@ impl Scorer {
             scorer.pump();
             // The rows' chunks end when the last of these lets go, after the lane is back.
             drop(owners);
-            drop(scratch);
+            drop(memory);
         });
         match lane.score(rows, done) {
             Ok(()) => false,
             Err(refused) => {
-                let why = format!("scoring a group of rows: {}", refused.error);
+                let why = format!("scoring a group of rows: {}", refused.why);
                 let _ = self.poisoned.set(why.clone());
                 for chunk in &held {
                     chunk.fail(why.clone());
@@ -218,7 +307,7 @@ impl Scorer {
         }
     }
 
-    fn give_back(&self, lane: ScoreLane) {
+    fn give_back(&self, lane: L) {
         // The queue is unbounded: it refuses only when it is closed, with the scorer.
         if self.returned.offer(lane).is_ok() {
             self.signals.fetch_add(1, Ordering::SeqCst);

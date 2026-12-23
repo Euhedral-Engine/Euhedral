@@ -6,7 +6,8 @@
       failure. BAZEL_FLAGS (split like a shell line) is added to every invocation. The run fails when Bazel fails, when a
       target ran no test, or when a test printed `skipped:` and the line names none of ALLOWED_SKIPS.
   ci-device.py check
-      Fails unless every module of the engine's device binary is in exactly one engine group.
+      Fails unless every module of the engine's device binary is in exactly one engine group, and unless every Bazel target
+      tagged `gpu` is in a group or in LEFT_OUT (and none is in both).
   ci-device.py groups
       Prints the groups and their targets.
   ci-device.py labels
@@ -25,6 +26,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CRATES = ROOT / "rust/crates"
 ENGINE_DEVICE = "//rust/crates/engine:device_test"
 ENGINE_MODULES = ROOT / "rust/crates/engine/tests/device/main.rs"
 
@@ -52,6 +54,17 @@ GROUPS = {
         ("//rust/crates/cuda:math_gpu_test", None),
         ("//rust/crates/quantization:kernels_gpu_test", None),
     ],
+    # The quantization kernels' numbers, on the card with the CUDA math libraries and the GPTQ fixture.
+    "quantization": [
+        ("//rust/crates/quantization:gptq_gpu_test", None),
+        ("//rust/crates/quantization:trellis_gpu_test", None),
+        ("//rust/crates/quantization:trellis_quantizer_gpu_test", None),
+        ("//rust/crates/quantization:training_gpu_test", None),
+        ("//rust/crates/quantization:drafter_gpu_test", None),
+        ("//rust/crates/quantization:train_lane_gpu_test", None),
+        ("//rust/crates/quantization:score_gpu_test", None),
+        ("//rust/crates/quantization:calibrate_gpu_test", None),
+    ],
     "servers": [
         ("//rust/crates/api-server:engine_constraint_device_test", None),
         ("//rust/crates/api-server:engine_device_test", None),
@@ -69,6 +82,20 @@ GROUPS = {
     "engine-prefix": [(ENGINE_DEVICE, PREFIX_ENGINE_MODULES)],
     "engine-draft": [(ENGINE_DEVICE, DFLASH2_ENGINE_MODULES)],
     "engine-cuts": [(ENGINE_DEVICE, CUTS_ENGINE_MODULES)],
+}
+
+# The Bazel targets tagged `gpu` that no group runs, each with its reason.
+LEFT_OUT = {
+    "//rust/crates/quantization:trellis_range_gpu_test": (
+        "checks that a real artifact's activations fit FP16: it needs the BF16 checkpoint and calibration tokens, and "
+        "runs when an artifact is calibrated"
+    ),
+    "//rust/crates/quantization:forward_gpu_test": (
+        "its rig compiles all 16 engine modules for each test (about 89 s), and four of its six tests need a "
+        "checkpoint CI does not hold"
+    ),
+    "//rust/crates/eval:generate_gpu_test": "loads the 27B model for two assertions that an engine device test can make",
+    "//rust/crates/eval:reference_gpu_test": "loads the 27B model; the file and resume behavior is a host test",
 }
 
 # A test that prints `skipped:` (or `skipped,` after what it skipped) did not run. These lines are expected: two
@@ -154,6 +181,28 @@ def run(group):
         run_target(label, modules)
 
 
+def gpu_targets(crates=None):
+    """The labels of the Bazel targets tagged `gpu`, read from the BUILD files under `crates`."""
+    found = set()
+    for build in sorted((crates or CRATES).glob("*/BUILD.bazel")):
+        for rule in re.findall(r"^\w+\(\n(.*?)^\)", build.read_text(), re.MULTILINE | re.DOTALL):
+            tags = re.search(r"^    tags = \[(.*?)\]", rule, re.MULTILINE | re.DOTALL)
+            name = re.search(r'^    name = "([^"]+)"', rule, re.MULTILINE)
+            if tags and name and '"gpu"' in tags.group(1):
+                found.add(f"//rust/crates/{build.parent.name}:{name.group(1)}")
+    return found
+
+
+def target_problems(targets, groups, left_out):
+    """Why the `gpu` `targets` are not all accounted for, one line each: a target in no group and not left out, a target
+    both in a group and left out, and a left-out label that is no `gpu` target."""
+    grouped = {label for entries in groups.values() for label, _ in entries}
+    found = [f"{label} is tagged gpu and is in no group and not in LEFT_OUT" for label in sorted(targets - grouped - set(left_out))]
+    found += [f"{label} is in a group and in LEFT_OUT" for label in sorted(grouped & set(left_out))]
+    found += [f"LEFT_OUT names {label}, which is no target tagged gpu" for label in sorted(set(left_out) - targets)]
+    return found
+
+
 def check():
     claimed = {}
     for name in ("engine-rig", "engine-small", "engine-big", "engine-lifecycle", "engine-prefix", "engine-draft", "engine-cuts"):
@@ -168,6 +217,9 @@ def check():
             f"ci-device.py: modules in no engine group: {sorted(declared - set(claimed))}; "
             f"groups naming no module: {sorted(set(claimed) - declared)}"
         )
+    found = target_problems(gpu_targets(), GROUPS, LEFT_OUT)
+    if found:
+        sys.exit("\n".join(f"ci-device.py: {why}" for why in found))
 
 
 def main():

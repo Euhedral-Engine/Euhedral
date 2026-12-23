@@ -609,30 +609,6 @@ fn a_factor_from_another_lane_is_refused() {
 
 #[test]
 #[ignore = "needs a GPU, the native library, the math libraries and the bundled NVRTC"]
-fn a_chain_that_cannot_arm_keeps_its_staging_until_a_retirement_is_confirmed() {
-    let p = problem();
-    let mut rig = rig(GptqSettings::default());
-    let hessian = rig.upload(&floats(&p.h));
-    assert_eq!(rig.pinned.allocated_bytes(), 0);
-    // The chain's retirement is refused after it enqueued its copies.
-    rig.block_arming();
-    let failed = rig.factor(&hessian, p.k, p.damp, false);
-    assert!(matches!(failed, Err(GptqError::Gpu(_))), "{failed:?}");
-    assert_eq!(rig.unsettled(), 1);
-    assert!(rig.pinned.allocated_bytes() > 0, "the chain took staging");
-    assert_eq!(
-        rig.pinned.held_bytes(),
-        0,
-        "the staging went back to the pool while its download was still queued"
-    );
-    // The next chain's confirmed retirement is behind the queued work: the staging is released then.
-    rig.factor(&hessian, p.k, p.damp, false).unwrap();
-    assert_eq!(rig.unsettled(), 0);
-    assert!(rig.pinned.held_bytes() > 0, "the staging came back to the pool");
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library, the math libraries and the bundled NVRTC"]
 fn a_step_refused_for_a_short_pinned_claim_allocates_no_pinned_memory() {
     let p = problem();
     let mut rig = rig(GptqSettings::default());

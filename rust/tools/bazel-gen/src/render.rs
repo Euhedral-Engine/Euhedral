@@ -13,6 +13,12 @@ const EXTRA_DATA: &[(&str, &str, &str)] = &[
     ("euhedral-inference-settings", "example", "//:config_example"),
     ("euhedral-inference-bench", "config", "//rust:benchmark_configs"),
     ("euhedral-inference-quantization", "npy_npz", "//rust:gptq_fixture"),
+    ("euhedral-inference-quantization", "gptq_gpu", "//rust:gptq_fixture"),
+    (
+        "euhedral-inference-quantization",
+        "calibrate_gpu",
+        "//rust:gptq_fixture",
+    ),
     ("euhedral-inference-engine", "device", "//rust:chat_corpus"),
 ];
 

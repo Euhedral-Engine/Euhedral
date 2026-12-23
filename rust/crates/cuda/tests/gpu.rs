@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use euhedral_graph::LaneId;
 use euhedral_inference_cuda::lanes::{LaneTable, open_device, open_lane_set};
-use euhedral_inference_cuda::launch::load::{KernelSources, load};
+use euhedral_inference_cuda::launch::load::KernelTable;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, HostWeightsArena, PinnedBuffer, PinnedPool};
 
 /// Held by each test that allocates device buffers: `DeviceBuffer::live_bytes` counts the whole process, so no other test
@@ -78,10 +78,20 @@ fn alloc_copy_roundtrip() {
     assert_eq!(arena.as_ptr() as usize % (2 << 20), 0, "2 MiB aligned");
     // SAFETY: no kernel reads the arena.
     assert_ne!(unsafe { arena.device_address() }.expect("mapped").get(), 0);
+
+    #[cfg(feature = "test-oracles")]
+    {
+        assert!(!library.exact_numerics_for_tests(true), "relaxed is the default");
+        assert!(
+            library.exact_numerics_for_tests(false),
+            "the switch returns the previous selection"
+        );
+    }
 }
 
 #[test]
-#[ignore = "needs a GPU, the native library and NVRTC"]
+#[ignore = "needs a GPU and the native library"]
+#[cfg(feature = "test-oracles")]
 fn live_bytes_follow_this_process_buffers_from_allocation_to_free() {
     const SIZE: usize = 4 << 20;
     let Some(library) = library() else { return };
@@ -109,8 +119,7 @@ fn live_bytes_follow_this_process_buffers_from_allocation_to_free() {
     );
 
     let gpu = open_device(&library).expect("the device opens through RustEE");
-    let sources = KernelSources::beside(&library).expect("the product directory");
-    let kernels = Arc::new(load(&gpu, &sources).expect("every module compiles and loads"));
+    let kernels = Arc::new(KernelTable::all_unavailable(false));
     let lanes = open_lane_set(&gpu, 1, 8, 1, 4).expect("the lanes open").lanes;
     let queue = Arc::clone(lanes.pool.lane(LaneId(0)).expect("lane 0"));
     let table = LaneTable::new(lanes.pool, kernels, Arc::clone(&library)).expect("distinct queues");
@@ -131,15 +140,6 @@ fn live_bytes_follow_this_process_buffers_from_allocation_to_free() {
         base,
         "the stream-ordered free returns the count to where it was"
     );
-}
-
-#[test]
-#[ignore = "needs a GPU and the native library"]
-#[cfg(feature = "test-oracles")]
-fn exact_numerics_switch_returns_the_previous_selection() {
-    let Some(library) = library() else { return };
-    assert!(!library.exact_numerics_for_tests(true), "relaxed is the default");
-    assert!(library.exact_numerics_for_tests(false));
 }
 
 #[test]

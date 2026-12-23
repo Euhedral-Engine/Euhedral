@@ -232,3 +232,44 @@ fn a_pool_that_refuses_the_retirement_ends_the_chain_with_the_failure_and_parks_
     assert_eq!(rig.parts.as_mut().unwrap().unsettled().len(), 1, "the state is parked");
     assert_eq!(dropped.load(Ordering::SeqCst), 0, "work may still use it");
 }
+
+fn lane_stream() -> FakeStream {
+    let (_, mut streams) = FakeGpu::new()
+        .open_lanes(&["settle"], StreamOptions::default())
+        .unwrap();
+    streams.remove(0)
+}
+
+#[test]
+fn a_settle_runs_its_before_wait_while_the_state_is_parked_then_releases_it() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let mut unsettled = Unsettled::default();
+    unsettled.park(Box::new(Probe(Arc::clone(&dropped))));
+    let (seen, calls) = (Arc::clone(&dropped), Arc::new(AtomicUsize::new(0)));
+    let counted = Arc::clone(&calls);
+
+    unsettled.settle(&mut lane_stream(), move || {
+        assert_eq!(seen.load(Ordering::SeqCst), 0, "the state was released before the wait");
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the hook runs once");
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "the wait ended and released the state"
+    );
+    assert_eq!(unsettled.len(), 0);
+}
+
+#[test]
+fn a_settle_with_nothing_parked_does_not_wait() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+
+    Unsettled::default().settle(&mut lane_stream(), move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no wait, so no hook");
+}
