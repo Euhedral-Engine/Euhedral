@@ -1081,7 +1081,16 @@ sh_test(
         "stages::",
         "state::",
     ],
-    data = [":device_test"],
+    data = [
+        ":device_test",
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     srcs = ["tests/device_group.sh"],
     tags = [
         "gpu",
@@ -1100,7 +1109,16 @@ sh_test(
         "hidden::",
         "sampled_mtp::",
     ],
-    data = [":device_test"],
+    data = [
+        ":device_test",
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     srcs = ["tests/device_group.sh"],
     tags = [
         "gpu",
@@ -1116,7 +1134,16 @@ sh_test(
         "$(rlocationpath :device_test)",
         "generation::",
     ],
-    data = [":device_test"],
+    data = [
+        ":device_test",
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     srcs = ["tests/device_group.sh"],
     tags = [
         "gpu",
@@ -1135,7 +1162,16 @@ sh_test(
         "loader::",
         "reserve::",
     ],
-    data = [":device_test"],
+    data = [
+        ":device_test",
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     srcs = ["tests/device_group.sh"],
     tags = [
         "gpu",
@@ -1154,7 +1190,16 @@ sh_test(
         "prefix_restore::",
         "--skip=sampled_mtp::",
     ],
-    data = [":device_test"],
+    data = [
+        ":device_test",
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     srcs = ["tests/device_group.sh"],
     tags = [
         "gpu",
@@ -1171,7 +1216,16 @@ sh_test(
         "dflash2::",
         "prefix_dflash2::",
     ],
-    data = [":device_test"],
+    data = [
+        ":device_test",
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
     srcs = ["tests/device_group.sh"],
     tags = [
         "gpu",

@@ -87,6 +87,16 @@ const DEVICE_ENV: &[(&str, &str)] = &[
     ),
 ];
 
+/// `DEVICE_ENV` as a rule's `env`.
+fn device_env() -> Value {
+    Value::Map(
+        DEVICE_ENV
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+    )
+}
+
 /// The host tests that are heavy proofs, which get Bazel's `large` size (a 900 s timeout, not the 300 s of the default
 /// `medium`): (package, test). `plan` places every view of the 758-stage decode graph on a started runtime, 40 times,
 /// in an unoptimised build; a run alone takes 50 s, and a loaded runner several times that.
@@ -782,15 +792,7 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
             // The card tests take the native library and the prebuilt kernel images from the build, not from the
             // machine: the paths are the test's own runfiles.
             data.extend(DEVICE_DATA.iter().map(|label| (*label).to_owned()));
-            rule.set(
-                "env",
-                Value::Map(
-                    DEVICE_ENV
-                        .iter()
-                        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                        .collect(),
-                ),
-            );
+            rule.set("env", device_env());
         }
         if !device && package.windows_tests.contains(&test.name) {
             tags.push(WINDOWS_TAG);
@@ -840,9 +842,13 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         let mut args = vec![format!("$(rlocationpath {binary})")];
         args.extend(device_group_filters(group, &workspace.device_groups));
         let mut rule = Rule::new("sh_test", &name);
+        // The binary's own data and environment do not reach it through the wrapper: the group names them again.
+        let mut data = vec![binary];
+        data.extend(DEVICE_DATA.iter().map(|label| (*label).to_owned()));
         rule.list("srcs", vec!["tests/device_group.sh".to_owned()])
             .list("args", args)
-            .list("data", vec![binary])
+            .list("data", data)
+            .set("env", device_env())
             .list(
                 "tags",
                 vec!["gpu".to_owned(), "external".to_owned(), "no-cache".to_owned()],

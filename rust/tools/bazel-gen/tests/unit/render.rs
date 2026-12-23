@@ -327,6 +327,10 @@ fn card_group_runs_the_binary_on_its_modules_and_skips_the_modules_a_filter_woul
         "\"gpu\"",
         "\"external\"",
         "\"no-cache\"",
+        "\"//native/bazel:linux-x64\"",
+        "\"//native/bazel:kernel_images\"",
+        "\"EUHEDRAL_TEST_CUDA_LIBRARY\"",
+        "\"EUHEDRAL_TEST_KERNEL_IMAGES\"",
     ] {
         assert!(block.contains(needle), "{needle} in {block}");
     }
