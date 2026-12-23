@@ -6,17 +6,16 @@ load(":native.bzl", "native_product")
 package(default_visibility = ["//visibility:public"])
 
 # The products `cargo xtask native` builds into build/native/<id>, built from the pinned Zig and CUDA archives. They
-# build on a Linux x86-64 host (Zig cross-compiles the Windows product there); the other platforms skip them.
+# build on a Linux x86-64 host (Zig cross-compiles the Windows product there). They carry the `gpu` tag, which the commands
+# of the Windows and the other platforms' builds filter out; no target here names a platform, so `//...` lists them all.
 [
     native_product(
         name = id,
         archives = "@cuda_%s//archives" % platform,
         product = id,
         sources = "//:native_build_inputs",
-        target_compatible_with = [
-            "@platforms//os:linux",
-            "@platforms//cpu:x86_64",
-        ],
+        # The products are built where the card tests are (and on any Linux x86-64 host; the Windows commands skip them).
+        tags = ["gpu"],
         zig = "@zig_linux_x86_64//:zig",
         zig_files = "@zig_linux_x86_64//:files",
     )
@@ -57,10 +56,7 @@ kernel_images(
         "reference/kernels.cu",
     ],
     product = ":linux-x64",
-    target_compatible_with = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
+    tags = ["gpu"],
     tool = "//rust/crates/cuda:kernel_images",
 )
 
@@ -83,13 +79,12 @@ sh_test(
     srcs = ["python_test.sh"],
     args = ["native/tests/test_products.py"],
     data = [
+        "BUILD.bazel",
         ":linux-x64",
         ":windows-x64",
         "//:native_build_inputs",
         "//:native_host_tests",
     ],
-    target_compatible_with = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
+    # It builds both products with the pinned Zig, which a Linux x86-64 host runs: the Windows commands exclude the tag.
+    tags = ["linux-x64-host"],
 )

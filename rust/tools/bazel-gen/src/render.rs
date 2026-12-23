@@ -641,6 +641,9 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
                 // Every crate's sources, and the clippy.toml of each crate that has one, beside the canonical file.
                 for other in &workspace.packages {
                     data.push(format!("//{}:rust_sources", other.dir));
+                    if other.dir != package.dir {
+                        data.push(format!("//{}:Cargo.toml", other.dir));
+                    }
                     if other.no_wait {
                         data.push(format!("//{}:clippy.toml", other.dir));
                     }

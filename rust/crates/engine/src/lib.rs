@@ -23,5 +23,6 @@ mod tasks;
 mod warmup;
 
 pub use composite::{Composite, Replacement};
+pub use euhedral_inference_cuda::launch::images::KernelImages;
 pub use runtime::{Closing, Ended, EngineRuntime, ReadyHandoff, RuntimeOwner, StartupReport, Teardown};
 pub use warmup::Warmed;

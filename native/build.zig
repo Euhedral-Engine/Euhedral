@@ -38,12 +38,19 @@ pub fn build(b: *std.Build) void {
         }),
         .linkage = .dynamic,
     });
+    // The source directory is named by what the compiler sees relative to it, not by where this build runs, so the
+    // library's bytes do not depend on the place of the checkout or of a sandbox.
+    const flags = [_][]const u8{
+        "-std=c11",
+        "-fvisibility=hidden",
+        b.fmt("-ffile-prefix-map={s}=.", .{b.build_root.path orelse "."}),
+    };
     library.root_module.addCSourceFiles(.{
         .root = b.path("src/host"),
         .files = &.{
             "euhedral_cuda.c", "cuda_kernel_loader.c", "kernel_table.c", "linear_kernels.c", "qwen4_ops.c", "nvfp4_native.c", "q3_mx.c",
         },
-        .flags = &.{"-std=c11", "-fvisibility=hidden"},
+        .flags = &flags,
     });
     library.root_module.addIncludePath(b.path("include"));
     library.root_module.addIncludePath(.{.cwd_relative = cuda_include_dir});

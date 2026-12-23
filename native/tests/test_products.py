@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import struct
 import sys
 import unittest
@@ -87,6 +88,13 @@ def pe_imports(data):
 
 
 class NativeProductsTest(unittest.TestCase):
+    def test_the_kernel_images_pin_the_compiler_the_manifest_pins(self):
+        """The `compiler` of the kernel images is the major.minor of `cudaVersion`."""
+        cuda_version = json.loads(MANIFEST.read_text())["cudaVersion"]
+        build = (ROOT / "native" / "bazel" / "BUILD.bazel").read_text()
+        pinned = re.findall(r'^\s*compiler = "([^"]+)",$', build, re.MULTILINE)
+        self.assertEqual(pinned, [".".join(cuda_version.split(".")[:2])])
+
     def test_product_layout_lists_every_file_with_its_hash(self):
         for product in json.loads(MANIFEST.read_text(encoding="utf-8"))["products"]:
             prefix = OUTPUT / product["id"]

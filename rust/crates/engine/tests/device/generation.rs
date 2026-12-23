@@ -40,7 +40,6 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::runtime::stage_ring_for;
 use euhedral_inference_engine::stages::QuantumKind;
-use euhedral_inference_model::kernels::compile_kernels_only;
 use euhedral_inference_model::sampling::{SamplingConfig, TokenSampler};
 use euhedral_inference_runtime::Handoff;
 
@@ -421,44 +420,6 @@ fn greedy_tokens_repeat_on_a_reset_sequence_and_replay_the_graphs() {
             decodes.iter().filter(|event| event.recorded).count(),
         );
     }
-}
-
-/// The greedy tokens of an engine that loads the prebuilt kernel images are those of an engine that compiles its kernels
-/// at start, and the start with images is the faster. The images come from the build (`euhedral.kernel.images`).
-#[test]
-#[ignore = "needs a GPU, the native library, prebuilt kernel images, the RCO artifact and the prompt"]
-fn greedy_tokens_with_prebuilt_kernel_images_equal_those_of_compiled_kernels() {
-    let Some(machine) = machine() else { return };
-    if test_support::test_setting("euhedral.kernel.images").is_none_or(|path| path.is_empty()) {
-        println!("skipped: euhedral.kernel.images names no prebuilt kernel images");
-        return;
-    }
-    let eos = tokenizer(&machine.artifact).eos_ids().to_vec();
-    // A context of another size is another engine in the shared pool, so each start is its own.
-    let mut runs = Vec::new();
-    for (compile_only, max_tokens) in [(false, 4096), (true, 4160)] {
-        compile_kernels_only(compile_only);
-        let began = Instant::now();
-        let (_card, runtime) = start(&machine, max_tokens);
-        let started = began.elapsed();
-        let reference = greedy_reference(&runtime);
-        println!(
-            "{} kernels: the engine started in {:.2} s",
-            if compile_only { "compiled" } else { "prebuilt" },
-            started.as_secs_f64()
-        );
-        let recording = generate(&runtime, &reference.prompt, 128, &eos);
-        assert_eq!(
-            recording.tokens, reference.generated,
-            "the engine repeats its own tokens"
-        );
-        runs.push(reference.generated);
-    }
-    compile_kernels_only(false);
-    assert_eq!(
-        runs[0], runs[1],
-        "prebuilt images and compiled kernels generate the same tokens"
-    );
 }
 
 /// The greedy tokens of the short prompt with projections staged through the ring: those of an engine that holds every

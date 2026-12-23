@@ -21,7 +21,7 @@ use std::process::ExitCode;
 
 use euhedral_gpu::cuda::{Nvrtc, Target};
 use euhedral_inference_cuda::launch::catalog::Module;
-use euhedral_inference_cuda::launch::images::{ImageManifest, modules, source_digest, target_name};
+use euhedral_inference_cuda::launch::images::{ImageManifest, modules, target_name};
 use euhedral_inference_cuda::launch::load::{DEFAULT_COMPILE_STACK_BYTES, KernelSources, on_compile_stack};
 use euhedral_inference_cuda::types::Dispatch;
 
@@ -175,7 +175,7 @@ fn manifest(sources: &KernelSources, arch: (i32, i32), images: &[&str], out: &Pa
         built.insert(root.to_owned(), name);
     }
     let manifest = ImageManifest {
-        digest: source_digest(sources.share()).map_err(|error| error.to_string())?,
+        digests: sources.digests().map_err(|error| error.to_string())?,
         compiler: sources
             .compiler_version()
             .ok_or("the bundled compiler names no version")?,

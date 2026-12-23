@@ -29,7 +29,7 @@ rust_lint_config(
     },
     rustc_check_cfg = {
         "docsrs": [],
-        "feature": ["scripted"],
+        "feature": ["scripted", "test-kernel-images"],
         "test": [],
     },
 )
@@ -57,7 +57,10 @@ rust_library(
         exclude = ["src/**/*.rs"],
         allow_empty = True,
     ),
-    crate_features = ["scripted"],
+    crate_features = [
+        "scripted",
+        "test-kernel-images",
+    ],
     crate_name = "euhedral_inference_server",
     crate_root = "src/lib.rs",
     deps = [
@@ -96,7 +99,10 @@ rust_test(
         allow_empty = True,
     ),
     crate = ":euhedral_inference_server",
-    crate_features = ["scripted"],
+    crate_features = [
+        "scripted",
+        "test-kernel-images",
+    ],
     deps = [
         "//rust/crates/test-host:test_host",
         "//rust/crates/test-support:test_support",
@@ -121,7 +127,10 @@ rust_doc_test(
 
 rust_binary(
     name = "euhedral-health-probe",
-    crate_features = ["scripted"],
+    crate_features = [
+        "scripted",
+        "test-kernel-images",
+    ],
     crate_name = "euhedral_health_probe",
     crate_root = "src/health_probe.rs",
     deps = [
@@ -164,7 +173,10 @@ rust_test(
         allow_empty = True,
     ),
     crate = ":euhedral-health-probe",
-    crate_features = ["scripted"],
+    crate_features = [
+        "scripted",
+        "test-kernel-images",
+    ],
     deps = [
         "//rust/crates/test-host:test_host",
         "//rust/crates/test-support:test_support",
@@ -178,7 +190,10 @@ rust_test(
 
 rust_binary(
     name = "euhedral-server",
-    crate_features = ["scripted"],
+    crate_features = [
+        "scripted",
+        "test-kernel-images",
+    ],
     crate_name = "euhedral_server",
     crate_root = "src/main.rs",
     deps = [
@@ -221,7 +236,10 @@ rust_test(
         allow_empty = True,
     ),
     crate = ":euhedral-server",
-    crate_features = ["scripted"],
+    crate_features = [
+        "scripted",
+        "test-kernel-images",
+    ],
     deps = [
         "//rust/crates/test-host:test_host",
         "//rust/crates/test-support:test_support",
@@ -245,7 +263,10 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ),
-    crate_features = ["scripted"],
+    crate_features = [
+        "scripted",
+        "test-kernel-images",
+    ],
     crate_name = "common",
     crate_root = "tests/common.rs",
     data = glob(
@@ -310,7 +331,10 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ),
-    crate_features = ["scripted"],
+    crate_features = [
+        "scripted",
+        "test-kernel-images",
+    ],
     crate_name = "engine_device",
     crate_root = "tests/engine_device.rs",
     data = glob(
@@ -387,7 +411,10 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ),
-    crate_features = ["scripted"],
+    crate_features = [
+        "scripted",
+        "test-kernel-images",
+    ],
     crate_name = "lifecycle",
     crate_root = "tests/lifecycle.rs",
     data = glob(
@@ -453,7 +480,10 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ),
-    crate_features = ["scripted"],
+    crate_features = [
+        "scripted",
+        "test-kernel-images",
+    ],
     crate_name = "process",
     crate_root = "tests/process.rs",
     data = glob(
@@ -520,7 +550,10 @@ rust_test(
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
     ),
-    crate_features = ["scripted"],
+    crate_features = [
+        "scripted",
+        "test-kernel-images",
+    ],
     crate_name = "signals",
     crate_root = "tests/signals.rs",
     data = glob(

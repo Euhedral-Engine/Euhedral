@@ -12,19 +12,20 @@
 )]
 #![allow(clippy::print_stdout, reason = "the measurements are the test's output")]
 
-use std::fs::create_dir_all;
+use std::fs::{read_dir, read_to_string};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use euhedral_gpu::Kernel;
-use euhedral_gpu::cuda::CudaGpu;
+use euhedral_gpu::cuda::{CudaGpu, Nvrtc};
 use euhedral_graph::{LaneId, LanePool, Timeline};
 use euhedral_inference_cuda::CudaLibrary;
 use euhedral_inference_cuda::lanes::{LaneTable, LaneTableError, open_device, open_lane_set};
 use euhedral_inference_cuda::launch::catalog::{KERNELS, MAX_ARGUMENTS, MAX_TENSOR_MAPS};
-use euhedral_inference_cuda::launch::images::KernelImages;
-use euhedral_inference_cuda::launch::load::{KernelSources, KernelTable, Slot, Unavailable, load};
+use euhedral_inference_cuda::launch::images::{KernelImages, modules};
+use euhedral_inference_cuda::launch::load::{
+    DEFAULT_COMPILE_STACK_BYTES, KernelSources, Slot, Unavailable, load, on_compile_stack,
+};
 
 fn library() -> Option<Arc<CudaLibrary>> {
     let path = test_support::require_property("euhedral.cuda.library")?;
@@ -62,40 +63,20 @@ fn every_catalog_kernel_resolves_with_the_parameters_a_plan_passes() {
         return;
     }
     let gpu = CudaGpu::open(0).expect("the device opens through RustEE");
-    let cache = test_support::test_setting("euhedral.kernel.cache").map(|directory| {
-        let cache = PathBuf::from(directory).join("kernel-module-cache");
-        create_dir_all(&cache).expect("the cache directory");
-        cache
-    });
-
-    // Cold: no cache.
-    let sources = KernelSources::beside(&library).expect("the product directory");
+    let sources = sources(&library);
     let total = Instant::now();
-    let table = load(&gpu, &sources).expect("every module compiles and loads");
-    let cold = total.elapsed();
+    let table = load(&gpu, &sources).expect("every module loads");
     println!(
-        "modules compiled and loaded without a cache: {:.0} ms in total, on the compile thread (the largest module included)",
-        millis(cold)
+        "modules loaded {}: {:.0} ms in total",
+        if sources.images().is_some() {
+            "from prebuilt images"
+        } else {
+            "compiled"
+        },
+        millis(total.elapsed())
     );
     for timing in table.timings() {
         println!("  {:<28} {:>8.1} ms", timing.module.root(), millis(timing.elapsed));
-    }
-
-    // With the module cache RustEE provides: a first load fills it, the second reads it.
-    if let Some(cache) = cache {
-        let cached = sources.clone().with_cache_dir(cache);
-        let fill = Instant::now();
-        load(&gpu, &cached).expect("the cache fills");
-        let fill = fill.elapsed();
-        let warm = Instant::now();
-        load(&gpu, &cached).expect("the cache is read");
-        println!(
-            "with the module cache: first {:.0} ms (fills it), second {:.0} ms",
-            millis(fill),
-            millis(warm.elapsed())
-        );
-    } else {
-        println!("with the module cache: skipped, set euhedral.kernel.cache to a directory for it");
     }
 
     // Every catalog kernel resolves (the architecture-specific modules on a compute capability 12.x device only, as in
@@ -215,48 +196,53 @@ fn a_lane_table_refuses_one_queue_held_as_two_lanes() {
     );
 }
 
-/// Every kernel of the catalog as a comparison sees it: availability, name, local memory, parameters and shared limit.
-fn description(table: &KernelTable) -> Vec<String> {
-    table
-        .iter()
-        .map(|(id, slot)| match slot {
-            Slot::Ready(resolved) => {
-                let kernel = resolved.kernel();
-                format!(
-                    "{id:?} {} local {} parameters {:?} shared {:?}",
-                    kernel.name(),
-                    kernel.local_bytes_per_thread(),
-                    kernel.parameter_sizes(),
-                    kernel.max_dynamic_shared_bytes()
-                )
-            }
-            Slot::Unavailable(reason) => format!("{id:?} unavailable: {reason}"),
-        })
-        .collect()
-}
-
 #[test]
-#[ignore = "needs a GPU, the native library, NVRTC and the prebuilt kernel images"]
-fn the_prebuilt_images_hold_the_kernels_the_product_compiles() {
+#[ignore = "needs a GPU, the native library and NVRTC"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the test reads its own temporary cache directory"
+)]
+fn the_module_cache_holds_what_one_module_compiles_and_gives_it_back() {
     let Some(library) = library() else { return };
-    let Some(manifest) = test_support::require_property("euhedral.kernel.images") else {
+    if !compiler_available(&library) {
+        println!("skipped: no bundled NVRTC beside the library");
         return;
+    }
+    let gpu = open_device(&library).expect("the device opens through RustEE");
+    let directory = tempfile::tempdir().expect("a temporary cache directory");
+    let sources = KernelSources::beside(&library)
+        .expect("the product directory")
+        .with_cache_dir(directory.path().to_path_buf());
+    let cache = sources
+        .cache_path()
+        .expect("the product has a manifest that names the cache");
+    // One small module, never the catalog.
+    let module = modules()
+        .into_iter()
+        .find(|module| module.root() == "norm/kernels.cu")
+        .expect("the catalog has the norm module");
+    let nvrtc = Nvrtc::shared(sources.compiler()).expect("the bundled compiler loads");
+    let target = nvrtc.target_for(gpu.arch()).expect("the compiler targets the device");
+    let options = sources.options(module);
+    let text = read_to_string(sources.share().join(module.root())).expect("the module's source");
+    let compile = || {
+        on_compile_stack(DEFAULT_COMPILE_STACK_BYTES, || {
+            nvrtc.compile(&text, &options, target)
+        })
+        .expect("the compile thread starts")
+        .expect("the module compiles")
     };
-    let gpu = CudaGpu::open(0).expect("the device opens through RustEE");
-    // The product's own path: the sources beside the library, compiled by the bundled NVRTC.
-    let compiled = load(&gpu, &KernelSources::beside(&library).expect("the product directory"))
-        .expect("every module compiles and loads");
-    let images = KernelImages::read(Path::new(&manifest)).expect("the kernel images");
-    let prebuilt = load(
-        &gpu,
-        &KernelSources::beside(&library)
-            .expect("the product directory")
-            .with_images(images),
-    )
-    .expect("every image loads");
-    assert!(
-        compiled.iter().any(|(_, slot)| matches!(slot, Slot::Ready(_))),
-        "some kernel is ready"
+    let entries = || read_dir(&cache).map_or(0, Iterator::count);
+
+    let first = compile();
+    let filled = entries();
+    let second = compile();
+
+    assert!(filled > 0, "the first compile left nothing in the cache directory");
+    assert_eq!(
+        entries(),
+        filled,
+        "the second compile added entries instead of reading the cache"
     );
-    assert_eq!(description(&prebuilt), description(&compiled));
+    assert_eq!(second, first, "the cache gave other bytes than the compile");
 }

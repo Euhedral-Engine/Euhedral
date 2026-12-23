@@ -28,7 +28,9 @@ use thiserror::Error;
 
 use crate::CudaLibrary;
 use crate::launch::catalog::{KERNELS, KernelId, Module, TensorMapPlan, ids};
-use crate::launch::images::{Expected, ImageError, KernelImages, modules, source_digest, target_name};
+use crate::launch::images::{
+    Digests, Expected, ImageError, KernelImages, file_digest, fnv, include_digest, modules, source_digest, target_name,
+};
 use crate::types::Dispatch;
 
 /// The stack of the thread that compiles a module, in bytes unless the caller sets another: the native loader's own
@@ -409,6 +411,51 @@ impl KernelSources {
         self.compiler.as_deref()
     }
 
+    /// The digests an image is a function of, as these sources, this header directory, these options and the bundled
+    /// compiler library have them: what a set of prebuilt images states and the loader checks.
+    pub fn digests(&self) -> Result<Digests, ImageError> {
+        let compiler = self.compiler.as_deref().ok_or(ImageError::CompilerUnknown)?;
+        Ok(Digests {
+            sources: source_digest(&self.share)?,
+            options: self.options_digest(),
+            headers: include_digest(&self.include)?,
+            nvrtc: file_digest(compiler)?,
+        })
+    }
+
+    /// The digest of the options of every module of the catalog: the flags, the names of the headers, whether the
+    /// target is architecture-specific, and the include directories as places in the tree (the header directory, the
+    /// module's own directory, the root), not as paths, so that two copies of one product agree.
+    pub fn options_digest(&self) -> u64 {
+        let place = |path: &Path| match path.strip_prefix(&self.share) {
+            Ok(inside) => format!("share/{}", inside.display()),
+            Err(_) if path == self.include => "include".to_owned(),
+            Err(_) => path.display().to_string(),
+        };
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut feed = |text: &str| {
+            hash = fnv(fnv(hash, text.as_bytes()), &[0]);
+        };
+        for module in modules() {
+            let options = self.options(module);
+            feed(&options.name);
+            feed(if options.arch_specific { "arch" } else { "generic" });
+            for flag in &options.options {
+                feed(flag);
+            }
+            feed("|");
+            for header in &options.headers {
+                feed(&format!("{header:?}"));
+            }
+            feed("|");
+            for path in &options.include_paths {
+                feed(&place(path));
+            }
+            feed("||");
+        }
+        hash
+    }
+
     /// The options a module is compiled with: the one definition the loader and the tool that builds the images share.
     pub fn options(&self, module: Module) -> CompileOptions {
         let root = module.root();
@@ -553,7 +600,7 @@ fn load_images(
 ) -> Result<KernelTable, LoadError> {
     let architecture_target = gpu.arch().0 == 12;
     let expected = Expected {
-        digest: source_digest(&sources.share)?,
+        digests: sources.digests()?,
         compiler: bundled_version(bundled).ok_or(ImageError::CompilerUnknown)?,
         target: target_name(gpu.arch()),
     };

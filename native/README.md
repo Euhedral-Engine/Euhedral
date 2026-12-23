@@ -147,18 +147,33 @@ because Zig's directory install skips the links a Bazel sandbox holds.
 `//native/bazel:kernel_images` compiles the kernel modules of the catalog (`rust/crates/cuda/src/launch/catalog.rs`)
 once, without the card: one action per module, each a process of its own with the loader's options and headers, the
 NVRTC bundled in the product, and the target of the build setting `//native/bazel:device_arch` (12.0, the CI card).
-The compiler is pinned (`compiler = "13.1"`, the major and minor of `cudaVersion`): an action fails on any other
-NVRTC. The actions' inputs are the whole product, so a changed archive, NVRTC or kernel source reruns them and nothing
-else. A clean output base builds both products and the images in 60 s (plus 54 s to fetch the archives and Zig); one
-compile at a time takes 77 s in all, the longest module (`trellis_fp8`) 31 s, and the largest peak is 0.47 GB, so each
-action declares one CPU and 1 GB.
+The compiler is pinned (`compiler = "13.1"`, the major and minor of `cudaVersion`; `products_test` checks the two
+agree): an action fails on any other NVRTC. The actions read a small tree of their own, made from the product: the
+kernel sources, `cuda/include` and the bundled NVRTC. A change to the C++ sources changes the product and not that tree,
+so no image is compiled again for it; a changed archive, NVRTC or kernel source reruns the images. The library is built
+with `-ffile-prefix-map`, so its bytes do not depend on the path of the checkout or of a sandbox. A clean output base
+builds both products and the images in 60 s (plus 54 s to fetch the archives and Zig); one compile at a time takes 77 s
+in all, the longest module (`trellis_fp8`) 31 s, and the largest peak is 0.47 GB, so each action declares one CPU and 1 GB.
+The products and the images carry the tag `gpu`, which the Windows commands filter out, and `products_test` carries
+`linux-x64-host` (it builds both products with Zig on a Linux x86-64 host), which they filter out too. No target names a
+platform.
 
 The device tests take the library and the images from the build (`EUHEDRAL_TEST_CUDA_LIBRARY` and
-`EUHEDRAL_TEST_KERNEL_IMAGES` are set by their rule). The images are a test seam: the loader accepts a manifest naming
-the source digest, the compiler version and the target, and refuses a set that differs in any of them, or lacks a
-module, with an error naming both values. The shipped engine always compiles at start. One test
-(`the_prebuilt_images_hold_the_kernels_the_product_compiles`) compiles through the product's path and compares the
-kernels with the images'. The engine test `greedy_tokens_with_prebuilt_kernel_images_equal_those_of_compiled_kernels` generates the same 128 tokens both ways; on the RTX 5090 with the 27B NVFP4 artifact the engine started in 21.4 s with images and 130.0 s compiling (peak 16.8 GB of host memory, 12.7 GB on the card). The 7 modules of the quantization crate are not in the catalog and still compile.
+`EUHEDRAL_TEST_KERNEL_IMAGES` are set by their rule). The images are a test seam: the engine's start takes them as an
+argument (`EngineRuntime::start_composite_with_images`; the production starts pass none), and the test support code
+reads the setting. The server's test build does the same: its binary reads `EUHEDRAL_TEST_KERNEL_IMAGES` behind the
+cargo feature `test-kernel-images`, which is off by default and in every bundle, image and release build (the self
+dev-dependency of the server crate turns it on for its tests; the `sources` test of bazel-gen refuses the feature in a
+default feature set or a normal dependency). The manifest names the digests of the kernel sources, of the compile options
+(flags, headers and include layout of every module), of `cuda/include` and of the NVRTC library, the compiler version and
+the target; the loader refuses a set that differs in any of them, or lacks a module, with an error naming both values.
+The shipped engine always compiles at start. Two one-time proofs ran on the RTX 5090 and were then deleted, so that no
+test of a card group compiles the catalog: the images hold the kernels the product compiles (every kernel's name, local
+memory, parameters and shared-memory limit were equal), and an engine on the 27B NVFP4 artifact generated the same 128
+greedy tokens with images and with compiled kernels, started in 21.4 s with images and 130.0 s compiling (peak 16.8 GB
+of host memory, 12.7 GB on the card). The cuda crate's `kernels_gpu` test compiles the whole catalog cold in about 80 s
+(the figure the images avoid); the module cache is proved on one small module in a temporary directory.
+QUANTIZATION_NOTE
 
 `//native/bazel:pdl_wait_test` and `//native/bazel:products_test` run the host tests `test_pdl_wait.py` and
 `test_products.py` (Python 3 from the machine's PATH).

@@ -16,6 +16,10 @@ const BINARIES: &[&str] = &["bench", "quantize", "server", "xtask", "bazel-gen"]
 /// The source directories checked, relative to `rust/`: a directory whose children each hold a `src`, or a `src`.
 const SOURCE_ROOTS: &[(&str, bool)] = &[("crates", true), ("tools", true), ("xtask", false)];
 
+/// The features that put a test seam into a binary: off by default, and enabled only by a crate's own dev-dependency on
+/// itself, which `cargo build` and a release, bundle or image build do not read.
+const TEST_FEATURES: &[&str] = &["test-kernel-images"];
+
 /// The `rust/` directory: two levels above this package.
 fn rust_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -229,6 +233,81 @@ fn every_library_crate_carries_the_no_wait_clippy_rules() {
     assert!(clippy.len() > 1, "no crate was found under {}", rust.display());
     let refused = clippy_violations(&canonical, &clippy);
     assert!(refused.is_empty(), "clippy.toml files:\n{}", refused.join("\n"));
+}
+
+/// Why each manifest of `manifests` (crate -> its `Cargo.toml` text) lets a test feature into a shipped build: a
+/// mention outside the `[features]` and `[dev-dependencies]` tables, or in the `default` feature.
+fn feature_violations(manifests: &BTreeMap<String, String>) -> Vec<String> {
+    let mut refused = Vec::new();
+    for (name, text) in manifests {
+        let mut table = "";
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                table = line;
+                continue;
+            }
+            let Some(feature) = TEST_FEATURES.iter().find(|feature| line.contains(**feature)) else {
+                continue;
+            };
+            let place = format!("{name}/Cargo.toml:{}", index + 1);
+            if table != "[features]" && table != "[dev-dependencies]" {
+                refused.push(format!(
+                    "{place}: {feature} is named under {table}, where a shipped build reads it"
+                ));
+            } else if table == "[features]" && line.starts_with("default") {
+                refused.push(format!("{place}: {feature} is in the default features"));
+            }
+        }
+    }
+    refused
+}
+
+#[test]
+fn no_shipped_build_enables_a_test_feature() {
+    let rust = rust_dir();
+    let mut manifests = BTreeMap::new();
+    for krate in subdirectories(&rust.join("crates")) {
+        let name = krate
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        manifests.insert(name, read(&krate.join("Cargo.toml")));
+    }
+    assert!(
+        manifests.contains_key("server"),
+        "no server crate was found under {}",
+        rust.display()
+    );
+    let refused = feature_violations(&manifests);
+    assert!(refused.is_empty(), "test features:\n{}", refused.join("\n"));
+}
+
+#[test]
+fn a_test_feature_in_the_defaults_or_a_dependency_is_refused() {
+    let manifests = BTreeMap::from([
+        (
+            "ok".to_owned(),
+            "[features]\ntest-kernel-images = []\n[dev-dependencies]\nok = { path = \".\", features = [\"test-kernel-images\"] }\n"
+                .to_owned(),
+        ),
+        (
+            "defaulted".to_owned(),
+            "[features]\ndefault = [\"test-kernel-images\"]\ntest-kernel-images = []\n".to_owned(),
+        ),
+        (
+            "depends".to_owned(),
+            "[dependencies]\nserver = { path = \"../server\", features = [\"test-kernel-images\"] }\n".to_owned(),
+        ),
+    ]);
+    assert_eq!(
+        feature_violations(&manifests),
+        vec![
+            "defaulted/Cargo.toml:2: test-kernel-images is in the default features".to_owned(),
+            "depends/Cargo.toml:2: test-kernel-images is named under [dependencies], where a shipped build reads it"
+                .to_owned(),
+        ]
+    );
 }
 
 fn refused_in(text: &str) -> Vec<String> {

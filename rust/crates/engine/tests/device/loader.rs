@@ -78,7 +78,7 @@ fn settings(artifact: &Path, max_tokens: u32) -> Settings {
 /// Starts the engine and waits for the hand-off, as `main` does.
 fn start(settings: &Settings, library: &Path) -> (Result<Arc<EngineRuntime>, EngineError>, RuntimeOwner) {
     common::note_load();
-    let (guard, ready) = EngineRuntime::start(&common::with_stated_host_limit(settings), library);
+    let (guard, ready) = common::start_runtime(settings, library);
     (ready.wait(WAIT).expect("the engine reports"), guard)
 }
 

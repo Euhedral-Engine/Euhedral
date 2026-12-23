@@ -84,8 +84,13 @@ impl GenerationListener for Collector {
 /// The greedy tokens the engine over `artifact` (and `composite`) generates after the prompt.
 fn generate(machine: &Machine, composite: Composite) -> Vec<u32> {
     common::note_load();
-    let (owner, ready) =
-        EngineRuntime::start_composite(&settings(&machine.artifact), &machine.library, None, composite);
+    let (owner, ready) = EngineRuntime::start_composite_with_images(
+        &settings(&machine.artifact),
+        &machine.library,
+        None,
+        composite,
+        common::kernel_images(),
+    );
     let runtime = ready
         .wait(WAIT)
         .expect("the engine reports")
@@ -255,8 +260,13 @@ fn a_source_that_cannot_be_opened_stops_the_start_naming_it() {
         draft_depth: None,
     };
     common::note_load();
-    let (owner, ready) =
-        EngineRuntime::start_composite(&settings(&machine.artifact), &machine.library, None, composite);
+    let (owner, ready) = EngineRuntime::start_composite_with_images(
+        &settings(&machine.artifact),
+        &machine.library,
+        None,
+        composite,
+        common::kernel_images(),
+    );
     let error = ready
         .wait(WAIT)
         .expect("the engine reports")
@@ -276,8 +286,13 @@ fn a_draft_depth_the_artifact_cannot_take_stops_the_start() {
             draft_depth: Some(depth),
         };
         common::note_load();
-        let (owner, ready) =
-            EngineRuntime::start_composite(&settings(&machine.artifact), &machine.library, None, composite);
+        let (owner, ready) = EngineRuntime::start_composite_with_images(
+            &settings(&machine.artifact),
+            &machine.library,
+            None,
+            composite,
+            common::kernel_images(),
+        );
         let error = ready
             .wait(WAIT)
             .expect("the engine reports")

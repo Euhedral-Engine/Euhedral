@@ -12,6 +12,11 @@ default-run = "euhedral-server"
 # process can be tested without a device.
 scripted = ["euhedral-inference-api-server/test-support"]
 
+# The engine of the process loads the prebuilt kernel images that `EUHEDRAL_TEST_KERNEL_IMAGES` names instead of compiling
+# its kernels, so that a card test does not pay the compile. Off by default and in every shipped build; a test check
+# keeps it out of the default features and out of every dependency but this crate's own dev-dependency.
+test-kernel-images = []
+
 [[bin]]
 name = "euhedral-server"
 path = "src/main.rs"
@@ -35,7 +40,7 @@ socket2.workspace = true
 signal-hook.workspace = true
 
 [dev-dependencies]
-euhedral-inference-server = { path = ".", features = ["scripted"] }
+euhedral-inference-server = { path = ".", features = ["scripted", "test-kernel-images"] }
 tempfile.workspace = true
 test-support = { path = "../test-support" }
 test-host = { path = "../test-host" }

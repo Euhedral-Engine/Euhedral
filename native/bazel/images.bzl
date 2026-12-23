@@ -10,7 +10,22 @@ def _compile_resources(os, inputs):
     return {"cpu": 1, "memory": _COMPILE_MEMORY_MB}
 
 def _kernel_images_impl(ctx):
-    product = ctx.file.product
+    # What the compile reads of the product, as a tree of its own: a change to the C++ sources changes the product and
+    # not this tree, so no image is compiled again for it.
+    product = ctx.actions.declare_directory(ctx.label.name + "_inputs")
+    ctx.actions.run_shell(
+        command = """set -eu
+mkdir -p "$2/cuda" "$2/lib"
+cp -rL "$1/share" "$2/share"
+cp -rL "$1/cuda/include" "$2/cuda/include"
+cp -L "$1"/lib/libnvrtc* "$2/lib/"
+""",
+        arguments = [ctx.file.product.path, product.path],
+        inputs = [ctx.file.product],
+        outputs = [product],
+        mnemonic = "KernelImageInputs",
+        progress_message = "Collecting the kernel sources, the CUDA headers and NVRTC",
+    )
     arch = ctx.attr._arch[BuildSettingInfo].value
     images = {}
     for root in ctx.attr.modules:
