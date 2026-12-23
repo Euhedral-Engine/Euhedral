@@ -553,6 +553,16 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
     for test in &package.tests {
         let listed = |table: &[(&str, &str)]| table.contains(&(package.name.as_str(), test.name.as_str()));
         let device = listed(DEVICE_TESTS);
+        if let Some(file) = package.mixed_tests.get(&test.name)
+            && !device
+        {
+            return Err(format!(
+                "{file} has host tests and #[ignore]d ones, and the test {}/{} is not in DEVICE_TESTS, so its target would \
+                 run the host tests and never the ignored ones: split the file, or list the test in DEVICE_TESTS when every \
+                 test is for the card",
+                package.name, test.name
+            ));
+        }
         let name = format!("{}_test", test.name);
         claim(&name)?;
         let mut rule = Rule::new("rust_test", &name);

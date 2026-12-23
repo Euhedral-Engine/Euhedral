@@ -646,5 +646,5 @@ fn captured_mtp_equals_uncaptured() {
 fn a_cut_prompt_leaves_the_state_of_the_uncut_one() {
     let Some(machine) = machine() else { return };
     let (_card, runtime) = shared_engine(&machine);
-    assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, &[1, 65]);
+    assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, None, &[1, 65]);
 }

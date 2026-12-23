@@ -30,6 +30,7 @@ use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
+use euhedral_inference_engine::stages::QuantumKind;
 use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_model::state::kv::KvCache;
 use euhedral_inference_runtime::Handoff;
@@ -69,21 +70,35 @@ fn up_to_body(first: &[usize], size: usize) -> Vec<usize> {
 }
 
 /// The plans of the chunked recurrence, whose chunks are 16 rows: every cut after the first on the 16-row grid and
-/// off the 256-row one, in chunks of `chunk` after a first cut of 16, of 1,008, and of 112 and 528 rows.
+/// off the 256-row one, in chunks of `chunk` after a first cut of 16, of `chunk` less 16, and of 112 and half of
+/// `chunk` plus 16 rows, then half of `chunk`.
 fn chunked_plans(chunk: usize) -> [Vec<usize>; 3] {
     [
         up_to_body(&[16], chunk),
-        up_to_body(&[1008], chunk),
-        up_to_body(&[112, 528], chunk / 2),
+        up_to_body(&[chunk - 16], chunk),
+        up_to_body(&[112, chunk / 2 + 16], chunk / 2),
     ]
 }
 
-/// The plans of `route` for a stated `chunk`.
+/// The plans of `route` for a `chunk`. A cut above the chunk would be clamped by the engine, which then runs its own
+/// cuts instead of the plan's and compares the reference with itself, so such a plan is refused.
 fn plans_of(route: GdnPromptRecurrence, chunk: usize) -> [Vec<usize>; 3] {
-    match route {
+    let plans = match route {
         GdnPromptRecurrence::Rows => plans(chunk),
         GdnPromptRecurrence::Chunked => chunked_plans(chunk),
+    };
+    for plan in &plans {
+        refuse_cuts_above(plan, chunk);
     }
+    plans
+}
+
+/// Refuses a plan that has a cut above the engine's `chunk`.
+fn refuse_cuts_above(plan: &[usize], chunk: usize) {
+    assert!(
+        plan.iter().all(|size| *size <= chunk),
+        "the plan {plan:?} has a cut above the chunk of {chunk} rows, which the engine clamps"
+    );
 }
 
 /// What a prompt left: the tokens it selected, the logits it read, the committed rows of each attention layer's cache,
@@ -265,6 +280,8 @@ fn a_prompts_state_is_the_same_under_every_cut_on_the_16_row_grid_with_the_chunk
 
 struct Listener {
     tokens: Arc<Mutex<Vec<u32>>>,
+    /// The rows of each prefill quantum, in order.
+    prefill: Arc<Mutex<Vec<usize>>>,
     done: Option<Arc<Handoff<GenerationOutcome>>>,
 }
 
@@ -273,7 +290,11 @@ impl GenerationListener for Listener {
     fn token(&mut self, id: u32, _at: Instant) {
         self.tokens.lock().unwrap().push(id);
     }
-    fn quantum(&mut self, _event: QuantumEvent) {}
+    fn quantum(&mut self, event: QuantumEvent) {
+        if event.kind == QuantumKind::Prefill {
+            self.prefill.lock().unwrap().push(event.rows);
+        }
+    }
     fn finished(&mut self, outcome: GenerationOutcome) {
         self.done.take().unwrap().send(outcome);
     }
@@ -289,11 +310,13 @@ fn prompt_of(length: usize) -> Vec<u32> {
         .collect()
 }
 
-/// What a request on the full model left, under the cuts of `plan` (empty: the engine's own).
-fn left_on_engine(runtime: &EngineRuntime, lane: &Arc<Typed>, prompt: &[u32], plan: &[usize]) -> Left {
+/// What a request on the full model left, under the cuts of `plan` (empty: the engine's own), and the rows of the
+/// prefill quanta that ran. A prompt the prefix cache restored in part ran only the rest, so the request is refused.
+fn left_on_engine(runtime: &EngineRuntime, lane: &Arc<Typed>, prompt: &[u32], plan: &[usize]) -> (Left, Vec<usize>) {
     runtime.cut_plan_for_tests(plan);
     let done = Handoff::new();
     let tokens = Arc::new(Mutex::new(Vec::new()));
+    let prefill = Arc::new(Mutex::new(Vec::new()));
     runtime
         .generate(GenerationRequest {
             prompt: prompt.to_vec(),
@@ -304,12 +327,17 @@ fn left_on_engine(runtime: &EngineRuntime, lane: &Arc<Typed>, prompt: &[u32], pl
             constraint: None,
             listener: Box::new(Listener {
                 tokens: Arc::clone(&tokens),
+                prefill: Arc::clone(&prefill),
                 done: Some(Arc::clone(&done)),
             }),
         })
         .expect("the request is admitted");
     let outcome = done.wait(WAIT).expect("the generation reports");
     assert_eq!(outcome.reason, FinishReason::Length);
+    assert_eq!(
+        outcome.cached_prompt_tokens, 0,
+        "the prefix cache restored part of the prompt, which then ran fewer cuts than the plan"
+    );
     let layers = runtime.config().layer_kinds.len();
     let lane = Arc::clone(lane);
     let (kv, gdn, drafter) = runtime
@@ -332,28 +360,52 @@ fn left_on_engine(runtime: &EngineRuntime, lane: &Arc<Typed>, prompt: &[u32], pl
         })
         .expect("the generation gave the sequence back");
     let tokens = tokens.lock().unwrap().iter().map(|id| u64::from(*id)).collect();
-    Left {
-        tokens,
-        logits: Vec::new(),
-        kv,
-        gdn,
-        drafter,
-    }
+    let ran = prefill.lock().unwrap().clone();
+    (
+        Left {
+            tokens,
+            logits: Vec::new(),
+            kv,
+            gdn,
+            drafter,
+        },
+        ran,
+    )
 }
 
 /// Asserts, on the full model `runtime` runs and for each prompt tail of `tails`, that every plan of `route` (the
-/// engine's prompt recurrence) leaves the state of the engine's own cuts, and returns what the first tail's prompt left under them. The plans are made for a chunk of 512, which no
-/// engine's chunk is below: each size is taken at most to the engine's own chunk. Leaves the engine as a request does.
-pub fn assert_cut_invariant_on_engine(runtime: &EngineRuntime, route: GdnPromptRecurrence, tails: &[usize]) -> Left {
+/// engine's prompt recurrence) leaves the state of the engine's own cuts, and returns what the first tail's prompt left
+/// under them. The engine's chunk is read from its own first prefill quantum (and must be `stated` when the caller
+/// states it); every plan's cuts are at most that chunk, and the prefill quanta that ran are the cuts of the plan, so a
+/// plan the engine clamped or a prompt it restored fails. Leaves the engine as a request does.
+pub fn assert_cut_invariant_on_engine(
+    runtime: &EngineRuntime,
+    route: GdnPromptRecurrence,
+    stated: Option<usize>,
+    tails: &[usize],
+) -> Left {
     let lane = Arc::new(Typed::plain(runtime.library(), 1, 4));
     let mut failures = Vec::new();
     let mut first = None;
+    let mut chunk = None;
     for &tail in tails {
         let prompt = prompt_of(BODY + tail);
-        let reference = left_on_engine(runtime, &lane, &prompt, &[]);
+        let (reference, own) = left_on_engine(runtime, &lane, &prompt, &[]);
         assert_eq!(reference.tokens.len(), GENERATED as usize);
-        for plan in plans_of(route, 512) {
-            if let Some(difference) = first_difference(&reference, &left_on_engine(runtime, &lane, &prompt, &plan)) {
+        let chunk = *chunk.get_or_insert(own[0]);
+        assert!(
+            stated.is_none_or(|stated| stated == chunk),
+            "the engine's chunk is {chunk} rows, not the {stated:?} the test states"
+        );
+        assert_eq!(own, cuts(&[], chunk, tail), "tail {tail}: the engine's own cuts");
+        for plan in plans_of(route, chunk) {
+            let (left, ran) = left_on_engine(runtime, &lane, &prompt, &plan);
+            assert_eq!(
+                ran,
+                cuts(&plan, chunk, tail),
+                "tail {tail}: the cuts that ran are the plan's"
+            );
+            if let Some(difference) = first_difference(&reference, &left) {
                 failures.push(format!("tail {tail}, plan {plan:?}: {difference}"));
             }
         }

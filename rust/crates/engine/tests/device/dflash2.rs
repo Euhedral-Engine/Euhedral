@@ -49,8 +49,9 @@ const CAPTURES: u32 = 8;
 /// Tokens each generation asks for.
 const GENERATED: u32 = 128;
 
-/// Copies of the chat prompt that make a prompt of several prefill chunks.
-const LONG_COPIES: usize = 40;
+/// Copies of the chat prompt that make a prompt of two prefill chunks at the engine's automatic chunk, which is the
+/// drafter's window of 2048 rows at most.
+const LONG_COPIES: usize = 100;
 
 struct Machine {
     artifact: PathBuf,
@@ -92,7 +93,7 @@ fn settings_in(machine: &Machine, captures_per_view: u32, max_tokens: u32, forma
     });
     settings.context.max_tokens = max_tokens;
     settings.context.kv_cache_format = format;
-    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
+    // The prefill chunk is left at `auto`, as a user's engine runs it: the largest the drafter's window and the plan allow.
     // A prefix cache hit would restore the prompt of the first run into the second.
     settings.prefix_cache.size = ByteSize(0);
     settings.kernels.graphs.captures_per_view = captures_per_view;
@@ -202,13 +203,17 @@ fn mean_accepted(counts: &[u64]) -> f64 {
 }
 
 /// Plain greedy decode repeats on a second request, and the drafted decode equals plain greedy, on the chat prompt (one
-/// prefill chunk) and on a prompt of several chunks (the drafter's context follows the intermediate chunks).
+/// prefill chunk) and on a prompt of several chunks (the drafter's context follows the intermediate chunks). Then, on the
+/// same engine with its graphs on, the prompt leaves the state of the engine's own cuts under every cut of the grid, on
+/// the full model with the drafter's rings (the rig has no layer that feeds them); the replayed drafter equals the eager
+/// one, which comes last as it switches the graphs off; and a second engine whose NVFP4 linears of the decoder layers run
+/// single-term under a mask leaves a different state than two terms, and stays bit-equal under every cut.
 #[test]
 #[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
 fn dflash2_output_equals_greedy() {
     let Some(machine) = machine() else { return };
     let prompt = CHAT_PROMPT.to_vec();
-    let (_card, runtime) = start(&machine, CAPTURES);
+    let (card, runtime) = start(&machine, CAPTURES);
     let depth = runtime.plan().draft_depth;
     assert!(depth > 0, "the artifact drafts");
 
@@ -288,6 +293,7 @@ fn dflash2_output_equals_greedy() {
             "{kind:?} quanta replay a graph more than once, saw {replayed}"
         );
     }
+    let two_terms = assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, None, &[1, 65]);
     assert!(runtime.disable_graphs_for_tests());
     let eager = generate(&runtime, &prompt, Speculation::Artifact);
     assert_eq!(eager.tokens.len(), GENERATED as usize);
@@ -307,6 +313,17 @@ fn dflash2_output_equals_greedy() {
     assert_eq!(
         graphed.tokens, eager.tokens,
         "the replayed drafter drafts as the eager one"
+    );
+    drop(runtime);
+    drop(card);
+
+    let mut settings = settings_in(&machine, CAPTURES, 4096, Auto::Auto);
+    settings.kernels.nvfp4_single_term = SingleTermMask::parse("mlp@22-63").unwrap();
+    let (_card, runtime) = common::engine(&settings, &machine.library);
+    let one_term = assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, None, &[1, 65]);
+    assert!(
+        differ(&two_terms, &one_term),
+        "the mask left the prompt's state bit-equal to two terms: no linear ran single-term"
     );
 }
 
@@ -341,27 +358,5 @@ fn dflash2_output_equals_greedy_over_an_fp8_cache() {
     }
     // Under every cut the prompt leaves the state of the engine's own cuts: an FP8 cache stores each token's codes and
     // scales from that token's values alone, and a chunk's keys are read from the cache.
-    assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, &[65]);
-}
-
-/// The prompt leaves the state of the engine's own cuts under every cut of the grid, on the full model with the drafter's
-/// rings (the rig has no layer that feeds them). The NVFP4 linears of the artifact's decoder layers run single-term under
-/// a mask: the prompt then leaves a different state than under the default, and stays bit-equal under every cut. The
-/// first part runs on the engine of the tests above.
-#[test]
-#[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
-fn a_cut_prompt_leaves_the_state_of_the_uncut_one_with_a_single_term_mask_too() {
-    let Some(machine) = machine() else { return };
-    let two_terms = {
-        let (_card, runtime) = start(&machine, CAPTURES);
-        assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, &[1, 65])
-    };
-    let mut settings = settings_in(&machine, CAPTURES, 4096, Auto::Auto);
-    settings.kernels.nvfp4_single_term = SingleTermMask::parse("mlp@22-63").unwrap();
-    let (_card, runtime) = common::engine(&settings, &machine.library);
-    let one_term = assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, &[1, 65]);
-    assert!(
-        differ(&two_terms, &one_term),
-        "the mask left the prompt's state bit-equal to two terms: no linear ran single-term"
-    );
+    assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, None, &[65]);
 }

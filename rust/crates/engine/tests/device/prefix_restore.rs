@@ -17,7 +17,7 @@
 
 use std::mem;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,10 @@ fn end_busy(stop: &CancelHandle, busy: Arc<Handoff<Recording>>) {
         busy.outcome.reason,
         FinishReason::Cancelled,
         "the long request was still running when the test ended it"
+    );
+    assert_eq!(
+        busy.outcome.cached_prompt_tokens, 0,
+        "a long request restored a checkpoint, so its restore could fire the hook meant for the target"
     );
 }
 
@@ -327,14 +331,46 @@ impl Hooks {
     }
 }
 
+/// The seed of the next long request's prompt: none repeats, so no long request restores the checkpoint of an earlier
+/// one and only the target of a round restores.
+static BUSY_SEEDS: AtomicU64 = AtomicU64::new(1000);
+
+/// What the hook of one cancel point saw: it cancels the target at the first call, and the round checks that it ran
+/// exactly once and after the target was submitted.
+#[derive(Default)]
+struct Probe {
+    submitted: AtomicBool,
+    early: AtomicBool,
+    fired: AtomicUsize,
+}
+
+impl Probe {
+    fn fire(&self, cancel: &CancelHandle) {
+        if !self.submitted.load(Ordering::Acquire) {
+            self.early.store(true, Ordering::Release);
+        }
+        if self.fired.fetch_add(1, Ordering::AcqRel) == 0 {
+            cancel.cancel();
+        }
+    }
+
+    fn assert_fired_once(&self, what: &str) {
+        assert!(
+            !self.early.load(Ordering::Acquire),
+            "{what}: the hook ran before the target was submitted"
+        );
+        assert_eq!(self.fired.load(Ordering::Acquire), 1, "{what}: the hook ran once");
+    }
+}
+
 /// The long requests that hold the lowest `count` sequences until [`release`].
 fn occupy(runtime: &EngineRuntime, count: usize) -> Vec<(CancelHandle, Arc<Handoff<Recording>>)> {
     (0..count)
-        .map(|index| {
+        .map(|_| {
             let stop = CancelHandle::default();
             let busy = submit(
                 runtime,
-                &prompt(7 + index as u64, 0)[..600],
+                &prompt(BUSY_SEEDS.fetch_add(1, Ordering::Relaxed), 0)[..600],
                 BUSY,
                 SamplingConfig::greedy(0),
                 &stop,
@@ -386,22 +422,23 @@ fn a_restore_cancelled_at_any_point_leaves_its_sequence_clean_and_the_engine_clo
     // The hook cancels the request the moment its restore's job is in flight.
     {
         let cancel = CancelHandle::default();
-        let armed = Arc::new(AtomicBool::new(true));
+        let probe = Arc::new(Probe::default());
         let fire = {
-            let (armed, cancel) = (Arc::clone(&armed), cancel.clone());
+            let (probe, cancel) = (Arc::clone(&probe), cancel.clone());
             Arc::new(move |restore: bool| {
-                if restore && armed.swap(false, Ordering::AcqRel) {
-                    cancel.cancel();
+                if restore {
+                    probe.fire(&cancel);
                 }
             })
         };
         *hooks.copy.lock().unwrap() = Some(fire);
+        probe.submitted.store(true, Ordering::Release);
         let cancelled = submit(&runtime, &shared, GENERATED, SamplingConfig::greedy(0), &cancel)
             .expect("the request is admitted")
             .wait(WAIT)
             .expect("the generation reports");
         hooks.clear();
-        assert!(!armed.load(Ordering::Acquire), "the restore's job was admitted");
+        probe.assert_fired_once("the restore's job was admitted");
         assert_eq!(cancelled.outcome.reason, FinishReason::Cancelled);
         assert!(
             cancelled.tokens.is_empty(),
@@ -434,14 +471,10 @@ fn a_restore_cancelled_at_any_point_leaves_its_sequence_clean_and_the_engine_clo
             "{point:?}: the sequence is one no request has used"
         );
         let cancel = CancelHandle::default();
-        let armed = Arc::new(AtomicBool::new(true));
+        let probe = Arc::new(Probe::default());
         let fire = {
-            let (armed, cancel) = (Arc::clone(&armed), cancel.clone());
-            Arc::new(move || {
-                if armed.swap(false, Ordering::AcqRel) {
-                    cancel.cancel();
-                }
-            })
+            let (probe, cancel) = (Arc::clone(&probe), cancel.clone());
+            Arc::new(move || probe.fire(&cancel))
         };
         match point {
             Point::Reserved => {
@@ -462,12 +495,13 @@ fn a_restore_cancelled_at_any_point_leaves_its_sequence_clean_and_the_engine_clo
                 }));
             }
         }
+        probe.submitted.store(true, Ordering::Release);
         let cancelled = submit(&runtime, &shared, GENERATED, SamplingConfig::greedy(0), &cancel)
             .expect("the request is admitted")
             .wait(WAIT)
             .expect("the generation reports");
         hooks.clear();
-        assert!(!armed.load(Ordering::Acquire), "{point:?}: the hook ran");
+        probe.assert_fired_once(&format!("{point:?}"));
         assert_eq!(cancelled.outcome.reason, FinishReason::Cancelled, "{point:?}");
         assert!(cancelled.tokens.is_empty(), "{point:?}: {:?}", cancelled.tokens);
         // The pinned staging of the reservation may be reused now: a request that runs on the same sequence (the long

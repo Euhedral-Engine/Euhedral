@@ -32,6 +32,7 @@ fn package(lib: bool, bins: &[&str]) -> Package {
         test_modules: BTreeMap::new(),
         windows_unit: false,
         windows_tests: BTreeSet::new(),
+        mixed_tests: BTreeMap::new(),
     }
 }
 
@@ -281,4 +282,14 @@ fn sde_test_runs_the_package_tests_under_the_emulator_and_is_tagged_sde() -> Res
     let other = package_file(&workspace, &package(true, &[]), &[])?;
     assert!(!other.contains("sh_test"), "{other}");
     Ok(())
+}
+
+#[test]
+fn a_test_file_with_host_and_ignored_tests_that_is_not_a_device_test_is_refused_by_name() {
+    let mut sample = with_tests("euhedral-inference-engine", &["mixed"]);
+    sample
+        .mixed_tests
+        .insert("mixed".to_owned(), "rust/crates/engine/tests/mixed.rs".to_owned());
+    let error = rule(sample, "mixed_test").expect_err("the generator refuses the file");
+    assert!(error.contains("rust/crates/engine/tests/mixed.rs"), "{error}");
 }

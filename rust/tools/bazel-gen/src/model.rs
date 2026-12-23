@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::scan::{includes, mentions_windows, modules, normalize, rust_files};
+use crate::scan::{includes, mentions_windows, modules, normalize, rust_files, test_kinds};
 
 /// Where a dependency applies: everywhere, or only on one family of operating systems. `Unix` is every platform but
 /// Windows, `Linux` is Linux and Android only.
@@ -75,6 +75,9 @@ pub(crate) struct Package {
     pub windows_unit: bool,
     /// The tests whose root file or sibling test files name Windows in a `cfg`.
     pub windows_tests: BTreeSet<String>,
+    /// For each test whose files (its root, its sibling files and, for a `main.rs` in a directory, that directory) hold
+    /// both host tests and `#[ignore]`d ones, the first such file: a target is either a host test or a card test.
+    pub mixed_tests: BTreeMap<String, String>,
 }
 
 /// The `[workspace.lints]` tables: lint name and level, sorted by name.
@@ -255,7 +258,9 @@ pub(crate) fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
         bins.sort_by(|a, b| a.name.cmp(&b.name));
         let (outside, test_only, test_modules) = scan_package(root, &dir, &tests)?;
         let (windows_unit, windows_tests) = scan_windows(root, &dir, &tests, &test_modules)?;
+        let mixed_tests = scan_mixed(root, &dir, &tests, &test_modules)?;
         packages.push(Package {
+            mixed_tests,
             windows_unit,
             windows_tests,
             outside,
@@ -387,6 +392,41 @@ fn scan_package(root: &Path, dir: &str, tests: &[Target]) -> Result<Scanned, Str
         }
     }
     Ok((outside.into_iter().collect(), test_only, modules_of))
+}
+
+/// The tests whose files hold host tests and `#[ignore]`d ones, with the first such file (from the repository root).
+fn scan_mixed(
+    root: &Path,
+    dir: &str,
+    tests: &[Target],
+    test_modules: &BTreeMap<String, Vec<String>>,
+) -> Result<BTreeMap<String, String>, String> {
+    let package_dir = root.join(dir);
+    let mut mixed = BTreeMap::new();
+    for test in tests {
+        let main = package_dir.join(&test.root);
+        let mut files = vec![main.clone()];
+        for sibling in test_modules.get(&test.name).map_or(&[][..], Vec::as_slice) {
+            files.push(package_dir.join(sibling));
+        }
+        if let Some(parent) = main.parent()
+            && main.file_name().is_some_and(|name| name == "main.rs")
+            && parent != package_dir.join("tests")
+        {
+            files.extend(rust_files(parent)?);
+        }
+        files.sort();
+        files.dedup();
+        for file in files {
+            let text = fs::read_to_string(&file).map_err(|error| format!("read {}: {error}", file.display()))?;
+            if test_kinds(&text) == (true, true) {
+                let relative = file.strip_prefix(root).unwrap_or(&file);
+                mixed.insert(test.name.clone(), slashes(&relative.to_string_lossy()));
+                break;
+            }
+        }
+    }
+    Ok(mixed)
 }
 
 /// Where the package's sources name Windows in a `cfg`: in its library and binaries (with their unit modules), and in
