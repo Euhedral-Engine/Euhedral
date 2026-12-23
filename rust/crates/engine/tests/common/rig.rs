@@ -3,7 +3,7 @@
 //!
 //! An engine is reused by the next test only when its settings are equal (see `common::engine`), so each of the three
 //! is one definition here, and a test takes its engine from [`Kind`]:
-//! - [`Kind::Resident`]: every weight on the device, as many sequences as an 18 GiB budget holds (at least four), a
+//! - [`Kind::Resident`]: every weight on the device, as many sequences as a 15 GiB budget holds (at least four), a
 //!   context of 4096 tokens.
 //! - [`Kind::Staged`]: projections staged through a ring, two sequences.
 //! - [`Kind::Disk`]: part of the weights left in the artifact file, four sequences.
@@ -60,7 +60,7 @@ pub const LIMITED_CONTEXT: u32 = 2048;
 const STAGED_SHORT: u64 = 1 << 30;
 
 /// The device budget of the resident engine, whose sequence count is automatic: the count is what fits in it.
-const RESIDENT_BUDGET: u64 = 18 << 30;
+const RESIDENT_BUDGET: u64 = 15 << 30;
 
 /// The bytes of the host arena the disk engine leaves in the artifact file: about 0.6 GiB.
 const ON_DISK: u64 = 600 << 20;

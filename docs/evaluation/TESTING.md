@@ -39,8 +39,8 @@ once per group, and keep the Flash-Next groups apart, because their whole-model 
 the cgroup has left.
 
 The generation, cancel, hidden, constraint and sampled-speculation tests share three engines of `tests/common/rig.rs`
-(resident with four sequences, staged with two, and the disk tier with four), because the harness keeps an engine for
-the next test whose settings and library are the same. A test that must change the engine for good (turning graphs off,
+(resident with as many sequences as its 15 GiB budget holds, at least four; staged with two; the disk tier with
+four), because the harness keeps an engine for the next test whose settings and library are the same. A test that must change the engine for good (turning graphs off,
 a forced close) takes it out of the harness and closes it itself.
 
 Stop any serving container before running a device test.
