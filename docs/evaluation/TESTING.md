@@ -45,11 +45,12 @@ fixture and the CUDA math libraries). Each target of the `quantization` group, r
 and card memory and took this long: `gptq` 2.3 GB and 2.3 GB, 25 s; `trellis` 1.9 GB and 0.5 GB, 14 s;
 `trellis_quantizer` 3.1 GB and 3.4 GB, 26 s; `training` 1.6 GB and 0.7 GB, 7 s; `drafter` 1.6 GB and 1.0 GB, 9 s; and
 `train_lane`, `score` and `calibrate` together 2.5 GB and 1.5 GB, 19 s. `check` also fails when a target tagged `gpu`
-is in no group and not in `LEFT_OUT` (a list in `scripts/ci-device.py`, each entry with its reason), or is in both, so
-a new device target cannot go unrun unnoticed. `LEFT_OUT` holds `trellis_range`, `forward`, and eval's `generate` and
+is in no group and not in `LEFT_OUT` (a list in `scripts/ci-device.py`, each entry with its reason), is in both, or
+when a group names a label that is no `gpu` target, so a new device target cannot go unrun unnoticed. The Bazel
+generator refuses a test file whose tests are all `#[ignore]`d and that is not in its `DEVICE_TESTS` table, which would
+leave it with no `gpu` tag and no gate. `LEFT_OUT` holds `trellis_range`, `forward`, and eval's `generate` and
 `reference`, each with its reason there: a checkpoint or a model CI does not hold, or too much run time for what it
-checks. A workflow job runs each group; the
-`quantization` group needs one.
+checks.
 
 Stop any serving container before running a device test.
 

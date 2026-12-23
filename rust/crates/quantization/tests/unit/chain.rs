@@ -240,8 +240,49 @@ fn lane_stream() -> FakeStream {
     streams.remove(0)
 }
 
+/// Stamps the step at which it is dropped.
+struct Stamped(Arc<AtomicUsize>, Arc<AtomicUsize>);
+
+impl Drop for Stamped {
+    fn drop(&mut self) {
+        self.0
+            .store(self.1.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+    }
+}
+
 #[test]
-fn a_settle_runs_its_before_wait_while_the_state_is_parked_then_releases_it() {
+fn a_settle_calls_its_hook_then_waits_then_releases_the_state() {
+    let clock = Arc::new(AtomicUsize::new(0));
+    let (hook_at, wait_at, released_at) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let mut unsettled = Unsettled::default();
+    unsettled.park(Box::new(Stamped(Arc::clone(&released_at), Arc::clone(&clock))));
+    let stamp = |at: &Arc<AtomicUsize>| {
+        let (at, clock) = (Arc::clone(at), Arc::clone(&clock));
+        move || at.store(clock.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst)
+    };
+
+    unsettled.settle_after(stamp(&hook_at), stamp(&wait_at));
+
+    let (hook, wait, released) = (
+        hook_at.load(Ordering::SeqCst),
+        wait_at.load(Ordering::SeqCst),
+        released_at.load(Ordering::SeqCst),
+    );
+    assert!(hook > 0 && wait > 0, "the hook and the wait each ran: {hook}, {wait}");
+    assert_eq!(
+        (hook, wait, released),
+        (1, 2, 3),
+        "the hook, then the wait, then the release of the state"
+    );
+    assert_eq!(unsettled.len(), 0);
+}
+
+#[test]
+fn a_settle_through_a_stream_runs_its_hook_and_releases_the_state() {
     let dropped = Arc::new(AtomicUsize::new(0));
     let mut unsettled = Unsettled::default();
     unsettled.park(Box::new(Probe(Arc::clone(&dropped))));
@@ -249,16 +290,12 @@ fn a_settle_runs_its_before_wait_while_the_state_is_parked_then_releases_it() {
     let counted = Arc::clone(&calls);
 
     unsettled.settle(&mut lane_stream(), move || {
-        assert_eq!(seen.load(Ordering::SeqCst), 0, "the state was released before the wait");
+        assert_eq!(seen.load(Ordering::SeqCst), 0, "the state was released before the hook");
         counted.fetch_add(1, Ordering::SeqCst);
     });
 
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the hook runs once");
-    assert_eq!(
-        dropped.load(Ordering::SeqCst),
-        1,
-        "the wait ended and released the state"
-    );
+    assert_eq!(dropped.load(Ordering::SeqCst), 1, "the state was released");
     assert_eq!(unsettled.len(), 0);
 }
 

@@ -198,10 +198,11 @@ def gpu_targets(crates=None):
 
 def target_problems(targets, groups, left_out):
     """Why the `gpu` `targets` are not all accounted for, one line each: a target in no group and not left out, a target
-    both in a group and left out, and a left-out label that is no `gpu` target."""
+    both in a group and left out, and a grouped or left-out label that is no `gpu` target."""
     grouped = {label for entries in groups.values() for label, _ in entries}
     found = [f"{label} is tagged gpu and is in no group and not in LEFT_OUT" for label in sorted(targets - grouped - set(left_out))]
     found += [f"{label} is in a group and in LEFT_OUT" for label in sorted(grouped & set(left_out))]
+    found += [f"a group runs {label}, which is no target tagged gpu" for label in sorted(grouped - targets)]
     found += [f"LEFT_OUT names {label}, which is no target tagged gpu" for label in sorted(set(left_out) - targets)]
     return found
 

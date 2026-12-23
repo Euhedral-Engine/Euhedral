@@ -92,6 +92,12 @@ class TargetTest(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("//rust/crates/b:big_gpu_test", found[0])
 
+    def test_a_grouped_label_that_is_no_gpu_target_is_a_problem(self):
+        targets = {"//rust/crates/a:one_gpu_test", "//rust/crates/b:big_gpu_test"}
+        found = ci_device.target_problems(targets, self.GROUPS, self.LEFT_OUT)
+        self.assertEqual(len(found), 1)
+        self.assertIn("//rust/crates/a:two_gpu_test", found[0])
+
     def test_the_gpu_targets_are_read_from_the_build_files(self):
         self.assertIn("//rust/crates/quantization:gptq_gpu_test", ci_device.gpu_targets())
 

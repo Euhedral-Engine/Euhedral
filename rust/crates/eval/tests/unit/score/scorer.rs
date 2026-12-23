@@ -72,11 +72,7 @@ impl GroupLane for FakeLane {
             } else {
                 Ok(rows.iter().flat_map(|row| [f64::from(row.target); FIELDS]).collect())
             };
-            done(GroupEnd {
-                lane: self,
-                result,
-                held: Box::new(()),
-            });
+            done(GroupEnd { lane: self, result });
         });
         Ok(())
     }

@@ -75,6 +75,8 @@ pub(crate) struct Package {
     pub windows_unit: bool,
     /// The tests whose root file or sibling test files name Windows in a `cfg`.
     pub windows_tests: BTreeSet<String>,
+    /// The tests with tests in their root file or sibling test files, every one of them `#[ignore]`d.
+    pub ignored_tests: BTreeSet<String>,
 }
 
 /// The `[workspace.lints]` tables: lint name and level, sorted by name.
@@ -255,12 +257,14 @@ pub(crate) fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
         bins.sort_by(|a, b| a.name.cmp(&b.name));
         let (outside, test_only, test_modules) = scan_package(root, &dir, &tests)?;
         let (windows_unit, windows_tests) = scan_windows(root, &dir, &tests, &test_modules)?;
+        let ignored_tests = scan_ignored(root, &dir, &tests, &test_modules)?;
         packages.push(Package {
             windows_unit,
             windows_tests,
             outside,
             test_only,
             test_modules,
+            ignored_tests,
             version: text(package, "version")?.to_owned(),
             edition: text(package, "edition")?.to_owned(),
             features: features.remove(&name).unwrap_or_default().into_iter().collect(),
@@ -387,6 +391,32 @@ fn scan_package(root: &Path, dir: &str, tests: &[Target]) -> Result<Scanned, Str
         }
     }
     Ok((outside.into_iter().collect(), test_only, modules_of))
+}
+
+/// The tests whose root file and sibling test files hold tests that are all `#[ignore]`d. Such a test runs only on the
+/// card, so it has to be listed as a device test.
+fn scan_ignored(
+    root: &Path,
+    dir: &str,
+    tests: &[Target],
+    test_modules: &BTreeMap<String, Vec<String>>,
+) -> Result<BTreeSet<String>, String> {
+    let package_dir = root.join(dir);
+    let mut ignored = BTreeSet::new();
+    for test in tests {
+        let siblings = test_modules.get(&test.name).map_or(&[][..], Vec::as_slice);
+        let (mut counted, mut skipped) = (0, 0);
+        for file in iter::once(&test.root).chain(siblings) {
+            let path = package_dir.join(file);
+            let text = fs::read_to_string(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+            counted += text.matches("#[test]").count();
+            skipped += text.matches("#[ignore").count();
+        }
+        if counted > 0 && skipped >= counted {
+            ignored.insert(test.name.clone());
+        }
+    }
+    Ok(ignored)
 }
 
 /// Where the package's sources name Windows in a `cfg`: in its library and binaries (with their unit modules), and in

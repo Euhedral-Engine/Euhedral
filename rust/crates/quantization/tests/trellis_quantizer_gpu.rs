@@ -9,6 +9,9 @@
 
 mod trellis_rig;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use euhedral_inference_quantization::memory::{Claims, Device};
 use euhedral_inference_quantization::trellis::{CHOLESKY_RETRIES, QuantizeError, Rate, TrellisSettings};
 use trellis_rig::{Rig, bf16, f16, gaussians, halves, hessian, request, rig, to_bf16};
@@ -359,4 +362,39 @@ fn a_weight_or_hessian_range_smaller_than_the_matrix_is_refused() {
     }
     assert_eq!(rig.pinned.allocated_bytes(), 0);
     assert_eq!(rig.free(), (capacity, capacity));
+}
+
+/// A shutdown settles a failed chain's staging: the lane's own parked state is still held when its hook runs and is
+/// released by the end. That the wait comes between is the host test of `Unsettled::settle_after`.
+#[test]
+#[ignore = "needs the graphics card"]
+fn shutdown_settles_a_failed_chains_staging_and_holds_it_until_its_hook_has_run() {
+    let mut rig = rig(TrellisSettings::default());
+    let w = rig.upload_halves(&weights(13));
+    let h = rig.upload_floats(&hessian(K, 512, 14));
+    rig.block_arming();
+    let failed = rig.quantize(&request(&w, Some(&h), N as u32, K as u32, 512, 3.0));
+    assert!(matches!(failed, Err(QuantizeError::Gpu(_))), "{:?}", failed.map(|_| ()));
+    assert_eq!(rig.unsettled(), 1);
+    let pool = Arc::clone(&rig.pinned);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let probe = Box::new(move || {
+        assert_eq!(
+            pool.held_bytes(),
+            0,
+            "the staging went back to the pool before the shutdown's hook ran"
+        );
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    rig.shutdown(probe).expect("reclaim");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "shutdown did not call the hook of a settle"
+    );
+    assert!(
+        rig.pinned.held_bytes() > 0,
+        "the staging came back to the pool when shutdown released it"
+    );
 }
