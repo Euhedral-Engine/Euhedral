@@ -16,7 +16,6 @@
     ],
     "card-draft": [
       "engine-draft",
-      "engine-cuts",
       "servers"
     ]
   },
@@ -27,6 +26,9 @@
         "//rust/crates/cuda:kernels_gpu_test",
         "//rust/crates/cuda:math_gpu_test",
         "//rust/crates/quantization:kernels_gpu_test"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES"
       ]
     },
     "quantization": {
@@ -39,23 +41,28 @@
         "//rust/crates/quantization:train_lane_gpu_test",
         "//rust/crates/quantization:score_gpu_test",
         "//rust/crates/quantization:calibrate_gpu_test"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES"
       ]
     },
     "servers": {
       "targets": [
         "//rust/crates/server:engine_device_test"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
       ]
     },
     "engine-rig": {
-      "targets": [
-        "//rust/crates/engine:staging_plan_device_test"
-      ],
+      "targets": [],
       "binary": "//rust/crates/engine:device_test",
       "modules": [
         "batched",
         "bf16",
         "capture",
         "capture_exact",
+        "cut_invariance",
         "flash",
         "formats",
         "formats_oracle",
@@ -63,6 +70,9 @@
         "retire",
         "stages",
         "state"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
       ]
     },
     "engine-small": {
@@ -73,6 +83,9 @@
         "constraint",
         "hidden",
         "sampled_mtp"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
       ]
     },
     "engine-big": {
@@ -80,6 +93,9 @@
       "binary": "//rust/crates/engine:device_test",
       "modules": [
         "generation"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
       ]
     },
     "engine-lifecycle": {
@@ -90,6 +106,9 @@
         "composite",
         "loader",
         "reserve"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
       ]
     },
     "engine-prefix": {
@@ -99,6 +118,9 @@
         "mtp",
         "prefix_mtp",
         "prefix_restore"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
       ]
     },
     "engine-draft": {
@@ -107,13 +129,10 @@
       "modules": [
         "dflash2",
         "prefix_dflash2"
-      ]
-    },
-    "engine-cuts": {
-      "targets": [],
-      "binary": "//rust/crates/engine:device_test",
-      "modules": [
-        "cut_invariance"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT",
+        "EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT"
       ]
     }
   },

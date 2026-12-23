@@ -86,6 +86,24 @@ class TableTest(unittest.TestCase):
         self.assertIn("gone", found[0])
 
 
+class NeedsTest(unittest.TestCase):
+    def test_a_variable_a_group_needs_and_the_environment_lacks_is_a_problem(self):
+        t = table({"a": ["x", "y"]}, {"x": {**group(["m1"]), "needs": ["ART", "LIB"]}, "y": group(["m2"])})
+        found = ci_device.missing_needs(t, "a", {"ART": "/file", "LIB": ""})
+        self.assertEqual(len(found), 1)
+        self.assertIn("LIB", found[0])
+        self.assertIn("x", found[0])
+
+    def test_a_group_left_out_of_the_run_needs_nothing(self):
+        t = table({"a": ["x", "y"]}, {"x": {**group(["m1"]), "needs": ["ART"]}, "y": group(["m2"])})
+        self.assertEqual(ci_device.missing_needs(t, "a", {}, only=["y"]), [])
+
+    def test_a_table_group_needing_the_artifacts_of_its_tests_names_them(self):
+        t = ci_device.load_table()
+        self.assertEqual(ci_device.missing_needs(t, "card-draft", {"EUHEDRAL_TEST_QWEN_RCO_ARTIFACT": "/f"}),
+                         ["the group engine-draft needs EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT, which is not set"])
+
+
 class LabelTest(unittest.TestCase):
     def test_a_group_with_a_binary_runs_its_target_after_its_whole_targets(self):
         t = table({"a": ["x"]}, {"x": {"targets": ["//p:t"], "binary": BIN, "modules": ["m1"]}})

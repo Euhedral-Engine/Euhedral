@@ -371,7 +371,7 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      ARBITER_ARGS: "--gpu shared:23.5 --mem 13G --no-learned-cap"
+      ARBITER_ARGS: "--gpu shared:22 --mem 13G --no-learned-cap"
       ARBITER_EST: "2700"
     steps:
       - name: Copy the runner's checkout

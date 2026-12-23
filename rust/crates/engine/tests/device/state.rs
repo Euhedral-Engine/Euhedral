@@ -16,14 +16,17 @@
 
 use crate::typed;
 
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use euhedral_graph::Marker;
 use euhedral_inference_cuda::released::ReleasedBuffers;
-use euhedral_inference_cuda::{CudaError, CudaLibrary, DeviceBuffer, LaneOps, PinnedPool};
+use euhedral_inference_cuda::{CudaError, CudaLibrary, DeviceBuffer, HostWeightsArena, LaneOps, PinnedPool};
 use euhedral_inference_edrl::{LayerType, ModelMetadata};
+use euhedral_inference_engine::plan::WeightLookup;
+use euhedral_inference_engine::residency::weights::Weights;
 use euhedral_inference_engine::state::SequenceState;
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::residency::planner::plan;
@@ -425,4 +428,21 @@ fn primed_staging_means_a_reservation_allocates_nothing() {
     });
     assert_eq!(pool.allocated_bytes(), primed, "no reservation allocated pinned memory");
     assert_eq!(cache.reserved(), 8192);
+}
+
+#[test]
+#[ignore = "needs a GPU and the native library"]
+fn the_weights_hand_the_plan_their_host_arena_through_the_lookup_trait() {
+    let _light = common::light();
+    let Some(library) = library() else { return };
+    let device = DeviceBuffer::alloc(&library, 4096).unwrap();
+    let arena = Arc::new(HostWeightsArena::alloc(&library, 1 << 20).unwrap());
+    let held = Weights::new(device, Some(arena.clone()), HashMap::new());
+    let lookup: &dyn WeightLookup = &held;
+    let seen = lookup.host_arena().expect("the arena of the weights");
+    assert!(Arc::ptr_eq(&seen, &arena));
+    let device = DeviceBuffer::alloc(&library, 4096).unwrap();
+    let none = Weights::new(device, None, HashMap::new());
+    let lookup: &dyn WeightLookup = &none;
+    assert!(lookup.host_arena().is_none());
 }

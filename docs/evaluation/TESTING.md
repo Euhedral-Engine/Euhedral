@@ -51,7 +51,8 @@ job lists its groups, and each group lists the targets it runs whole and, for th
 runs. `rust/tools/bazel-gen` reads the table and writes, beside the binary, one test target per group of modules
 (`//rust/crates/engine:device_<group>_test`, the same binary with the group's module filters as arguments);
 `scripts/ci-device.py` reads it too. `ci-device.py run JOB` runs one `bazel test --config=gpu` on every target of the job's
-groups, one test at a time, and fails when a test skipped (every skip fails the run), when a target ran no test, or when a module of a group ran no test. `check` fails unless
+groups, one test at a time, and fails when a test skipped (every skip fails the run), when a target ran no test, or when a module of a group ran no test; it refuses to start when a variable a group needs (`needs` in the table: an artifact, the
+math libraries) is unset, where a test would skip. It prints the tests each target passed. `check` fails unless
 every module of the engine's device binary is in exactly one group and every group is in exactly one job.
 To run one group by hand, run its target: `bazel test --config=gpu //rust/crates/engine:device_engine_rig_test`.
 
@@ -59,7 +60,7 @@ To run one group by hand, run its target: `bazel test --config=gpu //rust/crates
 | --- | --- | --- | --- |
 | `card-light` | kernels, quantization, engine-rig | 5.5 GB | 12 GB |
 | `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 23.5 GB | 13 GB |
-| `card-draft` | engine-draft, engine-cuts, servers | 19.5 GB | 9 GB |
+| `card-draft` | engine-draft, servers | 19.5 GB | 9 GB |
 
 A job asks for the card and the memory once. The card ask is the largest peak measured on the card plus 1.5 GB; the host
 ask is the largest memory its processes hold, plus a quarter (the page cache of the 15.8 GB model file is not counted: the
@@ -137,6 +138,14 @@ Stop any serving container before running a device test.
 ### Keeping the suite fast
 
 - Load once, then reuse; an artifact load is several seconds.
+- Take the reduced model first. The rig (`rust/crates/engine/tests/device/rig.rs`) is layers 0 to 3 of the RCO artifact with
+  its heads and the MTP layer, and it takes the chunk, the cache format and the prompt recurrence as options: a test of
+  the cuts, the capture or the batch needs no engine of the whole model. The engine refuses a model of other than 64
+  layers, so a test that needs one of the engine's own starts is a full-model test; keep one of those for each artifact,
+  on an engine another test already starts.
+- Engines are shared by their `Settings` (`common::engine`): tests that ask for equal settings follow each other and
+  start once. A test that needs a hook (the engine takes each once), or a clean cache, starts its own engine, or
+  takes prompts no other test uses.
 - Time before cutting: a scalar CPU reference over the whole model, or a sweep over many row counts, costs far more
   than the check it supports. Keep a representative case for each boundary the test is about, and say in a comment
   why the reduced case still covers it.

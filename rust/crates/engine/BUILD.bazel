@@ -999,84 +999,6 @@ rust_test(
 )
 
 rust_test(
-    name = "staging_plan_device_test",
-    compile_data = glob(
-        [
-            "tests/**",
-            "src/**",
-            "Cargo.toml",
-            "README.md",
-        ],
-        exclude = ["tests/**/*.rs", "src/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_features = ["test-oracles"],
-    crate_name = "staging_plan",
-    crate_root = "tests/staging_plan.rs",
-    data = glob(
-        [
-            "tests/**",
-            "src/**",
-            "Cargo.toml",
-            "README.md",
-        ],
-        exclude = ["tests/**/*.rs", "src/**/*.rs"],
-        allow_empty = True,
-    ) + [
-        "//native/bazel:linux-x64",
-        "//native/bazel:kernel_images",
-        "//native/bazel:images/manifest.txt",
-    ],
-    deps = [
-        ":euhedral_inference_engine",
-        "//rust/crates/cuda:euhedral_inference_cuda",
-        "//rust/crates/edrl:euhedral_inference_edrl",
-        "//rust/crates/model:euhedral_inference_model",
-        "//rust/crates/runtime:euhedral_inference_runtime",
-        "//rust/crates/settings:euhedral_inference_settings",
-        "//rust/crates/test-host:test_host",
-        "//rust/crates/test-support:test_support",
-        "//rust/crates/tokenizer:euhedral_inference_tokenizer",
-        "@e//:crc32fast",
-        "@e//:log",
-        "@e//:sha2",
-        "@e//:smallvec",
-        "@e//:tempfile",
-        "@e//:thiserror",
-        "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
-        "@euhedral_rustee//euhedral-data-structures:euhedral_data_structures_cuda_testing",
-        "@euhedral_rustee//euhedral-gpu:euhedral_gpu_cuda_testing",
-        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
-        "@euhedral_rustee//euhedral-hashing:euhedral_hashing_cuda_testing",
-        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
-        "@euhedral_rustee//euhedral-memory:euhedral_memory_cuda_testing",
-    ],
-    edition = "2024",
-    env = {
-        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
-        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
-    },
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_MANIFEST_DIR": "rust/crates/engine",
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/staging_plan.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    tags = [
-        "gpu",
-        "external",
-        "no-cache",
-    ],
-    version = "0.1.0",
-)
-
-rust_test(
     name = "staging_runtime_test",
     compile_data = glob(
         [
@@ -1150,6 +1072,7 @@ sh_test(
         "bf16::",
         "capture::",
         "capture_exact::",
+        "cut_invariance::",
         "flash::",
         "formats::",
         "formats_oracle::",
@@ -1247,22 +1170,6 @@ sh_test(
         "$(rlocationpath :device_test)",
         "dflash2::",
         "prefix_dflash2::",
-    ],
-    data = [":device_test"],
-    srcs = ["tests/device_group.sh"],
-    tags = [
-        "gpu",
-        "external",
-        "no-cache",
-    ],
-)
-
-# The card group engine-cuts: the device test above on its modules, as one target of one `bazel test` per job.
-sh_test(
-    name = "device_engine_cuts_test",
-    args = [
-        "$(rlocationpath :device_test)",
-        "cut_invariance::",
     ],
     data = [":device_test"],
     srcs = ["tests/device_group.sh"],

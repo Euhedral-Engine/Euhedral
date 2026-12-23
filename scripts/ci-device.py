@@ -4,7 +4,7 @@
   ci-device.py run JOB
       Runs `bazel test --config=gpu` once on every target of the job's groups, one test at a time, with the flags of
       `flags` and BAZEL_FLAGS (split like a shell line). The run fails when Bazel fails, when a target ran no test, when a test
-      printed `skipped:`, or when a module of a group ran no test. CARD_GROUPS
+      printed `skipped:`, or when a module of a group ran no test, and it refuses to start when a variable a group needs is unset. CARD_GROUPS
       (group names split on spaces) limits the run to those groups of the job.
   ci-device.py check
       Fails unless the table is consistent: every job's groups exist, every group is in exactly one job, every module of
@@ -71,6 +71,18 @@ def job_targets(table, job, only=None):
     return [pair for name in names for pair in group_targets(table, name)]
 
 
+def missing_needs(table, job, environment, only=None):
+    """Why the run cannot start, one line each: a variable that a group of the job needs (its `needs`) and the environment
+    leaves unset or empty. A card job fails on it before it builds anything; a test would skip."""
+    names = [name for name in table["jobs"][job] if only is None or name in only]
+    return [
+        f"the group {name} needs {variable}, which is not set"
+        for name in names
+        for variable in table["groups"][name].get("needs", [])
+        if not environment.get(variable)
+    ]
+
+
 def declared_modules(source):
     """The test modules a device binary declares in its root file: every `mod` but the shared helpers, which are included
     with a `#[path]`."""
@@ -131,13 +143,18 @@ def problems(output, modules=None):
     found = []
     for line in sorted({match.group(0) for match in SKIPPED.finditer(output)}):
         found.append(f"a test skipped, and device tests must run: {line}")
-    if sum(int(count) for count in PASSED.findall(output)) == 0:
+    if passed_count(output) == 0:
         found.append("the target ran no test")
     started = set(STARTED.findall(output))
     for module in modules or []:
         if module not in started:
             found.append(f"the module {module} ran no test")
     return found
+
+
+def passed_count(output):
+    """The number of tests the log's result lines count as passed."""
+    return sum(int(count) for count in PASSED.findall(output))
 
 
 def skip_counts(output):
@@ -179,6 +196,9 @@ def run(job):
     unknown = [name for name in only or [] if name not in table["jobs"][job]]
     if unknown:
         sys.exit(f"ci-device.py: CARD_GROUPS names groups that are not in {job}: {unknown}")
+    missing = missing_needs(table, job, os.environ, only)
+    if missing:
+        sys.exit("\n".join(f"ci-device.py: {why}" for why in missing))
     flags = disk_cache_flags(os.environ.get("EVENT", "")) + shlex.split(os.environ.get("BAZEL_FLAGS", ""))
     command = bazel_command(table, job, flags, only)
     print("+ " + shlex.join(command), flush=True)
@@ -194,6 +214,7 @@ def run(job):
             continue
         text = path.read_text(errors="replace")
         logs.append(text)
+        print(f"{label}: {passed_count(text)} tests passed", flush=True)
         found += [f"{label}: {why}" for why in problems(text, modules)]
     for line, count in skip_counts("\n".join(logs)).items():
         print(f"{count:4} {line}", flush=True)

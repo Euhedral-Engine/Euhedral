@@ -35,6 +35,7 @@ fn package(lib: bool, bins: &[&str]) -> Package {
         windows_unit: false,
         windows_tests: BTreeSet::new(),
         ignored_tests: BTreeSet::new(),
+        mixed_tests: BTreeMap::new(),
     }
 }
 
@@ -113,18 +114,6 @@ fn device_test_carries_the_gpu_and_external_tags() -> Result<(), String> {
     );
     let host = rule(with_tests("euhedral-inference-cuda", &["gpu", "other"]), "other_test")?;
     assert!(!host.contains("\"gpu\""), "{host}");
-    Ok(())
-}
-
-#[test]
-fn mixed_test_keeps_its_host_target_and_gains_a_device_one() -> Result<(), String> {
-    let sample = || with_tests("euhedral-inference-engine", &["staging_plan"]);
-    let host = rule(sample(), "staging_plan_test")?;
-    assert!(!host.contains("\"gpu\""), "{host}");
-    let device = rule(sample(), "staging_plan_device_test")?;
-    assert!(device.contains("\"gpu\","), "{device}");
-    assert!(device.contains("\"external\","), "{device}");
-    assert!(device.contains("\"no-cache\","), "{device}");
     Ok(())
 }
 
@@ -367,4 +356,14 @@ fn a_test_of_only_ignored_tests_must_be_a_listed_device_test() {
         refusal.contains("cuda/new_card") && refusal.contains("DEVICE_TESTS"),
         "{refusal}"
     );
+}
+
+#[test]
+fn a_test_file_with_host_and_ignored_tests_that_is_not_a_device_test_is_refused_by_name() {
+    let mut sample = with_tests("euhedral-inference-engine", &["mixed"]);
+    sample
+        .mixed_tests
+        .insert("mixed".to_owned(), "rust/crates/engine/tests/mixed.rs".to_owned());
+    let error = rule(sample, "mixed_test").expect_err("the generator refuses the file");
+    assert!(error.contains("rust/crates/engine/tests/mixed.rs"), "{error}");
 }

@@ -87,10 +87,6 @@ const DEVICE_ENV: &[(&str, &str)] = &[
     ),
 ];
 
-/// The tests with host tests and `#[ignore]`d device tests in one file: (package, test). The gate runs the test as is; the
-/// device tests are the `gpu` target `<test>_device_test`, built from the same sources.
-const MIXED_DEVICE_TESTS: &[(&str, &str)] = &[("euhedral-inference-engine", "staging_plan")];
-
 /// The host tests that are heavy proofs, which get Bazel's `large` size (a 900 s timeout, not the 300 s of the default
 /// `medium`): (package, test). `plan` places every view of the 758-stage decode graph on a started runtime, 40 times,
 /// in an unoptimised build; a run alone takes 50 s, and a loaded runner several times that.
@@ -326,7 +322,7 @@ pub(crate) fn unlisted_ignored_tests(packages: &[Package]) -> Result<(), String>
     for package in packages {
         for test in &package.ignored_tests {
             let listed = |table: &[(&str, &str)]| table.contains(&(package.name.as_str(), test.as_str()));
-            if !listed(DEVICE_TESTS) && !listed(MIXED_DEVICE_TESTS) {
+            if !listed(DEVICE_TESTS) {
                 return Err(format!(
                     "every test of {}/{test} is #[ignore]d and it is not in DEVICE_TESTS: it would run on no gate",
                     package.name
@@ -364,7 +360,7 @@ pub(crate) fn files(workspace: &Workspace) -> Result<BTreeMap<String, String>, S
             }
         }
     }
-    for (package, test) in DEVICE_TESTS.iter().chain(MIXED_DEVICE_TESTS) {
+    for (package, test) in DEVICE_TESTS {
         let found = workspace
             .packages
             .iter()
@@ -696,121 +692,120 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
 
     for test in &package.tests {
         let listed = |table: &[(&str, &str)]| table.contains(&(package.name.as_str(), test.name.as_str()));
-        // The host test, if the file has any, and the device test.
-        let variants: &[bool] = match (listed(DEVICE_TESTS), listed(MIXED_DEVICE_TESTS)) {
-            (_, true) => &[false, true],
-            (true, false) => &[true],
-            (false, false) => &[false],
-        };
-        for &device in variants {
-            let name = if device && listed(MIXED_DEVICE_TESTS) {
-                format!("{}_device_test", test.name)
-            } else {
-                format!("{}_test", test.name)
-            };
-            claim(&name)?;
-            let mut rule = Rule::new("rust_test", &name);
-            common(&mut rule);
-            let mut data: Vec<String> = Vec::new();
-            let mut extra = Vec::new();
-            let mut layout = false;
-            let mut tags: Vec<&str> = Vec::new();
-            for bin in &package.bins {
-                data.push(format!(":{}", bin.name));
-                extra.push((
-                    format!("CARGO_BIN_EXE_{}", bin.name),
-                    format!("$(rootpath :{})", bin.name),
-                ));
-            }
-            if package.name == "bazel-gen" && test.name == "sources" {
-                // Every crate's sources, and the clippy.toml of each crate that has one, beside the canonical file.
-                for other in &workspace.packages {
-                    data.push(format!("//{}:rust_sources", other.dir));
-                    if other.dir != package.dir {
-                        data.push(format!("//{}:Cargo.toml", other.dir));
-                    }
-                    if other.no_wait {
-                        data.push(format!("//{}:clippy.toml", other.dir));
-                    }
-                }
-                data.push("//rust:clippy-no-wait.toml".to_owned());
-            }
-            if package.name == "bazel-gen" && test.name == "layout" {
-                data.extend(
-                    layout_data
-                        .iter()
-                        .filter(|label| !label.starts_with(&format!("//{}:", package.dir)))
-                        .cloned(),
-                );
-                data.push(":BUILD.bazel".to_owned());
-                data.push("@rules_rust//cargo:current_cargo_toolchain".to_owned());
-                layout = true;
-            }
-            let tokenizer = reads_tokenizer_files(&package.name, &test.name);
-            if tokenizer {
-                data.extend(tokenizer_labels());
-            }
-            for (owner, target, label) in EXTRA_DATA {
-                if *owner == package.name && *target == test.name {
-                    data.push((*label).to_owned());
-                }
-            }
-            rule.text("crate_name", &identifier(&test.name))
-                .text("crate_root", &test.root)
-                .set("srcs", test_sources(package, test))
-                .set(
-                    "compile_data",
-                    plus(Value::Raw(data_files_text.clone()), &outside_labels(Some(&test.name))),
-                )
-                .set("rustc_env", runtime_env(extra));
-            if tokenizer {
-                rule.set("env", tokenizer_env());
-            }
-            if layout {
-                // The test reads the real source tree through a data file's symlink (and is empty on Windows).
-                rule.set(
-                    "env",
-                    Value::Map(vec![(
-                        "CARGO_RLOCATION".to_owned(),
-                        "$(rlocationpath @rules_rust//cargo:current_cargo_toolchain)".to_owned(),
-                    )]),
-                );
-                // The gate's `stale-build: tested` input looks for this tag.
-                tags.push("stale-build");
-            }
-            if listed(LARGE_TESTS) {
-                rule.text("size", "large");
-            }
-            if device {
-                tags.extend(["gpu", "external", "no-cache"]);
-                // The card tests take the native library and the prebuilt kernel images from the build, not from the
-                // machine: the paths are the test's own runfiles.
-                data.extend(DEVICE_DATA.iter().map(|label| (*label).to_owned()));
-                rule.set(
-                    "env",
-                    Value::Map(
-                        DEVICE_ENV
-                            .iter()
-                            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                            .collect(),
-                    ),
-                );
-            }
-            if !device && package.windows_tests.contains(&test.name) {
-                tags.push(WINDOWS_TAG);
-            }
-            rule.list("tags", tags.into_iter().map(str::to_owned).collect());
-            let labels = if data.is_empty() {
-                String::new()
-            } else {
-                format!(" + {}", labels_at(&data, 0))
-            };
-            rule.set("data", Value::Raw(format!("{data_files_text}{labels}")));
-            if let Some(found) = deps(lib_dep, &all) {
-                rule.set("deps", found);
-            }
-            rules.push((None, rule));
+        let device = listed(DEVICE_TESTS);
+        if let Some(file) = package.mixed_tests.get(&test.name)
+            && !device
+        {
+            return Err(format!(
+                "{file} has host tests and #[ignore]d ones, and the test {}/{} is not in DEVICE_TESTS, so its target would \
+                 run the host tests and never the ignored ones: split the file, or list the test in DEVICE_TESTS when every \
+                 test is for the card",
+                package.name, test.name
+            ));
         }
+        let name = format!("{}_test", test.name);
+        claim(&name)?;
+        let mut rule = Rule::new("rust_test", &name);
+        common(&mut rule);
+        let mut data: Vec<String> = Vec::new();
+        let mut extra = Vec::new();
+        let mut layout = false;
+        let mut tags: Vec<&str> = Vec::new();
+        for bin in &package.bins {
+            data.push(format!(":{}", bin.name));
+            extra.push((
+                format!("CARGO_BIN_EXE_{}", bin.name),
+                format!("$(rootpath :{})", bin.name),
+            ));
+        }
+        if package.name == "bazel-gen" && test.name == "sources" {
+            // Every crate's sources, and the clippy.toml of each crate that has one, beside the canonical file.
+            for other in &workspace.packages {
+                data.push(format!("//{}:rust_sources", other.dir));
+                if other.dir != package.dir {
+                    data.push(format!("//{}:Cargo.toml", other.dir));
+                }
+                if other.no_wait {
+                    data.push(format!("//{}:clippy.toml", other.dir));
+                }
+            }
+            data.push("//rust:clippy-no-wait.toml".to_owned());
+        }
+        if package.name == "bazel-gen" && test.name == "layout" {
+            data.extend(
+                layout_data
+                    .iter()
+                    .filter(|label| !label.starts_with(&format!("//{}:", package.dir)))
+                    .cloned(),
+            );
+            data.push(":BUILD.bazel".to_owned());
+            data.push("@rules_rust//cargo:current_cargo_toolchain".to_owned());
+            layout = true;
+        }
+        let tokenizer = reads_tokenizer_files(&package.name, &test.name);
+        if tokenizer {
+            data.extend(tokenizer_labels());
+        }
+        for (owner, target, label) in EXTRA_DATA {
+            if *owner == package.name && *target == test.name {
+                data.push((*label).to_owned());
+            }
+        }
+        rule.text("crate_name", &identifier(&test.name))
+            .text("crate_root", &test.root)
+            .set("srcs", test_sources(package, test))
+            .set(
+                "compile_data",
+                plus(Value::Raw(data_files_text.clone()), &outside_labels(Some(&test.name))),
+            )
+            .set("rustc_env", runtime_env(extra));
+        if tokenizer {
+            rule.set("env", tokenizer_env());
+        }
+        if layout {
+            // The test reads the real source tree through a data file's symlink (and is empty on Windows).
+            rule.set(
+                "env",
+                Value::Map(vec![(
+                    "CARGO_RLOCATION".to_owned(),
+                    "$(rlocationpath @rules_rust//cargo:current_cargo_toolchain)".to_owned(),
+                )]),
+            );
+            // The gate's `stale-build: tested` input looks for this tag.
+            tags.push("stale-build");
+        }
+        if listed(LARGE_TESTS) {
+            rule.text("size", "large");
+        }
+        if device {
+            tags.extend(["gpu", "external", "no-cache"]);
+            // The card tests take the native library and the prebuilt kernel images from the build, not from the
+            // machine: the paths are the test's own runfiles.
+            data.extend(DEVICE_DATA.iter().map(|label| (*label).to_owned()));
+            rule.set(
+                "env",
+                Value::Map(
+                    DEVICE_ENV
+                        .iter()
+                        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                        .collect(),
+                ),
+            );
+        }
+        if !device && package.windows_tests.contains(&test.name) {
+            tags.push(WINDOWS_TAG);
+        }
+        rule.list("tags", tags.into_iter().map(str::to_owned).collect());
+        let labels = if data.is_empty() {
+            String::new()
+        } else {
+            format!(" + {}", labels_at(&data, 0))
+        };
+        rule.set("data", Value::Raw(format!("{data_files_text}{labels}")));
+        if let Some(found) = deps(lib_dep, &all) {
+            rule.set("deps", found);
+        }
+        rules.push((None, rule));
     }
 
     for (owner, isa, tests) in SDE_TESTS {
