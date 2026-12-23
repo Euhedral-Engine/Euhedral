@@ -39,6 +39,17 @@ device binary is in exactly one group). The groups keep the tests that load a mo
 once per group, and keep the Flash-Next groups apart, because their whole-model tests pin host memory sized from what
 the cgroup has left.
 
+The `kernels` and `quantization` groups run the kernel and quantization device targets (the second with the GPTQ
+fixture and the CUDA math libraries). Each target of the `quantization` group, run alone, peaked at this much host
+and card memory and took this long: `gptq` 2.3 GB and 2.3 GB, 25 s; `trellis` 1.9 GB and 0.5 GB, 14 s;
+`trellis_quantizer` 3.1 GB and 3.4 GB, 26 s; `training` 1.6 GB and 0.7 GB, 7 s; `drafter` 1.6 GB and 1.0 GB, 9 s; and
+`train_lane`, `score` and `calibrate` together 2.5 GB and 1.5 GB, 19 s. `check` also fails when a target tagged `gpu`
+is in no group and not in `LEFT_OUT` (a list in `scripts/ci-device.py`, each entry with its reason), or is in both, so
+a new device target cannot go unrun unnoticed. `LEFT_OUT` holds `trellis_range`, `forward`, and eval's `generate` and
+`reference`, each with its reason there: a checkpoint or a model CI does not hold, or too much run time for what it
+checks. A workflow job runs each group; the
+`quantization` group needs one.
+
 Stop any serving container before running a device test.
 
 ### Keeping the suite fast

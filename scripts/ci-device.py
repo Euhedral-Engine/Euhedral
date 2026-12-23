@@ -54,7 +54,10 @@ GROUPS = {
         ("//rust/crates/cuda:math_gpu_test", None),
         ("//rust/crates/quantization:kernels_gpu_test", None),
     ],
-    # The quantization kernels' numbers, on the card with the CUDA math libraries and the GPTQ fixture.
+    # The quantization kernels' numbers, on the card with the CUDA math libraries and the GPTQ fixture. One target at a
+    # time, each measured alone (host and card peak, run): gptq 2.3G and 2.3G, 25 s; trellis 1.9G and 0.5G, 14 s;
+    # trellis_quantizer 3.1G and 3.4G, 26 s; training 1.6G and 0.7G, 7 s; drafter 1.6G and 1.0G, 9 s; train_lane,
+    # score and calibrate together 2.5G and 1.5G, 19 s. Ask 4G of host memory, 5G of the card and 300 s for the group.
     "quantization": [
         ("//rust/crates/quantization:gptq_gpu_test", None),
         ("//rust/crates/quantization:trellis_gpu_test", None),
