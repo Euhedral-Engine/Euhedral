@@ -1,3 +1,4 @@
+use euhedral_core::generics::LatticeSource;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;

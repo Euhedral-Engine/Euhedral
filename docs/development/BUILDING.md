@@ -9,7 +9,7 @@ Run the commands below from the repository root. For running a server, start wit
 
 | Tool | Version |
 |---|---|
-| Rust | 1.99.1 |
+| Rust | 1.100.1 |
 | Zig | 0.16.0 |
 | cargo-zigbuild | 0.23.4 |
 

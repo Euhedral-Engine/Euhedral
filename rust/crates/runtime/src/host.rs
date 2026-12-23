@@ -10,7 +10,6 @@ use std::time::Instant;
 
 use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
 use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::FrameFactory;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use euhedral_data_structures::sync::Callback;

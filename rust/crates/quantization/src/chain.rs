@@ -17,10 +17,9 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::mem::take;
 use std::sync::Arc;
 
-use euhedral_core::frames::FrameBox;
 use euhedral_gpu::cuda::CudaStream;
-use euhedral_gpu::{Gpu, GpuError, RetireError, RetirePool, RetireTicket, Stream, retire_into_with, retire_pool_spec};
-use euhedral_graph::{LaneId, LanePool, WorkPool, WorkPoolError};
+use euhedral_gpu::{Gpu, GpuError, RetireError, RetirePool, RetirePoolSpec, RetireTicket, Stream, retire_into_with};
+use euhedral_graph::{LaneId, LanePool};
 use euhedral_inference_runtime::{Admission, HostRuntime};
 
 mod sealed {
@@ -44,6 +43,13 @@ pub struct ChainPool<Q: Stream = CudaStream> {
     host: Arc<HostRuntime>,
 }
 
+impl<Q: Stream> Drop for ChainPool<Q> {
+    /// Ends the pool: the lattice keeps its source attached, so only completing it releases the pool and its lanes.
+    fn drop(&mut self) {
+        self.retire.complete_gracefully();
+    }
+}
+
 impl<Q: Stream> Debug for ChainPool<Q> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter.debug_struct("ChainPool").finish_non_exhaustive()
@@ -56,9 +62,9 @@ impl<Q: Stream> Debug for ChainPool<Q> {
 pub(crate) fn health_check<G: Gpu>(
     gpu: &Arc<G>,
     lanes: &Arc<LanePool>,
-) -> impl Fn(usize, u64, &mut dyn FnMut(FrameBox)) + Send + Sync + 'static {
+) -> impl Fn() + Send + Sync + 'static {
     let (gpu, watched) = (Arc::clone(gpu), Arc::clone(lanes));
-    move |_, _, _| {
+    move || {
         for index in 0..watched.len() {
             let lane = u16::try_from(index).ok().and_then(|id| watched.lane(LaneId(id)).ok());
             if let Some(lane) = lane {
@@ -71,19 +77,18 @@ pub(crate) fn health_check<G: Gpu>(
     }
 }
 
-/// A pool of chain continuations over `lanes`, added to the lattice of `host`, with `partitions` partitions. Its
-/// readiness check is [`health_check`], which releases the continuations behind a fault. Every lane that runs chains
-/// in the pool is one of `lanes`.
+/// A pool of chain continuations over `lanes`, added to the lattice of `host`. Its readiness check is
+/// [`health_check`], which releases the continuations behind a fault. Every lane that runs chains in the pool is one of
+/// `lanes`.
 pub fn chain_pool<Q: Stream, G: Gpu>(
     host: &Arc<HostRuntime>,
     gpu: &Arc<G>,
     lanes: &Arc<LanePool>,
-    partitions: usize,
-) -> Result<Arc<ChainPool<Q>>, WorkPoolError> {
-    let spec = retire_pool_spec::<Q, Box<dyn Chain<Q>>>(lanes, partitions).with_readiness(health_check(gpu, lanes));
-    WorkPool::attached(host.lattice(), spec).map(|retire| {
+) -> Result<Arc<ChainPool<Q>>, GpuError> {
+    let spec = RetirePoolSpec::new(Arc::clone(lanes)).with_readiness(health_check(gpu, lanes));
+    RetirePool::attached(host.lattice(), spec).map(|retire| {
         Arc::new(ChainPool {
-            retire: Arc::new(retire),
+            retire,
             host: Arc::clone(host),
         })
     })

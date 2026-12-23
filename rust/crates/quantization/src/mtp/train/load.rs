@@ -581,7 +581,7 @@ pub fn load(options: &Options, host: &Host<'_>, log: &Log) -> Result<Ready<Train
     let stream = streams
         .pop()
         .ok_or_else(|| RunError::Broken("the device opened no lane".to_owned()))?;
-    let chains = chain_pool(host.runtime, &gpu, &pool, 1).map_err(|error| RunError::Input(error.to_string()))?;
+    let chains = chain_pool(host.runtime, &gpu, &pool).map_err(|error| RunError::Input(error.to_string()))?;
     let handles = math.lane_handles().map_err(|failed| {
         if let Some(leftover) = failed.leftover {
             let _ = leftover.close();

@@ -318,7 +318,7 @@ fn rig() -> Rig {
         HostRuntime::start(&host_settings(), AsyncIoOptions::default(), |frame, _| drop(frame))
             .expect("the host runtime starts"),
     );
-    let chains = chain_pool(&host, &gpu, &pool, 1).expect("the chain pool attaches");
+    let chains = chain_pool(&host, &gpu, &pool).expect("the chain pool attaches");
     Rig {
         gpu,
         pool,

@@ -47,6 +47,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ash"
+version = "0.38.0+1.3.281"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "aws-lc-rs"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -214,6 +223,12 @@ dependencies = [
  "serde",
  "static_assertions",
 ]
+
+[[package]]
+name = "convert_case"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
 
 [[package]]
 name = "core_detect"
@@ -454,7 +469,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -466,7 +481,7 @@ checksum = "d817e038c30374a4bcb22f94d0a8a0e216958d4c3dcde369b1439fec4bdda6e6"
 [[package]]
 name = "euhedral-core"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=71567853c6738918359bc7234509a7d047153082#71567853c6738918359bc7234509a7d047153082"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=81e60de71b7d7b52b297243bfe30553621011f6d#81e60de71b7d7b52b297243bfe30553621011f6d"
 dependencies = [
  "euhedral-data-structures",
  "euhedral-hardware-utils",
@@ -477,16 +492,18 @@ dependencies = [
 [[package]]
 name = "euhedral-data-structures"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=71567853c6738918359bc7234509a7d047153082#71567853c6738918359bc7234509a7d047153082"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=81e60de71b7d7b52b297243bfe30553621011f6d#81e60de71b7d7b52b297243bfe30553621011f6d"
 dependencies = [
  "euhedral-hashing",
+ "euhedral-weak-memory",
  "loom",
+ "vstd",
 ]
 
 [[package]]
 name = "euhedral-gpu"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=71567853c6738918359bc7234509a7d047153082#71567853c6738918359bc7234509a7d047153082"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=81e60de71b7d7b52b297243bfe30553621011f6d#81e60de71b7d7b52b297243bfe30553621011f6d"
 dependencies = [
  "euhedral-core",
  "euhedral-data-structures",
@@ -500,7 +517,7 @@ dependencies = [
 [[package]]
 name = "euhedral-graph"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=71567853c6738918359bc7234509a7d047153082#71567853c6738918359bc7234509a7d047153082"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=81e60de71b7d7b52b297243bfe30553621011f6d#81e60de71b7d7b52b297243bfe30553621011f6d"
 dependencies = [
  "euhedral-core",
  "euhedral-data-structures",
@@ -512,7 +529,7 @@ dependencies = [
 [[package]]
 name = "euhedral-hardware-utils"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=71567853c6738918359bc7234509a7d047153082#71567853c6738918359bc7234509a7d047153082"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=81e60de71b7d7b52b297243bfe30553621011f6d#81e60de71b7d7b52b297243bfe30553621011f6d"
 dependencies = [
  "euhedral-data-structures",
  "libc",
@@ -523,7 +540,7 @@ dependencies = [
 [[package]]
 name = "euhedral-hashing"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=71567853c6738918359bc7234509a7d047153082#71567853c6738918359bc7234509a7d047153082"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=81e60de71b7d7b52b297243bfe30553621011f6d#81e60de71b7d7b52b297243bfe30553621011f6d"
 
 [[package]]
 name = "euhedral-inference-api-protocol"
@@ -672,6 +689,7 @@ version = "0.1.0"
 name = "euhedral-inference-hub-deps"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "aws-lc-rs",
  "bytes",
  "io-uring",
@@ -681,6 +699,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
+ "vstd",
  "windows-sys 0.61.2",
 ]
 
@@ -806,7 +825,7 @@ dependencies = [
 [[package]]
 name = "euhedral-io"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=71567853c6738918359bc7234509a7d047153082#71567853c6738918359bc7234509a7d047153082"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=81e60de71b7d7b52b297243bfe30553621011f6d#81e60de71b7d7b52b297243bfe30553621011f6d"
 dependencies = [
  "bytes",
  "euhedral-core",
@@ -821,7 +840,7 @@ dependencies = [
 [[package]]
 name = "euhedral-memory"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=71567853c6738918359bc7234509a7d047153082#71567853c6738918359bc7234509a7d047153082"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=81e60de71b7d7b52b297243bfe30553621011f6d#81e60de71b7d7b52b297243bfe30553621011f6d"
 dependencies = [
  "euhedral-core",
  "euhedral-data-structures",
@@ -835,7 +854,7 @@ dependencies = [
 [[package]]
 name = "euhedral-net"
 version = "0.1.0"
-source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=71567853c6738918359bc7234509a7d047153082#71567853c6738918359bc7234509a7d047153082"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=81e60de71b7d7b52b297243bfe30553621011f6d#81e60de71b7d7b52b297243bfe30553621011f6d"
 dependencies = [
  "bytes",
  "euhedral-core",
@@ -843,6 +862,14 @@ dependencies = [
  "euhedral-graph",
  "euhedral-hashing",
  "euhedral-io",
+]
+
+[[package]]
+name = "euhedral-weak-memory"
+version = "0.1.0"
+source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=81e60de71b7d7b52b297243bfe30553621011f6d#81e60de71b7d7b52b297243bfe30553621011f6d"
+dependencies = [
+ "vstd",
 ]
 
 [[package]]
@@ -1581,7 +1608,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1866,6 +1893,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "synstructure"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "tar"
 version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1882,10 +1920,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2092,6 +2130,71 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "verus_builtin"
+version = "0.0.0-2026-12-13-1030"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d8caed637b4eab7cfa50bd80efb336a77b867f76ccd2ac733c6597e49c2bc46"
+
+[[package]]
+name = "verus_builtin_macros"
+version = "0.0.0-2026-12-13-1030"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83218c60f867d71850c7c425ad6e401354c8c9a56c93603bb428767a634a88cb"
+dependencies = [
+ "convert_case",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "synstructure",
+ "verus_prettyplease",
+ "verus_syn",
+]
+
+[[package]]
+name = "verus_prettyplease"
+version = "0.0.0-2026-12-06-0432"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ceb3db079d913a9a224747286dffe254c6dcc0f23ec276270d936da83a7d934"
+dependencies = [
+ "proc-macro2",
+ "verus_syn",
+]
+
+[[package]]
+name = "verus_state_machines_macros"
+version = "0.0.0-2026-12-06-0432"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe4fb0a126d078e7c01dc674bff98d279d1e2215dec851d9c37f485324018449"
+dependencies = [
+ "indexmap",
+ "proc-macro2",
+ "quote",
+ "verus_syn",
+]
+
+[[package]]
+name = "verus_syn"
+version = "0.0.0-2026-12-06-0432"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46a4d2e73c507144124d1976f2371c49d5945c7a3172e7ce7c993a05c26d888e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "vstd"
+version = "0.0.0-2026-12-13-1030"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02c4e556607e543f9078e98d8bbac646b2bfb7944fda9228e6f845917c75b9b1"
+dependencies = [
+ "verus_builtin",
+ "verus_builtin_macros",
+ "verus_state_machines_macros",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2166,7 +2269,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

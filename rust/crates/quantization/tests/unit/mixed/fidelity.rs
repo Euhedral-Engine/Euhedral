@@ -42,9 +42,8 @@ fn the_weights_of_a_purely_linear_law_are_recovered() {
     assert_eq!(model.gamma(), 1.0);
     for (family, name) in FAMILIES.iter().enumerate() {
         let at = model.families().iter().position(|known| known == name).unwrap();
-        for band in 0..4 {
+        for (band, &truth) in world.weight[family].iter().enumerate().take(4) {
             let estimated = model.effective_weight(at, band);
-            let truth = world.weight[family][band];
             assert!(
                 (estimated - truth).abs() <= 1e-3 * truth,
                 "{family}/{band}: {estimated} for {truth}"

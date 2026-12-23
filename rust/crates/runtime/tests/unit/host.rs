@@ -5,6 +5,7 @@
 // close starts. The order and once-only steps of the closes are proved over fake layers in `closing.rs`, the
 // admission count in `admission.rs`.
 
+use euhedral_core::generics::LatticeSource;
 use std::sync::atomic::AtomicBool;
 #[allow(
     clippy::disallowed_types,

@@ -9,7 +9,6 @@
 mod common;
 
 use common::{Fixture, Raw, assert_json, headers, once, small_limits, text};
-use euhedral_core::generics::LatticeSource;
 use euhedral_graph::Clock;
 use euhedral_inference_api_server::scripted::ScriptedBackend;
 use euhedral_inference_api_server::{ApiConfig, RequestDefaults, start};

@@ -111,7 +111,7 @@ impl Scorer {
         let stream = streams
             .pop()
             .ok_or_else(|| ScoreError::Request("the device opened no lane".to_owned()))?;
-        let chains = chain_pool(host, &gpu, &pool, 1).map_err(|error| ScoreError::Request(error.to_string()))?;
+        let chains = chain_pool(host, &gpu, &pool).map_err(|error| ScoreError::Request(error.to_string()))?;
         let lane = ScoreLane::new(stream, kernels, library, geometry, chains)?;
         Ok(Scorer::with(lane, Some((gpu, pool))))
     }

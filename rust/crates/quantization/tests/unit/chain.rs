@@ -232,3 +232,18 @@ fn a_pool_that_refuses_the_retirement_ends_the_chain_with_the_failure_and_parks_
     assert_eq!(rig.parts.as_mut().unwrap().unsettled().len(), 1, "the state is parked");
     assert_eq!(dropped.load(Ordering::SeqCst), 0, "work may still use it");
 }
+
+#[test]
+fn dropping_the_chain_pool_ends_its_pool() {
+    let Rig { pool, parts, host, .. } = rig();
+    let retire = Arc::clone(&pool.retire);
+    let ended = Handoff::new();
+    let tell = Arc::clone(&ended);
+    assert!(retire.on_complete(Box::new(move || tell.send(()))).is_ok());
+    assert!(!retire.is_closing(), "a pool in use is open");
+    drop(parts);
+    drop(pool);
+    ended.wait(HANG).expect("the pool never ended");
+    assert!(retire.is_complete(), "the pool must end with the last holder of the chain pool");
+    drop(host);
+}

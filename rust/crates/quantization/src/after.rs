@@ -87,6 +87,7 @@ impl AfterMarker {
         partitions: usize,
     ) -> Result<Arc<AfterMarker>, WorkPoolError> {
         let held = Arc::clone(lanes);
+        let check = health_check(gpu, lanes);
         let spec = WorkPoolSpec::<Held, Waiting>::new(partitions, lanes.len(), Clock::wall(), move |_recycler| {
             let lanes = Arc::clone(&held);
             FrameFactory::without_origin(
@@ -103,7 +104,7 @@ impl AfterMarker {
             )
         })
         .with_frame_capacity(0)
-        .with_readiness(health_check(gpu, lanes));
+        .with_readiness(move |_partition, _limit, _emit| check());
         WorkPool::attached(host.lattice(), spec).map(|pool| {
             Arc::new(AfterMarker {
                 pool,

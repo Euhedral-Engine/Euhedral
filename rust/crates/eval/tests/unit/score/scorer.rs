@@ -91,7 +91,7 @@ fn rows_from_two_threads_all_land_through_one_lane_and_a_failed_group_poisons_it
     let (pool, mut streams) = gpu.open_lanes(&["score"], StreamOptions::default()).unwrap();
     let host =
         Arc::new(HostRuntime::start(&host_settings(), AsyncIoOptions::default(), |frame, _| drop(frame)).unwrap());
-    let chains = chain_pool(&host, &gpu, &pool, 1).unwrap();
+    let chains = chain_pool(&host, &gpu, &pool).unwrap();
 
     // A group of three: the fourteen rows below are at least five groups, so the lane goes away and comes back.
     let geometry = Geometry {

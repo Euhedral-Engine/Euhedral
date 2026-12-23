@@ -46,6 +46,7 @@ rust_library(
     crate_name = "euhedral_inference_hub_deps",
     crate_root = "src/lib.rs",
     deps = [
+        "@e//:ash",
         "@e//:aws-lc-rs",
         "@e//:bytes",
         "@e//:libc",
@@ -54,6 +55,7 @@ rust_library(
         "@e//:rustls",
         "@e//:rustls-pki-types",
         "@e//:rustls-webpki",
+        "@e//:vstd",
     ] + select({
         "@platforms//os:linux": [
             "@e//:io-uring",
