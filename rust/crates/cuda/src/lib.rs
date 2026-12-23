@@ -4,6 +4,7 @@
 //!   the device) and carries the generated entry points ([`sys`]).
 //! - [`DeviceBuffer`], [`PinnedBuffer`] and [`HostWeightsArena`] own device, page-locked and host-weight memory.
 //! - [`PinnedPool`] recycles pinned buffers.
+//! - [`ProcessMemory`] reads what this process holds on the card from the driver, whatever other processes do.
 //! - [`math`] loads cuBLAS and cuSOLVER and calls them on the stream a lane lends.
 //! - [`KernelOps`] and [`LaneOps`] are the operations the stages queue; [`launch`] plans and enqueues them on RustEE
 //!   lanes ([`RusteeOps`](launch::ops::RusteeOps)).
@@ -31,6 +32,7 @@ pub mod math;
 mod memory;
 pub mod ops;
 mod pool;
+mod process_memory;
 pub mod released;
 pub mod shapes;
 pub mod types;
@@ -55,4 +57,5 @@ pub use memory::PinnedRange;
 pub use memory::{AllocationId, ArenaRange, DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
 pub use ops::{KernelOps, LaneOps, SubmitMode};
 pub use pool::{PinnedPool, PoolGauges, PooledPinned};
+pub use process_memory::ProcessMemory;
 pub use types::{ChunkControl, ConvolutionRecord, RecurrenceRecord};

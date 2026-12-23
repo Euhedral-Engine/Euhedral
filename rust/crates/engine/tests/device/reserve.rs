@@ -1,6 +1,7 @@
-//! What the device loses after the plan is admitted, against the reserve the startup's claims leave. The tests are
-//! `#[ignore]`d and run locally in a memory-capped scope. The artifact comes from `euhedral.qwen.rco-artifact` and the
-//! library from `euhedral.cuda.library`.
+//! What this process takes of the device after the engine starts, beyond its own buffers, against the reserve the
+//! startup's claims leave. The process's memory is read from the driver per process (NVML), so another job on the card
+//! does not move it. The tests are `#[ignore]`d and run locally in a memory-capped scope. The artifact comes from
+//! `euhedral.qwen.rco-artifact` and the library from `euhedral.cuda.library`.
 
 #![allow(
     clippy::unwrap_used,
@@ -21,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{Closer, limit_below_need, limit_gpu};
-use euhedral_inference_cuda::CudaLibrary;
+use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, ProcessMemory};
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation, Verification,
@@ -30,31 +31,42 @@ use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{Auto, ByteSize, KvFormat, ModelSettings, Settings};
 
-/// The free bytes at the quanta of a generation, or `None` when it failed.
+/// The bytes no device buffer of this process counts at the quanta of a generation, or `None` when it failed.
 type Steps = Option<Vec<(String, u64)>>;
 
 const WAIT: Duration = Duration::from_secs(20 * 60);
 
-/// The free bytes the device showed when the quanta of a generation retired: the first of each kind, and each one lower
-/// than all before.
-struct Lowest {
-    library: Arc<CudaLibrary>,
+/// What the driver holds for this process beyond its device buffers: the context, loaded modules, the driver's local
+/// memory for launches, memory pools and graph memory. Other processes on the card do not move it.
+fn untracked_bytes(memory: &ProcessMemory) -> u64 {
+    // The buffers first: an allocation between the two reads only raises the figure.
+    let buffers = DeviceBuffer::live_bytes();
+    memory
+        .device_bytes()
+        .expect("the driver lists this process")
+        .saturating_sub(buffers)
+}
+
+/// The untracked bytes when the quanta of a generation retired: the first of each kind, and each one higher than all
+/// before.
+struct Highest {
+    memory: Arc<ProcessMemory>,
     steps: Vec<(String, u64)>,
-    lowest: u64,
+    highest: u64,
     done: Option<Arc<Handoff<Steps>>>,
 }
 
-impl GenerationListener for Lowest {
+impl GenerationListener for Highest {
     fn prefill_done(&mut self, _at: Instant) {}
     fn token(&mut self, _id: u32, _at: Instant) {}
     fn quantum(&mut self, event: QuantumEvent) {
-        let free = self.library.free_bytes().unwrap();
-        // Every kind's first quantum, and every one that found the device lower than any before.
+        let untracked = untracked_bytes(&self.memory);
+        // Every kind's first quantum, and every one that found the process holding more than any before.
         let kind = format!("{:?}", event.kind);
-        if free < self.lowest || !self.steps.iter().any(|(seen, _)| *seen == kind) {
-            self.steps.push((kind, free));
+        if untracked > self.highest || !self.steps.iter().any(|(seen, _)| *seen == kind) {
+            self.steps.push((kind, untracked));
         }
-        self.lowest = self.lowest.min(free);
+        self.highest = self.highest.max(untracked);
     }
     fn verification(&mut self, _event: Verification) {}
     fn finished(&mut self, outcome: GenerationOutcome) {
@@ -64,7 +76,12 @@ impl GenerationListener for Lowest {
     }
 }
 
-fn generate(runtime: &EngineRuntime, prompt: Vec<u32>, max_tokens: u32) -> Vec<(String, u64)> {
+fn generate(
+    runtime: &EngineRuntime,
+    memory: &Arc<ProcessMemory>,
+    prompt: Vec<u32>,
+    max_tokens: u32,
+) -> Vec<(String, u64)> {
     let done = Handoff::new();
     runtime
         .generate(GenerationRequest {
@@ -74,10 +91,10 @@ fn generate(runtime: &EngineRuntime, prompt: Vec<u32>, max_tokens: u32) -> Vec<(
             speculation: Speculation::Artifact,
             sampling: SamplingConfig::greedy(0),
             constraint: None,
-            listener: Box::new(Lowest {
-                library: Arc::clone(runtime.library()),
+            listener: Box::new(Highest {
+                memory: Arc::clone(memory),
                 steps: Vec::new(),
-                lowest: u64::MAX,
+                highest: 0,
                 done: Some(Arc::clone(&done)),
             }),
         })
@@ -89,7 +106,7 @@ fn generate(runtime: &EngineRuntime, prompt: Vec<u32>, max_tokens: u32) -> Vec<(
 
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn the_device_loses_no_more_after_admission_than_the_reserve_the_claims_leave() {
+fn the_process_takes_no_more_of_the_device_after_start_than_the_reserve_the_claims_leave() {
     let Some(library) = test_support::require_property("euhedral.cuda.library").map(PathBuf::from) else {
         return;
     };
@@ -97,6 +114,7 @@ fn the_device_loses_no_more_after_admission_than_the_reserve_the_claims_leave() 
         return;
     };
     let _card = common::card();
+    let memory = Arc::new(ProcessMemory::open().expect("the driver's NVML opens"));
     let mut settings = Settings::with_model(ModelSettings {
         artifact,
         name: "test".to_string(),
@@ -110,6 +128,14 @@ fn the_device_loses_no_more_after_admission_than_the_reserve_the_claims_leave() 
     let limit = limit_below_need(&library, &settings, 0);
     limit_gpu(&mut settings, limit);
 
+    // The probe buffer makes this process's context before the engine starts, so the figure below holds the context
+    // and not the engine's own start. The buffer is counted by the buffers, so it is not part of the figure. The
+    // probe is the driver's allocation granularity.
+    let before_start = {
+        let loaded = CudaLibrary::load(&library).expect("the library loads");
+        let _probe = DeviceBuffer::alloc(&loaded, 2 << 20).expect("the probe allocates and creates the context");
+        untracked_bytes(&memory)
+    };
     common::note_load();
     let (owner, ready) = EngineRuntime::start(&common::with_stated_host_limit(&settings), &library);
     let runtime = ready
@@ -121,47 +147,44 @@ fn the_device_loses_no_more_after_admission_than_the_reserve_the_claims_leave() 
     assert_eq!(plan.budget_bytes, limit);
     assert!(plan.draft_depth > 0, "the plan drafts");
 
-    let total = runtime.library().device().total_bytes;
-    let at_ready = total - report.device_bytes_in_use;
+    let at_ready = untracked_bytes(&memory);
     let left = runtime.reserve_left_bytes();
-    // What the device lost after the plan was made, beyond what the engine allocated: the contexts's own use, the
-    // modules and the driver's local memory of the warm-up's launches.
-    let warm_loss = (report.free_at_plan as i64) - (at_ready as i64) - (report.allocated_bytes as i64);
     println!(
-        "reserve {} MiB, left after the claims {} MiB; free at the plan {} MiB, at ready {} MiB, engine allocations {} MiB; \
-         lost beyond the allocations by ready: {warm_loss} bytes",
+        "reserve {} MiB, left after the claims {} MiB; untracked before the start {} MiB, at ready {} MiB; engine \
+         allocations {} MiB",
         plan.runtime_reserve_bytes >> 20,
         left >> 20,
-        report.free_at_plan >> 20,
+        before_start >> 20,
         at_ready >> 20,
         report.allocated_bytes >> 20,
     );
 
     // A prompt of several prefill chunks, then enough tokens for drafts and verifications.
     let prompt: Vec<u32> = (0..1300u32).map(|i| 1000 + (i * 7919) % 50_000).collect();
-    let steps = generate(&runtime, prompt, 64);
-    let mut lowest = at_ready;
-    for (index, (kind, free)) in steps.iter().enumerate() {
+    let steps = generate(&runtime, &memory, prompt, 64);
+    let mut highest = at_ready;
+    for (index, (kind, untracked)) in steps.iter().enumerate() {
         println!(
-            "quantum {index} ({kind}): free {free} bytes, {} below ready",
-            at_ready as i64 - *free as i64
+            "quantum {index} ({kind}): untracked {untracked} bytes, {} above ready",
+            *untracked as i64 - at_ready as i64
         );
-        lowest = lowest.min(*free);
+        highest = highest.max(*untracked);
     }
-    let after_ready = at_ready - lowest;
-    let lost = warm_loss.max(0) as u64 + after_ready;
+    let by_ready = at_ready.saturating_sub(before_start);
+    let lost = highest.saturating_sub(before_start);
     println!(
-        "lost beyond the allocations: {warm_loss} by ready, {after_ready} by the generation, {lost} in all; the reserve left {left}"
+        "taken beyond the buffers: {by_ready} by ready, {} by the generation, {lost} in all; the reserve left {left}",
+        highest - at_ready
     );
     assert!(
         steps.iter().any(|(kind, _)| kind == "Verify"),
         "the run verified drafts"
     );
-    // The measurement sees what the driver took: a device that lost nothing was not measured.
-    assert!(lost > 0, "the device lost nothing after admission");
+    // The measurement sees what the driver took: a process that took nothing was not measured.
+    assert!(lost > 0, "the process took nothing beyond its buffers after the start");
     assert!(
         lost <= left,
-        "the device lost {lost} bytes after admission, the claims left {left} of the reserve"
+        "the process took {lost} bytes beyond its buffers after the start, the claims left {left} of the reserve"
     );
     closer.shutdown(runtime).unwrap();
 }
