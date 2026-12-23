@@ -22,14 +22,15 @@ ci_pick = load("ci-pick")
 DEVICE = ci_pick.load_device()
 TABLE = {
     "binaries": {"//rust/crates/engine:device_test": "rust/crates/engine/tests/device/main.rs"},
-    "jobs": {"card-light": ["kernels", "engine-rig"], "card-rco": ["engine-small"]},
+    "jobs": {"card-light": ["kernels", "quantization", "engine-rig"], "card-rco": ["engine-small"]},
     "groups": {
         "kernels": {"targets": ["//rust/crates/cuda:device_test"]},
+        "quantization": {"targets": ["//rust/crates/quantization:gptq_gpu_test"]},
         "engine-rig": {"targets": [], "binary": "//rust/crates/engine:device_test", "modules": ["rig"]},
         "engine-small": {"targets": [], "binary": "//rust/crates/engine:device_test", "modules": ["small"]},
     },
 }
-PACKAGES = {"rust/crates/cuda", "rust/crates/engine", "rust/crates/kernels_dep"}
+PACKAGES = {"rust/crates/cuda", "rust/crates/engine", "rust/crates/kernels_dep", "rust/crates/quantization"}
 FILES = {f"{package}/BUILD.bazel" for package in PACKAGES}
 CUDA_TEST = "//rust/crates/cuda:device_test"
 RIG = "//rust/crates/engine:device_engine_rig_test"
@@ -80,6 +81,11 @@ class PickTest(unittest.TestCase):
 
     def test_the_labels_a_file_is_used_by_are_read_from_the_recorded_graph(self):
         self.assertEqual(ci_pick.used_labels(RECORDED_GRAPH), {"//rust/crates/engine:src/lib.rs"})
+
+    def test_a_change_of_the_quantization_crate_reaches_its_group_beside_the_others_of_the_job(self):
+        used = graph(("//rust/crates/quantization:quantization", "//rust/crates/quantization:src/chain.rs"))
+        picks, _, _ = self.pick(["rust/crates/quantization/src/chain.rs"], used, ["//rust/crates/quantization:gptq_gpu_test"])
+        self.assertEqual(picks, {"card-light": ["quantization"], "card-rco": []})
 
     def test_a_job_none_of_whose_groups_is_reached_gets_none(self):
         used = graph(("//rust/crates/cuda:cuda", "//rust/crates/cuda:src/a.rs"))

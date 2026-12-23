@@ -13,6 +13,12 @@ const EXTRA_DATA: &[(&str, &str, &str)] = &[
     ("euhedral-inference-settings", "example", "//:config_example"),
     ("euhedral-inference-bench", "config", "//rust:benchmark_configs"),
     ("euhedral-inference-quantization", "npy_npz", "//rust:gptq_fixture"),
+    ("euhedral-inference-quantization", "gptq_gpu", "//rust:gptq_fixture"),
+    (
+        "euhedral-inference-quantization",
+        "calibrate_gpu",
+        "//rust:gptq_fixture",
+    ),
     ("euhedral-inference-engine", "device", "//rust:chat_corpus"),
 ];
 
@@ -277,6 +283,23 @@ fn identifier(name: &str) -> String {
     name.replace('-', "_")
 }
 
+/// Refuses a test whose every test is `#[ignore]`d and that is not in the device tables: it would carry no `gpu` tag
+/// and run on no gate, reporting its tests as ignored.
+pub(crate) fn unlisted_ignored_tests(packages: &[Package]) -> Result<(), String> {
+    for package in packages {
+        for test in &package.ignored_tests {
+            let listed = |table: &[(&str, &str)]| table.contains(&(package.name.as_str(), test.as_str()));
+            if !listed(DEVICE_TESTS) && !listed(MIXED_DEVICE_TESTS) {
+                return Err(format!(
+                    "every test of {}/{test} is #[ignore]d and it is not in DEVICE_TESTS: it would run on no gate",
+                    package.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Every file the generator writes, by path from the repository root.
 pub(crate) fn files(workspace: &Workspace) -> Result<BTreeMap<String, String>, String> {
     for group in &workspace.device_groups {
@@ -315,6 +338,7 @@ pub(crate) fn files(workspace: &Workspace) -> Result<BTreeMap<String, String>, S
             ));
         }
     }
+    unlisted_ignored_tests(&workspace.packages)?;
     let mut files = BTreeMap::new();
     // What the layout test reads: every manifest and BUILD file, and the files the pin check reads.
     let mut layout_data: Vec<String> = vec![

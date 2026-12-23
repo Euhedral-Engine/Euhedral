@@ -1,4 +1,5 @@
-"""ci-device fails a device run that skipped a test or ran none, and keeps the engine groups a partition of its modules."""
+"""ci-device fails a device run that skipped a test or ran none, keeps the engine groups a partition of its modules, and
+accounts for every target tagged gpu."""
 
 import importlib.util
 import tempfile
@@ -120,8 +121,50 @@ class CacheTest(unittest.TestCase):
 
 
 class GroupTest(unittest.TestCase):
-    def test_every_module_of_the_engine_binary_is_in_exactly_one_group(self):
+    def test_every_module_of_the_engine_binary_is_in_exactly_one_group_and_every_gpu_target_is_accounted_for(self):
         ci_device.check()
+
+
+class TargetTest(unittest.TestCase):
+    TABLE = {
+        "binaries": {"//rust/crates/e:device_test": "x.rs"},
+        "groups": {"card": {"targets": ["//rust/crates/a:one_gpu_test", "//rust/crates/a:two_gpu_test"]}},
+        "left_out": {"//rust/crates/b:big_gpu_test": "needs a checkpoint"},
+    }
+    ALL = {"//rust/crates/a:one_gpu_test", "//rust/crates/a:two_gpu_test", "//rust/crates/b:big_gpu_test"}
+
+    def problems(self, targets, **changes):
+        return ci_device.target_problems(targets, {**self.TABLE, **changes})
+
+    def test_a_target_in_a_group_or_left_out_is_accounted_for(self):
+        self.assertEqual(self.problems(self.ALL), [])
+
+    def test_a_device_binary_counts_as_grouped(self):
+        self.assertEqual(self.problems(self.ALL | {"//rust/crates/e:device_test"}), [])
+
+    def test_a_gpu_target_in_no_group_and_not_left_out_is_a_problem(self):
+        found = self.problems(self.ALL | {"//rust/crates/c:new_gpu_test"})
+        self.assertEqual(len(found), 1)
+        self.assertIn("//rust/crates/c:new_gpu_test", found[0])
+
+    def test_a_target_both_in_a_group_and_left_out_is_a_problem(self):
+        left_out = {**self.TABLE["left_out"], "//rust/crates/a:one_gpu_test": "a reason"}
+        found = self.problems(self.ALL, left_out=left_out)
+        self.assertEqual(len(found), 1)
+        self.assertIn("//rust/crates/a:one_gpu_test", found[0])
+
+    def test_a_left_out_label_that_is_no_gpu_target_is_a_problem(self):
+        found = self.problems(self.ALL - {"//rust/crates/b:big_gpu_test"})
+        self.assertEqual(len(found), 1)
+        self.assertIn("//rust/crates/b:big_gpu_test", found[0])
+
+    def test_a_grouped_label_that_is_no_gpu_target_is_a_problem(self):
+        found = self.problems(self.ALL - {"//rust/crates/a:two_gpu_test"})
+        self.assertEqual(len(found), 1)
+        self.assertIn("//rust/crates/a:two_gpu_test", found[0])
+
+    def test_the_gpu_targets_are_read_from_the_build_files(self):
+        self.assertIn("//rust/crates/quantization:gptq_gpu_test", ci_device.gpu_targets())
 
 
 if __name__ == "__main__":

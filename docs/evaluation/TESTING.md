@@ -45,7 +45,7 @@ To run one group by hand, run its target: `bazel test --config=gpu //rust/crates
 
 | Job | Groups | Card | Host |
 | --- | --- | --- | --- |
-| `card-light` | kernels, engine-rig | 5.5 GB | 12 GB |
+| `card-light` | kernels, quantization, engine-rig | 5.5 GB | 12 GB |
 | `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 23.5 GB | 13 GB |
 | `card-draft` | engine-draft, engine-cuts, servers | 19.5 GB | 9 GB |
 
@@ -86,6 +86,18 @@ The jobs of a CI run:
   No pull request can start it (`scripts/lint-warm-cache.py`).
 
 The runner cancels a run when one of its jobs fails, so no job exists only to report another job's failure.
+
+The `kernels` and `quantization` groups run the kernel and quantization device targets (the second with the GPTQ
+fixture and the CUDA math libraries). Each target of the `quantization` group, run alone, peaked at this much host
+and card memory and took this long: `gptq` 2.3 GB and 2.3 GB, 25 s; `trellis` 1.9 GB and 0.5 GB, 14 s;
+`trellis_quantizer` 3.1 GB and 3.4 GB, 26 s; `training` 1.6 GB and 0.7 GB, 7 s; `drafter` 1.6 GB and 1.0 GB, 9 s; and
+`train_lane`, `score` and `calibrate` together 2.5 GB and 1.5 GB, 19 s. The group in `card-light`, run as CI runs it (one test at a time through `ci-device.py run`), peaked at 2.51 GB of host memory and 3.38 GB of the card and took 120 s, so `card-light`'s ask is set by the rig. `check` also fails when a target tagged `gpu`
+is in no group and not in `left_out` (a table in `scripts/ci-device-groups.json`, each entry with its reason), is in both, or
+when a group names a label that is no `gpu` target, so a new device target cannot go unrun unnoticed. The Bazel
+generator refuses a test file whose tests are all `#[ignore]`d and that is not in its `DEVICE_TESTS` table, which would
+leave it with no `gpu` tag and no gate. `left_out` holds `trellis_range`, `forward`, and eval's `generate` and
+`reference`, each with its reason there: a checkpoint or a model CI does not hold, or too much run time for what it
+checks.
 
 Stop any serving container before running a device test.
 

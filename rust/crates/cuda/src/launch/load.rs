@@ -207,14 +207,14 @@ impl KernelTable {
         &self.slots[kernel.index()]
     }
 
-    /// A table in which no kernel is available.
-    #[cfg(test)]
-    pub(crate) fn all_unavailable(architecture_target: bool) -> Self {
+    /// A table in which no kernel is available: a lane table that needs no compiled kernel takes it.
+    #[cfg(any(test, feature = "test-oracles"))]
+    pub fn all_unavailable(architecture_target: bool) -> Self {
         Self::all_unavailable_with(architecture_target, Dispatch::measured(70))
     }
 
     /// A table in which no kernel is available, planning with `dispatch`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-oracles"))]
     pub(crate) fn all_unavailable_with(architecture_target: bool, dispatch: Dispatch) -> Self {
         Self {
             slots: KERNELS

@@ -22,7 +22,7 @@ use euhedral_graph::{LaneId, LanePool, Timeline};
 use euhedral_inference_cuda::CudaLibrary;
 use euhedral_inference_cuda::lanes::{LaneTable, LaneTableError, open_device, open_lane_set};
 use euhedral_inference_cuda::launch::catalog::{KERNELS, MAX_ARGUMENTS, MAX_TENSOR_MAPS};
-use euhedral_inference_cuda::launch::load::{KernelSources, Slot, Unavailable, load};
+use euhedral_inference_cuda::launch::load::{KernelSources, KernelTable, Slot, Unavailable, load};
 
 fn library() -> Option<Arc<CudaLibrary>> {
     let path = test_support::require_property("euhedral.cuda.library")?;
@@ -171,16 +171,12 @@ fn every_catalog_kernel_resolves_with_the_parameters_a_plan_passes() {
 }
 
 #[test]
-#[ignore = "needs a GPU, the native library and NVRTC"]
+#[ignore = "needs a GPU and the native library"]
+#[cfg(feature = "test-oracles")]
 fn a_lane_table_refuses_one_queue_held_as_two_lanes() {
     let Some(library) = library() else { return };
-    if !compiler_available(&library) {
-        println!("skipped: no bundled NVRTC beside the library");
-        return;
-    }
     let gpu = open_device(&library).expect("the device opens through RustEE");
-    let sources = KernelSources::beside(&library).expect("the product directory");
-    let kernels = Arc::new(load(&gpu, &sources).expect("every module compiles and loads"));
+    let kernels = Arc::new(KernelTable::all_unavailable(false));
     let queue = Arc::clone(
         open_lane_set(&gpu, 1, 8, 1, 4)
             .expect("the lanes open")

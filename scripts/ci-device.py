@@ -7,8 +7,9 @@
       printed `skipped:` and the line names none of ALLOWED_SKIPS, or when a module of a group ran no test. CARD_GROUPS
       (group names split on spaces) limits the run to those groups of the job.
   ci-device.py check
-      Fails unless the table is consistent: every job's groups exist, every group is in exactly one job, and every module of
-      each device binary is in exactly one group.
+      Fails unless the table is consistent: every job's groups exist, every group is in exactly one job, every module of
+      each device binary is in exactly one group, and every Bazel target tagged `gpu` is in a group or in `left_out` (and
+      none is in both).
   ci-device.py groups
       Prints the jobs with their groups and the groups with their targets.
   ci-device.py flags
@@ -32,6 +33,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLE = ROOT / "scripts/ci-device-groups.json"
+CRATES = ROOT / "rust/crates"
 TEST_LOGS = ROOT / "bazel-testlogs"
 # The pull requests' store of the repository, which the runner mounts at /cache and only for a pull request's job; the build
 # job and the card jobs of a run read and fill it. A card test is `external` and `no-cache`, so no test result enters it.
@@ -206,10 +208,35 @@ def run(job):
         sys.exit("\n".join(f"ci-device.py: {why}" for why in found))
 
 
+def gpu_targets(crates=None):
+    """The labels of the Bazel targets tagged `gpu`, read from the BUILD files under `crates`."""
+    found = set()
+    for build in sorted((crates or CRATES).glob("*/BUILD.bazel")):
+        for rule in re.findall(r"^\w+\(\n(.*?)^\)", build.read_text(), re.MULTILINE | re.DOTALL):
+            tags = re.search(r"^    tags = \[(.*?)\]", rule, re.MULTILINE | re.DOTALL)
+            name = re.search(r'^    name = "([^"]+)"', rule, re.MULTILINE)
+            if tags and name and '"gpu"' in tags.group(1):
+                found.add(f"//rust/crates/{build.parent.name}:{name.group(1)}")
+    return found
+
+
+def target_problems(targets, table):
+    """Why the `gpu` `targets` are not all accounted for, one line each: a target in no group and not left out, a target
+    both in a group and left out, and a grouped or left-out label that is no `gpu` target. A device binary is run through
+    the wrapper targets of its groups, so the binary's own label counts as grouped."""
+    grouped = {label for name in table["groups"] for label, _ in group_targets(table, name)} | set(table["binaries"])
+    left_out = set(table.get("left_out", {}))
+    found = [f"{label} is tagged gpu and is in no group and not in left_out" for label in sorted(targets - grouped - left_out)]
+    found += [f"{label} is in a group and in left_out" for label in sorted(grouped & left_out)]
+    found += [f"a group runs {label}, which is no target tagged gpu" for label in sorted(grouped - targets - set(table["binaries"]))]
+    found += [f"left_out names {label}, which is no target tagged gpu" for label in sorted(left_out - targets)]
+    return found
+
+
 def check():
     table = load_table()
     declared = {binary: declared_modules(ROOT / source) for binary, source in table["binaries"].items()}
-    found = table_problems(table, declared)
+    found = table_problems(table, declared) + target_problems(gpu_targets(), table)
     if found:
         sys.exit("\n".join(f"ci-device.py: {why}" for why in found))
 

@@ -3,6 +3,8 @@
 //! takes the workspace's lints.
 
 use super::*;
+use std::slice::from_ref;
+
 use crate::model::workspace_lints;
 
 const UNIT_MODULES: &str = "\"tests/unit/**/*.rs\"";
@@ -32,6 +34,7 @@ fn package(lib: bool, bins: &[&str]) -> Package {
         test_modules: BTreeMap::new(),
         windows_unit: false,
         windows_tests: BTreeSet::new(),
+        ignored_tests: BTreeSet::new(),
     }
 }
 
@@ -351,4 +354,17 @@ fn card_group_of_a_binary_that_is_not_a_test_of_the_workspace_is_refused() {
     };
     let refusal = files(&workspace).err().unwrap_or_default();
     assert!(refusal.contains("the card group engine-a"), "{refusal}");
+}
+
+#[test]
+fn a_test_of_only_ignored_tests_must_be_a_listed_device_test() {
+    let mut unlisted = with_tests("euhedral-inference-cuda", &["new_card", "gpu"]);
+    unlisted.ignored_tests.insert("gpu".to_owned());
+    assert_eq!(unlisted_ignored_tests(from_ref(&unlisted)), Ok(()));
+    unlisted.ignored_tests.insert("new_card".to_owned());
+    let refusal = unlisted_ignored_tests(&[unlisted]).err().unwrap_or_default();
+    assert!(
+        refusal.contains("cuda/new_card") && refusal.contains("DEVICE_TESTS"),
+        "{refusal}"
+    );
 }

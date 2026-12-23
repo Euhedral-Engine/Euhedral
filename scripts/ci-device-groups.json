@@ -5,6 +5,7 @@
   "jobs": {
     "card-light": [
       "kernels",
+      "quantization",
       "engine-rig"
     ],
     "card-rco": [
@@ -26,6 +27,18 @@
         "//rust/crates/cuda:kernels_gpu_test",
         "//rust/crates/cuda:math_gpu_test",
         "//rust/crates/quantization:kernels_gpu_test"
+      ]
+    },
+    "quantization": {
+      "targets": [
+        "//rust/crates/quantization:gptq_gpu_test",
+        "//rust/crates/quantization:trellis_gpu_test",
+        "//rust/crates/quantization:trellis_quantizer_gpu_test",
+        "//rust/crates/quantization:training_gpu_test",
+        "//rust/crates/quantization:drafter_gpu_test",
+        "//rust/crates/quantization:train_lane_gpu_test",
+        "//rust/crates/quantization:score_gpu_test",
+        "//rust/crates/quantization:calibrate_gpu_test"
       ]
     },
     "servers": {
@@ -107,5 +120,11 @@
         "cut_invariance"
       ]
     }
+  },
+  "left_out": {
+    "//rust/crates/quantization:trellis_range_gpu_test": "checks that a real artifact's activations fit FP16: it needs the BF16 checkpoint and calibration tokens, and runs when an artifact is calibrated",
+    "//rust/crates/quantization:forward_gpu_test": "its rig compiles all 16 engine modules for each test (about 89 s), and four of its six tests need a checkpoint CI does not hold",
+    "//rust/crates/eval:generate_gpu_test": "loads the 27B model for two assertions that an engine device test can make",
+    "//rust/crates/eval:reference_gpu_test": "loads the 27B model; the file and resume behavior is a host test"
   }
 }
