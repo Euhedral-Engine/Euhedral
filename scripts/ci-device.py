@@ -2,14 +2,17 @@
 """Runs the device tests of one CI card job through Bazel in one invocation and fails a run that skipped a test.
 
   ci-device.py run JOB
-      Runs `bazel test --config=gpu` once on every target of the job's groups, one test at a time. BAZEL_FLAGS (split like
-      a shell line) is added to the invocation. The run fails when Bazel fails, when a target ran no test, when a test
+      Runs `bazel test --config=gpu` once on every target of the job's groups, one test at a time, with the flags of
+      `flags` and BAZEL_FLAGS (split like a shell line). The run fails when Bazel fails, when a target ran no test, when a test
       printed `skipped:` and the line names none of ALLOWED_SKIPS, or when a module of a group ran no test.
   ci-device.py check
       Fails unless the table is consistent: every job's groups exist, every group is in exactly one job, and every module of
       each device binary is in exactly one group.
   ci-device.py groups
       Prints the jobs with their groups and the groups with their targets.
+  ci-device.py flags
+      Prints the disk cache flags of the run: the repository's shared store, for a pull request (the EVENT variable) and
+      only when /cache is a writable directory. Every Bazel command of a card job and of the build before it carries them.
   ci-device.py labels
       Prints every target of the groups once, for the build that makes the outputs the card jobs reuse.
 
@@ -29,6 +32,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TABLE = ROOT / "scripts/ci-device-groups.json"
 TEST_LOGS = ROOT / "bazel-testlogs"
+# The pull requests' store of the repository, which the runner mounts at /cache and only for a pull request's job; the build
+# job and the card jobs of a run read and fill it. A card test is `external` and `no-cache`, so no test result enters it.
+CACHE_DIR = Path("/cache")
+DISK_CACHE_MAX = "30G"
 
 # A test that prints `skipped:` (or `skipped,` after what it skipped) did not run. These lines are expected: two
 # measurements run only when the variable that selects them is set.
@@ -146,6 +153,14 @@ def log_path(label, logs=TEST_LOGS):
     return Path(logs) / package / name / "test.log"
 
 
+def disk_cache_flags(event, cache=CACHE_DIR):
+    """The Bazel flags that use the shared disk cache: only a pull request's run, and only when `cache` is a writable
+    directory. Empty otherwise, and the commands then use the remote cache alone."""
+    if event != "pull_request" or not (cache.is_dir() and os.access(cache, os.W_OK)):
+        return []
+    return [f"--disk_cache={cache}/bazel-disk", f"--experimental_disk_cache_gc_max_size={DISK_CACHE_MAX}"]
+
+
 def bazel_command(table, job, flags):
     """One invocation for the job, one test at a time (the card is the job's alone, and its ask is the largest group's),
     stopping at the first failed target."""
@@ -157,7 +172,8 @@ def run(job):
     table = load_table()
     if job not in table["jobs"]:
         sys.exit(f"ci-device.py: no job {job}; jobs: {', '.join(table['jobs'])}")
-    command = bazel_command(table, job, shlex.split(os.environ.get("BAZEL_FLAGS", "")))
+    flags = disk_cache_flags(os.environ.get("EVENT", "")) + shlex.split(os.environ.get("BAZEL_FLAGS", ""))
+    command = bazel_command(table, job, flags)
     print("+ " + shlex.join(command), flush=True)
     status = subprocess.run(command, check=False).returncode
     if status != 0:
@@ -198,6 +214,8 @@ def main():
             print(job, *names)
         for name in table["groups"]:
             print(name, *[label for label, _ in group_targets(table, name)])
+    elif arguments == ["flags"]:
+        print(*disk_cache_flags(os.environ.get("EVENT", "")))
     elif arguments == ["labels"]:
         table = load_table()
         print(*sorted({label for job in table["jobs"] for label, _ in job_targets(table, job)}))

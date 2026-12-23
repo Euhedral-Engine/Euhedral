@@ -333,6 +333,7 @@ fn card_group_runs_the_binary_on_its_modules_and_skips_the_modules_a_filter_woul
         "\"--skip=sampled_mtp::\"",
         "\"gpu\"",
         "\"external\"",
+        "\"no-cache\"",
     ] {
         assert!(block.contains(needle), "{needle} in {block}");
     }

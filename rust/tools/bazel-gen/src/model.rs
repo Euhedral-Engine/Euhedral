@@ -133,7 +133,11 @@ fn parse_device_groups(table: &Value) -> Result<Vec<DeviceGroup>, String> {
         let modules = group
             .get("modules")
             .and_then(Value::as_array)
-            .map(|list| list.iter().map(|module| module.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
+            .map(|list| {
+                list.iter()
+                    .map(|module| module.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
             .ok_or_else(|| format!("{name}: no `modules` list"))?
             .ok_or_else(|| format!("{name}: a module is not text"))?;
         found.push(DeviceGroup {

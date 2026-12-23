@@ -1,6 +1,7 @@
 """ci-device fails a device run that skipped a test or ran none, and keeps the engine groups a partition of its modules."""
 
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -101,6 +102,20 @@ class LabelTest(unittest.TestCase):
             ci_device.bazel_command(t, "a", ["--disk_cache=d"]),
             ["bazel", "test", "--config=gpu", "--local_test_jobs=1", "--notest_keep_going", "--disk_cache=d", "//p:t", "//q:u"],
         )
+
+
+class CacheTest(unittest.TestCase):
+    def test_a_pull_request_with_a_writable_cache_uses_the_shared_store(self):
+        with tempfile.TemporaryDirectory() as folder:
+            flags = ci_device.disk_cache_flags("pull_request", Path(folder))
+            self.assertEqual(flags[0], f"--disk_cache={folder}/bazel-disk")
+            self.assertEqual(len(flags), 2)
+
+    def test_a_push_a_dispatch_and_a_missing_cache_use_no_disk_cache(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(ci_device.disk_cache_flags("push", Path(folder)), [])
+            self.assertEqual(ci_device.disk_cache_flags("workflow_dispatch", Path(folder)), [])
+            self.assertEqual(ci_device.disk_cache_flags("pull_request", Path(folder) / "gone"), [])
 
 
 class GroupTest(unittest.TestCase):

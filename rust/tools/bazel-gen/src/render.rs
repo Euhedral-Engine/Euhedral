@@ -282,7 +282,10 @@ pub(crate) fn files(workspace: &Workspace) -> Result<BTreeMap<String, String>, S
     for group in &workspace.device_groups {
         let found = workspace.packages.iter().any(|candidate| {
             candidate.dir == group.dir
-                && candidate.tests.iter().any(|target| format!("{}_test", target.name) == group.binary)
+                && candidate
+                    .tests
+                    .iter()
+                    .any(|target| format!("{}_test", target.name) == group.binary)
         });
         if !found {
             return Err(format!(
@@ -695,7 +698,10 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         rule.list("srcs", vec!["tests/device_group.sh".to_owned()])
             .list("args", args)
             .list("data", vec![binary])
-            .list("tags", vec!["gpu".to_owned(), "external".to_owned()]);
+            .list(
+                "tags",
+                vec!["gpu".to_owned(), "external".to_owned(), "no-cache".to_owned()],
+            );
         rules.push((
             Some(format!(
                 "The card group {}: the device test above on its modules, as one target of one `bazel test` per job.",

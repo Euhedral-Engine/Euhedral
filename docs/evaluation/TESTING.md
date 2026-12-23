@@ -45,9 +45,9 @@ To run one group by hand, run its target: `bazel test --config=gpu //rust/crates
 
 | Job | Groups | Card | Host |
 | --- | --- | --- | --- |
-| `card-light` | kernels, engine-rig | 4.5 GB | 15 GB |
-| `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 25.5 GB | 30 GB |
-| `card-draft` | engine-draft, engine-cuts, servers | 20.5 GB | 23 GB |
+| `card-light` | kernels, engine-rig | 5 GB | 16 GB |
+| `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 27.5 GB | 30 GB |
+| `card-draft` | engine-draft, engine-cuts, servers | 22 GB | 23 GB |
 
 A job asks for the card and the memory once. The asks are the peaks measured on the card and on the host, with the page
 cache that holds the 15.8 GB model file, plus 15%. The groups keep the tests that load a model together, so an artifact
@@ -56,11 +56,11 @@ the cgroup has left. Inside a job one test runs at a time.
 
 The jobs of a CI run:
 
-- `card-build` builds every card target once, without the card. On a pull request it also makes one Bazel disk folder for
-  the run in the pull-request cache store (`scripts/ci-bazel-store.py`: a random part in the name, refused if it exists),
-  deletes the folders whose marker is older than 24 hours, builds into the folder and prints its size. The three card jobs
-  pass the same `--disk_cache` to every Bazel command, so they find the build's outputs and compile nothing; if the folder
-  is gone they rebuild. A push and a dispatch use no folder.
+- `card-build` builds every card target once, without the card. On a pull request every Bazel command of the build and
+  of the card jobs adds `--disk_cache=/cache/bazel-disk` with a 30G bound (`ci-device.py flags`: only for a pull request,
+  only where `/cache` is a writable directory), the repository's store, so the card jobs find the build's outputs and
+  compile nothing, and the next run finds them too. A card test is `external` and `no-cache`: no test result enters the
+  store or comes from it. A push and a dispatch use no disk cache.
 - `card-light`, `card-rco` and `card-draft` run the groups above (`scripts/ci-card.sh JOB` does the steps they share).
 - `device` is the one status to require for the card tests: it fails unless every job above passed.
 - `gate`, `windows`, `gate-ok` and `land-guard` are the Bazel gate and the landing guard, as before.

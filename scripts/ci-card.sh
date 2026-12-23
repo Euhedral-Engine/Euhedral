@@ -1,20 +1,16 @@
 #!/usr/bin/env bash
 # Runs the device tests of one card job: prints the job's memory limits, points the tests at the native library and the model
-# artifacts, and runs `scripts/ci-device.py run JOB` with the run's Bazel folder. Shuts Bazel down and prints the folder's
-# size at the end, whatever the result.
-# Argument: the job name of scripts/ci-device-groups.json. Environment: EVENT (the workflow's event), STORE (the run's folder,
-# empty when there is none), BAZEL_MEMORY_MB (what Bazel plans its actions within), and the Actions variables the tests read
+# artifacts, and runs `scripts/ci-device.py run JOB`. Shuts Bazel down at the end, whatever the result.
+# Argument: the job name of scripts/ci-device-groups.json. Environment: EVENT (the workflow's event), BAZEL_MEMORY_MB (what Bazel plans its actions within), and the Actions variables the tests read
 # (EUHEDRAL_TEST_QWEN_RCO_ARTIFACT, EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES). The native library is under build/native.
 # Exit: the run's.
 set -euo pipefail
 
 job="$1"
-store_script="scripts/ci-bazel-store.py"
 
 finish() {
   status=$?
   bazel shutdown || true
-  echo "Bazel folder bytes: $(python3 "$store_script" size "${STORE:-/nonexistent}")"
   exit "$status"
 }
 trap finish EXIT
@@ -43,6 +39,5 @@ for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT 
   [ -n "${!name:-}" ] || unset "$name"
 done
 
-# Every Bazel command of the job carries the folder, a pull request's only.
-export BAZEL_FLAGS="$(python3 "$store_script" flag "$EVENT" "${STORE:-}") --local_resources=memory=$BAZEL_MEMORY_MB"
+export BAZEL_FLAGS="--local_resources=memory=$BAZEL_MEMORY_MB"
 python3 scripts/ci-device.py run "$job"
