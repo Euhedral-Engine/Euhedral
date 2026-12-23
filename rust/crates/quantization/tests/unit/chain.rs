@@ -82,7 +82,7 @@ fn rig() -> Rig {
         })
         .unwrap(),
     );
-    let pool = chain_pool::<FakeStream, _>(&host, &gpu, &lanes, 1).unwrap();
+    let pool = chain_pool::<FakeStream, _>(&host, &gpu, &lanes).unwrap();
     Rig {
         gpu,
         host,
@@ -244,6 +244,9 @@ fn dropping_the_chain_pool_ends_its_pool() {
     drop(parts);
     drop(pool);
     ended.wait(HANG).expect("the pool never ended");
-    assert!(retire.is_complete(), "the pool must end with the last holder of the chain pool");
+    assert!(
+        retire.is_complete(),
+        "the pool must end with the last holder of the chain pool"
+    );
     drop(host);
 }

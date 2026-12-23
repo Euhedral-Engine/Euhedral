@@ -59,10 +59,7 @@ impl<Q: Stream> Debug for ChainPool<Q> {
 /// The readiness check of a pool over `lanes`: asks each lane's queue whether its marked work completed (a failed
 /// query poisons the device) and declares the device dead once `gpu` is poisoned, which releases the waits behind a
 /// fault.
-pub(crate) fn health_check<G: Gpu>(
-    gpu: &Arc<G>,
-    lanes: &Arc<LanePool>,
-) -> impl Fn() + Send + Sync + 'static {
+pub(crate) fn health_check<G: Gpu>(gpu: &Arc<G>, lanes: &Arc<LanePool>) -> impl Fn() + Send + Sync + 'static {
     let (gpu, watched) = (Arc::clone(gpu), Arc::clone(lanes));
     move || {
         for index in 0..watched.len() {

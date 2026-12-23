@@ -988,7 +988,10 @@ fn a_script_table_that_differs_is_refused() {
         (dropped, "placed here, not in"),
         (tools, "tools differ"),
     ] {
-        let found = table_differences(&text).expect("the edited script still reads");
+        let found = match table_differences(&text) {
+            Ok(found) => found,
+            Err(why) => panic!("the edited script does not read: {why}"),
+        };
         assert!(
             found.iter().any(|why| why.contains(expected)),
             "expected `{expected}`, got {found:?}"

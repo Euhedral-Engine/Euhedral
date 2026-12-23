@@ -479,8 +479,8 @@ impl Calibration {
         let (pool, streams) = gpu
             .open_lanes(&lane_refs, StreamOptions::default())
             .map_err(|error| CalibrateError::failed("the GPTQ lanes", error))?;
-        let chains = chain_pool(&host, &gpu, &pool)
-            .map_err(|error| CalibrateError::failed("the GPTQ retirements", error))?;
+        let chains =
+            chain_pool(&host, &gpu, &pool).map_err(|error| CalibrateError::failed("the GPTQ retirements", error))?;
         let lane_pinned = PinnedPool::new(&library, lane_pinned_bytes);
         let gptq_settings = GptqSettings {
             search: settings.search,
