@@ -377,7 +377,7 @@ fn options_name_a_product_and_refuse_unknown_arguments() {
 #[test]
 fn an_unknown_product_is_refused_with_the_known_ones() {
     let manifest: Manifest = serde_json::from_str(
-        r#"{"cudaVersion":"13.1.80","products":[{"id":"linux-x64","zigTarget":"z","filename":"f","cudaPlatform":"p","hostOs":"linux"}],"redistributables":{}}"#,
+        r#"{"cudaVersion":"13.1.80","downloadRoot":"https://example.invalid/","products":[{"id":"linux-x64","zigTarget":"z","filename":"f","cudaPlatform":"p","hostOs":"linux"}],"redistributables":{}}"#,
     )
     .expect("manifest");
     let error = manifest.select(Some("macos")).expect_err("refused");

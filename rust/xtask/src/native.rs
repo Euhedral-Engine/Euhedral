@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -616,8 +616,11 @@ pub(crate) fn run_pinned(arguments: &[&str]) -> Result<(), String> {
         path.canonicalize()
             .map_err(|error| format!("cannot resolve {}: {error}", path.display()))
     };
-    let (source, archives) = (absolute(&options.source)?, absolute(&options.archives)?);
+    let (original, archives) = (absolute(&options.source)?, absolute(&options.archives)?);
     let (work, prefix) = (absolute(&options.work)?, absolute(&options.prefix)?);
+    // A build system lays the sources out as links, which Zig's directory installs skip: the build runs on a copy.
+    let source = work.join("source");
+    copy_tree(&original.join("native"), &source.join("native"))?;
     let manifest = Manifest::load(&source)?;
     let products = manifest.select(Some(&options.product))?;
     let product = products.first().ok_or("no product selected")?;
@@ -643,6 +646,22 @@ pub(crate) fn run_pinned(arguments: &[&str]) -> Result<(), String> {
     }
     check_inputs(&inputs, product.host_os)?;
     build_product(&source, &prefix, &manifest, product, &inputs, zig)
+}
+
+/// Copies the directory `from` to `to` as regular files, following links.
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    let failed = |what: &str, path: &Path, error: io::Error| format!("cannot {what} {}: {error}", path.display());
+    fs::create_dir_all(to).map_err(|error| failed("create", to, error))?;
+    for entry in fs::read_dir(from).map_err(|error| failed("list", from, error))? {
+        let entry = entry.map_err(|error| failed("list", from, error))?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        if source.is_dir() {
+            copy_tree(&source, &target)?;
+        } else {
+            fs::copy(&source, &target).map_err(|error| failed("copy", &source, error))?;
+        }
+    }
+    Ok(())
 }
 
 /// `cargo xtask native-verify [--product <id>]`.

@@ -229,6 +229,7 @@ rust_test(
         "//rust:chat_corpus",
         "//native/bazel:linux-x64",
         "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
     ],
     deps = [
         ":euhedral_inference_engine",
@@ -1022,6 +1023,7 @@ rust_test(
     ) + [
         "//native/bazel:linux-x64",
         "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
     ],
     deps = [
         ":euhedral_inference_engine",

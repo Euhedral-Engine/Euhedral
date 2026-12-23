@@ -190,6 +190,7 @@ rust_test(
         ":kernel_images",
         "//native/bazel:linux-x64",
         "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
     ],
     deps = [
         ":euhedral_inference_cuda",
@@ -255,6 +256,7 @@ rust_test(
         ":kernel_images",
         "//native/bazel:linux-x64",
         "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
     ],
     deps = [
         ":euhedral_inference_cuda",
@@ -375,6 +377,7 @@ rust_test(
         ":kernel_images",
         "//native/bazel:linux-x64",
         "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
     ],
     deps = [
         ":euhedral_inference_cuda",

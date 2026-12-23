@@ -45,7 +45,11 @@ const DEVICE_TESTS: &[(&str, &str)] = &[
 ];
 
 /// What a card test runs against: the native product of the host and the kernel images compiled from its sources.
-const DEVICE_DATA: &[&str] = &["//native/bazel:linux-x64", "//native/bazel:kernel_images"];
+const DEVICE_DATA: &[&str] = &[
+    "//native/bazel:linux-x64",
+    "//native/bazel:kernel_images",
+    "//native/bazel:images/manifest.txt",
+];
 
 /// The environment that names them (`test-support` reads the first as the setting `euhedral.cuda.library`).
 const DEVICE_ENV: &[(&str, &str)] = &[

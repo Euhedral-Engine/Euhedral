@@ -3,8 +3,8 @@
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 
 # What one NVRTC compile asks of the machine, so Bazel starts only as many as fit: a process per module, one core each.
-# The memory is the peak measured for the largest module, rounded up (native/README.md holds the figure).
-_COMPILE_MEMORY_MB = 6144
+# The memory is the peak of the largest module (trellis_fp8, 0.47 GB) rounded up to 1 GB.
+_COMPILE_MEMORY_MB = 1024
 
 def _compile_resources(os, inputs):
     return {"cpu": 1, "memory": _COMPILE_MEMORY_MB}

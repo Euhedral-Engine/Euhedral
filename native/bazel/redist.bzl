@@ -17,7 +17,7 @@ def _cuda_redist_impl(repository_ctx):
     repository_ctx.file("archives/BUILD.bazel", """
 filegroup(
     name = "archives",
-    srcs = glob(["*.tar.xz", "*.zip"]),
+    srcs = glob(["*.tar.xz", "*.zip"], allow_empty = True),
     visibility = ["//visibility:public"],
 )
 """)
