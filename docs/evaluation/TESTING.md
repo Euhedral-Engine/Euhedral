@@ -32,12 +32,16 @@ each. The settings above reach them through the environment of the command (`EUH
 bazel test --config=gpu //rust/crates/engine:device_test --test_arg=cancel::
 ```
 
-CI runs the groups with `scripts/ci-device.py` (`run GROUP` runs one group and fails when a test skipped, except the
-two measurements that run only when their selector is set, which the script lists, or when a module of the group
+CI runs the groups with `scripts/ci-device.py` (`run GROUP` runs one group and fails when a test skipped or when a module of the group
 ran no test; `check` fails unless every module of the engine's
 device binary is in exactly one group). The groups keep the tests that load a model together, so an artifact loads
 once per group, and keep the Flash-Next groups apart, because their whole-model tests pin host memory sized from what
 the cgroup has left.
+
+The generation, cancel, hidden, constraint and sampled-speculation tests share three engines of `tests/common/rig.rs`
+(resident with four sequences, staged with two, and the disk tier with four), because the harness keeps an engine for
+the next test whose settings and library are the same. A test that must change the engine for good (turning graphs off,
+a forced close) takes it out of the harness and closes it itself.
 
 Stop any serving container before running a device test.
 

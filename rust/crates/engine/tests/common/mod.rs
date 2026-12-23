@@ -623,6 +623,15 @@ pub struct Card {
     before: String,
 }
 
+impl Card {
+    /// The engine this test runs on, to close it itself: a test that changes the engine for good (turns its captured
+    /// graphs off) or that tests the close takes it out of the card, so that no later test runs on what it left. The
+    /// next test that wants these settings starts a new one.
+    pub fn take_engine(&mut self) -> Closer {
+        self.held.take().expect("the test holds an engine").1
+    }
+}
+
 /// Waits for the card, alone. When the card is free the next test is the oldest one that wants the engine already
 /// running, so that tests with the same settings follow each other whatever the order they arrived in; with none, the
 /// oldest.

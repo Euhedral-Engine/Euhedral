@@ -22,10 +22,6 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("euhedral.qwen.rco-artifact", found[0])
 
-    def test_a_skip_of_a_measurement_that_was_not_selected_is_allowed(self):
-        output = "test hidden::a ... skipped: set EUHEDRAL_HIDDEN_SEQUENCES to the number of requests\n" + PASS
-        self.assertEqual(ci_device.problems(output), [])
-
     def test_a_skip_of_the_dflash2_artifact_is_a_problem(self):
         output = "skipped: euhedral.qwen.dflash2-artifact names no file\n" + PASS
         self.assertEqual(len(ci_device.problems(output)), 1)

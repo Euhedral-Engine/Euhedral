@@ -16,15 +16,13 @@
 )]
 
 use std::mem;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
-use crate::common;
+use crate::common::Card;
+use crate::rig::{self, Gate, WAIT, machine};
 
-use common::Card;
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     ConstraintError, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
@@ -33,29 +31,13 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_engine::stages::QuantumKind;
 use euhedral_inference_model::sampling::{SamplingConfig, TokenFilter};
 use euhedral_inference_runtime::Handoff;
-use euhedral_inference_settings::{ModelSettings, Settings};
-
-/// The hang guard for a generation of a few tokens, as long as the other device tests' guard: on a card shared with
-/// other jobs a healthy run can take minutes, so only a request that never reports fails the test.
-const GENERATION_WAIT: Duration = Duration::from_secs(20 * 60);
 
 /// The prompt: any ids inside the vocabulary will do.
 const PROMPT: [u32; 6] = [3000, 1500, 2200, 800, 4100, 1200];
 
 /// The engine every test of this binary runs on, one at a time; `None` without the card's settings.
 fn start() -> Option<(Card, Arc<EngineRuntime>)> {
-    let library = PathBuf::from(test_support::require_property("euhedral.cuda.library")?);
-    let artifact = PathBuf::from(test_support::require_property("euhedral.qwen.rco-artifact")?);
-    if !artifact.is_file() {
-        return None;
-    }
-    let mut settings = Settings::with_model(ModelSettings {
-        artifact,
-        name: "test".to_string(),
-    });
-    settings.context.max_tokens = 256;
-    settings.kernels.graphs.captures_per_view = 8;
-    Some(common::engine(&settings, &library))
+    Some(rig::resident(&machine()?))
 }
 
 struct Recording {
@@ -71,36 +53,6 @@ struct Recorder {
     done: Option<Arc<Handoff<Recording>>>,
     /// Opened once this many decode quanta were reported.
     opens: Option<(Arc<Gate>, usize)>,
-}
-
-/// A door a slow preparation waits at until the test's listener has seen the decode beside it retire.
-struct Gate {
-    door: AtomicBool,
-}
-
-impl Gate {
-    fn new() -> Arc<Gate> {
-        Arc::new(Gate {
-            door: AtomicBool::new(false),
-        })
-    }
-
-    fn open(&self) {
-        self.door.store(true, Ordering::Release);
-    }
-
-    /// Waits for the gate to open; `false` if it did not within the time a hung engine is given. The waiter is a
-    /// worker of the engine's lattice, which `Handoff::wait` refuses, so it yields on the flag.
-    fn wait(&self) -> bool {
-        let start = Instant::now();
-        while !self.door.load(Ordering::Acquire) {
-            if start.elapsed() > GENERATION_WAIT {
-                return false;
-            }
-            thread::yield_now();
-        }
-        true
-    }
 }
 
 impl GenerationListener for Recorder {
@@ -169,7 +121,7 @@ impl Cycle {
             fail_at,
             accepted: Arc::clone(&accepted),
             prepared: Arc::clone(&prepared),
-            gate: Gate::new(),
+            gate: Arc::new(Gate::default()),
         };
         (constraint, accepted, prepared)
     }
@@ -263,7 +215,7 @@ fn run_opening(
             }),
         })
         .expect("the request is admitted");
-    done.wait(GENERATION_WAIT)
+    done.wait(WAIT)
         .expect("the generation never reported its outcome within the hang guard")
 }
 

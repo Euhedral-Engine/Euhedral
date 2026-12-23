@@ -71,12 +71,9 @@ GROUPS = {
     "engine-cuts": [(ENGINE_DEVICE, CUTS_ENGINE_MODULES)],
 }
 
-# A test that prints `skipped:` (or `skipped,` after what it skipped) did not run. These lines are expected: two
-# measurements run only when the variable that selects them is set.
-ALLOWED_SKIPS = (
-    "EUHEDRAL_HIDDEN_SEQUENCES",
-    "EUHEDRAL_RATES_SEQUENCES",
-)
+# A test that prints `skipped:` (or `skipped,` after what it skipped) did not run. No skip is expected: a line names
+# one of these markers to be allowed, and no test has a measurement that runs only on request any more.
+ALLOWED_SKIPS: tuple[str, ...] = ()
 
 SKIPPED = re.compile(r"skipped[:,] .*")
 STARTED = re.compile(r"\btest (\w+)::")
