@@ -9,6 +9,8 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+
+use crate::common::kernel_images;
 use test_host::host_settings;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
@@ -52,7 +54,7 @@ impl Typed {
     /// As `open`, with the kernels loaded under `settings`.
     pub fn open_in(library: &Arc<CudaLibrary>, compute: usize, ring: usize, settings: &Settings) -> Typed {
         let gpu = open_device(library).expect("the device opens through RustEE");
-        let sources = kernel_sources(library, settings).expect("kernel sources");
+        let sources = kernel_sources(library, settings, kernel_images()).expect("kernel sources");
         let kernels = Arc::new(load(&gpu, &sources).expect("the kernels load"));
         let set = open_lane_set(&gpu, compute, ring, 1, 4).expect("the lanes open").lanes;
         Typed {
@@ -65,9 +67,13 @@ impl Typed {
 
     /// Opens `total` lanes of `ring` markers each, none reserved, with ids from 0: for a test that picks each lane's use.
     pub fn plain(library: &Arc<CudaLibrary>, total: usize, ring: usize) -> Typed {
+        Typed::plain_in(library, total, ring, &Settings::with_model(ModelSettings::default()))
+    }
+
+    /// As `plain`, with the kernels loaded under `settings`.
+    pub fn plain_in(library: &Arc<CudaLibrary>, total: usize, ring: usize, settings: &Settings) -> Typed {
         let gpu = open_device(library).expect("the device opens through RustEE");
-        let settings = Settings::with_model(ModelSettings::default());
-        let sources = kernel_sources(library, &settings).expect("kernel sources");
+        let sources = kernel_sources(library, settings, kernel_images()).expect("kernel sources");
         let kernels = Arc::new(load(&gpu, &sources).expect("the kernels load"));
         let options = StreamOptions {
             markers: ring as u32,

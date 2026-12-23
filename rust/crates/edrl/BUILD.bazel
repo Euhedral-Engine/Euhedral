@@ -6,6 +6,7 @@ load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_lint_c
 exports_files([
     "BUILD.bazel",
     "Cargo.toml",
+    "clippy.toml",
 ])
 
 # The workspace's [lints] tables, which Cargo applies to this package, and the cfg names Cargo declares.
@@ -30,6 +31,18 @@ rust_lint_config(
         "feature": ["test-util"],
         "test": [],
     },
+)
+
+# The sources, which the `sources` test of bazel-gen reads.
+filegroup(
+    name = "rust_sources",
+    srcs = glob(
+        [
+            "src/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
 )
 
 # The library.

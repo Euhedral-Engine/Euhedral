@@ -17,9 +17,16 @@
 use std::env;
 #[cfg(feature = "scripted")]
 use std::ffi::OsString;
+#[cfg(feature = "test-kernel-images")]
+use std::path::Path;
 use std::process::ExitCode;
 
+#[cfg(feature = "test-kernel-images")]
+use euhedral_inference_api_server::engine_backend::KernelImages;
+#[cfg(not(feature = "test-kernel-images"))]
 use euhedral_inference_server::engine::start_engine;
+#[cfg(feature = "test-kernel-images")]
+use euhedral_inference_server::engine::start_engine_with_images;
 use euhedral_inference_server::exit_codes::{EXIT_INVALID_SETTINGS, EXIT_START_FAILED};
 #[cfg(feature = "scripted")]
 use euhedral_inference_server::scripted::{script_named, start_with};
@@ -64,7 +71,36 @@ fn main() -> ExitCode {
         };
         return ExitCode::from(serve(&settings, |settings| start_with(settings, script), wait));
     }
+    #[cfg(feature = "test-kernel-images")]
+    {
+        let images = match kernel_images() {
+            Ok(images) => images,
+            Err(problem) => {
+                say(&problem);
+                return ExitCode::from(EXIT_INVALID_SETTINGS);
+            }
+        };
+        ExitCode::from(serve(
+            &settings,
+            |settings| start_engine_with_images(settings, images),
+            wait,
+        ))
+    }
+    #[cfg(not(feature = "test-kernel-images"))]
     ExitCode::from(serve(&settings, start_engine, wait))
+}
+
+/// The prebuilt kernel images the environment names (`EUHEDRAL_TEST_KERNEL_IMAGES`, a manifest file), if it names
+/// some: the engine of a test build loads them instead of compiling its kernels. The feature is off in every shipped
+/// build (bundle, image and release), and the product's engine start never reads the environment for them.
+#[cfg(feature = "test-kernel-images")]
+fn kernel_images() -> Result<Option<KernelImages>, String> {
+    let Some(manifest) = env::var_os("EUHEDRAL_TEST_KERNEL_IMAGES").filter(|path| !path.is_empty()) else {
+        return Ok(None);
+    };
+    KernelImages::read(Path::new(&manifest))
+        .map(Some)
+        .map_err(|error| format!("the kernel images do not load: {error}"))
 }
 
 /// The script named by `--scripted-backend` or `--scripted-backend=NAME` (`hello` when no name is given).

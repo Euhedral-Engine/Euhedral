@@ -20,350 +20,42 @@
 )]
 #![allow(clippy::print_stdout, reason = "a test reports what it measured")]
 
-use crate::linear_gpu;
-use crate::typed;
-
-use typed::Typed;
+use crate::reduced::{LAYERS, Options, World};
 
 use crate::common;
 
-use std::collections::HashMap;
-use std::fmt::Display;
 use std::mem;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use euhedral_gpu::Ran;
-use euhedral_gpu::cuda::CudaQueue;
-use euhedral_graph::{LanePool, Marker, QuantumOutcome};
-use euhedral_inference_cuda::released::ReleasedBuffers;
-use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, LaneOps, PinnedPool, SubmitMode};
+use euhedral_graph::QuantumOutcome;
+use euhedral_inference_cuda::SubmitMode;
 use euhedral_inference_engine::generation::{Accepted, accept};
-use euhedral_inference_engine::plan::{Formats, Plan, WeightLookup};
 use euhedral_inference_engine::quantum::Executor;
-use euhedral_inference_engine::runtime::GraphSeat;
 use euhedral_inference_engine::stages::attention::KvSource;
-use euhedral_inference_engine::stages::sampling::SelectionPool;
 use euhedral_inference_engine::stages::sampling::token_of;
 use euhedral_inference_engine::stages::{
-    DenseQuantum, InputRecordRef, LaneTable, Outcome as Conclusion, Part, PlaceProbe, QuantumError, QuantumKind,
-    SequenceRefs,
+    DenseQuantum, InputRecordRef, Outcome as Conclusion, Part, PlaceProbe, QuantumError, QuantumKind, SequenceRefs,
 };
 use euhedral_inference_engine::state::SequenceState;
 use euhedral_inference_model::config::{LayerKind, ModelConfig};
-use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
-use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
-use euhedral_inference_model::residency::planner::{ResidencyPlan, plan as residency_plan};
-use euhedral_inference_model::state::attention::AttentionScratch;
-use euhedral_inference_model::state::gdn::GdnStates;
-use euhedral_inference_model::state::kv::{KvCache, KvRetained};
-use euhedral_inference_model::state::{SequenceDevice, SequenceId};
-use euhedral_inference_model::weights::MTP_ATTENTION_PACK;
-use euhedral_inference_model::weights::{LayerIndex, Residence, Role, WeightRef, object_key};
-use euhedral_inference_model::workspace::Workspace;
-use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
+use euhedral_inference_model::state::SequenceId;
+use euhedral_inference_model::state::kv::KvRetained;
+use euhedral_inference_model::workspace_layout::BufferSlot;
 use euhedral_inference_runtime::Handoff;
-use euhedral_inference_runtime::HostRuntime;
-use euhedral_inference_settings::{KvFormat, TrellisKernelSettings};
-use linear_gpu::Artifact;
 
-/// Layers of the reduced model: the artifact's layers 0 to 3.
-const LAYERS: usize = 4;
 /// The most steps a world runs.
 const MAX_STEPS: usize = 512;
 /// Logits rows the test workspace holds: three sequences of eight rows.
 const BATCH_LOGITS_ROWS: u64 = 24;
 
-fn library() -> Option<Arc<CudaLibrary>> {
-    let path = test_support::require_property("euhedral.cuda.library")?;
-    Some(CudaLibrary::load(&PathBuf::from(path)).expect("the CUDA library loads"))
-}
-
-fn rco_config() -> ModelConfig {
-    common::config()
-}
-
-/// The reduced model's dimensions: the RCO model's first four layers.
-fn reduced_config() -> Arc<ModelConfig> {
-    let mut config = rco_config();
-    config.layer_kinds.truncate(LAYERS);
-    config.num_hidden_layers = LAYERS;
-    assert_eq!(config.layer_kinds[3], LayerKind::FullAttention);
-    Arc::new(config)
-}
-
-struct Described(HashMap<(LayerIndex, Role), WeightRef>);
-
-impl WeightLookup for Described {
-    fn weight(&self, layer: LayerIndex, role: Role) -> Option<&WeightRef> {
-        self.0.get(&(layer, role))
-    }
-}
-
-/// The reduced model's weights on the device, with the buffers they address.
-struct Model {
-    weights: Described,
-    _buffers: Vec<DeviceBuffer>,
-    _trellis: Vec<linear_gpu::Trellis>,
-}
-
-fn upload(library: &Arc<CudaLibrary>, bytes: &[u8]) -> DeviceBuffer {
-    let buffer = DeviceBuffer::alloc(library, bytes.len().max(256)).unwrap();
-    buffer.copy_from_host(0, bytes).unwrap();
-    buffer
-}
-
-/// Loads the objects of the first `LAYERS` layers, the globals and the MTP layer from the artifact.
-fn load_model(artifact: &mut Artifact, library: &Arc<CudaLibrary>) -> Model {
-    let names: Vec<String> = artifact
-        .table()
-        .entries()
-        .iter()
-        .map(|entry| entry.name().to_string())
-        .collect();
-    let mut weights = HashMap::new();
-    let mut buffers = Vec::new();
-    let mut trellis = Vec::new();
-    for name in names {
-        if let Some(rest) = name.strip_prefix("text/layers/") {
-            let layer: usize = rest.split('/').next().unwrap().parse().unwrap();
-            if layer >= LAYERS {
-                continue;
-            }
-        }
-        if name == MTP_ATTENTION_PACK {
-            let entry = artifact.table().get(&name).unwrap();
-            let (shape, dtype, format, layout) =
-                (entry.shape().to_vec(), entry.dtype(), entry.format(), entry.layout());
-            let bytes = artifact.bytes(&name);
-            let (rows, k) = (shape[0], shape[1]);
-            let half = rows / 2;
-            let code = nvfp4::row_code_bytes(k);
-            let row_scale = nvfp4::row_scale_bytes(k, layout).unwrap();
-            let trailer = nvfp4::trailer_bytes(layout).unwrap() as usize;
-            for (index, half_name) in ["mtp/layer/attention/query_key", "mtp/layer/attention/gate_value"]
-                .iter()
-                .enumerate()
-            {
-                let first = index as u64 * half;
-                let mut out = vec![0u8; nvfp4::byte_size(half, k, layout).unwrap() as usize];
-                let (from, len) = ((first * code) as usize, (half * code) as usize);
-                out[..len].copy_from_slice(&bytes[from..from + len]);
-                let from = (nvfp4::scale_offset(rows, k) + first * row_scale) as usize;
-                let (to, len) = (nvfp4::scale_offset(half, k) as usize, (half * row_scale) as usize);
-                out[to..to + len].copy_from_slice(&bytes[from..from + len]);
-                let from = nvfp4::trailer_offset(rows, k, layout).unwrap() as usize;
-                let to = nvfp4::trailer_offset(half, k, layout).unwrap() as usize;
-                out[to..to + trailer].copy_from_slice(&bytes[from..from + trailer]);
-                let buffer = upload(library, &out);
-                let key = object_key(half_name, LAYERS).unwrap();
-                weights.insert(
-                    key,
-                    WeightRef {
-                        name: (*half_name).to_string(),
-                        shape: vec![half, k],
-                        dtype,
-                        format,
-                        layout,
-                        ptr: buffer.ptr(),
-                        bytes: out.len() as u64,
-                        residence: Residence::Device,
-                        trellis: None,
-                    },
-                );
-                buffers.push(buffer);
-            }
-            continue;
-        }
-        let Some(key) = object_key(&name, LAYERS) else { continue };
-        let entry = artifact.table().get(&name).unwrap();
-        if entry.format() == euhedral_inference_edrl::WeightFormat::Trellis {
-            let object = artifact.trellis(library, &name);
-            weights.insert(key, object.weight.clone());
-            trellis.push(object);
-        } else {
-            let (buffer, weight) = artifact.plain(library, &name);
-            weights.insert(key, weight);
-            buffers.push(buffer);
-        }
-    }
-    library.synchronize().unwrap();
-    Model {
-        weights: Described(weights),
-        _buffers: buffers,
-        _trellis: trellis,
-    }
-}
-
-/// The reduced model, loaded for the tests running now: its weights are read-only, so the worlds that exist together
-/// read the same buffers (each test still owns its library, lanes, lattice and workspace). The last world to end frees
-/// them, so the engines of the other tests find the card empty.
-fn shared_model() -> Option<Arc<Model>> {
-    static SHARED: Mutex<Weak<Model>> = Mutex::new(Weak::new());
-    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(model) = shared.upgrade() {
-        return Some(model);
-    }
-    let library = library()?;
-    let mut artifact = Artifact::open()?;
-    let model = Arc::new(load_model(&mut artifact, &library));
-    *shared = Arc::downgrade(&model);
-    Some(model)
-}
-
-/// A lattice, the lanes and the plan: what a test's quanta run on.
-struct World {
-    library: Arc<CudaLibrary>,
-    config: Arc<ModelConfig>,
-    residency: ResidencyPlan,
-    plan: Arc<Plan>,
-    /// The RustEE lanes: the stages' own, then the owner's for the reservations and the input records.
-    typed: Typed,
-    table: LaneTable,
-    pool: Arc<LanePool>,
-    seat: GraphSeat,
-    workspace: Arc<Workspace>,
-    pinned: Arc<PinnedPool>,
-    released: Arc<ReleasedBuffers>,
-    host: Arc<HostRuntime>,
-    /// The weights the plan addresses: the last world to end frees them.
-    _model: Arc<Model>,
-}
-
-impl World {
-    fn open() -> Option<World> {
-        let model = shared_model()?;
-        let library = library()?;
-        let config = reduced_config();
-        let residency = residency_plan(&rco_config(), &common::rco_table(), &common::settings(8192), 15 << 30).unwrap();
-        let formats = Formats::new(
-            Arc::new(TrellisLinear::from_settings(
-                &TrellisKernelSettings::default(),
-                library.device().sm_count,
-                residency.rows.rows as usize,
-            )),
-            Arc::new(Nvfp4Linear::new(&library)),
-        );
-        let plan = Arc::new(Plan::build(&config, &model.weights, &residency, &formats, None, None).unwrap());
-        let width = plan.fan_out_width();
-        // The graphs' lanes, then the owner's.
-        let typed = Typed::plain(&library, width + 1, 8192);
-        let table = typed.table.clone();
-        let pool = Arc::clone(&typed.queues);
-        let host = typed::host();
-        let seat = typed.seat(&host);
-        let nvfp4_native = residency
-            .device
-            .iter()
-            .filter(|placement| placement.format == euhedral_inference_edrl::WeightFormat::Nvfp4)
-            .filter_map(|placement| match placement.shape.as_slice() {
-                [out, input] => {
-                    Some(library.nvfp4_native_scratch_bytes(residency.rows.rows as u32, *input as u32, *out as u32))
-                }
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-        let regions = [
-            residency.scratch_bytes.max(nvfp4_native),
-            residency.decode_scratch_bytes,
-        ];
-        // A batch scores the rows of all its sequences at once: room for three verifications of the widest width.
-        let rows = WorkspaceRows {
-            logits_rows: residency.rows.logits_rows.max(BATCH_LOGITS_ROWS),
-            ..residency.rows
-        };
-        let workspace = Arc::new(Workspace::allocate(&library, &config, rows, &regions).unwrap());
-        Some(World {
-            _model: model,
-            pinned: PinnedPool::new(&library, 64 << 20),
-            released: Arc::new(ReleasedBuffers::new()),
-            library,
-            config,
-            residency,
-            plan,
-            typed,
-            table,
-            pool,
-            seat,
-            workspace,
-            host,
-        })
-    }
-
-    fn close(self) {
-        self.host.close();
-        self.typed.sync();
-    }
-
-    /// The lane of the sequence's own submissions.
-    fn owner(&self) -> &Arc<CudaQueue> {
-        self.typed.lane(self.plan.fan_out_width() as u16)
-    }
-
-    /// Queues `work` as one submission of the owner's lane and returns its marker and what it made; nothing waits.
-    fn submit_owner<T, E: Display>(&self, work: impl FnOnce(&mut dyn LaneOps) -> Result<T, E>) -> (T, Marker) {
-        self.table.submit_ops(self.owner(), false, work).unwrap()
-    }
-
-    /// Runs `work` as a submission on the owner's lane, and waits for it.
-    fn on_owner<T, E: Display>(&self, work: impl FnOnce(&mut dyn LaneOps) -> Result<T, E>) -> T {
-        let (made, _) = self.submit_owner(work);
-        self.typed.sync();
-        made
-    }
-
-    /// Runs `call`, which uses the library's synchronous calls, as a submission of the owner's lane.
-    fn on_owner_host<T>(&self, call: impl FnOnce() -> T) -> T {
-        let (made, _) = self.table.submit_host(self.owner(), call).unwrap();
-        self.typed.sync();
-        made
-    }
-
-    /// `bytes` bytes of `buffer` from `offset`.
-    fn download(&self, buffer: &DeviceBuffer, offset: usize, bytes: usize) -> Vec<u8> {
-        let mut host = vec![0u8; bytes];
-        self.on_owner_host(|| buffer.copy_to_host(offset, &mut host)).unwrap();
-        host
-    }
-
-    fn sequence(&self) -> SequenceState {
-        let config = &self.config;
-        let gdn = self.on_owner(|lane| {
-            let verified = (1 + self.residency.draft_depth) as u64;
-            GdnStates::allocate(&self.library, config, verified, lane)
-        });
-        let kv = |layers: usize| {
-            KvCache::new(
-                &self.library,
-                &self.released,
-                layers,
-                config.kv_width() as u64,
-                KvFormat::Nvfp4,
-                4096,
-                0,
-            )
-            .unwrap()
-        };
-        // Prompt quanta take the folded attention: the scratch holds its state at the chunk's rows, as the engine's does.
-        let scratch = AttentionScratch::allocate(&self.library, config, 8, true, self.residency.rows.rows)
-            .and_then(|scratch| {
-                scratch.with_prefill_partials(
-                    &self.library,
-                    config,
-                    self.residency.rows.rows,
-                    self.library.exact_numerics(),
-                )
-            })
-            .unwrap();
-        SequenceState::from_parts(
-            kv(config.attention_layers()),
-            Some(kv(1)),
-            Arc::new(SequenceDevice { gdn, scratch }),
-            SelectionPool::new(&self.library, 4, 8).unwrap(),
-        )
+/// The world of a batch: a workspace that scores the rows of all its sequences at once.
+fn batch_options() -> Options {
+    Options {
+        logits_rows: BATCH_LOGITS_ROWS,
+        ..Options::default()
     }
 }
 
@@ -1011,47 +703,39 @@ fn rounds_equal(world: &World, rounds: &[[usize; 3]], commits: Option<&[[usize; 
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn batched_verification_equals_each_sequence_verified_alone() {
     let _light = common::light();
-    let Some(world) = World::open() else { return };
+    let Some(world) = World::open_with(&batch_options()) else {
+        return;
+    };
     // 24 rows run on the wide verify view; 16 on it as well; 6 on the decode view.
     rounds_equal(&world, &[[8, 8, 8], [5, 8, 3], [1, 2, 3]], None);
-    world.close();
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn batched_segments_commit_only_their_accepted_rows() {
-    let _light = common::light();
-    let Some(world) = World::open() else { return };
     // The rows of each round and the rows each sequence commits; a partial acceptance is replayed by the next round.
     rounds_equal(
         &world,
         &[[8, 8, 8], [5, 8, 3], [1, 1, 1]],
         Some(&[[3, 8, 1], [5, 2, 3], [1, 1, 1]]),
     );
+    each_segment_resolves_its_own_greedy_acceptance(&world);
     world.close();
 }
 
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn batched_segments_resolve_their_own_greedy_acceptance() {
-    let _light = common::light();
-    let Some(world) = World::open() else { return };
-    let mut alone: Vec<Run> = PREFIXES.iter().map(|prefix| prefilled(&world, *prefix)).collect();
-    let mut batched: Vec<Run> = PREFIXES.iter().map(|prefix| prefilled(&world, *prefix)).collect();
+/// Three sequences verify five rows each, with a wrong draft at different places: each takes its own acceptance.
+fn each_segment_resolves_its_own_greedy_acceptance(world: &World) {
+    let mut alone: Vec<Run> = PREFIXES.iter().map(|prefix| prefilled(world, *prefix)).collect();
+    let mut batched: Vec<Run> = PREFIXES.iter().map(|prefix| prefilled(world, *prefix)).collect();
     // The index of each sequence's wrong draft; 0 is none.
     let wrong = [2usize, 0, 1];
     let vocabulary = world.config.vocab_size as u32;
     let mut rows_of = Vec::new();
     for (sequence, prefix) in PREFIXES.iter().enumerate() {
         // The model's own next four tokens after the document's, found one row at a time on a throwaway sequence.
-        let mut probe = prefilled(&world, *prefix);
+        let mut probe = prefilled(world, *prefix);
         let mut tokens = vec![token(*prefix)];
         for _ in 1..5 {
             probe.tokens = Some(vec![*tokens.last().unwrap()]);
-            let out = probe.step(&world, Step::Verify { rows: 1, commit: 1 });
+            let out = probe.step(world, Step::Verify { rows: 1, commit: 1 });
             tokens.push(token_of(out.keys[0]).expect("the probe selected a token"));
         }
-        probe.close(&world);
+        probe.close(world);
         if wrong[sequence] > 0 {
             tokens[wrong[sequence]] = (tokens[wrong[sequence]] + 1) % vocabulary;
         }
@@ -1060,13 +744,13 @@ fn batched_segments_resolve_their_own_greedy_acceptance() {
     let wanted: Vec<Outcome> = (0..3)
         .map(|sequence| {
             alone[sequence].tokens = Some(rows_of[sequence].clone());
-            alone[sequence].step(&world, Step::Greedy(5))
+            alone[sequence].step(world, Step::Greedy(5))
         })
         .collect();
     for (sequence, run) in batched.iter_mut().enumerate() {
         run.tokens = Some(rows_of[sequence].clone());
     }
-    let mut runner = Runner::new(&world);
+    let mut runner = Runner::new(world);
     let members: Vec<Member> = (0..3)
         .map(|_| Member {
             rows: 5,
@@ -1074,7 +758,7 @@ fn batched_segments_resolve_their_own_greedy_acceptance() {
             cancel: None,
         })
         .collect();
-    let (quantum, actual) = batch(&world, &mut runner, &mut batched, &members);
+    let (quantum, actual) = batch(world, &mut runner, &mut batched, &members);
     let mut accepted = Vec::new();
     for sequence in 0..3 {
         let what = format!("sequence {sequence}");
@@ -1089,7 +773,7 @@ fn batched_segments_resolve_their_own_greedy_acceptance() {
             accepted[sequence].count, actual[sequence].committed,
             "{what}: the committed rows"
         );
-        assert_state_equal(&world, &alone[sequence], &batched[sequence], &what);
+        assert_state_equal(world, &alone[sequence], &batched[sequence], &what);
     }
     println!(
         "accepted drafts per sequence: {:?}",
@@ -1106,16 +790,17 @@ fn batched_segments_resolve_their_own_greedy_acceptance() {
     drop(quantum);
     drop(runner);
     for run in alone.into_iter().chain(batched) {
-        run.close(&world);
+        run.close(world);
     }
-    world.close();
 }
 
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_cancelled_member_stops_only_its_own_commit() {
     let _light = common::light();
-    let Some(world) = World::open() else { return };
+    let Some(world) = World::open_with(&batch_options()) else {
+        return;
+    };
     let mut alone: Vec<Run> = PREFIXES.iter().map(|prefix| prefilled(&world, *prefix)).collect();
     let mut batched: Vec<Run> = PREFIXES.iter().map(|prefix| prefilled(&world, *prefix)).collect();
     let committed_before = batched[1].sequence.kv.committed();
@@ -1174,7 +859,9 @@ fn a_cancelled_member_stops_only_its_own_commit() {
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_one_row_decode_beside_the_row_of_a_batch() {
     let _light = common::light();
-    let Some(world) = World::open() else { return };
+    let Some(world) = World::open_with(&batch_options()) else {
+        return;
+    };
     let mut decoded = prefilled(&world, 300);
     let mut verified = prefilled(&world, 300);
     let member = prefilled(&world, 300);
@@ -1211,7 +898,9 @@ fn a_one_row_decode_beside_the_row_of_a_batch() {
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_batch_refuses_what_is_for_one_sequence_and_one_sequence_under_two_ids() {
     let _light = common::light();
-    let Some(world) = World::open() else { return };
+    let Some(world) = World::open_with(&batch_options()) else {
+        return;
+    };
     let mode = SubmitMode {
         pdl: false,
         row_exact: true,
@@ -1273,7 +962,9 @@ fn a_batch_refuses_what_is_for_one_sequence_and_one_sequence_under_two_ids() {
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn each_member_of_a_batch_holds_its_own_count_in_flight() {
     let _light = common::light();
-    let Some(world) = World::open() else { return };
+    let Some(world) = World::open_with(&batch_options()) else {
+        return;
+    };
     let mode = SubmitMode {
         pdl: false,
         row_exact: true,
@@ -1312,7 +1003,9 @@ fn each_member_of_a_batch_holds_its_own_count_in_flight() {
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn each_part_of_a_batch_keeps_its_own_sequences_place() {
     let _light = common::light();
-    let Some(world) = World::open() else { return };
+    let Some(world) = World::open_with(&batch_options()) else {
+        return;
+    };
     let mode = SubmitMode {
         pdl: false,
         row_exact: true,

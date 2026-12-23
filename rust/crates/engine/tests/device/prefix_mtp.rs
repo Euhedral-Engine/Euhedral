@@ -29,7 +29,6 @@ use std::time::{Duration, Instant};
 
 use crate::common;
 
-use common::Closer;
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
@@ -83,9 +82,10 @@ fn cold(machine: &Machine) -> (common::Card, Arc<EngineRuntime>) {
     common::engine(&settings(&machine.artifact, ByteSize(0)), &machine.library)
 }
 
-/// Starts the engine with a prefix cache of `cache` bytes (0: off).
-fn start(machine: &Machine, cache: ByteSize) -> (Closer, Arc<EngineRuntime>) {
-    common::start_engine(&settings(&machine.artifact, cache), &machine.library)
+/// The engine with a prefix cache of 2 GiB, from the cache of engines: the tests of `mtp` that ask for it find the prompts
+/// of their own there, so a test of this file keeps to prompts no other test uses.
+fn warm(machine: &Machine) -> (common::Card, Arc<EngineRuntime>) {
+    common::engine(&settings(&machine.artifact, ByteSize::gib(2)), &machine.library)
 }
 
 /// A prompt of `LENGTH` tokens whose first `shared` tokens are those of every prompt of `seed` 0 and whose others
@@ -386,12 +386,18 @@ fn a_speculative_restore_gives_the_tokens_and_the_drafts_of_a_cold_run() {
     for (recording, _) in &cold {
         assert_eq!(recording.outcome.cached_prompt_tokens, 0, "no cache restores nothing");
     }
+    // The references of the two cases of which checkpoint kind matches, on prompts of their own.
+    let (x, y) = (prompt(21, 0), prompt(22, 0));
+    let off = SamplingConfig::greedy(0);
+    let x_plain = generate(&runtime, &x, Speculation::Off, off);
+    let x_speculative = generate(&runtime, &x, Speculation::Artifact, off);
+    let y_plain = generate(&runtime, &y, Speculation::Off, off);
+    let y_speculative = generate(&runtime, &y, Speculation::Artifact, off);
     drop(lane);
     drop(runtime);
     drop(card);
-    let _card = common::card();
 
-    let (owner, runtime) = start(&machine, ByteSize::gib(2));
+    let (_card, runtime) = warm(&machine);
     let lane = Arc::new(Typed::plain(runtime.library(), 1, 4));
     // The rows each restore computes again; a checkpoint a later restore uses may have stored one of an earlier restore's.
     let mut repaired = Vec::new();
@@ -434,48 +440,30 @@ fn a_speculative_restore_gives_the_tokens_and_the_drafts_of_a_cold_run() {
         }
     }
     drop(lane);
-    owner.shutdown(runtime).expect("the engine shuts down clean");
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn a_plain_request_restores_the_checkpoints_of_a_speculative_one_but_not_the_reverse() {
-    let Some(machine) = machine() else { return };
-    let shared = prompt(0, LENGTH);
-    let (card, runtime) = cold(&machine);
-    let cold_plain = generate(&runtime, &shared, Speculation::Off, SamplingConfig::greedy(0));
-    let cold_speculative = generate(&runtime, &shared, Speculation::Artifact, SamplingConfig::greedy(0));
-    drop(runtime);
-    drop(card);
-    let _card = common::card();
 
     // A speculative request captures checkpoints that hold the draft's state: a plain one restores them and needs none.
-    let (owner, runtime) = start(&machine, ByteSize::gib(2));
-    let first = generate(&runtime, &shared, Speculation::Artifact, SamplingConfig::greedy(0));
+    let first = generate(&runtime, &x, Speculation::Artifact, off);
     assert_eq!(first.outcome.cached_prompt_tokens, 0);
-    assert_eq!(first.tokens, cold_speculative.tokens);
-    let plain = generate(&runtime, &shared, Speculation::Off, SamplingConfig::greedy(0));
+    assert_eq!(first.tokens, x_speculative.tokens);
+    let plain = generate(&runtime, &x, Speculation::Off, off);
     assert_eq!(
         plain.outcome.cached_prompt_tokens, 2560,
         "a plain request restores a speculative checkpoint"
     );
-    assert_eq!(plain.tokens, cold_plain.tokens);
-    owner.shutdown(runtime).expect("the engine shuts down clean");
+    assert_eq!(plain.tokens, x_plain.tokens);
 
     // A plain request captures checkpoints without it: a speculative one cannot use them, starts cold and stores its own.
-    let (owner, runtime) = start(&machine, ByteSize::gib(2));
-    let first = generate(&runtime, &shared, Speculation::Off, SamplingConfig::greedy(0));
+    let first = generate(&runtime, &y, Speculation::Off, off);
     assert_eq!(first.outcome.cached_prompt_tokens, 0);
-    assert_eq!(first.tokens, cold_plain.tokens);
-    let speculative = generate(&runtime, &shared, Speculation::Artifact, SamplingConfig::greedy(0));
+    assert_eq!(first.tokens, y_plain.tokens);
+    let speculative = generate(&runtime, &y, Speculation::Artifact, off);
     assert_eq!(
         speculative.outcome.cached_prompt_tokens, 0,
         "a speculative request misses a checkpoint without the draft's state"
     );
-    assert_eq!(speculative.tokens, cold_speculative.tokens);
-    let again = generate(&runtime, &shared, Speculation::Artifact, SamplingConfig::greedy(0));
+    assert_eq!(speculative.tokens, y_speculative.tokens);
+    let again = generate(&runtime, &y, Speculation::Artifact, off);
     assert_eq!(again.outcome.cached_prompt_tokens, 2560, "it restores its own");
-    assert_eq!(again.tokens, cold_speculative.tokens);
-    drafts_as_a_cold_run("speculative after plain", &again, &cold_speculative, true);
-    owner.shutdown(runtime).expect("the engine shuts down clean");
+    assert_eq!(again.tokens, y_speculative.tokens);
+    drafts_as_a_cold_run("speculative after plain", &again, &y_speculative, true);
 }

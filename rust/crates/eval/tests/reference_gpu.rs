@@ -20,7 +20,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use test_host::host_settings;
 
-use euhedral_inference_engine::EngineRuntime;
+use euhedral_inference_cuda::launch::images::KernelImages;
+use euhedral_inference_engine::{Composite, EngineRuntime, ReadyHandoff, RuntimeOwner};
 use euhedral_inference_eval::reference::{Forcer, Options, Written, partial::partial_path, tokenize, write};
 use euhedral_inference_quantization::kld::Reference;
 use euhedral_inference_runtime::HostRuntime;
@@ -84,7 +85,7 @@ fn two_chunks_are_written_and_a_stopped_run_resumes_to_the_same_bytes() {
     settings.batching.forced_rows = 8;
     settings.batching.max_sequences = 4;
     let host = host();
-    let (owner, ready) = EngineRuntime::start(&settings, &library);
+    let (owner, ready) = start_runtime(&settings, &library);
     let runtime = ready
         .wait(WAIT)
         .expect("the engine reports")
@@ -133,4 +134,12 @@ fn two_chunks_are_written_and_a_stopped_run_resumes_to_the_same_bytes() {
     }
     host.close_gracefully(Instant::now() + WAIT);
     owner.shutdown(runtime).expect("the engine shuts down");
+}
+
+/// Starts the engine with the prebuilt kernel images the build names (`euhedral.kernel.images`), when it names some.
+fn start_runtime(settings: &Settings, library: &Path) -> (RuntimeOwner, ReadyHandoff) {
+    let images = test_support::test_setting("euhedral.kernel.images")
+        .filter(|path| !path.is_empty())
+        .map(|manifest| KernelImages::read(Path::new(&manifest)).expect("the kernel images the build names"));
+    EngineRuntime::start_composite_with_images(settings, library, None, Composite::default(), images)
 }

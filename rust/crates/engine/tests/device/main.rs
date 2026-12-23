@@ -15,6 +15,8 @@
 mod common;
 #[path = "../common/linear_gpu.rs"]
 mod linear_gpu;
+#[path = "../common/rig.rs"]
+mod rig;
 #[path = "../common/typed.rs"]
 mod typed;
 
@@ -39,6 +41,8 @@ mod prefix_copy;
 mod prefix_dflash2;
 mod prefix_mtp;
 mod prefix_restore;
+#[path = "rig.rs"]
+mod reduced;
 mod reserve;
 mod retire;
 mod sampled_mtp;

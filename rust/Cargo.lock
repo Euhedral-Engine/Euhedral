@@ -546,7 +546,6 @@ source = "git+https://github.com/Euhedral-Engine/RustEE.git?rev=14809d6647aa9e89
 name = "euhedral-inference-api-protocol"
 version = "0.1.0"
 dependencies = [
- "crc32fast",
  "euhedral-inference-edrl",
  "euhedral-inference-tokenizer",
  "llguidance",
@@ -792,6 +791,7 @@ dependencies = [
  "euhedral-inference-settings",
  "euhedral-io",
  "log",
+ "serde_json",
  "signal-hook",
  "socket2",
  "tempfile",

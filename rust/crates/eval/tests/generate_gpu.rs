@@ -19,15 +19,16 @@
 )]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use test_host::host_settings;
 
-use euhedral_inference_engine::EngineRuntime;
+use euhedral_inference_cuda::launch::images::KernelImages;
 use euhedral_inference_engine::generation::{
     FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
+use euhedral_inference_engine::{Composite, EngineRuntime, ReadyHandoff, RuntimeOwner};
 use euhedral_inference_eval::generate::run::{Answerer, Options, start};
 use euhedral_inference_eval::generate::{Prompt, seed};
 use euhedral_inference_eval::reference::read_tokenizer;
@@ -99,7 +100,7 @@ fn the_greedy_answer_is_the_artifacts_own_decode_and_every_row_has_the_models_hi
     settings.context.max_tokens = 512;
     settings.prefix_cache.size = ByteSize::mib(0);
     settings.batching.max_sequences = 2;
-    let (owner, ready) = EngineRuntime::start(&settings, &library);
+    let (owner, ready) = start_runtime(&settings, &library);
     let runtime = ready
         .wait(WAIT)
         .expect("the engine reports")
@@ -183,4 +184,12 @@ fn the_greedy_answer_is_the_artifacts_own_decode_and_every_row_has_the_models_hi
     assert_eq!(hidden_file.len(), 2 * width * last);
     host.close_gracefully(Instant::now() + WAIT);
     owner.shutdown(runtime).expect("the engine shuts down");
+}
+
+/// Starts the engine with the prebuilt kernel images the build names (`euhedral.kernel.images`), when it names some.
+fn start_runtime(settings: &Settings, library: &Path) -> (RuntimeOwner, ReadyHandoff) {
+    let images = test_support::test_setting("euhedral.kernel.images")
+        .filter(|path| !path.is_empty())
+        .map(|manifest| KernelImages::read(Path::new(&manifest)).expect("the kernel images the build names"));
+    EngineRuntime::start_composite_with_images(settings, library, None, Composite::default(), images)
 }

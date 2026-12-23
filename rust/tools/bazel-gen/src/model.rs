@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::scan::{includes, mentions_windows, modules, normalize, rust_files};
+use crate::scan::{includes, mentions_windows, modules, normalize, rust_files, test_kinds};
 
 /// Where a dependency applies: everywhere, or only on one family of operating systems. `Unix` is every platform but
 /// Windows, `Linux` is Linux and Android only.
@@ -75,6 +75,11 @@ pub(crate) struct Package {
     pub windows_unit: bool,
     /// The tests whose root file or sibling test files name Windows in a `cfg`.
     pub windows_tests: BTreeSet<String>,
+    /// The tests with tests in their root file or sibling test files, every one of them `#[ignore]`d.
+    pub ignored_tests: BTreeSet<String>,
+    /// For each test whose files (its root, its sibling files and, for a `main.rs` in a directory, that directory) hold
+    /// both host tests and `#[ignore]`d ones, the first such file: a target is either a host test or a card test.
+    pub mixed_tests: BTreeMap<String, String>,
 }
 
 /// The `[workspace.lints]` tables: lint name and level, sorted by name.
@@ -89,6 +94,65 @@ pub(crate) struct Workspace {
     pub packages: Vec<Package>,
     /// The lints every member takes with `[lints] workspace = true`.
     pub lints: Lints,
+    /// The card test groups of `scripts/ci-device-groups.json` that run a binary on some of its modules.
+    pub device_groups: Vec<DeviceGroup>,
+}
+
+/// One card test group that runs one test binary on some of its modules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceGroup {
+    pub name: String,
+    /// The package directory of the binary, from the repository root.
+    pub dir: String,
+    /// The binary's Bazel target name inside its package.
+    pub binary: String,
+    pub modules: Vec<String>,
+}
+
+/// Where the table of card groups is, from the repository root.
+pub(crate) const DEVICE_GROUPS: &str = "scripts/ci-device-groups.json";
+
+/// The groups of the table that name a binary. Fails if the table is not valid JSON of the expected shape.
+pub(crate) fn device_groups(root: &Path) -> Result<Vec<DeviceGroup>, String> {
+    let path = root.join(DEVICE_GROUPS);
+    let text = fs::read_to_string(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let table: Value = serde_json::from_str(&text).map_err(|error| format!("parse {DEVICE_GROUPS}: {error}"))?;
+    parse_device_groups(&table).map_err(|reason| format!("{DEVICE_GROUPS}: {reason}"))
+}
+
+fn parse_device_groups(table: &Value) -> Result<Vec<DeviceGroup>, String> {
+    let groups = table
+        .get("groups")
+        .and_then(Value::as_object)
+        .ok_or("no `groups` object")?;
+    let mut found = Vec::new();
+    for (name, group) in groups {
+        let Some(binary) = group.get("binary") else {
+            continue;
+        };
+        let label = binary.as_str().ok_or_else(|| format!("{name}: `binary` is not text"))?;
+        let (dir, target) = label
+            .strip_prefix("//")
+            .and_then(|rest| rest.split_once(':'))
+            .ok_or_else(|| format!("{name}: `{label}` is not a label of the form //package:target"))?;
+        let modules = group
+            .get("modules")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .map(|module| module.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| format!("{name}: no `modules` list"))?
+            .ok_or_else(|| format!("{name}: a module is not text"))?;
+        found.push(DeviceGroup {
+            name: name.clone(),
+            dir: dir.to_owned(),
+            binary: target.to_owned(),
+            modules,
+        });
+    }
+    Ok(found)
 }
 
 impl Package {
@@ -255,12 +319,16 @@ pub(crate) fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
         bins.sort_by(|a, b| a.name.cmp(&b.name));
         let (outside, test_only, test_modules) = scan_package(root, &dir, &tests)?;
         let (windows_unit, windows_tests) = scan_windows(root, &dir, &tests, &test_modules)?;
+        let ignored_tests = scan_ignored(root, &dir, &tests, &test_modules)?;
+        let mixed_tests = scan_mixed(root, &dir, &tests, &test_modules)?;
         packages.push(Package {
+            mixed_tests,
             windows_unit,
             windows_tests,
             outside,
             test_only,
             test_modules,
+            ignored_tests,
             version: text(package, "version")?.to_owned(),
             edition: text(package, "edition")?.to_owned(),
             features: features.remove(&name).unwrap_or_default().into_iter().collect(),
@@ -280,6 +348,7 @@ pub(crate) fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
     Ok(Workspace {
         packages,
         lints: workspace_lints(&manifest)?,
+        device_groups: Vec::new(),
     })
 }
 
@@ -387,6 +456,67 @@ fn scan_package(root: &Path, dir: &str, tests: &[Target]) -> Result<Scanned, Str
         }
     }
     Ok((outside.into_iter().collect(), test_only, modules_of))
+}
+
+/// The tests whose root file and sibling test files hold tests that are all `#[ignore]`d. Such a test runs only on the
+/// card, so it has to be listed as a device test.
+fn scan_ignored(
+    root: &Path,
+    dir: &str,
+    tests: &[Target],
+    test_modules: &BTreeMap<String, Vec<String>>,
+) -> Result<BTreeSet<String>, String> {
+    let package_dir = root.join(dir);
+    let mut ignored = BTreeSet::new();
+    for test in tests {
+        let siblings = test_modules.get(&test.name).map_or(&[][..], Vec::as_slice);
+        let (mut counted, mut skipped) = (0, 0);
+        for file in iter::once(&test.root).chain(siblings) {
+            let path = package_dir.join(file);
+            let text = fs::read_to_string(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+            counted += text.matches("#[test]").count();
+            skipped += text.matches("#[ignore").count();
+        }
+        if counted > 0 && skipped >= counted {
+            ignored.insert(test.name.clone());
+        }
+    }
+    Ok(ignored)
+}
+
+/// The tests whose files hold host tests and `#[ignore]`d ones, with the first such file (from the repository root).
+fn scan_mixed(
+    root: &Path,
+    dir: &str,
+    tests: &[Target],
+    test_modules: &BTreeMap<String, Vec<String>>,
+) -> Result<BTreeMap<String, String>, String> {
+    let package_dir = root.join(dir);
+    let mut mixed = BTreeMap::new();
+    for test in tests {
+        let main = package_dir.join(&test.root);
+        let mut files = vec![main.clone()];
+        for sibling in test_modules.get(&test.name).map_or(&[][..], Vec::as_slice) {
+            files.push(package_dir.join(sibling));
+        }
+        if let Some(parent) = main.parent()
+            && main.file_name().is_some_and(|name| name == "main.rs")
+            && parent != package_dir.join("tests")
+        {
+            files.extend(rust_files(parent)?);
+        }
+        files.sort();
+        files.dedup();
+        for file in files {
+            let text = fs::read_to_string(&file).map_err(|error| format!("read {}: {error}", file.display()))?;
+            if test_kinds(&text) == (true, true) {
+                let relative = file.strip_prefix(root).unwrap_or(&file);
+                mixed.insert(test.name.clone(), slashes(&relative.to_string_lossy()));
+                break;
+            }
+        }
+    }
+    Ok(mixed)
 }
 
 /// Where the package's sources name Windows in a `cfg`: in its library and binaries (with their unit modules), and in

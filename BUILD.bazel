@@ -26,3 +26,45 @@ filegroup(
     ),
     visibility = ["//visibility:public"],
 )
+
+# The table of card test groups, which the layout test reads and `scripts/ci-device.py` runs.
+
+filegroup(
+    name = "device_groups",
+    srcs = ["scripts/ci-device-groups.json"],
+    visibility = ["//visibility:public"],
+)
+
+# What the native build (//native/bazel) reads: the Zig project, its sources and the pinned products.
+
+filegroup(
+    name = "native_build_inputs",
+    srcs = glob(
+        [
+            "native/**",
+        ],
+        exclude = ["native/tests/**", "native/README.md"],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "native_kernel_sources",
+    srcs = glob(
+        [
+            "native/src/**/*.cu",
+            "native/src/**/*.cuh",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "native_host_tests",
+    srcs = glob(
+        [
+            "native/tests/*.py",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)

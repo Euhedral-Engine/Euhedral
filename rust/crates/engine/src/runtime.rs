@@ -52,6 +52,7 @@ use euhedral_gpu::Gpu;
 #[cfg(feature = "test-oracles")]
 use euhedral_gpu::GraphStats;
 use euhedral_inference_cuda::lanes::{LaneTable, open_device, open_lane_set};
+use euhedral_inference_cuda::launch::images::KernelImages;
 use euhedral_inference_cuda::released::ReleasedBuffers;
 use euhedral_inference_edrl::{ArtifactGuard, GuardError};
 use euhedral_inference_model::config::{ArtifactProfile, ModelConfig, Speculation};
@@ -1056,6 +1057,29 @@ impl EngineRuntime {
         close_timeout: Option<Duration>,
         composite: Composite,
     ) -> (RuntimeOwner, ReadyHandoff) {
+        Self::start_composite_with(settings, library, close_timeout, composite, None)
+    }
+
+    /// [`start_composite`](EngineRuntime::start_composite) loading prebuilt kernel images instead of compiling the
+    /// kernels: a test seam for the runs that must not pay the compile, which no production path calls. The images are
+    /// checked against the sources and the compiler beside `library`, and a set that does not match fails the start.
+    pub fn start_composite_with_images(
+        settings: &Settings,
+        library: &Path,
+        close_timeout: Option<Duration>,
+        composite: Composite,
+        images: Option<KernelImages>,
+    ) -> (RuntimeOwner, ReadyHandoff) {
+        Self::start_composite_with(settings, library, close_timeout, composite, images)
+    }
+
+    fn start_composite_with(
+        settings: &Settings,
+        library: &Path,
+        close_timeout: Option<Duration>,
+        composite: Composite,
+        images: Option<KernelImages>,
+    ) -> (RuntimeOwner, ReadyHandoff) {
         let composite = if composite.is_empty() {
             Composite::default()
         } else {
@@ -1069,7 +1093,7 @@ impl EngineRuntime {
             }
         };
         let ready = Handoff::new();
-        match build_composite(settings, library, close_timeout, &composite) {
+        match build_composite(settings, library, close_timeout, &composite, images) {
             Ok(core) => {
                 let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
                 startup::run(core, Arc::clone(&ready), composite);
@@ -1450,7 +1474,7 @@ pub(crate) fn build(
     library_path: &Path,
     close_timeout: Option<Duration>,
 ) -> Result<Arc<Core>, EngineError> {
-    build_composite(settings, library_path, close_timeout, &Composite::default())
+    build_composite(settings, library_path, close_timeout, &Composite::default(), None)
 }
 
 /// [`build`] for a model served from a composite: the engine holds each of its source files too.
@@ -1459,6 +1483,7 @@ fn build_composite(
     library_path: &Path,
     close_timeout: Option<Duration>,
     composite: &Composite,
+    images: Option<KernelImages>,
 ) -> Result<Arc<Core>, EngineError> {
     let started = Instant::now();
     // First, before the engine's own opens of the artifact: it holds every file it serves for its life, and each later
@@ -1498,7 +1523,8 @@ fn build_composite(
     .map(Arc::new)
     .map_err(|error| runtime("the engine's task pool would not start", &error))?;
     let loading = Instant::now();
-    let sources = kernel_sources(&library, settings).map_err(|error| runtime("the kernels would not load", &error))?;
+    let sources =
+        kernel_sources(&library, settings, images).map_err(|error| runtime("the kernels would not load", &error))?;
     let kernels = Arc::new(load(&gpu, &sources).map_err(|error| runtime("the kernels would not compile", &error))?);
     log::info!(
         "the kernels compiled and loaded in {:.2} s",

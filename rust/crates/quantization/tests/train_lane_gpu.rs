@@ -33,7 +33,7 @@ use euhedral_inference_quantization::mtp::train::load::Keep;
 use euhedral_inference_quantization::mtp::train::progress::Update;
 use euhedral_inference_quantization::mtp::train::settings::Window;
 use euhedral_inference_quantization::mtp::train::window::{Addresses, Mode, plan};
-use euhedral_inference_quantization::mtp::{Config, Drafter, DrafterKernels, Shape};
+use euhedral_inference_quantization::mtp::{Config, Drafter, DrafterKernels, Parameter, Shape};
 use euhedral_inference_quantization::{ChainPool, chain_pool};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_io::AsyncIoOptions;
@@ -287,14 +287,63 @@ fn snapshot(rig: &Rig, mut lane: TrainLane) -> (TrainLane, Vec<f32>) {
     (lane, floats)
 }
 
-fn close(label: &str, actual: &[f32], wanted: &[f32]) {
+/// The most terms any one element of a norm's gradient sums: `rms_norm_backward` adds one term a row of the window into
+/// each element with `atomicAdd`, once a depth, and the query and key norms add one more a head.
+const NORM_TERMS: f32 = (DEPTHS * COUNT * 2) as f32;
+
+/// The unit roundoff of an `f32` sum.
+const ROUNDOFF: f32 = f32::EPSILON / 2.0;
+
+/// The optimiser's `eps`, which the first AdamW step turns a gradient `g` into the update `rate * g / (|g| + eps)` with.
+const ADAM_EPS: f32 = 1e-8;
+
+/// How far the lane's norm value may be from the direct run's after the first optimiser step, given that the gradient
+/// `g` of the direct run may differ by `shift`: the update `rate * g / (|g| + eps)` moves by at most `shift` times its
+/// slope `rate * eps / (|g| - shift + eps)^2`, and by at most `2 * rate` whatever the gradient.
+fn step_shift(rate: f32, g: f32, shift: f32) -> f32 {
+    let low = g.abs() - shift;
+    if low <= 0.0 {
+        2.0 * rate
+    } else {
+        (shift * rate * ADAM_EPS / (low + ADAM_EPS).powi(2)).min(2.0 * rate)
+    }
+}
+
+/// Whether the lane's snapshot `actual` equals the direct run's `wanted`, parameter by parameter (values, then gradient).
+/// `window` is the direct run's snapshot before the step, for the step's comparison, and `None` for the window's.
+///
+/// Everything is deterministic and equal to the last bit but a norm's gradient: `atomicAdd` sums it in no fixed order, and
+/// the terms mostly cancel, so its rounding error scales with the terms and not with the small sum. A sum of
+/// `NORM_TERMS` terms in any order is off by at most `NORM_TERMS * ROUNDOFF * Σ|terms|`; the test cannot see the terms,
+/// so it takes the largest element of that gradient in the direct run for their size. The step then carries that
+/// difference into a norm's values, within what `step_shift` allows on top of the usual tolerance.
+fn close(label: &str, actual: &[f32], wanted: &[f32], parameters: &[Parameter], window: Option<&[f32]>) {
     assert_eq!(actual.len(), wanted.len(), "{label}: the lengths differ");
-    for (at, (a, w)) in actual.iter().zip(wanted).enumerate() {
-        // Atomic additions in the norm gradients make the last bits depend on the order.
-        assert!(
-            (a - w).abs() <= 1e-5 * w.abs().max(1e-3),
-            "{label}[{at}]: the lane gave {a}, the direct run {w}"
-        );
+    let mut at = 0;
+    for parameter in parameters {
+        let count = parameter.count() as usize;
+        let norm = parameter.maximum.is_none();
+        let gradients = at + count..at + 2 * count;
+        let largest = |floats: &[f32]| floats.iter().fold(0.0f32, |most, w| most.max(w.abs()));
+        let shift = NORM_TERMS * ROUNDOFF * largest(&window.unwrap_or(wanted)[gradients]);
+        for (part, offset) in [("values", at), ("gradient", at + count)] {
+            for element in 0..count {
+                let (a, w) = (actual[offset + element], wanted[offset + element]);
+                let allowed = match (norm, part, window) {
+                    (true, "gradient", _) => shift,
+                    (true, "values", Some(before)) => {
+                        1e-5 * w.abs().max(1e-3) + step_shift(UPDATE.norm_rate, before[at + count + element], shift)
+                    }
+                    _ => 0.0,
+                };
+                assert!(
+                    (a - w).abs() <= allowed,
+                    "{label}: {} {part}[{element}]: the lane gave {a}, the direct run {w}, allowed {allowed}",
+                    parameter.name
+                );
+            }
+        }
+        at += 2 * count;
     }
 }
 
@@ -382,7 +431,13 @@ fn a_window_and_a_step_through_the_lane_equal_the_same_work_run_directly() {
             "depth {depth}: loss {a} against {w}"
         );
     }
-    close("after the window", &after_window, &direct_window);
+    close(
+        "after the window",
+        &after_window,
+        &direct_window,
+        drafter.parameters(),
+        None,
+    );
 
     let mut direct_lane = back;
     let step = drafter
@@ -390,7 +445,13 @@ fn a_window_and_a_step_through_the_lane_equal_the_same_work_run_directly() {
         .unwrap();
     direct_lane.run_blocking(&step).unwrap();
     let (direct_lane, direct_step) = snapshot(&rig, direct_lane);
-    close("after the step", &after_step, &direct_step);
+    close(
+        "after the step",
+        &after_step,
+        &direct_step,
+        drafter.parameters(),
+        Some(&direct_window),
+    );
     direct_lane.close().unwrap();
     lane.close().unwrap();
 }

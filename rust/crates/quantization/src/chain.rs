@@ -142,11 +142,17 @@ impl Unsettled {
     /// For a shutdown: calls `before_wait` if anything is parked, waits for the stream, then releases it. A frame never
     /// calls this.
     pub(crate) fn settle<Q: Stream>(&mut self, stream: &mut Q, before_wait: impl FnOnce()) {
+        self.settle_after(before_wait, || Stream::quiesce(stream));
+    }
+
+    /// [`settle`](Self::settle) with the wait given as a call: `before_wait`, then `wait`, then the release, in that
+    /// order and none of them when nothing is parked.
+    pub(crate) fn settle_after(&mut self, before_wait: impl FnOnce(), wait: impl FnOnce()) {
         if self.held.is_empty() {
             return;
         }
         before_wait();
-        Stream::quiesce(stream);
+        wait();
         self.release();
     }
 }

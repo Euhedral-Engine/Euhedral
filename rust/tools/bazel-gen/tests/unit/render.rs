@@ -3,6 +3,8 @@
 //! takes the workspace's lints.
 
 use super::*;
+use std::slice::from_ref;
+
 use crate::model::workspace_lints;
 
 const UNIT_MODULES: &str = "\"tests/unit/**/*.rs\"";
@@ -32,6 +34,8 @@ fn package(lib: bool, bins: &[&str]) -> Package {
         test_modules: BTreeMap::new(),
         windows_unit: false,
         windows_tests: BTreeSet::new(),
+        ignored_tests: BTreeSet::new(),
+        mixed_tests: BTreeMap::new(),
     }
 }
 
@@ -40,6 +44,7 @@ fn rule(package: Package, name: &str) -> Result<String, String> {
     let workspace = Workspace {
         packages: Vec::new(),
         lints: Lints::default(),
+        device_groups: Vec::new(),
     };
     let file = package_file(&workspace, &package, &[])?;
     let needle = format!("name = \"{name}\"");
@@ -104,7 +109,7 @@ fn with_tests(name: &str, tests: &[&str]) -> Package {
 fn device_test_carries_the_gpu_and_external_tags() -> Result<(), String> {
     let text = rule(with_tests("euhedral-inference-cuda", &["gpu", "other"]), "gpu_test")?;
     assert!(
-        text.contains("tags = [\n        \"gpu\",\n        \"external\",\n    ]"),
+        text.contains("tags = [\n        \"gpu\",\n        \"external\",\n        \"no-cache\",\n    ]"),
         "{text}"
     );
     let host = rule(with_tests("euhedral-inference-cuda", &["gpu", "other"]), "other_test")?;
@@ -113,13 +118,18 @@ fn device_test_carries_the_gpu_and_external_tags() -> Result<(), String> {
 }
 
 #[test]
-fn mixed_test_keeps_its_host_target_and_gains_a_device_one() -> Result<(), String> {
-    let sample = || with_tests("euhedral-inference-engine", &["staging_plan"]);
-    let host = rule(sample(), "staging_plan_test")?;
-    assert!(!host.contains("\"gpu\""), "{host}");
-    let device = rule(sample(), "staging_plan_device_test")?;
-    assert!(device.contains("\"gpu\","), "{device}");
-    assert!(device.contains("\"external\","), "{device}");
+fn device_test_that_reads_the_tokenizer_files_keeps_their_variables_beside_the_native_library() -> Result<(), String> {
+    let text = rule(
+        with_tests("euhedral-inference-server", &["engine_device"]),
+        "engine_device_test",
+    )?;
+    for needle in [
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_JSON",
+        "EUHEDRAL_TEST_CUDA_LIBRARY",
+        "EUHEDRAL_TEST_KERNEL_IMAGES",
+    ] {
+        assert!(text.contains(needle), "{needle} in {text}");
+    }
     Ok(())
 }
 
@@ -128,6 +138,7 @@ fn device_table_entry_that_is_not_a_test_of_the_workspace_is_refused() {
     let workspace = Workspace {
         packages: Vec::new(),
         lints: Lints::default(),
+        device_groups: Vec::new(),
     };
     let refusal = files(&workspace).err().unwrap_or_default();
     assert!(refusal.contains("is not a test of the workspace"), "{refusal}");
@@ -150,6 +161,7 @@ fn every_target_takes_the_workspace_lints() -> Result<(), String> {
         lints: workspace_lints(
             "[workspace.lints.clippy]\nunwrap_used = \"warn\"\n[workspace.lints.rust]\nunsafe_code = \"deny\"\n",
         )?,
+        device_groups: Vec::new(),
     };
     let file = package_file(&workspace, &package(true, &[]), &[])?;
     assert!(file.contains("\"unwrap_used\": \"warn\""), "{file}");
@@ -171,6 +183,7 @@ fn package_without_its_own_clippy_configuration_allows_the_no_wait_lints() -> Re
     let workspace = Workspace {
         packages: Vec::new(),
         lints: Lints::default(),
+        device_groups: Vec::new(),
     };
     let mut sample = package(true, &[]);
     sample.no_wait = false;
@@ -271,6 +284,7 @@ fn sde_test_runs_the_package_tests_under_the_emulator_and_is_tagged_sde() -> Res
     let workspace = Workspace {
         packages: Vec::new(),
         lints: Lints::default(),
+        device_groups: Vec::new(),
     };
     let file = package_file(&workspace, &sample, &[])?;
     assert!(
@@ -292,4 +306,84 @@ fn sde_test_runs_the_package_tests_under_the_emulator_and_is_tagged_sde() -> Res
     let other = package_file(&workspace, &package(true, &[]), &[])?;
     assert!(!other.contains("sh_test"), "{other}");
     Ok(())
+}
+
+fn group(name: &str, modules: &[&str]) -> DeviceGroup {
+    DeviceGroup {
+        name: name.to_owned(),
+        dir: "rust/crates/sample".to_owned(),
+        binary: "device_test".to_owned(),
+        modules: modules.iter().map(|module| (*module).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn card_group_runs_the_binary_on_its_modules_and_skips_the_modules_a_filter_would_catch() -> Result<(), String> {
+    let groups = vec![
+        group("engine-a", &["mtp", "state"]),
+        group("engine-b", &["prefix_mtp", "sampled_mtp", "other"]),
+    ];
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: Lints::default(),
+        device_groups: groups,
+    };
+    let file = package_file(&workspace, &with_tests("sample", &["device"]), &[])?;
+    let block = file
+        .split("\n)\n")
+        .find(|block| block.contains("name = \"device_engine_a_test\""))
+        .ok_or_else(|| format!("no group target in:\n{file}"))?;
+    for needle in [
+        "srcs = [\"tests/device_group.sh\"]",
+        "\"$(rlocationpath :device_test)\"",
+        "\"mtp::\"",
+        "\"state::\"",
+        "\"--skip=prefix_mtp::\"",
+        "\"--skip=sampled_mtp::\"",
+        "\"gpu\"",
+        "\"external\"",
+        "\"no-cache\"",
+        "\"//native/bazel:linux-x64\"",
+        "\"//native/bazel:kernel_images\"",
+        "\"EUHEDRAL_TEST_CUDA_LIBRARY\"",
+        "\"EUHEDRAL_TEST_KERNEL_IMAGES\"",
+    ] {
+        assert!(block.contains(needle), "{needle} in {block}");
+    }
+    assert!(!block.contains("--skip=other::"), "{block}");
+    Ok(())
+}
+
+#[test]
+fn card_group_of_a_binary_that_is_not_a_test_of_the_workspace_is_refused() {
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: Lints::default(),
+        device_groups: vec![group("engine-a", &["mtp"])],
+    };
+    let refusal = files(&workspace).err().unwrap_or_default();
+    assert!(refusal.contains("the card group engine-a"), "{refusal}");
+}
+
+#[test]
+fn a_test_of_only_ignored_tests_must_be_a_listed_device_test() {
+    let mut unlisted = with_tests("euhedral-inference-cuda", &["new_card", "gpu"]);
+    unlisted.ignored_tests.insert("gpu".to_owned());
+    assert_eq!(unlisted_ignored_tests(from_ref(&unlisted)), Ok(()));
+    unlisted.ignored_tests.insert("new_card".to_owned());
+    let refusal = unlisted_ignored_tests(&[unlisted]).err().unwrap_or_default();
+    assert!(
+        refusal.contains("cuda/new_card") && refusal.contains("DEVICE_TESTS"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn a_test_file_with_host_and_ignored_tests_that_is_not_a_device_test_is_refused_by_name() {
+    let mut sample = with_tests("euhedral-inference-engine", &["mixed"]);
+    sample
+        .mixed_tests
+        .insert("mixed".to_owned(), "rust/crates/engine/tests/mixed.rs".to_owned());
+    let error = rule(sample, "mixed_test").expect_err("the generator refuses the file");
+    assert!(error.contains("rust/crates/engine/tests/mixed.rs"), "{error}");
 }

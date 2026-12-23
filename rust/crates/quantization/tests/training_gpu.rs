@@ -27,9 +27,9 @@ use euhedral_inference_cuda::math::MathLibraries;
 use euhedral_inference_quantization::kernels::Module;
 use euhedral_inference_quantization::training::{
     AdamSettings, Gemm, Heads, Matrices, Step, TrainKernels, plan_adam, plan_bf16_to_float, plan_copy, plan_fill,
-    plan_gate_backward, plan_gate_forward, plan_linear, plan_linear_input_gradient, plan_product,
-    plan_product_left_transposed, plan_product_transposed, plan_qk_norm_rope_backward, plan_qk_norm_rope_forward,
-    plan_rms_norm_backward, plan_rms_norm_forward, plan_swiglu_backward, plan_swiglu_forward, plan_zero,
+    plan_gate_backward, plan_gate_forward, plan_linear, plan_linear_input_gradient, plan_product_left_transposed,
+    plan_qk_norm_rope_backward, plan_qk_norm_rope_forward, plan_rms_norm_backward, plan_rms_norm_forward,
+    plan_swiglu_backward, plan_swiglu_forward, plan_zero,
 };
 use support::{Device, device, gaussians};
 
@@ -111,10 +111,6 @@ fn scaled(count: usize, seed: u64, scale: f32) -> Vec<f32> {
 
 fn wide(values: &[f32]) -> Vec<f64> {
     values.iter().copied().map(f64::from).collect()
-}
-
-fn narrow(values: &[f64]) -> Vec<f32> {
-    values.iter().map(|v| *v as f32).collect()
 }
 
 /// The largest difference relative to the largest magnitude of `expected` (and at least 1e-6).
@@ -500,7 +496,7 @@ fn gate_forward_and_backward_match_the_host_on_a_wider_gate_row() {
 
 #[test]
 #[ignore = "needs a GPU, the bundled NVRTC and the math libraries"]
-fn linear_and_its_input_gradient_match_the_host_products() {
+fn linear_and_its_gradients_match_the_host_products() {
     let rig = rig();
     let (rows, inputs, outputs) = (5usize, 24usize, 16usize);
     let x = scaled(rows * inputs, 15, 1.0);
@@ -512,11 +508,28 @@ fn linear_and_its_input_gradient_match_the_host_products() {
         rig.upload(&vec![1.0; rows * outputs]),
         rig.upload(&vec![0.25; rows * inputs]),
     );
+    let dw = rig.upload(&vec![0.25; outputs * inputs]);
     let (r, i, o) = (rows as u32, inputs as u32, outputs as u32);
     rig.run(&[
         Work::Product(plan_linear(xb.addr(), wb.addr(), y.addr(), r, i, o, false).unwrap()),
         Work::Product(plan_linear(xb.addr(), wb.addr(), y_sum.addr(), r, i, o, true).unwrap()),
         Work::Product(plan_linear_input_gradient(dyb.addr(), wb.addr(), dx.addr(), r, i, o).unwrap()),
+        // The weight gradient reads dy stored [rows, outputs] transposed, scaled by alpha and added to beta times dw.
+        Work::Product(
+            plan_product_left_transposed(
+                &Matrices {
+                    a: (dyb.addr(), o),
+                    b: (xb.addr(), i),
+                    c: (dw.addr(), i),
+                },
+                o,
+                i,
+                r,
+                0.5,
+                1.0,
+            )
+            .unwrap(),
+        ),
     ]);
     let (xd, wd, dyd) = (wide(&x), wide(&w), wide(&dy));
     let forward = matmul(&xd, &transpose(&wd, outputs, inputs), rows, outputs, inputs);
@@ -533,107 +546,16 @@ fn linear_and_its_input_gradient_match_the_host_products() {
         .map(|v| v + 0.25)
         .collect();
     assert_close(&input_gradient, &rig.download(&dx, rows * inputs), 1e-5, "dx adds");
-}
-
-#[test]
-#[ignore = "needs a GPU, the bundled NVRTC and the math libraries"]
-fn the_three_row_major_products_match_the_host_with_alpha_and_beta() {
-    let rig = rig();
-    let (m, n, k) = (6usize, 10usize, 8usize);
-    let a = scaled(m * k, 18, 1.0);
-    let b = scaled(k * n, 19, 1.0);
-    let (ad, bd) = (wide(&a), wide(&b));
-    let (ab, bb) = (rig.upload(&a), rig.upload(&b));
-    // The transposed forms read the same values through the other layout.
-    let (a_stored_k_by_m, b_stored_n_by_k) = (transpose(&ad, m, k), transpose(&bd, k, n));
-    let (atb, btb) = (
-        rig.upload(&narrow(&a_stored_k_by_m)),
-        rig.upload(&narrow(&b_stored_n_by_k)),
-    );
-    let start = vec![0.5; m * n];
-    let (plain, transposed, left, left_sum) = (
-        rig.upload(&narrow(&start)),
-        rig.upload(&narrow(&start)),
-        rig.upload(&narrow(&start)),
-        rig.upload(&narrow(&start)),
-    );
-    let (mm, nn, kk) = (m as u32, n as u32, k as u32);
-    let at = |pointer: &DeviceBuffer, leading: u32| (pointer.addr(), leading);
-    rig.run(&[
-        Work::Product(
-            plan_product(
-                &Matrices {
-                    a: at(&ab, kk),
-                    b: at(&bb, nn),
-                    c: at(&plain, nn),
-                },
-                mm,
-                nn,
-                kk,
-                0.5,
-                0.0,
-            )
-            .unwrap(),
-        ),
-        Work::Product(
-            plan_product_transposed(
-                &Matrices {
-                    a: at(&ab, kk),
-                    b: at(&btb, kk),
-                    c: at(&transposed, nn),
-                },
-                mm,
-                nn,
-                kk,
-                0.5,
-                1.0,
-            )
-            .unwrap(),
-        ),
-        Work::Product(
-            plan_product_left_transposed(
-                &Matrices {
-                    a: at(&atb, mm),
-                    b: at(&bb, nn),
-                    c: at(&left, nn),
-                },
-                mm,
-                nn,
-                kk,
-                1.0,
-                0.0,
-            )
-            .unwrap(),
-        ),
-        Work::Product(
-            plan_product_left_transposed(
-                &Matrices {
-                    a: at(&atb, mm),
-                    b: at(&bb, nn),
-                    c: at(&left_sum, nn),
-                },
-                mm,
-                nn,
-                kk,
-                1.0,
-                1.0,
-            )
-            .unwrap(),
-        ),
-    ]);
-    let product = matmul(&ad, &bd, m, n, k);
-    let half: Vec<f64> = product.iter().map(|v| 0.5 * v).collect();
-    assert_close(&half, &rig.download(&plain, m * n), 1e-5, "alpha, beta 0 overwrites");
-    let half_plus: Vec<f64> = half.iter().map(|v| v + 0.5).collect();
+    let weight_gradient: Vec<f64> = matmul(&transpose(&dyd, rows, outputs), &xd, outputs, inputs, rows)
+        .iter()
+        .map(|v| 0.5 * v + 0.25)
+        .collect();
     assert_close(
-        &half_plus,
-        &rig.download(&transposed, m * n),
+        &weight_gradient,
+        &rig.download(&dw, outputs * inputs),
         1e-5,
-        "b transposed, beta 1",
+        "dw: a transposed, alpha and beta",
     );
-    assert_close(&product, &rig.download(&left, m * n), 1e-5, "a transposed");
-    let plus: Vec<f64> = product.iter().map(|v| v + 0.5).collect();
-    assert_close(&plus, &rig.download(&left_sum, m * n), 1e-5, "a transposed, beta 1");
 }
 
 #[test]

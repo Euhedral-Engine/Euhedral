@@ -1,0 +1,90 @@
+load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load(":images.bzl", "kernel_images")
+load(":native.bzl", "native_product")
+
+package(default_visibility = ["//visibility:public"])
+
+# The products `cargo xtask native` builds into build/native/<id>, built from the pinned Zig and CUDA archives. They
+# build on a Linux x86-64 host (Zig cross-compiles the Windows product there). They carry the `gpu` tag, which the commands
+# of the Windows and the other platforms' builds filter out; no target here names a platform, so `//...` lists them all.
+[
+    native_product(
+        name = id,
+        archives = "@cuda_%s//archives" % platform,
+        product = id,
+        sources = "//:native_build_inputs",
+        # The products are built where the card tests are (and on any Linux x86-64 host; the Windows commands skip them).
+        tags = ["gpu"],
+        zig = "@zig_linux_x86_64//:zig",
+        zig_files = "@zig_linux_x86_64//:files",
+    )
+    for id, platform in {
+        "linux-x64": "linux_x86_64",
+        "windows-x64": "windows_x86_64",
+    }.items()
+]
+
+# The compute capability the kernel images are compiled for (the card the CI jobs run on: the RTX 5090, 12.0, which NVRTC
+# names sm_120). The loader refuses images whose target differs from the device's.
+string_flag(
+    name = "device_arch",
+    build_setting_default = "12.0",
+)
+
+# The modules of the catalog (`launch::catalog::Module::root`), compiled with the options and the compiler of the loader.
+# `compiler` is the major.minor of `cudaVersion` in native/native-products.json: the action fails on any other NVRTC.
+kernel_images(
+    name = "kernel_images",
+    compiler = "13.1",
+    modules = [
+        "trellis/kernels.cu",
+        "trellis_fp8/kernels.cu",
+        "embedding/kernels.cu",
+        "qwen4/kernels.cu",
+        "elementwise/kernels.cu",
+        "norm/kernels.cu",
+        "sampling/kernels.cu",
+        "gdn/kernels.cu",
+        "attention/kernels.cu",
+        "nvfp4/kernels.cu",
+        "nvfp4_native/kernels.cu",
+        "q3/kernels.cu",
+        "q45/kernels.cu",
+        "q3_mx/kernels.cu",
+        "dflash/kernels.cu",
+        "reference/kernels.cu",
+    ],
+    product = ":linux-x64",
+    tags = ["gpu"],
+    tool = "//rust/crates/cuda:kernel_images",
+)
+
+# The host tests of the native sources and products (they run Python 3 from the machine's PATH, standard library only).
+sh_test(
+    name = "pdl_wait_test",
+    size = "small",
+    srcs = ["python_test.sh"],
+    args = ["native/tests/test_pdl_wait.py"],
+    data = [
+        "//:native_host_tests",
+        "//:native_kernel_sources",
+        "//rust/crates/cuda:src/launch/catalog.rs",
+    ],
+)
+
+sh_test(
+    name = "products_test",
+    size = "medium",
+    srcs = ["python_test.sh"],
+    args = ["native/tests/test_products.py"],
+    data = [
+        "BUILD.bazel",
+        ":linux-x64",
+        ":windows-x64",
+        "//:native_build_inputs",
+        "//:native_host_tests",
+    ],
+    # It builds both products with the pinned Zig, which a Linux x86-64 host runs: the Windows commands exclude the tag.
+    tags = ["linux-x64-host"],
+)

@@ -12,7 +12,7 @@ mod run;
 mod scorer;
 
 pub use run::{Scored, Source, score};
-pub use scorer::Scorer;
+pub use scorer::{GroupEnd, GroupLane, Refusal, Scorer};
 
 /// The chunks a run forces together: `requested`, or as many as the engine holds sequences and the reference has
 /// chunks, at most [`DEFAULT_BATCH`]. A request over what the engine holds is refused.

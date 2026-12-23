@@ -48,8 +48,9 @@ fn main() -> ExitCode {
         ["bindings", "--check"] => bindings(true),
         ["bundle", rest @ ..] => bundle::run(rest),
         ["native", rest @ ..] => native::run(rest),
+        ["native-pinned", rest @ ..] => native::run_pinned(rest),
         ["native-verify", rest @ ..] => native::run_verify(rest),
-        _ => Err("usage: cargo xtask bindings [--check] | bundle --product <linux-x64|windows-x64> [--native <dir>] [--out <dir>] | native [--product <id>] [--force-download] | native-verify [--product <id>]".to_string()),
+        _ => Err("usage: cargo xtask bindings [--check] | bundle --product <linux-x64|windows-x64> [--native <dir>] [--out <dir>] | native [--product <id>] [--force-download] | native-pinned --product <id> --source <dir> --archives <dir> --work <dir> --prefix <dir> | native-verify [--product <id>]".to_string()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -2,21 +2,31 @@
 //! the settings' compile stack.
 
 use euhedral_inference_cuda::CudaLibrary;
+use euhedral_inference_cuda::launch::images::KernelImages;
 use euhedral_inference_cuda::launch::load::{KernelSources, LoadError};
 use euhedral_inference_cuda::types::{Dispatch, GdnPromptRecurrence};
 use euhedral_inference_settings::{Auto, KernelSettings, Settings};
 
-/// The kernel sources installed beside `library`, to be compiled on a thread with `kernels.compile.stack` bytes of
+/// The kernel sources installed beside `library`, to be compiled (or, for a test that names prebuilt `images`, loaded)
+/// on a thread with `kernels.compile.stack` bytes of
 /// stack. The caller passes them to [`load`](euhedral_inference_cuda::launch::load::load) once, at startup.
 ///
 /// A stack the platform's address space cannot hold is asked for as the largest `usize`, and the thread that compiles
 /// reports it cannot start ([`LoadError::CompileThread`]).
-pub fn kernel_sources(library: &CudaLibrary, settings: &Settings) -> Result<KernelSources, LoadError> {
+pub fn kernel_sources(
+    library: &CudaLibrary,
+    settings: &Settings,
+    images: Option<KernelImages>,
+) -> Result<KernelSources, LoadError> {
     let stack = usize::try_from(settings.kernels.compile.stack.bytes()).unwrap_or(usize::MAX);
     let dispatch = dispatch(library.device().sm_count, &settings.kernels);
-    Ok(KernelSources::beside(library)?
+    let sources = KernelSources::beside(library)?
         .with_compile_stack(stack)
-        .with_dispatch(dispatch))
+        .with_dispatch(dispatch);
+    Ok(match images {
+        Some(images) => sources.with_images(images),
+        None => sources,
+    })
 }
 
 /// The launch choices of a device of `sm_count` streaming multiprocessors under `settings`: what `auto` stands for is

@@ -159,10 +159,7 @@ def jobs_of(text):
 
 
 class FailFastTest(unittest.TestCase):
-    """One workflow runs for a pull request, and every job of it cancels the run when it fails."""
-
-    ACTION = "uses: ./.gitea/actions/fail-fast"
-    AGGREGATES = ("device", "gate-ok", "land-guard")  # cancelled with the run; they only report
+    """One workflow runs for a pull request, and the runner cancels the run when a job of it fails."""
 
     def test_only_ci_runs_for_a_pull_request(self):
         for path in sorted((ROOT / ".gitea/workflows").glob("*.y*ml")):
@@ -171,63 +168,17 @@ class FailFastTest(unittest.TestCase):
             self.assertEqual(bool(has_pull_request), path.name == "ci.yaml", path.name)
 
     def test_the_workflow_may_cancel_its_own_run(self):
-        # Without `actions: write` the cancel call is refused (403) and a failed job stops nothing.
+        # The runner cancels with the job's token where it has no bot token (Windows): without `actions: write` the call is
+        # refused (403) and a failed job stops nothing.
         text = (ROOT / ".gitea/workflows/ci.yaml").read_text()
         self.assertRegex(text, r"(?m)^permissions:\n(?:  .*\n)*  actions: write\n")
 
-    def test_every_job_ends_by_cancelling_the_run_when_it_fails(self):
-        jobs = jobs_of((ROOT / ".gitea/workflows/ci.yaml").read_text())
-        # A reusable workflow has no step of ours, and a job on a Bazel label gets no token: a `-failed` job cancels for both.
-        reusable = [
-            name
-            for name, lines in jobs.items()
-            if any(line.startswith("    uses: ") or re.fullmatch(r"    runs-on: arbiter-(docker|gpu)-bazel", line) for line in lines)
-        ]
-        self.assertTrue(reusable, "the Bazel jobs are reusable workflows")
-        for name, lines in jobs.items():
-            if name in self.AGGREGATES or name in reusable:
-                continue
-            if "    runs-on: arbiter-windows" in lines:
-                # The action runs `/usr/bin/bash`, which a Windows host has not: the job ends with its own call in Git Bash.
-                text = "\n".join(lines)
-                self.assertRegex(text, r"- name: Cancel the run\n        if: failure\(\)\n        shell: bash\n", name)
-                self.assertIn("/actions/runs/$RUN_ID/cancel", text, f"{name} does not cancel the run")
-                self.assertNotIn("- name:", text.split("- name: Cancel the run")[-1], f"{name}: the cancel is not the last step")
-                continue
-            last = [line for line in lines if line.strip() and not line.startswith("  #")][-1]
-            self.assertTrue(last.strip().endswith(self.ACTION), f"{name} does not end with the fail-fast step")
-            if not name.endswith("-failed"):
-                self.assertEqual(lines[lines.index(last) - 1], "        if: failure()", f"{name}: the step runs on failure only")
-        for name in reusable:
-            watcher = jobs.get(f"{name}-failed")
-            self.assertIsNotNone(watcher, f"{name} is a reusable workflow: it needs a {name}-failed job")
-            self.assertIn(f"    needs: {name}", watcher)
-
-    def test_a_failed_job_runs_when_the_job_it_guards_fails(self):
-        self.check_failed_guards((ROOT / ".gitea/workflows/ci.yaml").read_text())
-
-    def test_a_job_name_with_a_digit_has_its_guard_checked(self):
-        guard = "name: x\njobs:\n  device2:\n    uses: ./.gitea/workflows/device.yaml\n  device2-failed:\n    needs: device2\n"
-        good = guard + "    if: always() && needs.device2.result == 'failure'\n    runs-on: arbiter-docker\n"
-        self.assertEqual(set(jobs_of(good)), {"device2", "device2-failed"})
-        self.check_failed_guards(good)
-        with self.assertRaises(AssertionError):
-            self.check_failed_guards(guard + "    if: needs.device2.result == 'failure'\n    runs-on: arbiter-docker\n")
-
-    def check_failed_guards(self, text):
-        # A job that needs a failed one is skipped unless its `if:` has `always()`, and it cancels only on a failure.
-        jobs = jobs_of(text)
-        for name, lines in jobs.items():
-            if not name.endswith("-failed"):
-                continue
-            guarded = name.removesuffix("-failed")
-            condition = [line for line in lines if line.startswith("    if: ")]
-            self.assertEqual(len(condition), 1, f"{name} has one `if:`")
-            self.assertRegex(condition[0], r"^    if: always\(\) && ", f"{name}: the `if:` starts with always()")
-            self.assertTrue(
-                condition[0].endswith(f"&& needs.{guarded}.result == 'failure'"),
-                f"{name}: the `if:` ends by testing that {guarded} failed",
-            )
+    def test_no_job_only_reports_another_jobs_failure(self):
+        text = (ROOT / ".gitea/workflows/ci.yaml").read_text()
+        failed = [name for name in jobs_of(text) if name.endswith("-failed")]
+        self.assertEqual(failed, [], "a job whose only work is to cancel the run for a failed one")
+        self.assertNotIn("fail-fast", text)
+        self.assertFalse((ROOT / ".gitea/actions/fail-fast").exists())
 
 
 if __name__ == "__main__":

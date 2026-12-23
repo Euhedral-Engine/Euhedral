@@ -1,5 +1,5 @@
 {
-  "checksum": "658f963b69122aa68e5ea072c6f85467d1be390fafd5e8ce2e8fbd825ffcdcb5",
+  "checksum": "24f2d444fe9ed5c1283ac1067dda85b1c5a30c9c4d842eb7ee1c0b37e9e8a345",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -2753,10 +2753,6 @@
         ],
         "deps_dev": [
           {
-            "id": "crc32fast 1.5.3",
-            "target": "crc32fast"
-          },
-          {
             "id": "serde_json 1.0.154",
             "target": "serde_json"
           }
@@ -3419,7 +3415,8 @@
     "euhedral-inference-server 0.1.0": {
       "common_attrs": {
         "crate_features": [
-          "scripted"
+          "scripted",
+          "test-kernel-images"
         ],
         "deps": {
           "common": [
@@ -3454,6 +3451,10 @@
           }
         },
         "deps_dev": [
+          {
+            "id": "serde_json 1.0.154",
+            "target": "serde_json"
+          },
           {
             "id": "tempfile 3.27.0",
             "target": "tempfile"
@@ -9215,6 +9216,9 @@
             "id": "paste 1.0.15",
             "target": "paste"
           }
+        ],
+        "rustc_flags": [
+          "-Copt-level=3"
         ]
       },
       "library_target_name": "tokenizers",
