@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use euhedral_gpu::cuda::{CudaGpu, Nvrtc};
+use euhedral_gpu::Module as _;
+use euhedral_gpu::cuda::{CudaGpu, CudaModule};
 use euhedral_graph::{LaneId, LanePool, Timeline};
 use euhedral_inference_cuda::CudaLibrary;
 use euhedral_inference_cuda::lanes::{LaneTable, LaneTableError, open_device, open_lane_set};
@@ -221,28 +222,30 @@ fn the_module_cache_holds_what_one_module_compiles_and_gives_it_back() {
         .into_iter()
         .find(|module| module.root() == "norm/kernels.cu")
         .expect("the catalog has the norm module");
-    let nvrtc = Nvrtc::shared(sources.compiler()).expect("the bundled compiler loads");
-    let target = nvrtc.target_for(gpu.arch()).expect("the compiler targets the device");
     let options = sources.options(module);
     let text = read_to_string(sources.share().join(module.root())).expect("the module's source");
-    let compile = || {
+    let load = || {
         on_compile_stack(DEFAULT_COMPILE_STACK_BYTES, || {
-            nvrtc.compile(&text, &options, target)
+            CudaModule::from_source(&gpu, &text, &options)
         })
         .expect("the compile thread starts")
-        .expect("the module compiles")
+        .expect("the module compiles and loads")
     };
     let entries = || read_dir(&cache).map_or(0, Iterator::count);
 
-    let first = compile();
+    let first = load();
     let filled = entries();
-    let second = compile();
+    let second = load();
 
-    assert!(filled > 0, "the first compile left nothing in the cache directory");
+    assert!(filled > 0, "the first load left nothing in the cache directory");
     assert_eq!(
         entries(),
         filled,
-        "the second compile added entries instead of reading the cache"
+        "the second load added entries instead of reading the cache"
     );
-    assert_eq!(second, first, "the cache gave other bytes than the compile");
+    assert_eq!(
+        second.image_bytes(),
+        first.image_bytes(),
+        "the cache gave another image than the compile"
+    );
 }

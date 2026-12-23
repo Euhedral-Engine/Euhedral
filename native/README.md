@@ -173,7 +173,12 @@ memory, parameters and shared-memory limit were equal), and an engine on the 27B
 greedy tokens with images and with compiled kernels, started in 21.4 s with images and 130.0 s compiling (peak 16.8 GB
 of host memory, 12.7 GB on the card). The cuda crate's `kernels_gpu` test compiles the whole catalog cold in about 80 s
 (the figure the images avoid); the module cache is proved on one small module in a temporary directory.
-QUANTIZATION_NOTE
+Quantization's own seven modules (`gptq`, `trellis`, `score`, `rows`, `mtp`, `drafter`, `train`; compiled with
+`--std=c++17` from sources the quantization crate holds) are not in the images and compile on the card in each test
+process that loads them. Measured on the card in one process: `trellis` 6174 ms, `train` 1619 ms, `gptq` 983 ms,
+`drafter` 379 ms, `score` 174 ms, `mtp` 62 ms, `rows` 51 ms: 9.44 s for the seven. Summed over the quantization
+device targets by the modules each loads (`trellis` in three, `drafter` and `train` in two, `gptq` in two) the compile
+is about 26 s a run. The product paths of quantization do not take images.
 
 `//native/bazel:pdl_wait_test` and `//native/bazel:products_test` run the host tests `test_pdl_wait.py` and
 `test_products.py` (Python 3 from the machine's PATH).

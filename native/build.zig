@@ -44,6 +44,7 @@ pub fn build(b: *std.Build) void {
         "-std=c11",
         "-fvisibility=hidden",
         b.fmt("-ffile-prefix-map={s}=.", .{b.build_root.path orelse "."}),
+        b.fmt("-ffile-prefix-map={s}=cuda-include", .{cuda_include_dir}),
     };
     library.root_module.addCSourceFiles(.{
         .root = b.path("src/host"),
