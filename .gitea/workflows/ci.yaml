@@ -304,9 +304,9 @@ jobs:
   # holds the card. Each `device-*` job runs one group of
   # `scripts/ci-device.py`: a failing group is red when it ends and cancels the run through its `-failed` job.
   # `device` is the one check to require: it fails unless every group passed, a skipped group included.
-  # Every location comes from the Actions variables below; the jobs write none.
-  # EUHEDRAL_NVRTC_DIR (the directory holding libnvrtc) is required. The optional ones are passed to the tests only when set;
-  # a test whose artifact is missing fails the job, except the ones `ALLOWED_SKIPS` of the script names:
+  # The kernel compiler (NVRTC) is in the job image, where the loader finds it. Every other location comes from the Actions
+  # variables below; the jobs write none. Each is passed to the tests only when set; a test whose artifact is missing fails
+  # the job, except the ones `ALLOWED_SKIPS` of the script names:
   #   EUHEDRAL_TEST_QWEN_RCO_ARTIFACT              the model artifact (the dflash2 artifact is looked for beside it)
   #   EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES    the directory with the CUDA math libraries
   # The card holds one engine of the model at a time per process; the arbiter runs groups side by side when their asks fit.
@@ -426,15 +426,11 @@ jobs:
       # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
-          EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: |
           set -euo pipefail
-          test -n "$EUHEDRAL_NVRTC_DIR"
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
-          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # The dflash2 artifact is beside the RCO one.
           if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
@@ -507,15 +503,11 @@ jobs:
       # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
-          EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: |
           set -euo pipefail
-          test -n "$EUHEDRAL_NVRTC_DIR"
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
-          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # The dflash2 artifact is beside the RCO one.
           if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
@@ -587,15 +579,11 @@ jobs:
       # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
-          EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: |
           set -euo pipefail
-          test -n "$EUHEDRAL_NVRTC_DIR"
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
-          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # The dflash2 artifact is beside the RCO one.
           if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
@@ -669,15 +657,11 @@ jobs:
       # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
-          EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: |
           set -euo pipefail
-          test -n "$EUHEDRAL_NVRTC_DIR"
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
-          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # The dflash2 artifact is beside the RCO one.
           if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
@@ -755,15 +739,11 @@ jobs:
       # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
-          EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: |
           set -euo pipefail
-          test -n "$EUHEDRAL_NVRTC_DIR"
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
-          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # The dflash2 artifact is beside the RCO one.
           if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
@@ -838,15 +818,11 @@ jobs:
       # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
-          EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: |
           set -euo pipefail
-          test -n "$EUHEDRAL_NVRTC_DIR"
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
-          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # The dflash2 artifact is beside the RCO one.
           if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
@@ -923,15 +899,11 @@ jobs:
       # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
-          EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: |
           set -euo pipefail
-          test -n "$EUHEDRAL_NVRTC_DIR"
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
-          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # The dflash2 artifact is beside the RCO one.
           if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
@@ -1008,15 +980,11 @@ jobs:
       # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
-          EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: |
           set -euo pipefail
-          test -n "$EUHEDRAL_NVRTC_DIR"
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
-          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # The dflash2 artifact is beside the RCO one.
           if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
@@ -1091,15 +1059,11 @@ jobs:
       # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
-          EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: |
           set -euo pipefail
-          test -n "$EUHEDRAL_NVRTC_DIR"
           export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
-          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # The dflash2 artifact is beside the RCO one.
           if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
             export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
