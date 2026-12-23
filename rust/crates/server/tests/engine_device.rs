@@ -1,6 +1,7 @@
 //! The server binary on the real engine: it starts, answers a chat request and a JSON-schema chat request (a real
-//! grammar restricts the real logits behind HTTP), and stops with 143 on SIGTERM. Ignored by default (it needs the card and the model artifact): run it with `--ignored` under a shared
-//! device grant, with `euhedral.cuda.library` and `euhedral.qwen.rco-artifact` set.
+//! grammar restricts the real logits behind HTTP), and stops with 143 on SIGTERM. Ignored by default (it needs the card
+//! and the model artifact): run it with `--ignored` under a shared device grant, with `euhedral.cuda.library` and
+//! `euhedral.qwen.rco-artifact` set.
 #![cfg(unix)]
 #![allow(
     clippy::print_stdout,
