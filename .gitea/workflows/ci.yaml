@@ -294,7 +294,7 @@ jobs:
   # `device` is the one check to require: it fails unless every job passed, a skipped job included.
   # The kernel compiler (NVRTC) is in the job image, where the loader finds it. Every other location comes from the Actions
   # variables below; the jobs write none. Each is passed to the tests only when set; a test whose artifact is missing fails
-  # the job, except the ones `ALLOWED_SKIPS` of the script names:
+  # the job, and so does any test that skips:
   #   EUHEDRAL_TEST_QWEN_RCO_ARTIFACT              the model artifact (the dflash2 artifact is looked for beside it)
   #   EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES    the directory with the CUDA math libraries
   device-native:

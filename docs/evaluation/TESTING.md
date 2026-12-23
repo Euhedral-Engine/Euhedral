@@ -38,15 +38,14 @@ job lists its groups, and each group lists the targets it runs whole and, for th
 runs. `rust/tools/bazel-gen` reads the table and writes, beside the binary, one test target per group of modules
 (`//rust/crates/engine:device_<group>_test`, the same binary with the group's module filters as arguments);
 `scripts/ci-device.py` reads it too. `ci-device.py run JOB` runs one `bazel test --config=gpu` on every target of the job's
-groups, one test at a time, and fails when a test skipped (except the two measurements that run only when their selector
-is set, which the script lists), when a target ran no test, or when a module of a group ran no test. `check` fails unless
+groups, one test at a time, and fails when a test skipped (every skip fails the run), when a target ran no test, or when a module of a group ran no test. `check` fails unless
 every module of the engine's device binary is in exactly one group and every group is in exactly one job.
 To run one group by hand, run its target: `bazel test --config=gpu //rust/crates/engine:device_engine_rig_test`.
 
 | Job | Groups | Card | Host |
 | --- | --- | --- | --- |
 | `card-light` | kernels, quantization, engine-rig | 5.5 GB | 12 GB |
-| `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 23.5 GB | 13 GB |
+| `card-rco` | engine-small, engine-shared, engine-lifecycle, engine-prefix | 23.5 GB | 13 GB |
 | `card-draft` | engine-draft, engine-cuts, servers | 19.5 GB | 9 GB |
 
 A job asks for the card and the memory once. The card ask is the largest peak measured on the card plus 1.5 GB; the host
@@ -98,6 +97,11 @@ generator refuses a test file whose tests are all `#[ignore]`d and that is not i
 leave it with no `gpu` tag and no gate. `left_out` holds `trellis_range`, `forward`, and eval's `generate` and
 `reference`, each with its reason there: a checkpoint or a model CI does not hold, or too much run time for what it
 checks.
+
+The generation, cancel, hidden, constraint and sampled-speculation tests share three engines of `tests/common/rig.rs`
+(resident with as many sequences as its 15 GiB budget holds, at least four; staged with two; the disk tier with
+four), because the harness keeps an engine for the next test whose settings and library are the same. A test that must change the engine for good (turning graphs off,
+a forced close) takes it out of the harness and closes it itself.
 
 Stop any serving container before running a device test.
 

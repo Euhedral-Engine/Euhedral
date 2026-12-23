@@ -10,7 +10,7 @@
     ],
     "card-rco": [
       "engine-small",
-      "engine-big",
+      "engine-shared",
       "engine-lifecycle",
       "engine-prefix"
     ],
@@ -73,24 +73,24 @@
       "targets": [],
       "binary": "//rust/crates/engine:device_test",
       "modules": [
-        "constraint",
-        "hidden",
-        "reserve",
-        "sampled_mtp"
+        "reserve"
       ]
     },
-    "engine-big": {
+    "engine-shared": {
       "targets": [],
       "binary": "//rust/crates/engine:device_test",
       "modules": [
-        "generation"
+        "cancel",
+        "constraint",
+        "generation",
+        "hidden",
+        "sampled_mtp"
       ]
     },
     "engine-lifecycle": {
       "targets": [],
       "binary": "//rust/crates/engine:device_test",
       "modules": [
-        "cancel",
         "capture_fault",
         "composite",
         "loader"

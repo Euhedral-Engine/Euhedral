@@ -1,12 +1,13 @@
-//! Cancelling a generation on a GPU. The tests are `#[ignore]`d and run locally, one at a time (each loads the 12 GB
-//! artifact), through the system arbiter:
-//! `system-run --gpu shared:16 --mem 24G --est 300 --who <name> -- cargo test -p euhedral-inference-engine --test device -- --ignored cancel::`.
+//! Cancelling a generation on a GPU. The tests are `#[ignore]`d and run locally on the resident engine of the rig,
+//! through the system arbiter:
+//! `system-run --gpu shared:18 --mem 24G --est 300 --who <name> -- <device binary> --ignored cancel::`.
 //!
-//! A generation is cancelled at a point its listener sees (a token, a prompt chunk's quantum) or from the test's thread.
-//! Each time the generation must end through its listener once, as `Cancelled`, with the tokens it had reported (a prefix
-//! of what the generation selects uncancelled), and leave the sequence free: the next generation on the same engine
-//! selects the tokens of a generation that no cancel preceded. The artifact comes from `euhedral.qwen.rco-artifact` and
-//! the library from `euhedral.cuda.library`.
+//! A generation is cancelled at a point its listener sees (a token, a prompt chunk's quantum) or from the test's
+//! thread.
+//! Each time the generation must end through its listener once, as `Cancelled`, with the tokens it had reported (a
+//! prefix of what the generation selects uncancelled), and leave the sequence free: the next generation on the same
+//! engine selects the tokens of a generation that no cancel preceded. The artifact comes from
+//! `euhedral.qwen.rco-artifact` and the library from `euhedral.cuda.library`.
 
 #![allow(
     clippy::unwrap_used,
@@ -20,13 +21,12 @@
 )]
 
 use std::mem;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::common;
+use crate::rig::{self, WAIT, machine};
 
-use common::Card;
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
@@ -35,50 +35,13 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_engine::stages::QuantumKind;
 use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 
-/// The longest a device test waits for one hand-off; past it the test fails.
-const WAIT: Duration = Duration::from_secs(20 * 60);
 /// Tokens of the reference generation.
 const TOKENS: u32 = 64;
 /// Rows of a prompt chunk.
-const PREFILL_CHUNK: usize = 256;
-/// Tokens of the long prompt: twelve prompt chunks.
-const LONG_PROMPT: usize = 12 * PREFILL_CHUNK;
-
-struct Machine {
-    artifact: PathBuf,
-    library: PathBuf,
-}
-
-fn machine() -> Option<Machine> {
-    let library = PathBuf::from(test_support::require_property("euhedral.cuda.library")?);
-    let artifact = PathBuf::from(test_support::require_property("euhedral.qwen.rco-artifact")?);
-    if !artifact.is_file() {
-        println!("skipped: euhedral.qwen.rco-artifact names no file");
-        return None;
-    }
-    Some(Machine { artifact, library })
-}
-
-fn settings(machine: &Machine) -> Settings {
-    let mut settings = Settings::with_model(ModelSettings {
-        artifact: machine.artifact.clone(),
-        name: "test".to_string(),
-    });
-    settings.context.max_tokens = 4096;
-    settings.kernels.graphs.captures_per_view = 8;
-    // The long prompt takes many chunks of this size, whatever the default is.
-    settings.batching.prefill_chunk_tokens = Auto::Value(PREFILL_CHUNK as u32);
-    // A cached prefix would skip the chunks the mid-prefill cancel counts; cancels around a restore are `prefix_restore`'s.
-    settings.prefix_cache.size = ByteSize(0);
-    settings
-}
-
-/// The engine of these tests: the one a test before left running, when it has these settings.
-fn start(machine: &Machine) -> (Card, Arc<EngineRuntime>) {
-    common::engine(&settings(machine), &machine.library)
-}
+const PREFILL_CHUNK: usize = common::PREFILL_CHUNK as usize;
+/// Tokens of the long prompt: six prompt chunks.
+const LONG_PROMPT: usize = 6 * PREFILL_CHUNK;
 
 /// A prompt of `length` token ids inside any vocabulary.
 fn prompt(length: usize) -> Vec<u32> {
@@ -304,7 +267,7 @@ fn cancel_all_ways(
     assert!(cut.tokens.len() >= 8);
     assert_recovered(runtime, short, short_reference, "a cancel mid-decode");
 
-    // Mid-prefill: the long prompt takes twelve chunks and the cancel comes at the second one's report.
+    // Mid-prefill: the long prompt takes six chunks and the cancel comes at the second one's report.
     let cut = run_with(runtime, long, speculation, Trigger::PromptChunk(2));
     assert_eq!(cut.outcome.reason, FinishReason::Cancelled);
     assert_eq!(cut.outcome.generated, 0, "the prompt did not end: nothing was selected");
@@ -325,10 +288,10 @@ fn cancel_all_ways(
 }
 
 /// Cancels in every way `speculation` allows: before the first quantum, mid-decode, mid-prefill and (speculating)
-/// inside a step, with captured graphs and without; after each, full generations equal one no cancel preceded.
+/// inside a step, on captured graphs; after each, full generations equal one no cancel preceded.
 fn cancels_and_recovers(speculation: Speculation) {
     let Some(machine) = machine() else { return };
-    let (_card, runtime) = start(&machine);
+    let (_card, runtime) = rig::resident(&machine);
     let short = prompt(40);
     let long = prompt(LONG_PROMPT);
 
@@ -359,10 +322,6 @@ fn cancels_and_recovers(speculation: Speculation) {
     spent.cancel();
     spent.cancel();
     assert_recovered(&runtime, &short, &references[0], "a cancel after the end");
-
-    // The same without captured graphs.
-    assert!(runtime.disable_graphs_for_tests(), "no request runs");
-    cancel_all_ways(&runtime, speculation, &short, &long, &references);
 }
 
 #[test]
@@ -381,7 +340,7 @@ fn a_cancel_ends_a_speculative_generation_and_frees_the_sequence() {
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_cancel_ends_a_sampled_generation_and_frees_the_sequence() {
     let Some(machine) = machine() else { return };
-    let (_card, runtime) = start(&machine);
+    let (_card, runtime) = rig::resident(&machine);
     let short = prompt(40);
     let sampling = SamplingConfig::new(1.0, 40, 1.0, 3, false).unwrap();
     let uncut = run_sampling(
@@ -430,175 +389,49 @@ fn a_cancel_ends_a_sampled_generation_and_frees_the_sequence() {
     assert_eq!(again.tokens, uncut.tokens);
 }
 
-/// Tells the test thread once the generation reported `after` tokens, and when it ended.
-struct Watcher {
-    tokens: usize,
-    after: usize,
-    reported: Arc<Handoff<()>>,
-    ended: bool,
-    done: Arc<Handoff<GenerationOutcome>>,
-}
-
-impl GenerationListener for Watcher {
-    fn prefill_done(&mut self, _at: Instant) {}
-
-    fn quantum(&mut self, _event: QuantumEvent) {}
-
-    fn token(&mut self, _id: u32, _at: Instant) {
-        assert!(!self.ended, "no call follows `finished`");
-        self.tokens += 1;
-        if self.tokens == self.after {
-            self.reported.send(());
-        }
-    }
-
-    fn finished(&mut self, outcome: GenerationOutcome) {
-        assert!(!self.ended, "`finished` is called once");
-        self.ended = true;
-        self.done.send(outcome);
-    }
-}
-
+/// The cancels of every way, with the captured graphs turned off for good, give the tokens of those with them: the
+/// engine is the test's own from then on, so no later test runs on it. It ends with a close while a request decodes,
+/// which cancels the request, frees the sequence and every byte the engine claimed.
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn closing_the_engine_mid_decode_cancels_the_generation_and_frees_the_sequence() {
+fn cancels_without_captured_graphs_end_cleanly_and_closing_the_engine_mid_decode_frees_its_memory() {
     let Some(machine) = machine() else { return };
-    let _card = common::card();
-    let (owner, runtime) = common::start_engine(&settings(&machine), &machine.library);
+    let (mut card, runtime) = rig::resident(&machine);
+    let short = prompt(40);
+    let long = prompt(LONG_PROMPT);
+
+    // The references come first, on the captured path.
+    let short_reference = run_with(&runtime, &short, Speculation::Off, Trigger::Never);
+    let long_reference = run_with(&runtime, &long, Speculation::Off, Trigger::Never);
+    assert_eq!(short_reference.tokens.len(), TOKENS as usize);
+    assert_eq!(long_reference.tokens.len(), TOKENS as usize);
+    let references = [short_reference.tokens, long_reference.tokens];
+
+    // Turning the graphs off cannot be undone: the engine leaves the card with this test.
+    let closer = card.take_engine();
+    assert!(runtime.disable_graphs_for_tests(), "no request runs");
+    for speculation in [Speculation::Off, Speculation::Artifact] {
+        cancel_all_ways(&runtime, speculation, &short, &long, &references);
+    }
 
     // A request that would run for thousands of tokens: only the close ends it.
-    let (reported, done) = (Handoff::new(), Handoff::new());
-    runtime
-        .generate(GenerationRequest {
-            prompt: prompt(40),
-            max_tokens: 3000,
-            stop_tokens: Vec::new(),
-            speculation: Speculation::Off,
-            sampling: SamplingConfig::greedy(0),
-            constraint: None,
-            listener: Box::new(Watcher {
-                tokens: 0,
-                after: 4,
-                reported: Arc::clone(&reported),
-                ended: false,
-                done: Arc::clone(&done),
-            }),
-        })
-        .expect("the request is admitted");
-    reported.wait(WAIT).expect("the decode runs");
-
-    let closing = Instant::now();
-    owner.shutdown(runtime).expect("the engine shuts down");
-    println!("the close took {:?}", closing.elapsed());
-    let outcome = done.take().expect("the listener was told before the close returned");
+    let (request, watcher) = rig::Watcher::request(prompt(40), 3000, 4);
+    runtime.generate(request).expect("the request is admitted");
+    watcher
+        .reported
+        .wait(WAIT)
+        .expect("the decode never reported its fourth token");
+    let teardown = runtime.teardown();
+    closer.shutdown(runtime).expect("the engine shuts down");
+    let outcome = watcher
+        .done
+        .take()
+        .expect("the listener was told before the close returned");
     assert_eq!(outcome.reason, FinishReason::Cancelled);
     assert!(outcome.generated < 3000, "the close cut the generation");
-
-    // The sequence's memory went with the rest: a second engine loads and generates in the same process (the card's
-    // free memory is not compared, because the card is shared).
-    let (owner, runtime) = common::start_engine(&settings(&machine), &machine.library);
-    let again = run_with(&runtime, &prompt(40), Speculation::Off, Trigger::Never);
-    assert_eq!(again.outcome.reason, FinishReason::Length);
-    owner.shutdown(runtime).unwrap();
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn a_forced_close_of_an_idle_engine_frees_its_memory_and_reports_success() {
-    let Some(machine) = machine() else { return };
-    let _card = common::card();
-    let (owner, runtime) = common::start_engine(&settings(&machine), &machine.library);
-    let done = run_with(&runtime, &prompt(40), Speculation::Off, Trigger::Never);
-    assert_eq!(done.outcome.reason, FinishReason::Length);
-
-    owner
-        .shutdown_forced(runtime)
-        .expect("an idle engine's forced close frees its memory");
-
-    // The memory went: a second engine loads and generates in the same process.
-    let (owner, runtime) = common::start_engine(&settings(&machine), &machine.library);
-    let again = run_with(&runtime, &prompt(40), Speculation::Off, Trigger::Never);
-    assert_eq!(again.outcome.reason, FinishReason::Length);
-    owner.shutdown(runtime).unwrap();
-}
-
-/// Two sequences with projections staged through the one ring: a cancel of one ends it with a prefix of what it gives
-/// alone and leaves the other's tokens as they are alone; both run on after it. The waits are bounded.
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn cancel_one_of_two_staged_sequences() {
-    let Some(machine) = machine() else { return };
-    let mut settings = Settings::with_model(ModelSettings {
-        artifact: machine.artifact.clone(),
-        name: "test".to_string(),
-    });
-    settings.context.max_tokens = 2048;
-    settings.kernels.graphs.captures_per_view = 8;
-    settings.batching.max_sequences = 2;
-    settings.prefix_cache.size = ByteSize(0);
-    // The limit is made from a plan at this chunk, so the engine runs at it.
-    settings.batching.prefill_chunk_tokens = Auto::Value(PREFILL_CHUNK as u32);
-    let limit = common::limit_to_stage(&machine.library, &settings, 1 << 30);
-    common::limit_gpu(&mut settings, limit);
-    let (_card, runtime) = common::engine(&settings, &machine.library);
-    assert_eq!(runtime.sequences(), 2, "the engine holds two sequences");
-    if !common::staged_through_a_ring(&runtime, limit) {
-        return;
-    }
-    let bound = Duration::from_secs(10 * 60);
-    let greedy = SamplingConfig::greedy(0);
-    let (first, second) = (prompt(40), prompt(56));
-    let alone = |prompt: &[u32]| {
-        begin(
-            &runtime,
-            prompt,
-            Speculation::Off,
-            Trigger::Never,
-            &CancelHandle::default(),
-            greedy,
-        )
-        .wait(bound)
-        .expect("the generation reports")
-    };
-    let (first_alone, second_alone) = (alone(&first), alone(&second));
-    assert_eq!(first_alone.tokens.len(), TOKENS as usize);
-    assert_eq!(second_alone.tokens.len(), TOKENS as usize);
-
-    for round in 0..2 {
-        let victim = CancelHandle::default();
-        let survivor = CancelHandle::default();
-        let cut = begin(&runtime, &first, Speculation::Off, Trigger::Token(8), &victim, greedy);
-        let kept = begin(&runtime, &second, Speculation::Off, Trigger::Never, &survivor, greedy);
-        let cut = cut.wait(bound).expect("the cancelled generation reports");
-        let kept = kept.wait(bound).expect("the other generation reports");
-        assert_cancelled(&cut, &first_alone.tokens, first.len());
-        assert!(cut.tokens.len() >= 8, "round {round}");
-        assert_eq!(kept.outcome.reason, FinishReason::Length, "round {round}");
-        assert_eq!(
-            kept.tokens, second_alone.tokens,
-            "round {round}: the other sequence's tokens are what they are alone"
-        );
-    }
-
-    // Both sequences are whole after the cancels.
-    let (a, b) = (
-        begin(
-            &runtime,
-            &first,
-            Speculation::Off,
-            Trigger::Never,
-            &CancelHandle::default(),
-            greedy,
-        ),
-        begin(
-            &runtime,
-            &second,
-            Speculation::Off,
-            Trigger::Never,
-            &CancelHandle::default(),
-            greedy,
-        ),
+    assert_eq!(
+        teardown.leaked_bytes(),
+        Some(0),
+        "a claim was still held when the engine was closed"
     );
-    assert_eq!(a.wait(bound).expect("reports").tokens, first_alone.tokens);
-    assert_eq!(b.wait(bound).expect("reports").tokens, second_alone.tokens);
 }

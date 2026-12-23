@@ -623,6 +623,15 @@ pub struct Card {
     before: String,
 }
 
+impl Card {
+    /// The engine this test runs on, to close it itself: a test that changes the engine for good (turns its captured
+    /// graphs off) or that tests the close takes it out of the card, so that no later test runs on what it left. The
+    /// next test that wants these settings starts a new one.
+    pub fn take_engine(&mut self) -> Closer {
+        self.held.take().expect("the test holds an engine").1
+    }
+}
+
 /// Waits for the card, alone. When the card is free the next test is the oldest one that wants the engine already
 /// running, so that tests with the same settings follow each other whatever the order they arrived in; with none, the
 /// oldest.
@@ -843,7 +852,8 @@ pub fn embedding_alone_is_on_the_host(runtime: &EngineRuntime, limit: u64) {
 
 /// The `memory.gpu-limit` that leaves `staged` bytes under the device need of the resident plan for `settings` (its
 /// context size and its sequences), so the plan must stage projections through a ring. Made as [`limit_below_need`]:
-/// from the header and the table, with no limit on the device or the host.
+/// from the header and the table, with no limit on the device or the host. The card's free memory is not asserted:
+/// an engine kept from an earlier test still holds it, and the engine's own start refuses a limit the card cannot hold.
 pub fn limit_to_stage(library: &Path, settings: &Settings, staged: u64) -> u64 {
     let loaded = CudaLibrary::load(library).unwrap();
     let inputs = PlanInputs {
@@ -859,13 +869,7 @@ pub fn limit_to_stage(library: &Path, settings: &Settings, staged: u64) -> u64 {
         resident.offload.is_empty(),
         "the unlimited plan keeps everything on the device"
     );
-    let limit = resident.device_bytes - staged;
-    let free = loaded.free_bytes().unwrap();
-    assert!(
-        free >= limit,
-        "the card has {free} bytes free, the forced limit needs {limit}: run on an idle card"
-    );
-    limit
+    resident.device_bytes - staged
 }
 
 /// Whether the plan of a started engine is the staged one a test forced: the device budget is the limit, projections

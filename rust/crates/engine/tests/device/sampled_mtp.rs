@@ -1,11 +1,11 @@
 //! Sampled requests that speculate on a GPU: with the artifact's draft layer, a request's tokens for a seed are the
-//! tokens it has without speculation. The tests are `#[ignore]`d and run locally, one at a time (each loads the 12 GB
-//! artifact), through the system arbiter:
-//! `system-run --gpu shared:16 --mem 24G --est 600 --who <name> -- cargo test -p euhedral-inference-engine --test device -- --ignored sampled_mtp::`.
+//! tokens it has without speculation. The tests are `#[ignore]`d and run locally on the resident engine of the rig,
+//! through the system arbiter:
+//! `system-run --gpu shared:18 --mem 24G --est 600 --who <name> -- <device binary> --ignored sampled_mtp::`.
 //!
 //! The drafts are greedy; each verified row is sampled at the position of the token it chooses, so a draft is kept only
-//! when the sampler would have drawn it. The prompts are the chat corpus of the benchmark crate. The artifact comes from
-//! `euhedral.qwen.rco-artifact` and the library from `euhedral.cuda.library`.
+//! when the sampler would have drawn it. The prompts are the chat corpus of the benchmark crate. The artifact comes
+//! from `euhedral.qwen.rco-artifact` and the library from `euhedral.cuda.library`.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,16 +18,12 @@
     reason = "no-wait, blocking I/O and waiting calls: a test reads files and waits on hand-offs and the device"
 )]
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::mem;
-use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::common;
-use euhedral_inference_edrl::{ReadPlan, Region, TokenizerFooter, TokenizerSection};
+use crate::rig::{self, WAIT, machine, tokenizer};
+use euhedral_inference_tokenizer::Tokenizer;
 use euhedral_inference_tokenizer::prompt::PromptCorpus;
 use euhedral_inference_tokenizer::prompt::words::DEFAULT_SEED;
 
@@ -39,64 +35,6 @@ use euhedral_inference_engine::generation::{
 use euhedral_inference_engine::stages::QuantumKind;
 use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
-
-/// The longest a device test waits for one hand-off; past it the test fails.
-const WAIT: Duration = Duration::from_secs(20 * 60);
-use euhedral_inference_settings::{Auto, ModelSettings, Settings};
-use euhedral_inference_tokenizer::Tokenizer;
-
-struct Machine {
-    artifact: PathBuf,
-    library: PathBuf,
-}
-
-fn machine() -> Option<Machine> {
-    let library = PathBuf::from(test_support::require_property("euhedral.cuda.library")?);
-    let artifact = PathBuf::from(test_support::require_property("euhedral.qwen.rco-artifact")?);
-    if !artifact.is_file() {
-        println!("skipped: euhedral.qwen.rco-artifact names no file");
-        return None;
-    }
-    Some(Machine { artifact, library })
-}
-
-/// Rows of a prompt chunk: a long prompt takes several.
-const CHUNK: u32 = 256;
-
-fn start(machine: &Machine, max_tokens: u32) -> (common::Card, Arc<EngineRuntime>) {
-    let mut settings = Settings::with_model(ModelSettings {
-        artifact: machine.artifact.clone(),
-        name: "test".to_string(),
-    });
-    settings.context.max_tokens = max_tokens;
-    settings.kernels.graphs.captures_per_view = 8;
-    settings.batching.prefill_chunk_tokens = Auto::Value(CHUNK);
-    common::engine(&settings, &machine.library)
-}
-
-fn read_range(file: &mut File, range: Range<u64>) -> Vec<u8> {
-    file.seek(SeekFrom::Start(range.start)).unwrap();
-    let mut bytes = vec![0; (range.end - range.start) as usize];
-    file.read_exact(&mut bytes).unwrap();
-    bytes
-}
-
-/// The tokenizer the artifact packages.
-fn tokenizer(artifact: &Path) -> Tokenizer {
-    let mut file = File::open(artifact).unwrap();
-    let length = file.metadata().unwrap().len();
-    let probe = ReadPlan::probe(length).unwrap();
-    let footer = TokenizerFooter::parse(
-        read_range(&mut file, probe.range(Region::TokenizerFooter).unwrap())
-            .as_slice()
-            .try_into()
-            .unwrap(),
-    )
-    .unwrap()
-    .expect("the artifact carries its tokenizer");
-    let body = read_range(&mut file, footer.body_range(length).unwrap());
-    Tokenizer::from_section(&TokenizerSection::parse(body, &footer).unwrap()).unwrap()
-}
 
 /// The ids of the four chat prompts of a target, built once.
 fn chat_prompts(tokenizer: &Tokenizer, target: usize) -> Vec<Vec<u32>> {
@@ -316,7 +254,7 @@ fn sampled_speculation_gives_the_tokens_of_decode_without_it() {
     let Some(machine) = machine() else { return };
     let tokenizer = tokenizer(&machine.artifact);
     let eos = tokenizer.eos_ids().to_vec();
-    let (_card, runtime) = start(&machine, 4096);
+    let (_card, runtime) = rig::resident(&machine);
     assert!(runtime.plan().draft_depth > 0, "the artifact drafts");
     let mut accepted_total = 0;
     let mut verified_total = 0;
@@ -368,7 +306,7 @@ fn sampled_speculation_gives_the_tokens_of_decode_without_it() {
 fn a_cancel_during_a_sampled_verification_frees_the_sequence_and_its_rows() {
     let Some(machine) = machine() else { return };
     let tokenizer = tokenizer(&machine.artifact);
-    let (_card, runtime) = start(&machine, 4096);
+    let (_card, runtime) = rig::resident(&machine);
     let prompt = &chat_prompts(&tokenizer, 128)[0];
     let sampling = chat(3);
     let uncut = generate(&runtime, prompt, 96, &[], Speculation::Artifact, sampling);

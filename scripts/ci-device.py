@@ -4,7 +4,7 @@
   ci-device.py run JOB
       Runs `bazel test --config=gpu` once on every target of the job's groups, one test at a time, with the flags of
       `flags` and BAZEL_FLAGS (split like a shell line). The run fails when Bazel fails, when a target ran no test, when a test
-      printed `skipped:` and the line names none of ALLOWED_SKIPS, or when a module of a group ran no test. CARD_GROUPS
+      printed `skipped:`, or when a module of a group ran no test. CARD_GROUPS
       (group names split on spaces) limits the run to those groups of the job.
   ci-device.py check
       Fails unless the table is consistent: every job's groups exist, every group is in exactly one job, every module of
@@ -40,13 +40,7 @@ TEST_LOGS = ROOT / "bazel-testlogs"
 CACHE_DIR = Path("/cache")
 DISK_CACHE_MAX = "30G"
 
-# A test that prints `skipped:` (or `skipped,` after what it skipped) did not run. These lines are expected: two
-# measurements run only when the variable that selects them is set.
-ALLOWED_SKIPS = (
-    "EUHEDRAL_HIDDEN_SEQUENCES",
-    "EUHEDRAL_RATES_SEQUENCES",
-)
-
+# A test that prints `skipped:` (or `skipped,` after what it skipped) did not run: every such line fails the run.
 SKIPPED = re.compile(r"skipped[:,] .*")
 STARTED = re.compile(r"\btest (\w+)::")
 PASSED = re.compile(r"test result: \w+\. (\d+) passed")
@@ -136,8 +130,7 @@ def problems(output, modules=None):
     have started a test: a filter that matches nothing passes with the tests of the others."""
     found = []
     for line in sorted({match.group(0) for match in SKIPPED.finditer(output)}):
-        if not any(allowed in line for allowed in ALLOWED_SKIPS):
-            found.append(f"a test skipped, and device tests must run: {line}")
+        found.append(f"a test skipped, and device tests must run: {line}")
     if sum(int(count) for count in PASSED.findall(output)) == 0:
         found.append("the target ran no test")
     started = set(STARTED.findall(output))

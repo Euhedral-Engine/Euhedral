@@ -1,7 +1,7 @@
 //! Hidden rows on a GPU: a generation hands the post-final-norm hidden state of every row it runs to a sink, with the
-//! logits of the rows that select. The tests are `#[ignore]`d and run locally, one at a time (each loads the 12 GB
-//! artifact), through the system arbiter:
-//! `system-run --gpu shared:14 --mem 24G --est 300 --who <name> -- cargo test -p euhedral-inference-engine --test device -- --ignored hidden::`.
+//! logits of the rows that select. The tests are `#[ignore]`d and run locally on the resident engine of the rig,
+//! through the system arbiter:
+//! `system-run --gpu shared:18 --mem 24G --est 300 --who <name> -- <device binary> --ignored hidden::`.
 //!
 //! The artifact comes from `euhedral.qwen.rco-artifact` and the library from `euhedral.cuda.library`.
 
@@ -16,18 +16,13 @@
     reason = "no-wait, blocking I/O and waiting calls: a test reads the device and waits on hand-offs"
 )]
 
-use std::env;
 use std::iter;
 use std::mem;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use crate::common;
+use crate::rig::{self, Gate, Opening, WAIT, machine};
 
-use common::Card;
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     AdmissionError, CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, HiddenSink,
@@ -35,52 +30,6 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
-use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
-
-/// The longest a device test waits for one hand-off; past it the test fails.
-const WAIT: Duration = Duration::from_secs(20 * 60);
-
-/// Rows of a prompt chunk: a longer prompt takes several.
-const CHUNK: u32 = 64;
-
-struct Machine {
-    artifact: PathBuf,
-    library: PathBuf,
-}
-
-fn machine() -> Option<Machine> {
-    let library = PathBuf::from(test_support::require_property("euhedral.cuda.library")?);
-    let artifact = PathBuf::from(test_support::require_property("euhedral.qwen.rco-artifact")?);
-    if !artifact.is_file() {
-        println!("skipped: euhedral.qwen.rco-artifact names no file");
-        return None;
-    }
-    Some(Machine { artifact, library })
-}
-
-/// The engine every test of this binary runs on, one at a time.
-fn shared_engine(machine: &Machine) -> (Card, Arc<EngineRuntime>) {
-    start(machine)
-}
-
-fn start(machine: &Machine) -> (Card, Arc<EngineRuntime>) {
-    start_with(machine, 1)
-}
-
-/// An engine of `sequences` sequences.
-fn start_with(machine: &Machine, sequences: usize) -> (Card, Arc<EngineRuntime>) {
-    let mut settings = Settings::with_model(ModelSettings {
-        artifact: machine.artifact.clone(),
-        name: "test".to_string(),
-    });
-    settings.context.max_tokens = 512;
-    settings.kernels.graphs.captures_per_view = 8;
-    settings.batching.prefill_chunk_tokens = Auto::Value(CHUNK);
-    // A chunk of this size is no multiple of the cache's granule, and the cache never ran here.
-    settings.prefix_cache.size = ByteSize(0);
-    settings.batching.max_sequences = sequences as u32;
-    common::engine(&settings, &machine.library)
-}
 
 /// A prompt of `length` ordinary token ids.
 fn prompt(length: usize) -> Vec<u32> {
@@ -93,25 +42,6 @@ struct Recording {
     outcome: GenerationOutcome,
 }
 
-/// A door the test holds shut: the sink waits at it until a listener opens it.
-#[derive(Default)]
-struct Gate(AtomicBool);
-
-impl Gate {
-    fn open(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    /// Waits on the calling thread (a worker of the engine's lattice, which `Handoff::wait` refuses) until it opens.
-    fn pass(&self) {
-        let start = Instant::now();
-        while !self.0.load(Ordering::Acquire) {
-            assert!(start.elapsed() < WAIT, "the gate was never opened");
-            thread::yield_now();
-        }
-    }
-}
-
 struct Recorder {
     /// Cancels the generation once its prompt has prefilled, when set.
     cancel_after_prefill: Option<CancelHandle>,
@@ -120,6 +50,8 @@ struct Recorder {
     /// Opens the gate once this many quanta have retired, when set.
     open_after_quanta: Option<(usize, Arc<Gate>)>,
     quanta: usize,
+    /// Waits at this gate when the first token is reported: the request keeps its sequence until the test opens it.
+    hold: Option<Arc<Gate>>,
     tokens: Vec<u32>,
     done: Option<Arc<Handoff<Recording>>>,
 }
@@ -133,6 +65,11 @@ impl GenerationListener for Recorder {
 
     fn token(&mut self, id: u32, _at: Instant) {
         self.tokens.push(id);
+        if self.tokens.len() == 1
+            && let Some(gate) = &self.hold
+        {
+            gate.pass();
+        }
     }
 
     fn quantum(&mut self, _event: QuantumEvent) {
@@ -215,6 +152,7 @@ fn request(
             cancel_after_quanta: None,
             open_after_quanta: None,
             quanta: 0,
+            hold: None,
             tokens: Vec::new(),
             done: Some(Arc::clone(done)),
         }),
@@ -311,6 +249,7 @@ fn hidden_held(
         cancel_after_quanta: None,
         open_after_quanta: hold,
         quanta: 0,
+        hold: None,
         tokens: Vec::new(),
         done: None,
     };
@@ -354,7 +293,7 @@ fn hidden_bytes_of(delivered: &[Delivered]) -> usize {
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn hidden_rows_are_the_seed_rows_the_catch_up_reads() {
     let Some(machine) = machine() else { return };
-    let (_card, runtime) = shared_engine(&machine);
+    let (_card, runtime) = rig::resident(&machine);
 
     // A request that drafts runs its verification on the row of the token it has, and the seed rows then hold that
     // row's post-final-norm hidden state, which the next catch-up reads. The hidden request decodes the same row.
@@ -369,6 +308,7 @@ fn hidden_rows_are_the_seed_rows_the_catch_up_reads() {
         cancel_after_quanta: None,
         open_after_quanta: None,
         quanta: 0,
+        hold: None,
         tokens: Vec::new(),
         done: Some(Arc::clone(&done)),
     });
@@ -404,10 +344,10 @@ fn hidden_rows_are_the_seed_rows_the_catch_up_reads() {
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn hidden_rows_cover_every_row_with_logits_where_a_token_is_selected() {
     let Some(machine) = machine() else { return };
-    let (_card, runtime) = shared_engine(&machine);
+    let (_card, runtime) = rig::resident(&machine);
 
-    // Three chunks (64, 64, 22) and five decode rows.
-    let ids = prompt(150);
+    // Three chunks (512, 512, 76) and five decode rows.
+    let ids = prompt(1100);
     let (recording, heard) = hidden(&runtime, &ids, 6, greedy());
     assert_eq!(recording.outcome.reason, FinishReason::Length);
     assert_eq!(recording.tokens.len(), 6);
@@ -415,14 +355,14 @@ fn hidden_rows_cover_every_row_with_logits_where_a_token_is_selected() {
     assert_eq!(
         positions,
         [
-            (0, 64),
-            (64, 64),
-            (128, 22),
-            (150, 1),
-            (151, 1),
-            (152, 1),
-            (153, 1),
-            (154, 1)
+            (0, 512),
+            (512, 512),
+            (1024, 76),
+            (1100, 1),
+            (1101, 1),
+            (1102, 1),
+            (1103, 1),
+            (1104, 1)
         ],
         "every row, once, in order"
     );
@@ -452,7 +392,7 @@ fn hidden_rows_cover_every_row_with_logits_where_a_token_is_selected() {
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn sampled_tokens_are_the_same_with_the_sink_on_and_off() {
     let Some(machine) = machine() else { return };
-    let (_card, runtime) = shared_engine(&machine);
+    let (_card, runtime) = rig::resident(&machine);
 
     let ids = prompt(100);
     for (name, sampling) in [("sampled", sampled()), ("greedy", greedy())] {
@@ -470,7 +410,7 @@ fn sampled_tokens_are_the_same_with_the_sink_on_and_off() {
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_request_that_speculates_is_refused() {
     let Some(machine) = machine() else { return };
-    let (_card, runtime) = shared_engine(&machine);
+    let (_card, runtime) = rig::resident(&machine);
 
     let done = Handoff::new();
     let refused = runtime.generate_hidden(
@@ -489,7 +429,7 @@ fn a_request_that_speculates_is_refused() {
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_held_sink_holds_the_request_back_and_hears_every_row_in_order() {
     let Some(machine) = machine() else { return };
-    let (_card, runtime) = shared_engine(&machine);
+    let (_card, runtime) = rig::resident(&machine);
 
     // The sink's first call waits at a gate that opens when the third quantum retires: by then one quantum's rows are
     // in the sink and two wait, the most the owner may keep (the engine asserts it, and fails the request otherwise).
@@ -532,6 +472,9 @@ fn together(
     new_tokens: u32,
     cancel_last: Option<usize>,
 ) -> Vec<(Recording, Vec<Delivered>)> {
+    let gate = Arc::new(Gate::default());
+    // A test that fails before it opens the gate still lets the held requests go.
+    let _opening = Opening(Arc::clone(&gate));
     let running: Vec<Running> = prompts
         .iter()
         .enumerate()
@@ -543,6 +486,7 @@ fn together(
                 cancel_after_quanta: cancelled.map(|quanta| (quanta, cancel.clone())),
                 open_after_quanta: None,
                 quanta: 0,
+                hold: Some(Arc::clone(&gate)),
                 tokens: Vec::new(),
                 done: None,
             };
@@ -550,6 +494,8 @@ fn together(
             begin_hidden(runtime, generation, listener, None, cancel)
         })
         .collect();
+    // Every request holds its sequence at its first token until all are admitted, so the requests overlap.
+    gate.open();
     running.into_iter().map(Running::wait).collect()
 }
 
@@ -558,7 +504,7 @@ fn together(
 fn concurrent_hidden_requests_share_passes_and_each_hears_what_it_would_alone() {
     const REQUESTS: usize = 3;
     let Some(machine) = machine() else { return };
-    let (_card, runtime) = start_with(&machine, REQUESTS);
+    let (_card, runtime) = rig::resident(&machine);
 
     let prompts: Vec<Vec<u32>> = (0..REQUESTS).map(|index| prompt_of(index, 40 + index * 9)).collect();
     let alone: Vec<_> = prompts.iter().map(|ids| hidden(&runtime, ids, 24, greedy())).collect();
@@ -586,7 +532,7 @@ fn concurrent_hidden_requests_share_passes_and_each_hears_what_it_would_alone() 
 fn a_hidden_request_cancelled_among_others_leaves_their_rows_intact() {
     const REQUESTS: usize = 3;
     let Some(machine) = machine() else { return };
-    let (_card, runtime) = start_with(&machine, REQUESTS);
+    let (_card, runtime) = rig::resident(&machine);
 
     let prompts: Vec<Vec<u32>> = (0..REQUESTS).map(|index| prompt_of(index, 40 + index * 9)).collect();
     let alone: Vec<_> = prompts[..REQUESTS - 1]
@@ -604,71 +550,47 @@ fn a_hidden_request_cancelled_among_others_leaves_their_rows_intact() {
     }
 }
 
-/// The aggregate hidden-generation rate of `EUHEDRAL_HIDDEN_SEQUENCES` concurrent requests of 256 prompt tokens and 128
-/// new tokens, which a run of its own measures (a run without the variable measures nothing).
-#[test]
-#[ignore = "a measurement: needs a GPU, the native library and the RCO artifact"]
-fn hidden_generation_rate_of_concurrent_requests() {
-    const NEW_TOKENS: u32 = 128;
-    let Some(machine) = machine() else { return };
-    let Some(requests) = env::var("EUHEDRAL_HIDDEN_SEQUENCES")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-    else {
-        println!("skipped: set EUHEDRAL_HIDDEN_SEQUENCES to the number of concurrent requests");
-        return;
-    };
-    let (_card, runtime) = start_with(&machine, requests);
-    let prompts: Vec<Vec<u32>> = (0..requests).map(|index| prompt_of(index, 256)).collect();
-    // The first run warms the kernels and the graphs.
-    together(&runtime, &prompts, 8, None);
-    let before = runtime.pass_statistics();
-    let start = Instant::now();
-    let runs = together(&runtime, &prompts, NEW_TOKENS, None);
-    let seconds = start.elapsed().as_secs_f64();
-    let after = runtime.pass_statistics();
-    let tokens: usize = runs.iter().map(|(recording, _)| recording.tokens.len()).sum();
-    println!(
-        "HIDDEN_RATE: {requests} requests, {tokens} tokens in {seconds:.2} s (prefill included): {:.1} tokens/s; {} passes, {} segments",
-        tokens as f64 / seconds,
-        after.passes - before.passes,
-        after.segments - before.segments
-    );
-}
-
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_hidden_request_shares_passes_with_a_sampled_speculative_one() {
     const NEW_TOKENS: u32 = 48;
     let Some(machine) = machine() else { return };
-    let (_card, runtime) = start_with(&machine, 2);
+    let (_card, runtime) = rig::resident(&machine);
 
     let hidden_ids = prompt_of(0, 40);
     let speculative_ids = prompt_of(1, 60);
     let hidden_alone = hidden(&runtime, &hidden_ids, NEW_TOKENS, greedy());
     let speculative_alone = plain(&runtime, &speculative_ids, NEW_TOKENS, Speculation::Artifact, sampled());
 
+    // Both requests hold their sequences at their first token until both are admitted, so they overlap.
+    let gate = Arc::new(Gate::default());
+    let _opening = Opening(Arc::clone(&gate));
     let before = runtime.pass_statistics();
     let done = Handoff::new();
-    runtime
-        .generate(request(
-            &speculative_ids,
-            NEW_TOKENS,
-            Speculation::Artifact,
-            sampled(),
-            &done,
-        ))
-        .expect("the request is admitted");
+    let mut speculative = request(&speculative_ids, NEW_TOKENS, Speculation::Artifact, sampled(), &done);
+    speculative.listener = Box::new(Recorder {
+        cancel_after_prefill: None,
+        cancel_after_quanta: None,
+        open_after_quanta: None,
+        quanta: 0,
+        hold: Some(Arc::clone(&gate)),
+        tokens: Vec::new(),
+        done: Some(Arc::clone(&done)),
+    });
+    runtime.generate(speculative).expect("the request is admitted");
     let listener = Recorder {
         cancel_after_prefill: None,
         cancel_after_quanta: None,
         open_after_quanta: None,
         quanta: 0,
+        hold: Some(Arc::clone(&gate)),
         tokens: Vec::new(),
         done: None,
     };
     let generation = request(&hidden_ids, NEW_TOKENS, Speculation::Off, greedy(), &Handoff::new());
-    let hidden_together = begin_hidden(&runtime, generation, listener, None, CancelHandle::default()).wait();
+    let running = begin_hidden(&runtime, generation, listener, None, CancelHandle::default());
+    gate.open();
+    let hidden_together = running.wait();
     let speculative_together = done.wait(WAIT).expect("the generation reports");
     let after = runtime.pass_statistics();
 

@@ -15,6 +15,8 @@
 mod common;
 #[path = "../common/linear_gpu.rs"]
 mod linear_gpu;
+#[path = "../common/rig.rs"]
+mod rig;
 #[path = "../common/typed.rs"]
 mod typed;
 
