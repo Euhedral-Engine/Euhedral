@@ -51,8 +51,8 @@ CI runs the groups with `scripts/ci-device.py` (`run GROUP` runs one group and f
 two measurements that run only when their selector is set, which the script lists, or when a module of the group
 ran no test; `check` fails unless every module of the engine's
 device binary is in exactly one group). The groups keep the tests that load a model together, so an artifact loads
-once per group (the `servers` group is the one test that starts the shipped server binary on the model, sends it a chat
-and a JSON-schema chat, and stops it with SIGTERM), and keep the Flash-Next groups apart, because their whole-model
+once per group (the `servers` group is the one test that starts the shipped server binary on the model, sends it a chat,
+a JSON-schema chat and a thinking message with a JSON-schema output, and stops it with SIGTERM; it first checks that the artifact's tokenizer section is the pinned files, and a failure says to update the pins in `MODULE.bazel`), and keep the Flash-Next groups apart, because their whole-model
 tests pin host memory sized from what the cgroup has left.
 
 Stop any serving container before running a device test.

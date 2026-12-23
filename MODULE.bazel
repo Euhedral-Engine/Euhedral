@@ -93,6 +93,11 @@ crate.annotation_select(
     build_script_env = {"CARGO_MANIFEST_DIR": "external/rules_rust++crate+e__aws-lc-sys-0.47.0"},
     triples = ["x86_64-pc-windows-msvc"],
 )
+# The tokenizer tests encode whole prompts of up to 128,000 tokens: the tokenizers crate is optimised even in a test build.
+crate.annotation(
+    crate = "tokenizers",
+    rustc_flags = ["-Copt-level=3"],
+)
 use_repo(crate, "e")
 
 # RustEE's build files name their third-party crates as @crates//:X. Pointing that hub at this one makes the whole build link one

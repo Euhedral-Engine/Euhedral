@@ -1,5 +1,5 @@
 {
-  "checksum": "0985e637f66040d1e4df0be54989fd73bb355fdaa3d99b233c8dfe8f430c76e3",
+  "checksum": "a3698f5dbeb78263da98832c34e172b1a01a3b9db6395aa90ab1fc52b8ad1e01",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -9034,6 +9034,9 @@
             "id": "paste 1.0.15",
             "target": "paste"
           }
+        ],
+        "rustc_flags": [
+          "-Copt-level=3"
         ]
       },
       "library_target_name": "tokenizers",
