@@ -20,12 +20,11 @@ cargo test --release -p euhedral-inference-engine --test device -- --ignored --n
 
 Settings are looked up in this order: `EUHEDRAL_TEST_<KEY>` in the environment (`euhedral.qwen.rco-artifact` is
 `EUHEDRAL_TEST_QWEN_RCO_ARTIFACT`), then `~/.config/euhedral/test.properties` (or the file named by
-`EUHEDRAL_TEST_CONFIG`), then `gradle.properties` in the Gradle user home (`~/.gradle/gradle.properties`), kept as a fallback for existing setups. The native library is named by `euhedral.cuda.library` (`EUHEDRAL_TEST_CUDA_LIBRARY`), normally the `libeuhedral_cuda.so` that `cargo xtask native` builds under `build/native/linux-x64/lib/`.
+`EUHEDRAL_TEST_CONFIG`), then `gradle.properties` in the Gradle user home (`~/.gradle/gradle.properties`), kept as a fallback for existing setups. Under Bazel the native library and the prebuilt kernel images come from the build (`//native/bazel:linux-x64`, `//native/bazel:kernel_images`, named to the test by its rule); outside Bazel, `euhedral.cuda.library` (`EUHEDRAL_TEST_CUDA_LIBRARY`) names the `libeuhedral_cuda.so` that `cargo xtask native` builds under `build/native/linux-x64/lib/`, and `euhedral.kernel.images` (`EUHEDRAL_TEST_KERNEL_IMAGES`) may name a manifest of images (see `native/README.md`); without it the kernels compile at start.
 
 The device tests are Bazel targets tagged `gpu` (and `external`), and CI runs them with `bazel test --config=gpu`,
 which runs the `#[ignore]`d tests optimised, with debug assertions and overflow checks on, and prints the output of
-each. The settings above reach them through the environment of the command (`EUHEDRAL_TEST_CUDA_LIBRARY`,
-`EUHEDRAL_TEST_QWEN_RCO_ARTIFACT`, `EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES`): the home directory is not visible to a
+each. The settings above reach them through the environment of the command (`EUHEDRAL_TEST_QWEN_RCO_ARTIFACT`, `EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES`): the home directory is not visible to a
 Bazel test. On a machine whose loader does not find NVRTC, also set `EUHEDRAL_NVRTC` to the path of `libnvrtc.so.13` and
 add its directory to `LD_LIBRARY_PATH`.
 

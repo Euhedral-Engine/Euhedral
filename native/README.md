@@ -135,6 +135,34 @@ mise run rust-native-verify  # cargo xtask native-verify --product linux-x64
 mise run native-test         # python3 -m unittest discover -s native/tests -p 'test_*.py' (needs a GPU)
 ```
 
+### Bazel
+
+On a Linux x86-64 host the products are also Bazel targets, built from the same description (`native-products.json`,
+through `cargo xtask native-pinned`): `//native/bazel:linux-x64` and `//native/bazel:windows-x64` produce the tree
+above, `files.sha256` included. The pinned Zig 0.16.0 (`@zig_linux_x86_64`) and the CUDA archives
+(`@cuda_linux_x86_64`, `@cuda_windows_x86_64`, fetched from `downloadRoot` and checked against the manifest's SHA-256
+values) are external inputs; the build never looks at an installed toolkit. The build runs on a copy of `native/`,
+because Zig's directory install skips the links a Bazel sandbox holds.
+
+`//native/bazel:kernel_images` compiles the kernel modules of the catalog (`rust/crates/cuda/src/launch/catalog.rs`)
+once, without the card: one action per module, each a process of its own with the loader's options and headers, the
+NVRTC bundled in the product, and the target of the build setting `//native/bazel:device_arch` (12.0, the CI card).
+The compiler is pinned (`compiler = "13.1"`, the major and minor of `cudaVersion`): an action fails on any other
+NVRTC. The actions' inputs are the whole product, so a changed archive, NVRTC or kernel source reruns them and nothing
+else. A clean output base builds both products and the images in 60 s (plus 54 s to fetch the archives and Zig); one
+compile at a time takes 77 s in all, the longest module (`trellis_fp8`) 31 s, and the largest peak is 0.47 GB, so each
+action declares one CPU and 1 GB.
+
+The device tests take the library and the images from the build (`EUHEDRAL_TEST_CUDA_LIBRARY` and
+`EUHEDRAL_TEST_KERNEL_IMAGES` are set by their rule). The images are a test seam: the loader accepts a manifest naming
+the source digest, the compiler version and the target, and refuses a set that differs in any of them, or lacks a
+module, with an error naming both values. The shipped engine always compiles at start. One test
+(`the_prebuilt_images_hold_the_kernels_the_product_compiles`) compiles through the product's path and compares the
+kernels with the images'. The 7 modules of the quantization crate are not in the catalog and still compile.
+
+`//native/bazel:pdl_wait_test` and `//native/bazel:products_test` run the host tests `test_pdl_wait.py` and
+`test_products.py` (Python 3 from the machine's PATH).
+
 The device tests of the Rust crates that load a model are listed in `docs/evaluation/TESTING.md`. Do not overlap them on one GPU.
 
 The runtime needs only a compatible NVIDIA driver installed on the host (or injected by NVIDIA

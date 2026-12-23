@@ -27,6 +27,8 @@ cargo xtask native --product windows-x64   # the Windows product
 cargo xtask bundle --product windows-x64   # the Windows bundle (on Windows, or cross-built with cargo zigbuild)
 ```
 
+`bazel build //native/bazel:linux-x64` builds the same product tree with Bazel (see `native/README.md`).
+
 A bundle holds `bin/euhedral-server` and the native libraries it loads, so serving requires only the NVIDIA driver.
 See the [native module guide](../../native/README.md) for native build details and
 [rust/README.md](../../rust/README.md#server-bundle) for the bundle layout.
