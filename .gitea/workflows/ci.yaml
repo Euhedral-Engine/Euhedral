@@ -109,6 +109,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          BASE_REF: ${{ github.base_ref }}
           INTEGRATION_BRANCH: ${{ vars.INTEGRATION_BRANCH }}
           GITEA_TOKEN: ${{ github.token }}
           API_URL: ${{ github.api_url }}
@@ -377,7 +378,7 @@ jobs:
         if: always()
         run: bazel shutdown
 
-  # The CUDA crate kernels, the quantization kernels and the rig. Peaks: 3.85 GB on the card and 12.7 GB of host memory (the rig, with its page cache); the kernels use 1.12 and 2.3.
+  # The CUDA crate kernels, the quantization kernels and the rig. Card: the 3.85 GB peak of the rig and 1.5 GB more. Host: the rig's 9.24 GB held by its processes and a quarter (the model file's page cache is not counted: the kernel takes it back). Est: twice the holds of its groups, about 300 s.
   card-light:
     name: card-light
     needs: [changes, device-native, card-build]
@@ -386,8 +387,8 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      ARBITER_ARGS: "--gpu shared:5 --mem 16G --no-learned-cap"
-      ARBITER_EST: "900"
+      ARBITER_ARGS: "--gpu shared:5.5 --mem 12G --no-learned-cap"
+      ARBITER_EST: "600"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
@@ -406,7 +407,7 @@ jobs:
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: scripts/ci-card.sh card-light
 
-  # The engine groups that load the model artifact: small, big, lifecycle and prefix. Peaks: 22.0 GB on the card (big) and 10.17 GB of host memory with the 15.8 GB model file in the page cache above it.
+  # The engine groups that load the model artifact: small, big, lifecycle and prefix. Card: the 22.0 GB peak of big and 1.5 GB more. Host: the 10.2 GB the processes hold and a quarter. Est: twice the holds of its four groups, about 1350 s.
   card-rco:
     name: card-rco
     needs: [changes, device-native, card-build]
@@ -415,8 +416,8 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      ARBITER_ARGS: "--gpu shared:27.5 --mem 30G --no-learned-cap"
-      ARBITER_EST: "2000"
+      ARBITER_ARGS: "--gpu shared:23.5 --mem 13G --no-learned-cap"
+      ARBITER_EST: "2700"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
@@ -435,7 +436,7 @@ jobs:
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: scripts/ci-card.sh card-rco
 
-  # The DFlash2 and cut groups of the engine, and the server, API server and tokenizer tests, which start their own engine. Peaks: 20.5 GB on the card is the ask for 17.56 (draft); 6.02 GB of host memory is the servers', 5.08 the cuts' and 4.48 the draft's, each with its 12 to 14 GB of cache.
+  # The DFlash2 and cut groups of the engine, and the server, API server and tokenizer tests, which start their own engine. Card: the 17.56 GB peak of draft and 1.5 GB more. Host: the largest of its groups, 6.6 GB, and a quarter. Est: twice the holds of its three groups, about 750 s. Marked for one more pass once the test branches are merged.
   card-draft:
     name: card-draft
     needs: [changes, device-native, card-build]
@@ -444,8 +445,8 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      ARBITER_ARGS: "--gpu shared:22 --mem 23G --no-learned-cap"
-      ARBITER_EST: "1600"
+      ARBITER_ARGS: "--gpu shared:19.5 --mem 9G --no-learned-cap"
+      ARBITER_EST: "1500"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .

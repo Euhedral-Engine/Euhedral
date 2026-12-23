@@ -105,7 +105,7 @@ fn with_tests(name: &str, tests: &[&str]) -> Package {
 fn device_test_carries_the_gpu_and_external_tags() -> Result<(), String> {
     let text = rule(with_tests("euhedral-inference-cuda", &["gpu", "other"]), "gpu_test")?;
     assert!(
-        text.contains("tags = [\n        \"gpu\",\n        \"external\",\n    ]"),
+        text.contains("tags = [\n        \"gpu\",\n        \"external\",\n        \"no-cache\",\n    ]"),
         "{text}"
     );
     let host = rule(with_tests("euhedral-inference-cuda", &["gpu", "other"]), "other_test")?;
@@ -121,6 +121,7 @@ fn mixed_test_keeps_its_host_target_and_gains_a_device_one() -> Result<(), Strin
     let device = rule(sample(), "staging_plan_device_test")?;
     assert!(device.contains("\"gpu\","), "{device}");
     assert!(device.contains("\"external\","), "{device}");
+    assert!(device.contains("\"no-cache\","), "{device}");
     Ok(())
 }
 

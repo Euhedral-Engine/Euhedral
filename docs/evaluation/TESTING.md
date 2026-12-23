@@ -22,7 +22,7 @@ Settings are looked up in this order: `EUHEDRAL_TEST_<KEY>` in the environment (
 `EUHEDRAL_TEST_QWEN_RCO_ARTIFACT`), then `~/.config/euhedral/test.properties` (or the file named by
 `EUHEDRAL_TEST_CONFIG`), then `gradle.properties` in the Gradle user home (`~/.gradle/gradle.properties`), kept as a fallback for existing setups. The native library is named by `euhedral.cuda.library` (`EUHEDRAL_TEST_CUDA_LIBRARY`), normally the `libeuhedral_cuda.so` that `cargo xtask native` builds under `build/native/linux-x64/lib/`.
 
-The device tests are Bazel targets tagged `gpu` (and `external`), and CI runs them with `bazel test --config=gpu`,
+The device tests are Bazel targets tagged `gpu`, `external` and `no-cache`, and CI runs them with `bazel test --config=gpu`,
 which runs the `#[ignore]`d tests optimised, with debug assertions and overflow checks on, and prints the output of
 each. The settings above reach them through the environment of the command (`EUHEDRAL_TEST_CUDA_LIBRARY`,
 `EUHEDRAL_TEST_QWEN_RCO_ARTIFACT`, `EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES`): the home directory is not visible to a
@@ -45,12 +45,13 @@ To run one group by hand, run its target: `bazel test --config=gpu //rust/crates
 
 | Job | Groups | Card | Host |
 | --- | --- | --- | --- |
-| `card-light` | kernels, engine-rig | 5 GB | 16 GB |
-| `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 27.5 GB | 30 GB |
-| `card-draft` | engine-draft, engine-cuts, servers | 22 GB | 23 GB |
+| `card-light` | kernels, engine-rig | 5.5 GB | 12 GB |
+| `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 23.5 GB | 13 GB |
+| `card-draft` | engine-draft, engine-cuts, servers | 19.5 GB | 9 GB |
 
-A job asks for the card and the memory once. The asks are the peaks measured on the card and on the host, with the page
-cache that holds the 15.8 GB model file, plus 15%. The groups keep the tests that load a model together, so an artifact
+A job asks for the card and the memory once. The card ask is the largest peak measured on the card plus 1.5 GB; the host
+ask is the largest memory its processes hold, plus a quarter (the page cache of the 15.8 GB model file is not counted: the
+kernel takes it back under the cap). No two of the model jobs fit the card together; `card-light` fits beside either. The groups keep the tests that load a model together, so an artifact
 loads once per group, and keep the Flash-Next groups apart, because their whole-model tests pin host memory sized from what
 the cgroup has left. Inside a job one test runs at a time.
 
@@ -61,13 +62,14 @@ The jobs of a CI run:
   only where `/cache` is a writable directory), the repository's store, so the card jobs find the build's outputs and
   compile nothing, and the next run finds them too. A card test is `external` and `no-cache`: no test result enters the
   store or comes from it. A push and a dispatch use no disk cache.
-  On a pull request it also picks the groups to run (`scripts/ci-pick.py`): `changes` finds the newest ancestor of the merge
-  base whose tree is tested (`ci-landed.py --tested-tree`) and lists the paths that differ from it; the picker asks Bazel
+  On a pull request it also picks the groups to run (`scripts/ci-pick.py`): `changes` finds the newest first-parent ancestor of the
+  merge base with the pull request's target branch whose tree is tested (`ci-landed.py --probe`: a landed pull request on
+  an integration branch, a tested commit of main further back) and lists the paths that differ from it; the picker asks Bazel
   which group targets depend on them (`rdeps`). A card job with no picked group is skipped, and `device` accepts that skip
   only when the build job picked none for it. Every group runs for a dispatch, when no tested base is known, when a path is
   global (the Bazel files, `.bzl` files, toolchain and Cargo files, the CI workflows and scripts, the group table, and
   `native/`, `rust/kernels/`, `rust/resources/` and `rust/xtask/`, which the native library is built from), when a path
-  is in no package or is the input of no target, and when anything in the pick fails. Documents (`docs/`, `*.md`) pick nothing.
+  is in no package or is the input of no target, and when anything in the pick fails. Files under `docs/` pick nothing; other `.md` files go through the same query.
   The pick is sound because a green run counts as tested only through a base that was tested: a run that skipped groups
   had a tested base at its start, so by induction the tree is the tested base plus the groups its diff reaches.
   What Bazel cannot see is not covered: the model artifacts and the golden files that the tests read through the

@@ -2,9 +2,16 @@
 """Picks the card groups a change can reach, so a card job whose groups it cannot reach is skipped.
 
   ci-pick.py base
-      Prints the newest first-parent ancestor of the merge base with origin/main whose tree `ci-landed.py --tested-tree` calls
-      tested (it looks back at most LOOKBACK commits), and nothing when there is none or the answer cannot be had.
-      The diff against it is what a run has to test: the tested tree plus the groups the diff reaches is a tested tree.
+      Prints the newest first-parent ancestor of the merge base with the pull request's target (origin/$BASE_REF, main when
+      unset) that `ci-landed.py` calls a tested tree, looking back at most LOOKBACK commits, and nothing when there is none
+      or the answer cannot be had. On an integration branch a tested tree is a landed pull request (a merge commit whose
+      second parent has the same tree and a green land run); further back, on main, the rule of ci-landed.py holds.
+      The diff against it is what a run has to test. Why the chain holds: a green land run tested its head's tree as the
+      tested base it started from plus the groups its diff reached, and that base is an ancestor of the landing, because the
+      head contained the target when it ran. By induction a landing with a green run is tested, though its run skipped
+      groups. A commit that reached the branch without a land run is no tested tree: the walk steps over it, so its
+      changes stay in the diff of every later run until a run that covers them lands. Nothing tested within the look-back
+      or an unanswered question gives no base, and every group runs.
   ci-pick.py pick
       Reads the environment: EVENT, BASE (what `base` printed), CHANGED_PATHS (the paths that differ from it, split on
       white space; a name with white space is two paths that name no file, which runs every group) and CHANGED_COUNT (how
@@ -27,7 +34,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LOOKBACK = 10
+LOOKBACK = 20
 MAX_PATHS = 400
 ROOT_FILES = frozenset({"BUILD.bazel", "BUILD"})
 GLOBAL_NAMES = frozenset(
@@ -146,11 +153,12 @@ def git(*arguments):
 
 
 def base():
-    start = git("merge-base", "origin/main", "HEAD").strip()
+    target = os.environ.get("BASE_REF") or "main"
+    start = git("merge-base", f"origin/{target}", "HEAD").strip()
     candidates = git("rev-list", "--first-parent", "-n", str(LOOKBACK), start).split()
 
     def tested(commit):
-        command = [sys.executable, str(ROOT / "scripts/ci-landed.py"), "--tested-tree", commit]
+        command = [sys.executable, str(ROOT / "scripts/ci-landed.py"), "--probe", commit]
         return subprocess.run(command, check=False, stdout=sys.stderr).returncode
 
     return newest_tested(candidates, tested)

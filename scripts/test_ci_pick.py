@@ -152,6 +152,69 @@ class BaseTest(unittest.TestCase):
         self.assertIsNone(ci_pick.newest_tested(["b", "a"], lambda commit: 1))
 
 
+class History:
+    """A branch of commits with their parents, trees and runs, asked with the rule of ci-landed.py."""
+
+    def __init__(self):
+        self.parents, self.tree, self.runs = {}, {}, {}
+
+    def commit(self, name, parents=(), tree=None):
+        self.parents[name], self.tree[name] = list(parents), tree or name
+        return name
+
+    def landing(self, name, first, head, green=True):
+        """A merge of `head` (a pull request head with the same tree) into `first`, with a green land run of the head."""
+        self.commit(head, [first], tree=name)
+        self.runs[head] = [{"head_sha": head, "path": "ci.yaml@refs", "event": "pull_request", "status": "completed",
+                            "conclusion": "success" if green else "failure"}]
+        return self.commit(name, [first, head], tree=name)
+
+    def push_run(self, name):
+        self.runs[name] = [{"head_sha": name, "path": "ci.yaml@refs", "event": "push", "status": "completed",
+                            "conclusion": "success"}]
+
+    def code(self, commit, on_main=False):
+        reason = LANDED.verdict(commit, on_main, self.parents[commit], self.tree.get, lambda c: self.runs.get(c, []))
+        return 0 if reason is None else 1
+
+
+LANDED = load("ci-landed")
+
+
+class ChainTest(unittest.TestCase):
+    def base(self, history, chain, on_main=()):
+        return ci_pick.newest_tested(chain, lambda commit: history.code(commit, commit in on_main))
+
+    def test_the_second_of_two_landings_in_a_row_is_diffed_from_the_first(self):
+        history = History()
+        history.commit("m0")
+        first = history.landing("l1", "m0", "h1")
+        second = history.landing("l2", first, "h2")
+        self.assertEqual(self.base(history, [second, first, "m0"]), "l2")
+        self.assertEqual(self.base(history, [first, "m0"]), "l1")
+
+    def test_a_commit_that_got_there_without_a_land_run_is_stepped_over(self):
+        history = History()
+        history.commit("m0")
+        first = history.landing("l1", "m0", "h1")
+        history.commit("u", [first])
+        self.assertEqual(self.base(history, ["u", first, "m0"]), "l1")
+
+    def test_a_landing_with_no_green_land_run_is_not_a_base(self):
+        history = History()
+        history.commit("m0")
+        first = history.landing("l1", "m0", "h1", green=False)
+        self.assertIsNone(self.base(history, [first, "m0"]))
+
+    def test_a_promoted_main_is_a_base_through_its_push_run(self):
+        history = History()
+        history.commit("m0")
+        history.commit("m1", ["m0"])
+        history.push_run("m1")
+        self.assertEqual(self.base(history, ["m1", "m0"], on_main={"m1", "m0"}), "m1")
+        self.assertIsNone(self.base(history, ["m0"], on_main={"m0"}))
+
+
 class LinesTest(unittest.TestCase):
     def test_an_event_other_than_a_pull_request_runs_every_group(self):
         for event in ("push", "workflow_dispatch", ""):

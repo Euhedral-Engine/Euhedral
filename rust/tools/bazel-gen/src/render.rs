@@ -644,7 +644,7 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
                 rule.text("size", "large");
             }
             if device {
-                tags.extend(["gpu", "external"]);
+                tags.extend(["gpu", "external", "no-cache"]);
             }
             if !device && package.windows_tests.contains(&test.name) {
                 tags.push(WINDOWS_TAG);

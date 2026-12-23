@@ -225,6 +225,7 @@ rust_test(
     tags = [
         "gpu",
         "external",
+        "no-cache",
     ],
     version = "0.1.0",
 )
@@ -349,6 +350,7 @@ rust_test(
     tags = [
         "gpu",
         "external",
+        "no-cache",
     ],
     version = "0.1.0",
 )
