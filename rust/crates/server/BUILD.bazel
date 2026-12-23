@@ -383,6 +383,9 @@ rust_test(
     }),
     edition = "2024",
     env = {
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_JSON": "$(rlocationpath @qwen_tokenizer_json//file)",
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_CONFIG": "$(rlocationpath @qwen_tokenizer_config_json//file)",
+        "EUHEDRAL_TEST_QWEN_CHAT_TEMPLATE": "$(rlocationpath @qwen_chat_template_jinja//file)",
         "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
         "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
     },

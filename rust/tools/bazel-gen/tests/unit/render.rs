@@ -118,6 +118,22 @@ fn device_test_carries_the_gpu_and_external_tags() -> Result<(), String> {
 }
 
 #[test]
+fn device_test_that_reads_the_tokenizer_files_keeps_their_variables_beside_the_native_library() -> Result<(), String> {
+    let text = rule(
+        with_tests("euhedral-inference-server", &["engine_device"]),
+        "engine_device_test",
+    )?;
+    for needle in [
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_JSON",
+        "EUHEDRAL_TEST_CUDA_LIBRARY",
+        "EUHEDRAL_TEST_KERNEL_IMAGES",
+    ] {
+        assert!(text.contains(needle), "{needle} in {text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn device_table_entry_that_is_not_a_test_of_the_workspace_is_refused() {
     let workspace = Workspace {
         packages: Vec::new(),

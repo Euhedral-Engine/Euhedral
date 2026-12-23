@@ -28,6 +28,10 @@ class OutputTest(unittest.TestCase):
         output = "skipped: euhedral.qwen.dflash2-artifact names no file\n" + PASS
         self.assertEqual(len(ci_device.problems(output)), 1)
 
+    def test_a_count_of_skips_in_a_statistics_line_is_no_problem(self):
+        output = "cache: Some(Stats { captures: 12, skipped: 0, failed: 0, evictions: 0 })\n" + PASS
+        self.assertEqual(ci_device.problems(output), [])
+
     def test_a_skip_with_a_comma_is_a_problem(self):
         output = "with the module cache: skipped, set euhedral.kernel.cache to a directory for it\n" + PASS
         self.assertEqual(len(ci_device.problems(output)), 1)

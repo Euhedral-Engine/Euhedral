@@ -87,6 +87,14 @@ const DEVICE_ENV: &[(&str, &str)] = &[
     ),
 ];
 
+/// The entries of an `env` map.
+fn env_pairs(env: Value) -> Vec<(String, String)> {
+    match env {
+        Value::Map(pairs) => pairs,
+        _ => Vec::new(),
+    }
+}
+
 /// `DEVICE_ENV` as a rule's `env`.
 fn device_env() -> Value {
     Value::Map(
@@ -769,18 +777,16 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
                 plus(Value::Raw(data_files_text.clone()), &outside_labels(Some(&test.name))),
             )
             .set("rustc_env", runtime_env(extra));
+        let mut env: Vec<(String, String)> = Vec::new();
         if tokenizer {
-            rule.set("env", tokenizer_env());
+            env.extend(env_pairs(tokenizer_env()));
         }
         if layout {
             // The test reads the real source tree through a data file's symlink (and is empty on Windows).
-            rule.set(
-                "env",
-                Value::Map(vec![(
-                    "CARGO_RLOCATION".to_owned(),
-                    "$(rlocationpath @rules_rust//cargo:current_cargo_toolchain)".to_owned(),
-                )]),
-            );
+            env.push((
+                "CARGO_RLOCATION".to_owned(),
+                "$(rlocationpath @rules_rust//cargo:current_cargo_toolchain)".to_owned(),
+            ));
             // The gate's `stale-build: tested` input looks for this tag.
             tags.push("stale-build");
         }
@@ -792,7 +798,10 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
             // The card tests take the native library and the prebuilt kernel images from the build, not from the
             // machine: the paths are the test's own runfiles.
             data.extend(DEVICE_DATA.iter().map(|label| (*label).to_owned()));
-            rule.set("env", device_env());
+            env.extend(env_pairs(device_env()));
+        }
+        if !env.is_empty() {
+            rule.set("env", Value::Map(env));
         }
         if !device && package.windows_tests.contains(&test.name) {
             tags.push(WINDOWS_TAG);
