@@ -85,6 +85,9 @@ jobs:
       rust: ${{ steps.diff.outputs.rust }}
       native: ${{ steps.diff.outputs.native }}
       bazel: ${{ steps.diff.outputs.bazel }}
+      base: ${{ steps.diff.outputs.base }}
+      paths: ${{ steps.diff.outputs.paths }}
+      count: ${{ steps.diff.outputs.count }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -94,7 +97,7 @@ jobs:
       - name: Lint the memory asks
         run: python3 scripts/lint-workflows.py .gitea/workflows
       - name: Test the trigger lint
-        run: python3 -m unittest scripts/test_lint_ci_triggers.py scripts/test_lint_warm_cache.py scripts/test_ci_landed.py scripts/test_ci_device.py
+        run: python3 -m unittest scripts/test_lint_ci_triggers.py scripts/test_lint_warm_cache.py scripts/test_ci_landed.py scripts/test_ci_device.py scripts/test_ci_pick.py
       - name: Check the device groups
         run: python3 scripts/ci-device.py check
       - name: Lint the triggers
@@ -121,8 +124,7 @@ jobs:
           native_paths=(
             ':(glob)native/**' ':(glob)mise.toml' ':(glob)rust/**' ':(glob).gitea/workflows/ci.yaml'
             ':(glob)MODULE.bazel' ':(glob)MODULE.bazel.lock' ':(glob).bazelrc' ':(glob).bazelversion' ':(glob).bazelignore'
-            ':(glob)BUILD.bazel' ':(glob)bazel/**' ':(glob)scripts/ci-device.py' ':(glob)scripts/ci-device-groups.json'
-            ':(glob)scripts/ci-card.sh'
+            ':(glob)BUILD.bazel' ':(glob)bazel/**' ':(glob)scripts/ci-device.py' ':(glob)scripts/ci-device-groups.json' ':(glob)scripts/ci-card.sh' ':(glob)scripts/ci-pick.py'
           )
 
           # The Bazel gate: the workspace and the Bazel files.
@@ -149,21 +151,24 @@ jobs:
           fi
 
           # Base: what the groups are compared with.
-          #   pull request  the merge base with main, whatever the target: a commit that reached the integration branch
-          #                 untested cannot be hidden by a later pull request that touches no group
+          #   pull request  the newest commit of main before the merge base whose tree is tested (the merge base itself when it
+          #                 is one): a commit that reached the integration branch untested cannot be hidden by a later pull
+          #                 request that touches no group. None tested, or no answer: every group runs
           #   push          nothing: an integration branch push runs no tests, `landed` checks it
           #   dispatch      everything
           all=false
-          range=
+          base=
+          paths=
+          count=0
           case "$EVENT" in
             pull_request)
-              range="origin/main...HEAD"
-              # The commit the groups are diffed from (the merge base) is asked about. If no run tested it (a merge made on
-              # main by a promotion), an empty diff would hide it: run every group. An answer that cannot be had (exit 2)
-              # runs every group too.
-              tested=0
-              python3 scripts/ci-landed.py --tested-tree "$(git merge-base origin/main HEAD)" || tested=$?
-              if [ "$tested" -ne 0 ]; then all=true; fi
+              base=$(python3 scripts/ci-pick.py base) || base=
+              if [ -z "$base" ]; then
+                all=true
+              else
+                paths=$(git diff --name-only --no-renames "$base" HEAD | tr '\n' ' ') || { all=true; base=; }
+                count=$(git diff --name-only --no-renames "$base" HEAD | wc -l) || { all=true; base=; }
+              fi
               ;;
             push)
               ;;
@@ -176,21 +181,24 @@ jobs:
           changed() {
             local rc=0
             if [ "$all" = true ]; then echo true; return; fi
-            if [ -z "$range" ]; then echo false; return; fi
-            git diff --quiet "$range" -- "$@" || rc=$?
+            if [ -z "$base" ]; then echo false; return; fi
+            git diff --quiet "$base" HEAD -- "$@" || rc=$?
             case "$rc" in
               0) echo false ;;
               1) echo true ;;
-              *) echo "::error::git diff $range failed ($rc)" >&2; return 1 ;;
+              *) echo "::error::git diff $base failed ($rc)" >&2; return 1 ;;
             esac
           }
           rust=$(changed "${rust_paths[@]}")
           native=$(changed "${native_paths[@]}")
           bazel=$(changed "${bazel_paths[@]}")
-          echo "event=$EVENT ref=$REF_NAME all=$all range=${range:-none} rust=$rust native=$native bazel=$bazel"
+          echo "event=$EVENT ref=$REF_NAME all=$all base=${base:-none} rust=$rust native=$native bazel=$bazel"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "native=$native" >> "$GITHUB_OUTPUT"
           echo "bazel=$bazel" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "paths=$paths" >> "$GITHUB_OUTPUT"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
 
   # A push to an integration branch: the commit must be the merge of a pull request head that had a green land run, with
   # that head's tree, or a commit on main whose tree is a tested one. This is the push run that `rollover promote` requires.
@@ -337,19 +345,34 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # Measured over the last 30 runs: 2.82 GB of host memory at most; the ask is 1.3 times that, rounded up.
-      ARBITER_ARGS: "--threads 8 --mem 4G"
-      ARBITER_EST: "900"
+      # Measured on this build in two clean output bases: 4.78 GB of host memory and 83 s cold, 1.42 GB and 14 s warm; the ask is
+      # the cold peak and a quarter, with a pick query before it.
+      ARBITER_ARGS: "--threads 8 --mem 6G"
+      ARBITER_EST: "300"
+    outputs:
+      card-light: ${{ steps.pick.outputs.card-light }}
+      card-rco: ${{ steps.pick.outputs.card-rco }}
+      card-draft: ${{ steps.pick.outputs.card-draft }}
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
+      - name: Pick the card groups
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ needs.changes.outputs.base }}
+          CHANGED_PATHS: ${{ needs.changes.outputs.paths }}
+          CHANGED_COUNT: ${{ needs.changes.outputs.count }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-pick.py pick | tee -a "$GITHUB_OUTPUT"
       - name: Build the device tests
         env:
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           # shellcheck disable=SC2046 # the flags and the labels are words
-          bazel build --config=gpu --local_resources=memory=3072 $(python3 scripts/ci-device.py flags) $(python3 scripts/ci-device.py labels)
+          bazel build --config=gpu --local_resources=memory=4096 $(python3 scripts/ci-device.py flags) $(python3 scripts/ci-device.py labels)
       - name: Shut down Bazel
         if: always()
         run: bazel shutdown
@@ -358,7 +381,7 @@ jobs:
   card-light:
     name: card-light
     needs: [changes, device-native, card-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
+    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true' && needs.card-build.outputs.card-light != 'none'
     runs-on: arbiter-gpu-bazel
     container:
       image: local/ci-bazel:latest
@@ -377,6 +400,7 @@ jobs:
       - name: Run the device tests
         env:
           EVENT: ${{ github.event_name }}
+          CARD_GROUPS: ${{ needs.card-build.outputs.card-light }}
           BAZEL_MEMORY_MB: "6144"
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
@@ -386,7 +410,7 @@ jobs:
   card-rco:
     name: card-rco
     needs: [changes, device-native, card-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
+    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true' && needs.card-build.outputs.card-rco != 'none'
     runs-on: arbiter-gpu-bazel
     container:
       image: local/ci-bazel:latest
@@ -405,6 +429,7 @@ jobs:
       - name: Run the device tests
         env:
           EVENT: ${{ github.event_name }}
+          CARD_GROUPS: ${{ needs.card-build.outputs.card-rco }}
           BAZEL_MEMORY_MB: "12288"
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
@@ -414,7 +439,7 @@ jobs:
   card-draft:
     name: card-draft
     needs: [changes, device-native, card-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
+    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true' && needs.card-build.outputs.card-draft != 'none'
     runs-on: arbiter-gpu-bazel
     container:
       image: local/ci-bazel:latest
@@ -433,6 +458,7 @@ jobs:
       - name: Run the device tests
         env:
           EVENT: ${{ github.event_name }}
+          CARD_GROUPS: ${{ needs.card-build.outputs.card-draft }}
           BAZEL_MEMORY_MB: "9216"
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
@@ -455,16 +481,32 @@ jobs:
           PATH: /usr/bin:/bin
           CHANGES: ${{ needs.changes.result }}
           NATIVE: ${{ needs.changes.outputs.native }}
-          RESULTS: >-
-            ${{ needs.device-native.result }} ${{ needs.card-build.result }} ${{ needs.card-light.result }} ${{ needs.card-rco.result }} ${{ needs.card-draft.result }}
+          BUILD: ${{ needs.device-native.result }} ${{ needs.card-build.result }}
+          LIGHT: ${{ needs.card-light.result }}
+          RCO: ${{ needs.card-rco.result }}
+          DRAFT: ${{ needs.card-draft.result }}
+          LIGHT_GROUPS: ${{ needs.card-build.outputs.card-light }}
+          RCO_GROUPS: ${{ needs.card-build.outputs.card-rco }}
+          DRAFT_GROUPS: ${{ needs.card-build.outputs.card-draft }}
         run: |
           test "$CHANGES" = success
           if test "$NATIVE" != true; then
             exit 0
           fi
-          for result in $RESULTS; do
+          for result in $BUILD; do
             test "$result" = success || { echo "::error::a device job ended $result"; exit 1; }
           done
+          # A card job is skipped only when the build job picked no group for it.
+          check() {
+            if test "$3" = none; then
+              test "$2" = skipped || { echo "::error::$1 had no group and ended $2"; exit 1; }
+            else
+              test "$2" = success || { echo "::error::$1 ended $2"; exit 1; }
+            fi
+          }
+          check card-light "$LIGHT" "$LIGHT_GROUPS"
+          check card-rco "$RCO" "$RCO_GROUPS"
+          check card-draft "$DRAFT" "$DRAFT_GROUPS"
 
   native-package:
     name: native-package

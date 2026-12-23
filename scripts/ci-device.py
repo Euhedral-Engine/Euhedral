@@ -4,7 +4,8 @@
   ci-device.py run JOB
       Runs `bazel test --config=gpu` once on every target of the job's groups, one test at a time, with the flags of
       `flags` and BAZEL_FLAGS (split like a shell line). The run fails when Bazel fails, when a target ran no test, when a test
-      printed `skipped:` and the line names none of ALLOWED_SKIPS, or when a module of a group ran no test.
+      printed `skipped:` and the line names none of ALLOWED_SKIPS, or when a module of a group ran no test. CARD_GROUPS
+      (group names split on spaces) limits the run to those groups of the job.
   ci-device.py check
       Fails unless the table is consistent: every job's groups exist, every group is in exactly one job, and every module of
       each device binary is in exactly one group.
@@ -68,8 +69,10 @@ def group_targets(table, name):
     return pairs
 
 
-def job_targets(table, job):
-    return [pair for name in table["jobs"][job] for pair in group_targets(table, name)]
+def job_targets(table, job, only=None):
+    """The targets of the job's groups; with `only` (a list of group names), of those groups alone."""
+    names = [name for name in table["jobs"][job] if only is None or name in only]
+    return [pair for name in names for pair in group_targets(table, name)]
 
 
 def declared_modules(source):
@@ -161,10 +164,10 @@ def disk_cache_flags(event, cache=CACHE_DIR):
     return [f"--disk_cache={cache}/bazel-disk", f"--experimental_disk_cache_gc_max_size={DISK_CACHE_MAX}"]
 
 
-def bazel_command(table, job, flags):
+def bazel_command(table, job, flags, only=None):
     """One invocation for the job, one test at a time (the card is the job's alone, and its ask is the largest group's),
     stopping at the first failed target."""
-    labels = [label for label, _ in job_targets(table, job)]
+    labels = [label for label, _ in job_targets(table, job, only)]
     return ["bazel", "test", "--config=gpu", "--local_test_jobs=1", "--notest_keep_going", *flags, *labels]
 
 
@@ -172,15 +175,19 @@ def run(job):
     table = load_table()
     if job not in table["jobs"]:
         sys.exit(f"ci-device.py: no job {job}; jobs: {', '.join(table['jobs'])}")
+    only = os.environ.get("CARD_GROUPS", "").split() or None
+    unknown = [name for name in only or [] if name not in table["jobs"][job]]
+    if unknown:
+        sys.exit(f"ci-device.py: CARD_GROUPS names groups that are not in {job}: {unknown}")
     flags = disk_cache_flags(os.environ.get("EVENT", "")) + shlex.split(os.environ.get("BAZEL_FLAGS", ""))
-    command = bazel_command(table, job, flags)
+    command = bazel_command(table, job, flags, only)
     print("+ " + shlex.join(command), flush=True)
     status = subprocess.run(command, check=False).returncode
     if status != 0:
         sys.exit(f"ci-device.py: bazel exit {status}")
     found = []
     logs = []
-    for label, modules in job_targets(table, job):
+    for label, modules in job_targets(table, job, only):
         path = log_path(label)
         if not path.is_file():
             found.append(f"{label}: no test log at {path}")

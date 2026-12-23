@@ -61,6 +61,18 @@ The jobs of a CI run:
   only where `/cache` is a writable directory), the repository's store, so the card jobs find the build's outputs and
   compile nothing, and the next run finds them too. A card test is `external` and `no-cache`: no test result enters the
   store or comes from it. A push and a dispatch use no disk cache.
+  On a pull request it also picks the groups to run (`scripts/ci-pick.py`): `changes` finds the newest ancestor of the merge
+  base whose tree is tested (`ci-landed.py --tested-tree`) and lists the paths that differ from it; the picker asks Bazel
+  which group targets depend on them (`rdeps`). A card job with no picked group is skipped, and `device` accepts that skip
+  only when the build job picked none for it. Every group runs for a dispatch, when no tested base is known, when a path is
+  global (the Bazel files, `.bzl` files, toolchain and Cargo files, the CI workflows and scripts, the group table, and
+  `native/`, `rust/kernels/`, `rust/resources/` and `rust/xtask/`, which the native library is built from), when a path
+  is in no package or is the input of no target, and when anything in the pick fails. Documents (`docs/`, `*.md`) pick nothing.
+  The pick is sound because a green run counts as tested only through a base that was tested: a run that skipped groups
+  had a tested base at its start, so by induction the tree is the tested base plus the groups its diff reaches.
+  What Bazel cannot see is not covered: the model artifacts and the golden files that the tests read through the
+  `EUHEDRAL_TEST_*` settings (outside the repository), the driver and the card. A change to them is noticed only by a run
+  that runs everything (a global path, or a dispatch).
 - `card-light`, `card-rco` and `card-draft` run the groups above (`scripts/ci-card.sh JOB` does the steps they share).
 - `device` is the one status to require for the card tests: it fails unless every job above passed.
 - `gate`, `windows`, `gate-ok` and `land-guard` are the Bazel gate and the landing guard, as before.

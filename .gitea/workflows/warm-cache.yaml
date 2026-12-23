@@ -29,18 +29,18 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      ARBITER_ARGS: "--threads 8 --mem 16G"
-      ARBITER_EST: "1800"
+      ARBITER_ARGS: "--threads 8 --mem 8G"
+      ARBITER_EST: "900"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
       - name: Build the workspace for the gate
-        run: bazel build //... --config=ci --local_resources=memory=11264
+        run: bazel build //... --config=ci --local_resources=memory=6144
       - name: Build the device tests
         run: |
           set -euo pipefail
           # shellcheck disable=SC2046 # the labels are words
-          bazel build --config=gpu --local_resources=memory=11264 $(python3 scripts/ci-device.py labels)
+          bazel build --config=gpu --local_resources=memory=4096 $(python3 scripts/ci-device.py labels)
       - name: Shut down Bazel
         if: always()
         run: bazel shutdown
