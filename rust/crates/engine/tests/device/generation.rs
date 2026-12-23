@@ -642,7 +642,7 @@ fn together_with(
     cancel: &[Option<usize>],
     in_pass: Option<(usize, &Arc<EngineRuntime>, u64)>,
 ) -> (Vec<Recording>, Duration) {
-    together_some(
+    let (recordings, _, wall) = together_some(
         runtime,
         prompts,
         speculation,
@@ -650,11 +650,13 @@ fn together_with(
         cancel,
         in_pass,
         CONCURRENT_TOKENS,
-    )
+    );
+    (recordings, wall)
 }
 
 /// [`together_with`] for the requests of a test, each for `tokens` tokens; the engine's other sequences, if it has any,
-/// run requests of their own.
+/// run requests of their own: the greedy decode of `prompts[0]` with the same speculation, whose recordings come
+/// second.
 ///
 /// Every request waits at its first token for the gate, which the test opens once all are admitted (or drops, when it
 /// fails first): while it is shut every sequence of the engine is running a generation, so the request one more than
@@ -667,7 +669,7 @@ fn together_some(
     cancel: &[Option<usize>],
     in_pass: Option<(usize, &Arc<EngineRuntime>, u64)>,
     tokens: u32,
-) -> (Vec<Recording>, Duration) {
+) -> (Vec<Recording>, Vec<Recording>, Duration) {
     let gate = Arc::new(Gate::default());
     // A test that fails before it opens the gate still lets the held requests go.
     let _opening = Opening(Arc::clone(&gate));
@@ -725,10 +727,11 @@ fn together_some(
         .map(|done| done.wait(WAIT).expect("the generation reports"))
         .collect();
     let wall = began.elapsed();
-    for filler in fillers {
-        filler.wait(WAIT).expect("the generation reports");
-    }
-    (recordings, wall)
+    let fillers = fillers
+        .into_iter()
+        .map(|filler| filler.wait(WAIT).expect("the generation reports"))
+        .collect();
+    (recordings, fillers, wall)
 }
 
 #[test]
@@ -917,27 +920,38 @@ fn concurrent_sequences_match_alone() {
         assert!(runtime.pass_statistics().batched > before.batched);
     }
 
-    // One of the four fails (its owner panics at the third admission, the hook that takes whichever request first has
-    // three): that request ends with the failure, and the others' tokens stay what they are alone.
+    // One request fails (its owner panics at the third admission, the hook that takes whichever request first has
+    // three, one of the four or of the engine's other sequences): that one ends with the failure after a prefix of
+    // what it generates alone, and the tokens of every other stay what they are alone.
     runtime.panic_after_admissions_for_tests(3);
-    let (failed, _) = together(&runtime, &prompts, Speculation::Off, &greedy, &[None; SEQUENCES]);
-    let victims: Vec<usize> = (0..SEQUENCES)
-        .filter(|&index| matches!(failed[index].outcome.reason, FinishReason::Failed(_)))
+    let (failed, others, _) = together_some(
+        &runtime,
+        &prompts,
+        Speculation::Off,
+        &greedy,
+        &[None; SEQUENCES],
+        None,
+        CONCURRENT_TOKENS,
+    );
+    let judged: Vec<(&Recording, &Recording)> = failed
+        .iter()
+        .zip(&alone_greedy)
+        .chain(others.iter().map(|other| (other, &alone_greedy[0])))
+        .collect();
+    let victims: Vec<usize> = (0..judged.len())
+        .filter(|&index| matches!(judged[index].0.outcome.reason, FinishReason::Failed(_)))
         .collect();
     assert_eq!(victims.len(), 1, "exactly one request fails, ended with {victims:?}");
-    for (index, recording) in failed.iter().enumerate() {
+    for (index, (recording, alone)) in judged.iter().enumerate() {
         match &recording.outcome.reason {
             FinishReason::Failed(why) => {
                 assert!(why.contains("panicked"), "{why}");
-                assert!(recording.tokens.len() < alone_greedy[index].tokens.len());
-                assert_eq!(recording.tokens, alone_greedy[index].tokens[..recording.tokens.len()]);
+                assert!(recording.tokens.len() < alone.tokens.len());
+                assert_eq!(recording.tokens, alone.tokens[..recording.tokens.len()]);
             }
             other => {
                 assert_eq!(*other, FinishReason::Length, "request {index} next to a failure");
-                assert_eq!(
-                    recording.tokens, alone_greedy[index].tokens,
-                    "request {index} next to a failure"
-                );
+                assert_eq!(recording.tokens, alone.tokens, "request {index} next to a failure");
             }
         }
     }
@@ -1168,13 +1182,15 @@ fn cancel_during_a_disk_read_ends_cleanly() {
 /// On the staged engine, which holds two sequences with projections through the one ring, the greedy tokens of the
 /// short prompt are those of the resident engine (and the same on a second request); then each of two requests'
 /// tokens (the draft layer on when the artifact has one) are what they are alone, and the cancel of one leaves the
-/// other's as they are alone. The waits are bounded.
+/// other's as they are alone. The waits are bounded. This is the only test on the staged engine, so it ends with the
+/// engine's forced close while idle (the close a second stop signal makes in the server), which frees every byte the
+/// engine claimed.
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn staged_sequences_give_the_resident_tokens_alone_and_together_and_survive_a_cancel() {
+fn staged_sequences_give_the_resident_tokens_alone_and_together_and_survive_a_cancel_then_close_forced() {
     let Some(machine) = machine() else { return };
     let reference = resident_reference(&machine);
-    let Some((_card, runtime)) = rig::engine(&machine, Kind::Staged) else {
+    let Some((mut card, runtime)) = rig::engine(&machine, Kind::Staged) else {
         return;
     };
     let eos = tokenizer(&machine.artifact).eos_ids().to_vec();
@@ -1192,6 +1208,17 @@ fn staged_sequences_give_the_resident_tokens_alone_and_together_and_survive_a_ca
         );
     }
     concurrent_through(&machine, &runtime);
+
+    let closer = card.take_engine();
+    let teardown = runtime.teardown();
+    closer
+        .shutdown_forced(runtime)
+        .expect("an idle engine's forced close frees its memory");
+    assert_eq!(
+        teardown.leaked_bytes(),
+        Some(0),
+        "a claim was still held after the forced close"
+    );
 }
 
 /// Four sequences started together on the disk tier, with their draft layer on, each request's tokens are what they
@@ -1233,7 +1260,7 @@ fn concurrent_through(machine: &Machine, runtime: &Arc<EngineRuntime>) {
                     .expect("the generation reports")
             })
             .collect();
-        let (both, _) = together_some(
+        let (both, _, _) = together_some(
             runtime,
             &prompts,
             speculation,
@@ -1261,7 +1288,7 @@ fn concurrent_through(machine: &Machine, runtime: &Arc<EngineRuntime>) {
         // The first request is cancelled at its fourth token; the others run to their end.
         let mut cancel = vec![None; count];
         cancel[0] = Some(4);
-        let (cut, _) = together_some(runtime, &prompts, speculation, &greedy, &cancel, None, STAGED_TOKENS);
+        let (cut, _, _) = together_some(runtime, &prompts, speculation, &greedy, &cancel, None, STAGED_TOKENS);
         assert_eq!(cut[0].outcome.reason, FinishReason::Cancelled, "{speculation:?}");
         assert!(cut[0].tokens.len() >= 4 && cut[0].tokens.len() < STAGED_TOKENS as usize);
         assert_eq!(cut[0].tokens, alone[0].tokens[..cut[0].tokens.len()], "{speculation:?}");
