@@ -14,6 +14,8 @@ use crate::common;
 use crate::linear_gpu::Artifact;
 use crate::typed::{self, Typed};
 
+use crate::linear_gpu::Trellis;
+
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -108,7 +110,7 @@ impl WeightLookup for Described {
 pub struct Model {
     pub weights: Described,
     _buffers: Vec<DeviceBuffer>,
-    _trellis: Vec<crate::linear_gpu::Trellis>,
+    _trellis: Vec<Trellis>,
 }
 
 pub fn upload(library: &Arc<CudaLibrary>, bytes: &[u8]) -> DeviceBuffer {

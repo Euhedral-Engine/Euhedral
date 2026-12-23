@@ -282,12 +282,15 @@ enum Point {
     ChunkAdmitted,
 }
 
+/// The hook of one step, once it is installed.
+type Slot<F> = Arc<Mutex<Option<F>>>;
+
 /// The hooks of the engine are set once, so the engine gets one of each that dispatches to the cell of the step that runs.
 #[derive(Default)]
 struct Hooks {
-    copy: Arc<Mutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>>,
-    reserved: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
-    quantum: Arc<Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>>,
+    copy: Slot<Arc<dyn Fn(bool) + Send + Sync>>,
+    reserved: Slot<Arc<dyn Fn() + Send + Sync>>,
+    quantum: Slot<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 impl Hooks {
