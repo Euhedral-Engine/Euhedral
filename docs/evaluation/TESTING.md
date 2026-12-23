@@ -8,6 +8,20 @@ For toolchain setup and build commands, see [building and testing](../developmen
 `mise run rust-check` adds the layer check, formatting and clippy. A test that reads a file makes it with `tempfile`:
 CI runs every test under Bazel's sandbox, where a crate's own files are not on disk.
 
+### Tests of the real tokenizer
+
+The tests that read Qwen3.8-27B's vocabulary (`rust/crates/tokenizer/tests/real_vocabulary.rs`, `prompt_sizes.rs` and
+`artifact_tokens.rs`, the grammar tests of `api-protocol/src/output_grammar/real_vocabulary.rs` and
+`the_real_tokenizer_passes_the_startup_checks` of the API server) are host tests: they need no card and no artifact.
+They build the artifact's tokenizer section with `encode_tokenizer_section` from `tokenizer.json`,
+`tokenizer_config.json` and `chat_template.jinja`, and the special-token ids of the model's generation config
+(`test_support::qwen_tokenizer_files`).
+
+Under Bazel the three files are inputs of the module (`http_file` rules in `MODULE.bazel`: the public Qwen3.8-27B
+repository on Hugging Face at one commit, each file checked by its sha256), and the test finds them through its
+runfiles; a missing file fails the test. Under Cargo the files are the directory named by `euhedral.qwen.tokenizer-dir`
+(`EUHEDRAL_TEST_QWEN_TOKENIZER_DIR`), for instance the BF16 checkpoint, and a machine without it prints `skipped:`.
+
 ## Device tests
 
 A test that needs the GPU, the native library or a model is marked `#[ignore]` and skips with a message when its
@@ -36,8 +50,9 @@ CI runs the groups with `scripts/ci-device.py` (`run GROUP` runs one group and f
 two measurements that run only when their selector is set, which the script lists, or when a module of the group
 ran no test; `check` fails unless every module of the engine's
 device binary is in exactly one group). The groups keep the tests that load a model together, so an artifact loads
-once per group, and keep the Flash-Next groups apart, because their whole-model tests pin host memory sized from what
-the cgroup has left.
+once per group (the `servers` group is the one test that starts the shipped server binary on the model, sends it a chat
+and a JSON-schema chat, and stops it with SIGTERM), and keep the Flash-Next groups apart, because their whole-model
+tests pin host memory sized from what the cgroup has left.
 
 Stop any serving container before running a device test.
 

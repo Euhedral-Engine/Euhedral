@@ -1,39 +1,20 @@
-//! The prompts at the large sizes, built with the tokenizer of a real artifact: a prompt has the token count asked for
+//! The prompts at the large sizes, built with the tokenizer of Qwen3.8-27B: a prompt has the token count asked for
 //! (a chat prompt at most the target and most of it, a words prompt exactly the target), its ids are what the tokenizer
-//! makes of its text, its digest is the digest of that text, and building it twice gives the same text. Needs
-//! `euhedral.qwen.rco-artifact` (in `~/.config/euhedral/test.properties` or `~/.gradle/gradle.properties`, or `EUHEDRAL_TEST_QWEN_RCO_ARTIFACT`); reads only
-//! the tokenizer section.
-//!
-//! ```text
-//! cargo test -p euhedral-inference-tokenizer --test prompt_sizes -- --ignored
-//! ```
+//! makes of its text, its digest is the digest of that text, and building it twice gives the same text. Under Bazel
+//! the tokenizer files are inputs of the test; under Cargo they are the directory of `euhedral.qwen.tokenizer-dir`.
 
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "a test file: a failed unwrap is the failure"
 )]
-#![allow(
-    clippy::print_stdout,
-    reason = "a test prints its skip line when the machine has no artifact"
-)]
 
-use std::path::PathBuf;
+mod common;
 
+use common::real_tokenizer;
+use euhedral_inference_tokenizer::Tokenizer;
 use euhedral_inference_tokenizer::prompt::words::DEFAULT_SEED;
 use euhedral_inference_tokenizer::prompt::{Prompt, PromptCorpus, chat, sha256_hex};
-use euhedral_inference_tokenizer::{Tokenizer, read_artifact_tokenizer};
-
-const KEY: &str = "euhedral.qwen.rco-artifact";
-
-fn real_tokenizer() -> Option<Tokenizer> {
-    let path = PathBuf::from(test_support::require_property(KEY)?);
-    if !path.is_file() {
-        println!("skipped: {KEY} names no file");
-        return None;
-    }
-    Some(read_artifact_tokenizer(&path).unwrap())
-}
 
 /// What every prompt is, whatever its size: ids that are its text's encoding, and the digest of its text.
 fn assert_consistent(prompt: &Prompt, tokenizer: &Tokenizer, what: &str) {
@@ -50,7 +31,6 @@ fn assert_consistent(prompt: &Prompt, tokenizer: &Tokenizer, what: &str) {
 }
 
 #[test]
-#[ignore = "needs the real RCO artifact (euhedral.qwen.rco-artifact)"]
 fn chat_prompts_fill_most_of_a_large_target_and_are_repeatable() {
     let Some(tokenizer) = real_tokenizer() else { return };
     for target in [128, 2000, 4096, 16384, 32000] {
@@ -80,7 +60,6 @@ fn chat_prompts_fill_most_of_a_large_target_and_are_repeatable() {
 }
 
 #[test]
-#[ignore = "needs the real RCO artifact (euhedral.qwen.rco-artifact)"]
 fn words_prompts_reach_their_target_exactly_and_are_repeatable() {
     let Some(tokenizer) = real_tokenizer() else { return };
     for target in [32, 1024, 4096] {
@@ -93,7 +72,6 @@ fn words_prompts_reach_their_target_exactly_and_are_repeatable() {
 }
 
 #[test]
-#[ignore = "needs the real RCO artifact (euhedral.qwen.rco-artifact)"]
 fn a_words_prompt_of_128000_tokens_reaches_its_target_and_is_repeatable() {
     let Some(tokenizer) = real_tokenizer() else { return };
     let prompt = PromptCorpus::Words

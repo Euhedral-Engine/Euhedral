@@ -53,11 +53,7 @@ GROUPS = {
         ("//rust/crates/quantization:kernels_gpu_test", None),
     ],
     "servers": [
-        ("//rust/crates/api-server:engine_constraint_device_test", None),
-        ("//rust/crates/api-server:engine_device_test", None),
         ("//rust/crates/server:engine_device_test", None),
-        ("//rust/crates/tokenizer:prompt_sizes_test", None),
-        ("//rust/crates/tokenizer:real_vocabulary_test", None),
     ],
     "engine-rig": [
         ("//rust/crates/engine:staging_plan_device_test", None),

@@ -1,27 +1,17 @@
-//! The tokenizer's behaviour on the real vocabulary of an artifact: text round-trips, every control token encodes to
-//! its own single id, encoding is repeatable and a split character is held back. Needs `euhedral.qwen.rco-artifact`
-//! (in `~/.config/euhedral/test.properties` or `~/.gradle/gradle.properties`, or `EUHEDRAL_TEST_QWEN_RCO_ARTIFACT`); reads only the header, the footer and the
-//! tokenizer body, never a payload.
-//!
-//! ```text
-//! cargo test -p euhedral-inference-tokenizer -- --ignored
-//! ```
+//! The tokenizer's behaviour on the real vocabulary of Qwen3.8-27B: text round-trips, every control token encodes to
+//! its own single id, encoding is repeatable and a split character is held back. Under Bazel the tokenizer files are
+//! inputs of the test; under Cargo they are the directory of `euhedral.qwen.tokenizer-dir`.
 
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "a test file: a failed unwrap is the failure"
 )]
-#![allow(
-    clippy::print_stdout,
-    reason = "a test prints its skip line when the machine has no artifact"
-)]
 
-use std::path::PathBuf;
+mod common;
 
-use euhedral_inference_tokenizer::{Tokenizer, read_artifact_tokenizer};
-
-const KEY: &str = "euhedral.qwen.rco-artifact";
+use common::real_tokenizer;
+use euhedral_inference_tokenizer::Tokenizer;
 
 /// Text of every kind the engine meets: multilingual, emoji, no-break spaces, runs of whitespace, control
 /// characters, numbers, contractions and the chat markers spelled out.
@@ -44,18 +34,7 @@ const TEXTS: [&str; 16] = [
     "tab\there\u{2028}separator\u{3000}ideographic space",
 ];
 
-/// The artifact's tokenizer, or `None` (with a skip line) when the machine has no artifact.
-fn real_tokenizer() -> Option<Tokenizer> {
-    let path = PathBuf::from(test_support::require_property(KEY)?);
-    if !path.is_file() {
-        println!("skipped: {KEY} names no file");
-        return None;
-    }
-    Some(read_artifact_tokenizer(&path).unwrap())
-}
-
 #[test]
-#[ignore = "needs the real RCO artifact (euhedral.qwen.rco-artifact)"]
 fn text_of_every_kind_round_trips() {
     let Some(tokenizer) = real_tokenizer() else { return };
     for text in TEXTS {
@@ -76,7 +55,6 @@ fn text_of_every_kind_round_trips() {
 }
 
 #[test]
-#[ignore = "needs the real RCO artifact (euhedral.qwen.rco-artifact)"]
 fn each_control_token_encodes_to_its_single_id() {
     let Some(tokenizer) = real_tokenizer() else { return };
     let mut seen = 0;
@@ -107,7 +85,6 @@ fn each_control_token_encodes_to_its_single_id() {
 }
 
 #[test]
-#[ignore = "needs the real RCO artifact (euhedral.qwen.rco-artifact)"]
 fn encoding_is_the_same_on_a_second_call() {
     let Some(tokenizer) = real_tokenizer() else { return };
     for text in TEXTS {
@@ -127,7 +104,6 @@ fn single_byte_token(tokenizer: &Tokenizer, byte: u8) -> u32 {
 }
 
 #[test]
-#[ignore = "needs the real RCO artifact (euhedral.qwen.rco-artifact)"]
 fn a_character_split_over_tokens_is_held_back_until_complete() {
     let Some(tokenizer) = real_tokenizer() else { return };
     let emoji = "😀";

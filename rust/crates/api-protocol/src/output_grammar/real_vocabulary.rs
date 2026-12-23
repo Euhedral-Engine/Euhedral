@@ -1,6 +1,6 @@
-//! The grammar matcher over the real Qwen vocabulary: the checkpoint tokenizer's token bytes and end tokens, a
-//! logits row as wide as the model's. Needs `euhedral.qwen.tokenizer-dir` (in `~/.config/euhedral/test.properties` or `~/.gradle/gradle.properties`, or
-//! `EUHEDRAL_TEST_QWEN_TOKENIZER_DIR`); each test is skipped, with a line `--nocapture` shows, without it.
+//! The grammar matcher over the real Qwen vocabulary: the tokenizer's token bytes and end tokens, a logits row as wide
+//! as the model's. Under Bazel the tokenizer files are inputs of the test; under Cargo they are the directory of
+//! `euhedral.qwen.tokenizer-dir`, and each test is skipped, with a line `--nocapture` shows, without it.
 
 #![allow(
     clippy::unwrap_used,
@@ -9,21 +9,20 @@
     reason = "a test file: a failed unwrap is the failure, and a fixture is read with blocking I/O"
 )]
 
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::str::from_utf8;
 use std::sync::OnceLock;
 
-use euhedral_inference_edrl::{FOOTER_BYTES, TOKENIZER_ENTRIES, TokenizerFooter, TokenizerSection};
+use euhedral_inference_edrl::{
+    FOOTER_BYTES, TokenizerFooter, TokenizerSection, TokenizerTexts, encode_tokenizer_section,
+};
 use euhedral_inference_tokenizer::Tokenizer;
 use serde_json::Value;
+use test_support::{QWEN_SPECIAL_TOKENS, QwenTokenizerFiles, qwen_tokenizer_files};
 
 use super::{GrammarChecker, GrammarMatcher, end_ids, token_bytes};
 
-const KEY: &str = "euhedral.qwen.tokenizer-dir";
 /// The width of the model's logits row, past the tokenizer's own IDs.
 const VOCABULARY: usize = 248_320;
-const SPECIAL_TOKEN_KEYS: [&str; 3] = ["bos_token_id", "eos_token_id", "pad_token_id"];
 const PERSON: &str = r#"{"type":"object","properties":{
   "name":{"type":"string","minLength":1,"maxLength":12},
   "age":{"type":"integer","minimum":0,"maximum":150},
@@ -54,48 +53,26 @@ impl Fixture {
     }
 }
 
-/// The checkpoint's tokenizer packaged as the artifact's tokenizer section, as a loader reads a
-/// checkpoint directory: the generation config's special-token IDs only.
-fn load(directory: &Path) -> Tokenizer {
-    let read = |name: &str| fs::read(directory.join(name)).unwrap_or_else(|_| panic!("the checkpoint has {name}"));
-    let generation: Value = serde_json::from_slice(&read("generation_config.json")).unwrap();
-    let special: serde_json::Map<String, Value> = SPECIAL_TOKEN_KEYS
-        .iter()
-        .filter_map(|key| generation.get(*key).map(|value| ((*key).to_owned(), value.clone())))
-        .collect();
-    let contents = [
-        read("tokenizer.json"),
-        read("tokenizer_config.json"),
-        b"{{ template }}".to_vec(),
-        serde_json::to_vec(&special).unwrap(),
-    ];
-    let mut body = i32::try_from(contents.len()).unwrap().to_be_bytes().to_vec();
-    for (name, data) in TOKENIZER_ENTRIES.iter().zip(&contents) {
-        body.extend(i32::try_from(name.len()).unwrap().to_be_bytes());
-        body.extend(name.as_bytes());
-        body.extend(i32::try_from(data.len()).unwrap().to_be_bytes());
-        body.extend(data);
-    }
-    let mut footer = i64::try_from(body.len()).unwrap().to_be_bytes().to_vec();
-    footer.extend(crc32fast::hash(&body).to_be_bytes());
-    footer.extend(1i32.to_be_bytes());
-    footer.extend(b"EDRLTOKN");
-    let footer: [u8; FOOTER_BYTES] = footer.try_into().unwrap();
-    let footer = TokenizerFooter::parse(&footer).unwrap().unwrap();
-    Tokenizer::from_section(&TokenizerSection::parse(body, &footer).unwrap()).unwrap()
+/// Qwen3.8-27B's tokenizer packaged as the artifact's tokenizer section is.
+fn load(files: &QwenTokenizerFiles) -> Tokenizer {
+    let bytes = encode_tokenizer_section(&TokenizerTexts {
+        tokenizer: &files.tokenizer,
+        tokenizer_config: &files.tokenizer_config,
+        chat_template: &files.chat_template,
+        special_tokens: QWEN_SPECIAL_TOKENS,
+    })
+    .unwrap();
+    let (body, footer) = bytes.split_at(bytes.len() - FOOTER_BYTES);
+    let footer = TokenizerFooter::parse(footer.try_into().unwrap()).unwrap().unwrap();
+    Tokenizer::from_section(&TokenizerSection::parse(body.to_vec(), &footer).unwrap()).unwrap()
 }
 
-/// The shared fixture, or `None` (with a skip line) on a machine without the checkpoint's tokenizer.
+/// The shared fixture, or `None` (with a skip line) on a Cargo run of a machine without the tokenizer files.
 fn fixture() -> Option<&'static Fixture> {
     static FIXTURE: OnceLock<Option<Fixture>> = OnceLock::new();
     FIXTURE
         .get_or_init(|| {
-            let directory = PathBuf::from(test_support::require_property(KEY)?);
-            if !directory.join("tokenizer.json").is_file() {
-                println!("skipped: {KEY} names no checkpoint");
-                return None;
-            }
-            let tokenizer = load(&directory);
+            let tokenizer = load(&qwen_tokenizer_files().expect("the tokenizer files")?);
             let table = token_bytes(&tokenizer, VOCABULARY);
             let ends = end_ids(&tokenizer);
             Some(Fixture { tokenizer, table, ends })

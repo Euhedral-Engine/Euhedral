@@ -1,5 +1,5 @@
 {
-  "checksum": "1ba2dfb91c46d4d1d22965101edf5de87304b7106ae6b716058aa076d5993238",
+  "checksum": "0985e637f66040d1e4df0be54989fd73bb355fdaa3d99b233c8dfe8f430c76e3",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -2666,10 +2666,6 @@
         ],
         "deps_dev": [
           {
-            "id": "crc32fast 1.5.3",
-            "target": "crc32fast"
-          },
-          {
             "id": "serde_json 1.0.154",
             "target": "serde_json"
           }
@@ -3359,6 +3355,10 @@
           }
         },
         "deps_dev": [
+          {
+            "id": "serde_json 1.0.154",
+            "target": "serde_json"
+          },
           {
             "id": "tempfile 3.27.0",
             "target": "tempfile"
