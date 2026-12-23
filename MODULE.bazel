@@ -25,11 +25,11 @@ local_path_override(
 # own. The Windows VM of CI and GitHub's ARM run cannot reach the registry, so the root takes the same source from the
 # commit (a root-only override: a module that takes this one ignores it). The crate_universe below still resolves
 # the RustEE crates of Cargo.lock, but nothing refers to them: the targets use @euhedral_rustee.
-bazel_dep(name = "euhedral_rustee", version = "0.0.0-20261220193817+81e60de71b7d")
+bazel_dep(name = "euhedral_rustee", version = "0.0.0-20261223054516+14809d6647aa")
 git_override(
     module_name = "euhedral_rustee",
     remote = "https://github.com/Euhedral-Engine/RustEE.git",
-    commit = "81e60de71b7d7b52b297243bfe30553621011f6d",
+    commit = "14809d6647aa9e89665914ba6d37bb5a5aef60c9",
 )
 
 bazel_dep(name = "platforms", version = "1.1.0")
