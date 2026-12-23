@@ -1,4 +1,4 @@
-//! Cancelling a generation on a GPU. The tests are `#[ignore]`d and run locally, one at a time (each loads the 12 GB
+//! Cancelling a generation on a GPU. The tests are `#[ignore]`d and run locally, on the shared engines of the rig (an engine loads the 12 GB
 //! artifact), through the system arbiter:
 //! `system-run --gpu shared:16 --mem 24G --est 300 --who <name> -- cargo test -p euhedral-inference-engine --test device -- --ignored cancel::`.
 //!

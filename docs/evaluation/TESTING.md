@@ -32,9 +32,8 @@ each. The settings above reach them through the environment of the command (`EUH
 bazel test --config=gpu //rust/crates/engine:device_test --test_arg=cancel::
 ```
 
-CI runs the groups with `scripts/ci-device.py` (`run GROUP` runs one group and fails when a test skipped or when a module of the group
-ran no test; `check` fails unless every module of the engine's
-device binary is in exactly one group). The groups keep the tests that load a model together, so an artifact loads
+CI runs the groups with `scripts/ci-device.py` (`run GROUP` runs one group and fails when a test skipped or when a module of the group ran no test; `check` fails unless every module of the
+engine's device binary is in exactly one group). The groups keep the tests that load a model together, so an artifact loads
 once per group, and keep the Flash-Next groups apart, because their whole-model tests pin host memory sized from what
 the cgroup has left.
 

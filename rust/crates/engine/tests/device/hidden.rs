@@ -1,5 +1,5 @@
 //! Hidden rows on a GPU: a generation hands the post-final-norm hidden state of every row it runs to a sink, with the
-//! logits of the rows that select. The tests are `#[ignore]`d and run locally, one at a time (each loads the 12 GB
+//! logits of the rows that select. The tests are `#[ignore]`d and run locally, on the shared engines of the rig (an engine loads the 12 GB
 //! artifact), through the system arbiter:
 //! `system-run --gpu shared:14 --mem 24G --est 300 --who <name> -- cargo test -p euhedral-inference-engine --test device -- --ignored hidden::`.
 //!
@@ -25,8 +25,8 @@ use crate::rig::{self, Gate, WAIT, machine};
 
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
-    CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, HiddenSink, QuantumEvent,
-    Speculation,
+    AdmissionError, CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, HiddenSink,
+    QuantumEvent, Speculation,
 };
 use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
@@ -404,6 +404,25 @@ fn sampled_tokens_are_the_same_with_the_sink_on_and_off() {
         assert_eq!(rows, 100 + 23, "{name}: a row for every prompt token and every decode");
         println!("{name}: {} tokens equal", on.tokens.len());
     }
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library and the RCO artifact"]
+fn a_request_that_speculates_is_refused() {
+    let Some(machine) = machine() else { return };
+    let (_card, runtime) = rig::resident(&machine);
+
+    let done = Handoff::new();
+    let refused = runtime.generate_hidden(
+        request(&prompt(8), 4, Speculation::Artifact, greedy(), &done),
+        Collector {
+            hold: None,
+            heard: Vec::new(),
+            done: None,
+        },
+        CancelHandle::default(),
+    );
+    assert_eq!(refused.unwrap_err(), AdmissionError::HiddenWithSpeculation);
 }
 
 #[test]

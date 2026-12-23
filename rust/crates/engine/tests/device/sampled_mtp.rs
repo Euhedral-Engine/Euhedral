@@ -1,5 +1,5 @@
 //! Sampled requests that speculate on a GPU: with the artifact's draft layer, a request's tokens for a seed are the
-//! tokens it has without speculation. The tests are `#[ignore]`d and run locally, one at a time (each loads the 12 GB
+//! tokens it has without speculation. The tests are `#[ignore]`d and run locally, on the shared engines of the rig (an engine loads the 12 GB
 //! artifact), through the system arbiter:
 //! `system-run --gpu shared:16 --mem 24G --est 600 --who <name> -- cargo test -p euhedral-inference-engine --test device -- --ignored sampled_mtp::`.
 //!

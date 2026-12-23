@@ -1,5 +1,5 @@
 //! Greedy and sampled generation on a GPU: the sequence's accounting, stops, cancellation, concurrency and staging. The
-//! tests are `#[ignore]`d. Each loads the 12 GB artifact, so a run is queued on the card.
+//! tests are `#[ignore]`d and share the rig's three engines, each of which loads the 12 GB artifact.
 //!
 //! The prompt is a chat prompt's token ids, [`CHAT_PROMPT`]. The tokens a test expects are the engine's own greedy
 //! tokens for that prompt, taken first on the engine under test.
@@ -991,7 +991,7 @@ fn disk_backed_weights_compute_what_host_backed_ones_do() {
 /// the disk reader) proves the close came while one was in flight.
 #[test]
 #[ignore = "needs a GPU, the native library, the RCO artifact and the prompt"]
-fn closing_the_disk_tier_engine_with_a_request_decoding_ends_within_its_bound() {
+fn closing_the_disk_tier_engine_with_a_request_decoding_ends_and_closes() {
     let Some(machine) = machine() else { return };
     let reference = resident_reference(&machine);
     let Some((mut card, runtime)) = rig::engine(&machine, Kind::Disk) else {
@@ -1006,7 +1006,7 @@ fn closing_the_disk_tier_engine_with_a_request_decoding_ends_within_its_bound() 
         .expect("the request decodes before the close");
     let closing = Instant::now();
     closer
-        .shutdown_within(runtime, Duration::from_secs(120))
+        .shutdown_within(runtime, WAIT)
         .expect("the engine closes within its bound");
     println!("the close took {:?}", closing.elapsed());
     let outcome = watcher
