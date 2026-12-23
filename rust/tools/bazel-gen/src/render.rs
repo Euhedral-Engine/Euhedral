@@ -59,6 +59,7 @@ const TOKENIZER_TESTS: &[(&str, &str)] = &[
     ("euhedral-inference-tokenizer", "artifact_tokens"),
     ("euhedral-inference-tokenizer", "prompt_sizes"),
     ("euhedral-inference-tokenizer", "real_vocabulary"),
+    ("euhedral-inference-server", "engine_device"),
 ];
 
 /// The tests with host tests and `#[ignore]`d device tests in one file: (package, test). The gate runs the test as is; the

@@ -154,7 +154,6 @@ rust_test(
         [
             "tests/artifact_tokens.rs",
             "tests/*/**/*.rs",
-            "tests/common.rs",
         ],
         allow_empty = True,
     ),
@@ -208,60 +207,6 @@ rust_test(
     srcs = glob(
         [
             "tests/chat_template_source.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    version = "0.1.0",
-)
-
-rust_test(
-    name = "common_test",
-    compile_data = glob(
-        [
-            "tests/**",
-            "src/**",
-            "Cargo.toml",
-            "README.md",
-        ],
-        exclude = ["tests/**/*.rs", "src/**/*.rs"],
-        allow_empty = True,
-    ) + [
-        "//rust:resources/bench/chat-corpus-v1-document.md",
-    ],
-    crate_name = "common",
-    crate_root = "tests/common.rs",
-    data = glob(
-        [
-            "tests/**",
-            "src/**",
-            "Cargo.toml",
-            "README.md",
-        ],
-        exclude = ["tests/**/*.rs", "src/**/*.rs"],
-        allow_empty = True,
-    ),
-    deps = [
-        ":euhedral_inference_tokenizer",
-        "//rust/crates/edrl:euhedral_inference_edrl",
-        "//rust/crates/runtime:euhedral_inference_runtime",
-        "//rust/crates/test-support:test_support",
-        "@e//:crc32fast",
-        "@e//:serde",
-        "@e//:serde_json",
-        "@e//:sha2",
-        "@e//:thiserror",
-        "@e//:tokenizers",
-    ],
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_MANIFEST_DIR": "rust/crates/tokenizer",
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/common.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,
@@ -326,7 +271,6 @@ rust_test(
         [
             "tests/prompt_sizes.rs",
             "tests/*/**/*.rs",
-            "tests/common.rs",
         ],
         allow_empty = True,
     ),
@@ -390,7 +334,6 @@ rust_test(
         [
             "tests/real_vocabulary.rs",
             "tests/*/**/*.rs",
-            "tests/common.rs",
         ],
         allow_empty = True,
     ),

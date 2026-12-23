@@ -3,9 +3,7 @@ use std::io::Write;
 
 use euhedral_inference_runtime::Handoff;
 
-use euhedral_inference_edrl::{
-    FOOTER_BYTES, TOKENIZER_ENTRIES, TokenizerFooter, TokenizerTexts, encode_tokenizer_section,
-};
+use euhedral_inference_edrl::{FOOTER_BYTES, TOKENIZER_ENTRIES, TokenizerFooter, TokenizerSection, TokenizerTexts};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 use test_support::{QWEN_SPECIAL_TOKENS, qwen_tokenizer_files};
@@ -130,18 +128,13 @@ fn the_real_tokenizer_passes_the_startup_checks() {
     let Some(files) = qwen_tokenizer_files().expect("the tokenizer files") else {
         return;
     };
-    let bytes = encode_tokenizer_section(&TokenizerTexts {
+    let section = TokenizerSection::from_texts(&TokenizerTexts {
         tokenizer: &files.tokenizer,
         tokenizer_config: &files.tokenizer_config,
         chat_template: &files.chat_template,
         special_tokens: QWEN_SPECIAL_TOKENS,
     })
     .expect("a section");
-    let (body, footer) = bytes.split_at(bytes.len() - FOOTER_BYTES);
-    let footer = TokenizerFooter::parse(footer.try_into().expect("the footer's size"))
-        .expect("a footer")
-        .expect("the magic");
-    let section = TokenizerSection::parse(body.to_vec(), &footer).expect("a section");
     if let Err(error) = checked_tokenizer(&section) {
         panic!("the real tokenizer is refused: {error}");
     }

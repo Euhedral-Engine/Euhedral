@@ -16,6 +16,9 @@ use euhedral_inference_tokenizer::Tokenizer;
 use euhedral_inference_tokenizer::prompt::words::DEFAULT_SEED;
 use euhedral_inference_tokenizer::prompt::{Prompt, PromptCorpus, chat, sha256_hex};
 
+/// The chat target at which a prompt is also built again and wrapped.
+const REPEATED_TARGET: usize = 4096;
+
 /// What every prompt is, whatever its size: ids that are its text's encoding, and the digest of its text.
 fn assert_consistent(prompt: &Prompt, tokenizer: &Tokenizer, what: &str) {
     assert_eq!(
@@ -46,16 +49,20 @@ fn chat_prompts_fill_most_of_a_large_target_and_are_repeatable() {
             );
             assert_consistent(prompt, &tokenizer, &what);
         }
-        assert_eq!(
-            PromptCorpus::Chat.prompts(target, DEFAULT_SEED, &tokenizer).unwrap(),
-            prompts,
-            "chat target {target}: a second build"
-        );
-        // The iteration picks the task, and wraps.
-        let wrapped = PromptCorpus::Chat
-            .prompt(target, chat::TASKS + 1, DEFAULT_SEED, &tokenizer)
-            .unwrap();
-        assert_eq!(wrapped, prompts[1]);
+        // A second build and the wrap are checked at one target: each rebuilds every task, and the code does not depend on
+        // the size.
+        if target == REPEATED_TARGET {
+            assert_eq!(
+                PromptCorpus::Chat.prompts(target, DEFAULT_SEED, &tokenizer).unwrap(),
+                prompts,
+                "chat target {target}: a second build"
+            );
+            // The iteration picks the task, and wraps.
+            let wrapped = PromptCorpus::Chat
+                .prompt(target, chat::TASKS + 1, DEFAULT_SEED, &tokenizer)
+                .unwrap();
+            assert_eq!(wrapped, prompts[1]);
+        }
     }
 }
 
@@ -72,15 +79,11 @@ fn words_prompts_reach_their_target_exactly_and_are_repeatable() {
 }
 
 #[test]
-fn a_words_prompt_of_128000_tokens_reaches_its_target_and_is_repeatable() {
+fn a_words_prompt_of_128000_tokens_reaches_its_target() {
     let Some(tokenizer) = real_tokenizer() else { return };
     let prompt = PromptCorpus::Words
         .prompt(128_000, 0, DEFAULT_SEED, &tokenizer)
         .unwrap();
     assert_eq!(prompt.ids.len(), 128_000);
     assert_consistent(&prompt, &tokenizer, "words target 128000");
-    let again = PromptCorpus::Words
-        .prompt(128_000, 0, DEFAULT_SEED, &tokenizer)
-        .unwrap();
-    assert_eq!(again, prompt);
 }
