@@ -45,7 +45,7 @@ To run one group by hand, run its target: `bazel test --config=gpu //rust/crates
 | Job | Groups | Card | Host |
 | --- | --- | --- | --- |
 | `card-light` | kernels, quantization, engine-rig | 5.5 GB | 12 GB |
-| `card-rco` | engine-small, engine-shared, engine-lifecycle, engine-prefix | 23.5 GB | 13 GB |
+| `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 23.5 GB | 13 GB |
 | `card-draft` | engine-draft, engine-cuts, servers | 19.5 GB | 9 GB |
 
 A job asks for the card and the memory once. The card ask is the largest peak measured on the card plus 1.5 GB; the host
@@ -102,6 +102,11 @@ The generation, cancel, hidden, constraint and sampled-speculation tests share t
 (resident with as many sequences as its 15 GiB budget holds, at least four; staged with two; the disk tier with
 four), because the harness keeps an engine for the next test whose settings and library are the same. A test that
 must change the engine for good (turning graphs off, a forced close) takes it out of the harness and closes it itself.
+
+The harness keeps one engine per binary run, so the grouping sets the number of engine starts. One run of all five
+modules took 323 s with 5 loads (peaks 12.84 GB host, 15.28 GB card). The five stay in two groups, `generation` alone
+(`engine-big`: 4 loads, 197 s measured on its branch) and the other four (`engine-small`: 2 loads, 105 s), about 302 s,
+because the one run was not shorter; the pass over every group measures the two again.
 
 Stop any serving container before running a device test.
 

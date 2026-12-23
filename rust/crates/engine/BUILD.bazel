@@ -1144,7 +1144,10 @@ sh_test(
     name = "device_engine_small_test",
     args = [
         "$(rlocationpath :device_test)",
-        "reserve::",
+        "cancel::",
+        "constraint::",
+        "hidden::",
+        "sampled_mtp::",
     ],
     data = [":device_test"],
     srcs = ["tests/device_group.sh"],
@@ -1155,16 +1158,12 @@ sh_test(
     ],
 )
 
-# The card group engine-shared: the device test above on its modules, as one target of one `bazel test` per job.
+# The card group engine-big: the device test above on its modules, as one target of one `bazel test` per job.
 sh_test(
-    name = "device_engine_shared_test",
+    name = "device_engine_big_test",
     args = [
         "$(rlocationpath :device_test)",
-        "cancel::",
-        "constraint::",
         "generation::",
-        "hidden::",
-        "sampled_mtp::",
     ],
     data = [":device_test"],
     srcs = ["tests/device_group.sh"],
@@ -1183,6 +1182,7 @@ sh_test(
         "capture_fault::",
         "composite::",
         "loader::",
+        "reserve::",
     ],
     data = [":device_test"],
     srcs = ["tests/device_group.sh"],
