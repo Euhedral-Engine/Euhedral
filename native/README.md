@@ -158,7 +158,7 @@ The device tests take the library and the images from the build (`EUHEDRAL_TEST_
 the source digest, the compiler version and the target, and refuses a set that differs in any of them, or lacks a
 module, with an error naming both values. The shipped engine always compiles at start. One test
 (`the_prebuilt_images_hold_the_kernels_the_product_compiles`) compiles through the product's path and compares the
-kernels with the images'. The 7 modules of the quantization crate are not in the catalog and still compile.
+kernels with the images'. The engine test `greedy_tokens_with_prebuilt_kernel_images_equal_those_of_compiled_kernels` generates the same 128 tokens both ways; on the RTX 5090 with the 27B NVFP4 artifact the engine started in 21.4 s with images and 130.0 s compiling (peak 16.8 GB of host memory, 12.7 GB on the card). The 7 modules of the quantization crate are not in the catalog and still compile.
 
 `//native/bazel:pdl_wait_test` and `//native/bazel:products_test` run the host tests `test_pdl_wait.py` and
 `test_products.py` (Python 3 from the machine's PATH).
