@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use euhedral_graph::LaneId;
 use euhedral_inference_cuda::lanes::{LaneTable, open_device, open_lane_set};
 use euhedral_inference_cuda::launch::load::KernelTable;
-use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, HostWeightsArena, PinnedBuffer, PinnedPool};
+use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, HostWeightsArena, PinnedBuffer, PinnedPool, ProcessMemory};
 
 /// Held by each test that allocates device buffers: `DeviceBuffer::live_bytes` counts the whole process, so no other test
 /// of this binary may allocate or free one while a test reads it.
@@ -140,6 +140,34 @@ fn live_bytes_follow_this_process_buffers_from_allocation_to_free() {
         base,
         "the stream-ordered free returns the count to where it was"
     );
+}
+
+#[test]
+#[ignore = "needs a GPU, the native library and the driver's NVML"]
+fn process_memory_follows_this_process_allocations_from_allocation_to_free() {
+    const SIZE: usize = 64 << 20;
+    let Some(library) = library() else { return };
+    let _only = exclusive_device_buffers();
+    let memory = ProcessMemory::open().expect("NVML opens");
+    let plain = DeviceBuffer::alloc(&library, SIZE).expect("device allocation");
+    let held = memory
+        .device_bytes()
+        .expect("this process is listed once it has a context");
+    assert!(held >= SIZE as u64, "the process holds its buffer: {held} bytes");
+
+    let second = DeviceBuffer::alloc(&library, SIZE).expect("device allocation");
+    let raised = memory.device_bytes().expect("listed");
+    assert!(
+        raised >= held + SIZE as u64,
+        "a second buffer raises the process's bytes by its size: {held} to {raised}"
+    );
+    drop(second);
+    let lowered = memory.device_bytes().expect("listed");
+    assert!(
+        lowered + SIZE as u64 <= raised,
+        "freeing it lowers them by its size: {raised} to {lowered}"
+    );
+    drop(plain);
 }
 
 #[test]
