@@ -472,11 +472,11 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # Measured over the last 12 runs: 14.15 GB on the card (above the old ask of 13.5), 4.61 GB of host memory at most (the
-      # old ask was 8 GB, page cache not counted); the ask is 1.3 times the host figure, rounded up, and about 1.06 times the
-      # card. The tests state 2 GB of host memory for the engine's plan: the model fits on the card, and a stated limit
+      # Host memory: 6.02 GB at most over 20 runs, page cache included (the gate's sizing figure); the ask is 1.25 times
+      # that, rounded up to a whole GB: 8 GB. 14.15 GB on the card over the last 12 runs; the card ask is about 1.06 times
+      # that. The tests state 2 GB of host memory for the engine's plan: the model fits on the card, and a stated limit
       # above the memory the job has left is refused at the start.
-      ARBITER_ARGS: "--gpu shared:15 --mem 6G --no-learned-cap"
+      ARBITER_ARGS: "--gpu shared:15 --mem 8G --no-learned-cap"
       ARBITER_EST: "900"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
       # about 40 s with 2.4 GB at most).
@@ -553,10 +553,10 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # Measured since the group was split (4 runs): 9.39 to 10.21 GB of host memory, which is 1.3 times 10.21 rounded up, so
-      # the ask stays; 3.85 GB on the card and a spike of 9.12 GB once (the ask was 6 GB, below it): the ask is the spike with
-      # 10% above. The reduced-model tests start no engine, so no host limit is stated.
-      ARBITER_ARGS: "--gpu shared:10 --mem 14G --no-learned-cap"
+      # Host memory: 12.7 GB at most over 20 runs, page cache included (the gate's sizing figure); the ask is 1.25 times
+      # that, rounded up to a whole GB: 16 GB. 3.85 GB on the card. The reduced-model tests start no engine, so no host
+      # limit is stated.
+      ARBITER_ARGS: "--gpu shared:10 --mem 16G --no-learned-cap"
       ARBITER_EST: "600"
       # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
       # about 40 s with 2.4 GB at most).
