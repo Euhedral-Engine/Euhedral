@@ -169,6 +169,7 @@ rust_test(
         ":bazel-gen",
         "//:BUILD.bazel",
         "//:MODULE.bazel",
+        "//:device_groups",
         "//:mise.toml",
         "//rust/crates/api-protocol:BUILD.bazel",
         "//rust/crates/api-protocol:Cargo.toml",

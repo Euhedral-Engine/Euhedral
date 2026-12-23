@@ -47,20 +47,64 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(ci_device.skip_counts(output), {"skipped: a": 2, "skipped: b": 1})
 
 
-class FilterTest(unittest.TestCase):
-    def test_a_module_is_selected_by_its_name_and_a_suffix_match_outside_the_group_is_skipped(self):
-        every = ["mtp", "prefix_mtp", "sampled_mtp", "state"]
+BIN = "//rust/crates/engine:device_test"
+
+
+def table(jobs, groups):
+    return {"binaries": {BIN: "x"}, "jobs": jobs, "groups": groups}
+
+
+def group(modules):
+    return {"targets": [], "binary": BIN, "modules": modules}
+
+
+class TableTest(unittest.TestCase):
+    def test_a_table_that_partitions_the_modules_has_no_problem(self):
+        found = ci_device.table_problems(
+            table({"a": ["x"], "b": ["y"]}, {"x": group(["m1"]), "y": group(["m2"])}), {BIN: ["m1", "m2"]}
+        )
+        self.assertEqual(found, [])
+
+    def test_a_module_in_no_group_is_a_problem(self):
+        found = ci_device.table_problems(table({"a": ["x"]}, {"x": group(["m1"])}), {BIN: ["m1", "m2"]})
+        self.assertEqual(len(found), 1)
+        self.assertIn("in no group: ['m2']", found[0])
+
+    def test_a_module_in_two_groups_is_a_problem(self):
+        found = ci_device.table_problems(
+            table({"a": ["x", "y"]}, {"x": group(["m1"]), "y": group(["m1"])}), {BIN: ["m1"]}
+        )
+        self.assertEqual(len(found), 1)
+        self.assertIn("m1 of", found[0])
+
+    def test_a_group_in_no_job_or_two_jobs_is_a_problem(self):
+        groups = {"x": group(["m1"]), "y": group(["m2"])}
+        found = ci_device.table_problems(table({"a": ["x"], "b": ["x"]}, groups), {BIN: ["m1", "m2"]})
+        self.assertEqual(len(found), 2)
+
+    def test_a_module_the_binary_does_not_declare_is_a_problem(self):
+        found = ci_device.table_problems(table({"a": ["x"]}, {"x": group(["m1", "gone"])}), {BIN: ["m1"]})
+        self.assertEqual(len(found), 1)
+        self.assertIn("gone", found[0])
+
+
+class LabelTest(unittest.TestCase):
+    def test_a_group_with_a_binary_runs_its_target_after_its_whole_targets(self):
+        t = table({"a": ["x"]}, {"x": {"targets": ["//p:t"], "binary": BIN, "modules": ["m1"]}})
         self.assertEqual(
-            ci_device.filters(["mtp", "prefix_mtp"], every),
-            ["--test_arg=mtp::", "--test_arg=prefix_mtp::", "--test_arg=--skip=sampled_mtp::"],
+            ci_device.job_targets(t, "a"), [("//p:t", None), ("//rust/crates/engine:device_x_test", ["m1"])]
         )
 
-    def test_a_module_that_no_name_ends_with_needs_no_skip(self):
-        self.assertEqual(ci_device.filters(["state"], ["mtp", "state"]), ["--test_arg=state::"])
+    def test_the_command_runs_one_invocation_with_one_test_at_a_time(self):
+        t = table({"a": ["x", "y"]}, {"x": {"targets": ["//p:t"]}, "y": {"targets": ["//q:u"]}})
+        self.assertEqual(
+            ci_device.bazel_command(t, "a", ["--disk_cache=d"]),
+            ["bazel", "test", "--config=gpu", "--local_test_jobs=1", "--notest_keep_going", "--disk_cache=d", "//p:t", "//q:u"],
+        )
 
 
 class GroupTest(unittest.TestCase):
-    def test_every_module_of_the_engine_binary_is_in_exactly_one_engine_group(self):
+    def test_every_module_of_the_engine_binary_is_in_exactly_one_group(self):
         ci_device.check()
 
 

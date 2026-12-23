@@ -40,6 +40,7 @@ fn rule(package: Package, name: &str) -> Result<String, String> {
     let workspace = Workspace {
         packages: Vec::new(),
         lints: Lints::default(),
+        device_groups: Vec::new(),
     };
     let file = package_file(&workspace, &package, &[])?;
     let needle = format!("name = \"{name}\"");
@@ -128,6 +129,7 @@ fn device_table_entry_that_is_not_a_test_of_the_workspace_is_refused() {
     let workspace = Workspace {
         packages: Vec::new(),
         lints: Lints::default(),
+        device_groups: Vec::new(),
     };
     let refusal = files(&workspace).err().unwrap_or_default();
     assert!(refusal.contains("is not a test of the workspace"), "{refusal}");
@@ -150,6 +152,7 @@ fn every_target_takes_the_workspace_lints() -> Result<(), String> {
         lints: workspace_lints(
             "[workspace.lints.clippy]\nunwrap_used = \"warn\"\n[workspace.lints.rust]\nunsafe_code = \"deny\"\n",
         )?,
+        device_groups: Vec::new(),
     };
     let file = package_file(&workspace, &package(true, &[]), &[])?;
     assert!(file.contains("\"unwrap_used\": \"warn\""), "{file}");
@@ -171,6 +174,7 @@ fn package_without_its_own_clippy_configuration_allows_the_no_wait_lints() -> Re
     let workspace = Workspace {
         packages: Vec::new(),
         lints: Lints::default(),
+        device_groups: Vec::new(),
     };
     let mut sample = package(true, &[]);
     sample.no_wait = false;
@@ -271,6 +275,7 @@ fn sde_test_runs_the_package_tests_under_the_emulator_and_is_tagged_sde() -> Res
     let workspace = Workspace {
         packages: Vec::new(),
         lints: Lints::default(),
+        device_groups: Vec::new(),
     };
     let file = package_file(&workspace, &sample, &[])?;
     assert!(
@@ -292,4 +297,56 @@ fn sde_test_runs_the_package_tests_under_the_emulator_and_is_tagged_sde() -> Res
     let other = package_file(&workspace, &package(true, &[]), &[])?;
     assert!(!other.contains("sh_test"), "{other}");
     Ok(())
+}
+
+fn group(name: &str, modules: &[&str]) -> DeviceGroup {
+    DeviceGroup {
+        name: name.to_owned(),
+        dir: "rust/crates/sample".to_owned(),
+        binary: "device_test".to_owned(),
+        modules: modules.iter().map(|module| (*module).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn card_group_runs_the_binary_on_its_modules_and_skips_the_modules_a_filter_would_catch() -> Result<(), String> {
+    let groups = vec![
+        group("engine-a", &["mtp", "state"]),
+        group("engine-b", &["prefix_mtp", "sampled_mtp", "other"]),
+    ];
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: Lints::default(),
+        device_groups: groups,
+    };
+    let file = package_file(&workspace, &with_tests("sample", &["device"]), &[])?;
+    let block = file
+        .split("\n)\n")
+        .find(|block| block.contains("name = \"device_engine_a_test\""))
+        .ok_or_else(|| format!("no group target in:\n{file}"))?;
+    for needle in [
+        "srcs = [\"tests/device_group.sh\"]",
+        "\"$(rlocationpath :device_test)\"",
+        "\"mtp::\"",
+        "\"state::\"",
+        "\"--skip=prefix_mtp::\"",
+        "\"--skip=sampled_mtp::\"",
+        "\"gpu\"",
+        "\"external\"",
+    ] {
+        assert!(block.contains(needle), "{needle} in {block}");
+    }
+    assert!(!block.contains("--skip=other::"), "{block}");
+    Ok(())
+}
+
+#[test]
+fn card_group_of_a_binary_that_is_not_a_test_of_the_workspace_is_refused() {
+    let workspace = Workspace {
+        packages: Vec::new(),
+        lints: Lints::default(),
+        device_groups: vec![group("engine-a", &["mtp"])],
+    };
+    let refusal = files(&workspace).err().unwrap_or_default();
+    assert!(refusal.contains("the card group engine-a"), "{refusal}");
 }

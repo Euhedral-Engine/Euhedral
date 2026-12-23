@@ -1,0 +1,111 @@
+{
+  "binaries": {
+    "//rust/crates/engine:device_test": "rust/crates/engine/tests/device/main.rs"
+  },
+  "jobs": {
+    "card-light": [
+      "kernels",
+      "engine-rig"
+    ],
+    "card-rco": [
+      "engine-small",
+      "engine-big",
+      "engine-lifecycle",
+      "engine-prefix"
+    ],
+    "card-draft": [
+      "engine-draft",
+      "engine-cuts",
+      "servers"
+    ]
+  },
+  "groups": {
+    "kernels": {
+      "targets": [
+        "//rust/crates/cuda:gpu_test",
+        "//rust/crates/cuda:kernels_gpu_test",
+        "//rust/crates/cuda:math_gpu_test",
+        "//rust/crates/quantization:kernels_gpu_test"
+      ]
+    },
+    "servers": {
+      "targets": [
+        "//rust/crates/api-server:engine_constraint_device_test",
+        "//rust/crates/api-server:engine_device_test",
+        "//rust/crates/server:engine_device_test",
+        "//rust/crates/tokenizer:prompt_sizes_test",
+        "//rust/crates/tokenizer:real_vocabulary_test"
+      ]
+    },
+    "engine-rig": {
+      "targets": [
+        "//rust/crates/engine:staging_plan_device_test"
+      ],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "batched",
+        "bf16",
+        "capture",
+        "capture_exact",
+        "flash",
+        "formats",
+        "formats_oracle",
+        "prefix_copy",
+        "retire",
+        "stages",
+        "state"
+      ]
+    },
+    "engine-small": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "constraint",
+        "hidden",
+        "reserve",
+        "sampled_mtp"
+      ]
+    },
+    "engine-big": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "generation"
+      ]
+    },
+    "engine-lifecycle": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "cancel",
+        "capture_fault",
+        "composite",
+        "loader"
+      ]
+    },
+    "engine-prefix": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "mtp",
+        "prefix_mtp",
+        "prefix_restore"
+      ]
+    },
+    "engine-draft": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "dflash2",
+        "prefix_dflash2"
+      ]
+    },
+    "engine-cuts": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "cut_invariance"
+      ]
+    }
+  }
+}

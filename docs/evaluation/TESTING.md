@@ -33,12 +33,42 @@ add its directory to `LD_LIBRARY_PATH`.
 bazel test --config=gpu //rust/crates/engine:device_test --test_arg=cancel::
 ```
 
-CI runs the groups with `scripts/ci-device.py` (`run GROUP` runs one group and fails when a test skipped, except the
-two measurements that run only when their selector is set, which the script lists, or when a module of the group
-ran no test; `check` fails unless every module of the engine's
-device binary is in exactly one group). The groups keep the tests that load a model together, so an artifact loads
-once per group, and keep the Flash-Next groups apart, because their whole-model tests pin host memory sized from what
-the cgroup has left.
+The card tests are in groups, and the groups are in three card jobs. `scripts/ci-device-groups.json` is the one table: each
+job lists its groups, and each group lists the targets it runs whole and, for the engine's device binary, the modules it
+runs. `rust/tools/bazel-gen` reads the table and writes, beside the binary, one test target per group of modules
+(`//rust/crates/engine:device_<group>_test`, the same binary with the group's module filters as arguments);
+`scripts/ci-device.py` reads it too. `ci-device.py run JOB` runs one `bazel test --config=gpu` on every target of the job's
+groups, one test at a time, and fails when a test skipped (except the two measurements that run only when their selector
+is set, which the script lists), when a target ran no test, or when a module of a group ran no test. `check` fails unless
+every module of the engine's device binary is in exactly one group and every group is in exactly one job.
+To run one group by hand, run its target: `bazel test --config=gpu //rust/crates/engine:device_engine_rig_test`.
+
+| Job | Groups | Card | Host |
+| --- | --- | --- | --- |
+| `card-light` | kernels, engine-rig | 4.5 GB | 15 GB |
+| `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 25.5 GB | 30 GB |
+| `card-draft` | engine-draft, engine-cuts, servers | 20.5 GB | 23 GB |
+
+A job asks for the card and the memory once. The asks are the peaks measured on the card and on the host, with the page
+cache that holds the 15.8 GB model file, plus 15%. The groups keep the tests that load a model together, so an artifact
+loads once per group, and keep the Flash-Next groups apart, because their whole-model tests pin host memory sized from what
+the cgroup has left. Inside a job one test runs at a time.
+
+The jobs of a CI run:
+
+- `card-build` builds every card target once, without the card. On a pull request it also makes one Bazel disk folder for
+  the run in the pull-request cache store (`scripts/ci-bazel-store.py`: a random part in the name, refused if it exists),
+  deletes the folders whose marker is older than 24 hours, builds into the folder and prints its size. The three card jobs
+  pass the same `--disk_cache` to every Bazel command, so they find the build's outputs and compile nothing; if the folder
+  is gone they rebuild. A push and a dispatch use no folder.
+- `card-light`, `card-rco` and `card-draft` run the groups above (`scripts/ci-card.sh JOB` does the steps they share).
+- `device` is the one status to require for the card tests: it fails unless every job above passed.
+- `gate`, `windows`, `gate-ok` and `land-guard` are the Bazel gate and the landing guard, as before.
+- `warm-cache` is a separate workflow that a push to an integration branch alone starts. It builds the workspace with
+  `--config=ci` and the card targets with `--config=gpu`, writing the cache server, so a pull request reads what merged.
+  No pull request can start it (`scripts/lint-warm-cache.py`).
+
+The runner cancels a run when one of its jobs fails, so no job exists only to report another job's failure.
 
 Stop any serving container before running a device test.
 

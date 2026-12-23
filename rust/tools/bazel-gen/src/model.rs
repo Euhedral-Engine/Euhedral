@@ -89,6 +89,61 @@ pub(crate) struct Workspace {
     pub packages: Vec<Package>,
     /// The lints every member takes with `[lints] workspace = true`.
     pub lints: Lints,
+    /// The card test groups of `scripts/ci-device-groups.json` that run a binary on some of its modules.
+    pub device_groups: Vec<DeviceGroup>,
+}
+
+/// One card test group that runs one test binary on some of its modules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceGroup {
+    pub name: String,
+    /// The package directory of the binary, from the repository root.
+    pub dir: String,
+    /// The binary's Bazel target name inside its package.
+    pub binary: String,
+    pub modules: Vec<String>,
+}
+
+/// Where the table of card groups is, from the repository root.
+pub(crate) const DEVICE_GROUPS: &str = "scripts/ci-device-groups.json";
+
+/// The groups of the table that name a binary. Fails if the table is not valid JSON of the expected shape.
+pub(crate) fn device_groups(root: &Path) -> Result<Vec<DeviceGroup>, String> {
+    let path = root.join(DEVICE_GROUPS);
+    let text = fs::read_to_string(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let table: Value = serde_json::from_str(&text).map_err(|error| format!("parse {DEVICE_GROUPS}: {error}"))?;
+    parse_device_groups(&table).map_err(|reason| format!("{DEVICE_GROUPS}: {reason}"))
+}
+
+fn parse_device_groups(table: &Value) -> Result<Vec<DeviceGroup>, String> {
+    let groups = table
+        .get("groups")
+        .and_then(Value::as_object)
+        .ok_or("no `groups` object")?;
+    let mut found = Vec::new();
+    for (name, group) in groups {
+        let Some(binary) = group.get("binary") else {
+            continue;
+        };
+        let label = binary.as_str().ok_or_else(|| format!("{name}: `binary` is not text"))?;
+        let (dir, target) = label
+            .strip_prefix("//")
+            .and_then(|rest| rest.split_once(':'))
+            .ok_or_else(|| format!("{name}: `{label}` is not a label of the form //package:target"))?;
+        let modules = group
+            .get("modules")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().map(|module| module.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
+            .ok_or_else(|| format!("{name}: no `modules` list"))?
+            .ok_or_else(|| format!("{name}: a module is not text"))?;
+        found.push(DeviceGroup {
+            name: name.clone(),
+            dir: dir.to_owned(),
+            binary: target.to_owned(),
+            modules,
+        });
+    }
+    Ok(found)
 }
 
 impl Package {
@@ -280,6 +335,7 @@ pub(crate) fn load(metadata: &str, root: &Path) -> Result<Workspace, String> {
     Ok(Workspace {
         packages,
         lints: workspace_lints(&manifest)?,
+        device_groups: Vec::new(),
     })
 }
 
