@@ -36,6 +36,7 @@ signal-hook.workspace = true
 
 [dev-dependencies]
 euhedral-inference-server = { path = ".", features = ["scripted"] }
+serde_json.workspace = true
 tempfile.workspace = true
 test-support = { path = "../test-support" }
 test-host = { path = "../test-host" }

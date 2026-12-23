@@ -43,11 +43,7 @@
     },
     "servers": {
       "targets": [
-        "//rust/crates/api-server:engine_constraint_device_test",
-        "//rust/crates/api-server:engine_device_test",
-        "//rust/crates/server:engine_device_test",
-        "//rust/crates/tokenizer:prompt_sizes_test",
-        "//rust/crates/tokenizer:real_vocabulary_test"
+        "//rust/crates/server:engine_device_test"
       ]
     },
     "engine-rig": {

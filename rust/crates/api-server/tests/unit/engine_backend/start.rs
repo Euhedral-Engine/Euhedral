@@ -1,12 +1,12 @@
 use std::cell::Cell;
 use std::io::Write;
-use std::path::PathBuf;
 
 use euhedral_inference_runtime::Handoff;
 
-use euhedral_inference_edrl::{FOOTER_BYTES, TOKENIZER_ENTRIES, TokenizerFooter};
+use euhedral_inference_edrl::{FOOTER_BYTES, TOKENIZER_ENTRIES, TokenizerFooter, TokenizerSection, TokenizerTexts};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
+use test_support::{QWEN_SPECIAL_TOKENS, qwen_tokenizer_files};
 
 use super::*;
 
@@ -121,24 +121,22 @@ fn control_tokens() -> Vec<&'static str> {
     tokens
 }
 
-/// The real artifact (`euhedral.qwen.rco-artifact`) passes the startup checks; skips without the key.
+/// Qwen3.8-27B's tokenizer files, packaged as the artifact's tokenizer section is, pass the startup checks; skips on a
+/// Cargo run of a machine without the files.
 #[test]
-#[allow(
-    clippy::print_stdout,
-    reason = "a test prints its skip line when the machine has no artifact"
-)]
-fn the_real_artifact_passes_the_startup_checks() {
-    let Some(path) = test_support::require_property("euhedral.qwen.rco-artifact") else {
+fn the_real_tokenizer_passes_the_startup_checks() {
+    let Some(files) = qwen_tokenizer_files().expect("the tokenizer files") else {
         return;
     };
-    let path = PathBuf::from(path);
-    if !path.is_file() {
-        println!("skipped: euhedral.qwen.rco-artifact names no file");
-        return;
-    }
-    let section = read_artifact_section(&path).expect("the artifact's tokenizer section");
+    let section = TokenizerSection::from_texts(&TokenizerTexts {
+        tokenizer: &files.tokenizer,
+        tokenizer_config: &files.tokenizer_config,
+        chat_template: &files.chat_template,
+        special_tokens: QWEN_SPECIAL_TOKENS,
+    })
+    .expect("a section");
     if let Err(error) = checked_tokenizer(&section) {
-        panic!("the real artifact is refused: {error}");
+        panic!("the real tokenizer is refused: {error}");
     }
 }
 

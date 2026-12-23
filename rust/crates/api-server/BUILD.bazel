@@ -85,6 +85,11 @@ rust_test(
     ),
     crate = ":euhedral_inference_api_server",
     crate_features = ["test-support"],
+    data = [
+        "@qwen_tokenizer_json//file",
+        "@qwen_tokenizer_config_json//file",
+        "@qwen_chat_template_jinja//file",
+    ],
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/engine:euhedral_inference_engine",
@@ -96,6 +101,11 @@ rust_test(
         "@euhedral_rustee//euhedral-hardware-utils:euhedral_hardware_utils_cuda_testing",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_JSON": "$(rlocationpath @qwen_tokenizer_json//file)",
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_CONFIG": "$(rlocationpath @qwen_tokenizer_config_json//file)",
+        "EUHEDRAL_TEST_QWEN_CHAT_TEMPLATE": "$(rlocationpath @qwen_chat_template_jinja//file)",
+    },
     lint_config = ":lints",
     tags = ["windows"],
     version = "0.1.0",
@@ -244,146 +254,6 @@ rust_test(
         ],
         allow_empty = True,
     ),
-    version = "0.1.0",
-)
-
-rust_test(
-    name = "engine_constraint_device_test",
-    compile_data = glob(
-        [
-            "tests/**",
-            "src/**",
-            "Cargo.toml",
-            "README.md",
-        ],
-        exclude = ["tests/**/*.rs", "src/**/*.rs"],
-        allow_empty = True,
-    ) + [
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
-    ],
-    crate_features = ["test-support"],
-    crate_name = "engine_constraint_device",
-    crate_root = "tests/engine_constraint_device.rs",
-    data = glob(
-        [
-            "tests/**",
-            "src/**",
-            "Cargo.toml",
-            "README.md",
-        ],
-        exclude = ["tests/**/*.rs", "src/**/*.rs"],
-        allow_empty = True,
-    ),
-    deps = [
-        ":euhedral_inference_api_server",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
-        "//rust/crates/edrl:euhedral_inference_edrl",
-        "//rust/crates/engine:euhedral_inference_engine",
-        "//rust/crates/model:euhedral_inference_model",
-        "//rust/crates/runtime:euhedral_inference_runtime",
-        "//rust/crates/settings:euhedral_inference_settings",
-        "//rust/crates/test-support:test_support",
-        "//rust/crates/tokenizer:euhedral_inference_tokenizer",
-        "@e//:crc32fast",
-        "@e//:log",
-        "@e//:serde_json",
-        "@e//:sha2",
-        "@e//:tempfile",
-        "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
-        "@euhedral_rustee//euhedral-data-structures:euhedral_data_structures_cuda_testing",
-        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
-        "@euhedral_rustee//euhedral-hardware-utils:euhedral_hardware_utils_cuda_testing",
-        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
-        "@euhedral_rustee//euhedral-net:euhedral_net_cuda_testing",
-    ],
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_MANIFEST_DIR": "rust/crates/api-server",
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/engine_constraint_device.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    tags = [
-        "gpu",
-        "external",
-        "no-cache",
-    ],
-    version = "0.1.0",
-)
-
-rust_test(
-    name = "engine_device_test",
-    compile_data = glob(
-        [
-            "tests/**",
-            "src/**",
-            "Cargo.toml",
-            "README.md",
-        ],
-        exclude = ["tests/**/*.rs", "src/**/*.rs"],
-        allow_empty = True,
-    ) + [
-        "//rust/crates/tokenizer:tests/data/qwen-chat-template.jinja",
-    ],
-    crate_features = ["test-support"],
-    crate_name = "engine_device",
-    crate_root = "tests/engine_device.rs",
-    data = glob(
-        [
-            "tests/**",
-            "src/**",
-            "Cargo.toml",
-            "README.md",
-        ],
-        exclude = ["tests/**/*.rs", "src/**/*.rs"],
-        allow_empty = True,
-    ),
-    deps = [
-        ":euhedral_inference_api_server",
-        "//rust/crates/api-protocol:euhedral_inference_api_protocol",
-        "//rust/crates/edrl:euhedral_inference_edrl",
-        "//rust/crates/engine:euhedral_inference_engine",
-        "//rust/crates/model:euhedral_inference_model",
-        "//rust/crates/runtime:euhedral_inference_runtime",
-        "//rust/crates/settings:euhedral_inference_settings",
-        "//rust/crates/test-support:test_support",
-        "//rust/crates/tokenizer:euhedral_inference_tokenizer",
-        "@e//:crc32fast",
-        "@e//:log",
-        "@e//:serde_json",
-        "@e//:sha2",
-        "@e//:tempfile",
-        "@euhedral_rustee//euhedral-core:euhedral_core_cuda_testing",
-        "@euhedral_rustee//euhedral-data-structures:euhedral_data_structures_cuda_testing",
-        "@euhedral_rustee//euhedral-graph:euhedral_graph_cuda_testing",
-        "@euhedral_rustee//euhedral-hardware-utils:euhedral_hardware_utils_cuda_testing",
-        "@euhedral_rustee//euhedral-io:euhedral_io_cuda_testing",
-        "@euhedral_rustee//euhedral-net:euhedral_net_cuda_testing",
-    ],
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_MANIFEST_DIR": "rust/crates/api-server",
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = glob(
-        [
-            "tests/engine_device.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    tags = [
-        "gpu",
-        "external",
-        "no-cache",
-    ],
     version = "0.1.0",
 )
 

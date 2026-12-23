@@ -26,8 +26,6 @@ const EXTRA_DATA: &[(&str, &str, &str)] = &[
 /// selects, and `external`, which the gate's `--config=ci` run leaves out with them (the card and the artifacts are not
 /// in its sandbox).
 const DEVICE_TESTS: &[(&str, &str)] = &[
-    ("euhedral-inference-api-server", "engine_constraint_device"),
-    ("euhedral-inference-api-server", "engine_device"),
     ("euhedral-inference-cuda", "gpu"),
     ("euhedral-inference-cuda", "kernels_gpu"),
     ("euhedral-inference-cuda", "math_gpu"),
@@ -46,8 +44,28 @@ const DEVICE_TESTS: &[(&str, &str)] = &[
     ("euhedral-inference-quantization", "trellis_quantizer_gpu"),
     ("euhedral-inference-quantization", "trellis_range_gpu"),
     ("euhedral-inference-server", "engine_device"),
+];
+
+/// The tokenizer files of Qwen3.8-27B a test reads (`@qwen_*` of `MODULE.bazel`): the variable `test-support` looks the
+/// runfiles path of each file up in, and the label of the file.
+const TOKENIZER_FILES: &[(&str, &str)] = &[
+    ("EUHEDRAL_TEST_QWEN_TOKENIZER_JSON", "@qwen_tokenizer_json//file"),
+    (
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_CONFIG",
+        "@qwen_tokenizer_config_json//file",
+    ),
+    ("EUHEDRAL_TEST_QWEN_CHAT_TEMPLATE", "@qwen_chat_template_jinja//file"),
+];
+
+/// The targets that read the tokenizer files: (package, target), where the target is a test file's name or `unit_test`,
+/// the unit tests of the package's library.
+const TOKENIZER_TESTS: &[(&str, &str)] = &[
+    ("euhedral-inference-api-protocol", "unit_test"),
+    ("euhedral-inference-api-server", "unit_test"),
+    ("euhedral-inference-tokenizer", "artifact_tokens"),
     ("euhedral-inference-tokenizer", "prompt_sizes"),
     ("euhedral-inference-tokenizer", "real_vocabulary"),
+    ("euhedral-inference-server", "engine_device"),
 ];
 
 /// The tests with host tests and `#[ignore]`d device tests in one file: (package, test). The gate runs the test as is; the
@@ -450,6 +468,24 @@ fn root_file(workspace: &Workspace) -> Result<String, String> {
     Ok(out)
 }
 
+fn reads_tokenizer_files(package: &str, target: &str) -> bool {
+    TOKENIZER_TESTS.contains(&(package, target))
+}
+
+fn tokenizer_labels() -> Vec<String> {
+    TOKENIZER_FILES.iter().map(|(_, label)| (*label).to_owned()).collect()
+}
+
+/// The variables that give a test the runfiles path of each tokenizer file.
+fn tokenizer_env() -> Value {
+    Value::Map(
+        TOKENIZER_FILES
+            .iter()
+            .map(|(variable, label)| ((*variable).to_owned(), format!("$(rlocationpath {label})")))
+            .collect(),
+    )
+}
+
 fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]) -> Result<String, String> {
     let mut names = BTreeSet::new();
     let mut claim = |name: &str| -> Result<(), String> {
@@ -539,6 +575,9 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         common(&mut rule);
         rule.text("crate", &format!(":{}", package.lib_name()))
             .set("compile_data", unit_test_files());
+        if reads_tokenizer_files(&package.name, "unit_test") {
+            rule.list("data", tokenizer_labels()).set("env", tokenizer_env());
+        }
         if package.windows_unit {
             rule.list("tags", vec![WINDOWS_TAG.to_owned()]);
         }
@@ -639,6 +678,10 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
                 data.push("@rules_rust//cargo:current_cargo_toolchain".to_owned());
                 layout = true;
             }
+            let tokenizer = reads_tokenizer_files(&package.name, &test.name);
+            if tokenizer {
+                data.extend(tokenizer_labels());
+            }
             for (owner, target, label) in EXTRA_DATA {
                 if *owner == package.name && *target == test.name {
                     data.push((*label).to_owned());
@@ -652,6 +695,9 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
                     plus(Value::Raw(data_files_text.clone()), &outside_labels(Some(&test.name))),
                 )
                 .set("rustc_env", runtime_env(extra));
+            if tokenizer {
+                rule.set("env", tokenizer_env());
+            }
             if layout {
                 // The test reads the real source tree through a data file's symlink (and is empty on Windows).
                 rule.set(

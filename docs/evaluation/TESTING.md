@@ -8,6 +8,20 @@ For toolchain setup and build commands, see [building and testing](../developmen
 `mise run rust-check` adds the layer check, formatting and clippy. A test that reads a file makes it with `tempfile`:
 CI runs every test under Bazel's sandbox, where a crate's own files are not on disk.
 
+### Tests of the real tokenizer
+
+The tests that read Qwen3.8-27B's vocabulary (`rust/crates/tokenizer/tests/real_vocabulary.rs`, `prompt_sizes.rs` and
+`artifact_tokens.rs`, the grammar tests of `api-protocol/src/output_grammar/real_vocabulary.rs` and
+`the_real_tokenizer_passes_the_startup_checks` of the API server) are host tests: they need no card and no artifact.
+They build the artifact's tokenizer section with `encode_tokenizer_section` from `tokenizer.json`,
+`tokenizer_config.json` and `chat_template.jinja`, and the special-token ids of the model's generation config
+(`test_support::qwen_tokenizer_files`).
+
+Under Bazel the three files are inputs of the module (`http_file` rules in `MODULE.bazel`: the public Qwen3.8-27B
+repository on Hugging Face at one commit, each file checked by its sha256), and the test finds them through its
+runfiles; a missing file fails the test. Under Cargo the files are the directory named by `euhedral.qwen.tokenizer-dir`
+(`EUHEDRAL_TEST_QWEN_TOKENIZER_DIR`), for instance the BF16 checkpoint, and a machine without it prints `skipped:`.
+
 ## Device tests
 
 A test that needs the GPU, the native library or a model is marked `#[ignore]` and skips with a message when its
@@ -97,6 +111,12 @@ generator refuses a test file whose tests are all `#[ignore]`d and that is not i
 leave it with no `gpu` tag and no gate. `left_out` holds `trellis_range`, `forward`, and eval's `generate` and
 `reference`, each with its reason there: a checkpoint or a model CI does not hold, or too much run time for what it
 checks.
+
+The `servers` group is one test, `//rust/crates/server:engine_device_test`: it starts the shipped server binary on the model,
+sends it a chat, a JSON-schema chat and a thinking message with a JSON-schema output, and stops it with SIGTERM. It first
+checks that the artifact's tokenizer section is the pinned files, and a failure says to update the pins in `MODULE.bazel`.
+Warm, it took 11.7 s and peaked at 9.82 GB of host memory and 14.12 GB of the card. It is in `card-draft`, which loads the
+second model and has the card to spare for it.
 
 The generation, cancel, hidden, constraint and sampled-speculation tests share three engines of `tests/common/rig.rs`
 (resident with as many sequences as its 15 GiB budget holds, at least four; staged with two; the disk tier with

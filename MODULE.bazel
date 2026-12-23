@@ -93,6 +93,11 @@ crate.annotation_select(
     build_script_env = {"CARGO_MANIFEST_DIR": "external/rules_rust++crate+e__aws-lc-sys-0.47.0"},
     triples = ["x86_64-pc-windows-msvc"],
 )
+# The tokenizer tests encode whole prompts of up to 128,000 tokens: the tokenizers crate is optimised even in a test build.
+crate.annotation(
+    crate = "tokenizers",
+    rustc_flags = ["-Copt-level=3"],
+)
 use_repo(crate, "e")
 
 # RustEE's build files name their third-party crates as @crates//:X. Pointing that hub at this one makes the whole build link one
@@ -118,4 +123,29 @@ filegroup(
     sha256 = "f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0",
     strip_prefix = "sde-external-9.58.0-2025-06-16-lin",
     urls = ["https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz"],
+)
+
+# The tokenizer files of Qwen3.8-27B (Apache-2.0), read by the tokenizer tests: the public repository at one commit, each file
+# checked by its hash. `tokenizer.json` is the vocabulary and merges, the other two the tokenizer's settings and chat template.
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "qwen_tokenizer_json",
+    downloaded_file_path = "tokenizer.json",
+    sha256 = "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+    urls = ["https://huggingface.co/Qwen/Qwen3.8-27B/resolve/8c0b3d30f3ae96f5c7f774de704bf0ada83e422a/tokenizer.json"],
+)
+
+http_file(
+    name = "qwen_tokenizer_config_json",
+    downloaded_file_path = "tokenizer_config.json",
+    sha256 = "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27",
+    urls = ["https://huggingface.co/Qwen/Qwen3.8-27B/resolve/8c0b3d30f3ae96f5c7f774de704bf0ada83e422a/tokenizer_config.json"],
+)
+
+http_file(
+    name = "qwen_chat_template_jinja",
+    downloaded_file_path = "chat_template.jinja",
+    sha256 = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+    urls = ["https://huggingface.co/Qwen/Qwen3.8-27B/resolve/8c0b3d30f3ae96f5c7f774de704bf0ada83e422a/chat_template.jinja"],
 )
