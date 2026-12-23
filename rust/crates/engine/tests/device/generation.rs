@@ -20,13 +20,11 @@
     reason = "no-wait, blocking I/O and waiting calls: a test reads files and waits on hand-offs"
 )]
 
-use std::fs;
 use std::mem;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use crate::rig::{self, Gate, Kind, Machine, WAIT, machine, tokenizer};
+use crate::rig::{self, Gate, Kind, Machine, Opening, WAIT, machine, tokenizer};
 
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
@@ -37,10 +35,7 @@ use euhedral_inference_engine::runtime::stage_ring_for;
 use euhedral_inference_engine::stages::QuantumKind;
 use euhedral_inference_model::sampling::{SamplingConfig, TokenSampler};
 use euhedral_inference_runtime::Handoff;
-
-fn repository_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
-}
+use euhedral_inference_tokenizer::prompt::chat::DOCUMENT;
 
 /// A prompt, and the 128 tokens the engine selects after it greedily.
 struct Greedy {
@@ -647,12 +642,6 @@ fn together_with(
     cancel: &[Option<usize>],
     in_pass: Option<(usize, &Arc<EngineRuntime>, u64)>,
 ) -> (Vec<Recording>, Duration) {
-    // The requests fill every sequence: one more is refused.
-    assert_eq!(
-        prompts.len(),
-        runtime.sequences(),
-        "the requests fill the sequences held"
-    );
     together_some(
         runtime,
         prompts,
@@ -664,12 +653,12 @@ fn together_with(
     )
 }
 
-/// [`together_with`] for requests that need not fill every sequence (nothing is refused for lack of one), each for
-/// `tokens` tokens.
+/// [`together_with`] for the requests of a test, each for `tokens` tokens; the engine's other sequences, if it has any,
+/// run requests of their own.
 ///
-/// Every request waits at its first token for the gate, which the test opens once all are admitted: while it is shut
-/// every sequence of an engine that the requests fill is running a generation, so the request one more than the
-/// sequences is refused, whatever the speed of the engine, and the requests are in flight together.
+/// Every request waits at its first token for the gate, which the test opens once all are admitted (or drops, when it
+/// fails first): while it is shut every sequence of the engine is running a generation, so the request one more than
+/// the sequences is refused, whatever the speed of the engine, and the requests are in flight together.
 fn together_some(
     runtime: &EngineRuntime,
     prompts: &[Vec<u32>],
@@ -680,50 +669,66 @@ fn together_some(
     tokens: u32,
 ) -> (Vec<Recording>, Duration) {
     let gate = Arc::new(Gate::default());
+    // A test that fails before it opens the gate still lets the held requests go.
+    let _opening = Opening(Arc::clone(&gate));
+    let held = |prompt: &[u32], sampling: SamplingConfig, cancel: Option<usize>, in_pass| {
+        submit_with(
+            runtime,
+            prompt,
+            tokens,
+            &[],
+            speculation,
+            sampling,
+            cancel,
+            in_pass,
+            Some(Arc::clone(&gate)),
+        )
+        .expect("a sequence is idle for the request")
+    };
     let running: Vec<_> = prompts
         .iter()
         .enumerate()
         .map(|(index, prompt)| {
-            submit_with(
-                runtime,
+            held(
                 prompt,
-                tokens,
-                &[],
-                speculation,
                 sampling[index],
                 cancel[index],
                 in_pass
                     .filter(|(victim, _, _)| *victim == index)
                     .map(|(_, engine, passes)| (Arc::downgrade(engine), passes)),
-                Some(Arc::clone(&gate)),
             )
-            .expect("a sequence is idle for the request")
         })
         .collect();
-    // When every sequence runs a generation, one more request is refused, and only that one.
-    if prompts.len() == runtime.sequences() {
-        let refused = submit(
-            runtime,
-            &prompts[0],
-            tokens,
-            &[],
-            Speculation::Off,
-            SamplingConfig::greedy(0),
-            None,
-        );
-        assert_eq!(
-            refused.err(),
-            Some(AdmissionError::Busy),
-            "a request beyond the sequences finds every one running"
-        );
-    }
+    // The rest of the engine's sequences hold requests of their own, so that every sequence runs a generation and one
+    // more request is refused, and only that one.
+    let fillers: Vec<_> = (prompts.len()..runtime.sequences())
+        .map(|_| held(&prompts[0], SamplingConfig::greedy(0), None, None))
+        .collect();
+    let refused = submit(
+        runtime,
+        &prompts[0],
+        tokens,
+        &[],
+        Speculation::Off,
+        SamplingConfig::greedy(0),
+        None,
+    );
+    assert_eq!(
+        refused.err(),
+        Some(AdmissionError::Busy),
+        "a request beyond the sequences finds every one running"
+    );
     let began = Instant::now();
     gate.open();
     let recordings = running
         .into_iter()
         .map(|done| done.wait(WAIT).expect("the generation reports"))
         .collect();
-    (recordings, began.elapsed())
+    let wall = began.elapsed();
+    for filler in fillers {
+        filler.wait(WAIT).expect("the generation reports");
+    }
+    (recordings, wall)
 }
 
 #[test]
@@ -736,14 +741,17 @@ fn concurrent_sequences_match_alone() {
         .map(|text| tokenizer.encode_with_model_special_tokens(text).unwrap())
         .collect();
     let (_card, runtime) = rig::resident(&machine);
-    assert_eq!(runtime.plan().sequences, SEQUENCES);
-    assert_eq!(runtime.sequences(), SEQUENCES, "every sequence has an owner");
+    // The count is the plan's, from the device budget: at least the four the requests need, each with an owner.
+    let held = runtime.sequences();
+    assert_eq!(runtime.plan().sequences, held, "every sequence has an owner");
+    assert!(held >= SEQUENCES, "the plan resolved {held} sequences");
     // The lanes' rings hold the quanta of every sequence the engine runs.
-    let (ring, _) = runtime.lane_rings_for_tests();
+    let (ring, lane_bytes) = runtime.lane_rings_for_tests();
     assert!(
-        ring >= stage_ring_for(SEQUENCES),
-        "the rings of {ring} events do not hold {SEQUENCES} sequences"
+        ring >= stage_ring_for(held),
+        "the rings of {ring} events do not hold {held} sequences"
     );
+    println!("LANES automatic: {held} sequences, rings of {ring} events, {lane_bytes} device bytes");
     let greedy = [SamplingConfig::greedy(0); SEQUENCES];
     // The published sampling settings, one seed for each request.
     let published = |seed: u64| SamplingConfig::new(1.0, 20, 0.95, seed, false).unwrap();
@@ -909,29 +917,48 @@ fn concurrent_sequences_match_alone() {
         assert!(runtime.pass_statistics().batched > before.batched);
     }
 
-    // One of the four fails (its owner panics at the third admission, the hook that takes the first request): the
-    // others' tokens stay what they are alone.
+    // One of the four fails (its owner panics at the third admission, the hook that takes whichever request first has
+    // three): that request ends with the failure, and the others' tokens stay what they are alone.
     runtime.panic_after_admissions_for_tests(3);
     let (failed, _) = together(&runtime, &prompts, Speculation::Off, &greedy, &[None; SEQUENCES]);
-    match &failed[0].outcome.reason {
-        FinishReason::Failed(why) => assert!(why.contains("panicked"), "{why}"),
-        other => panic!("the first request should have failed, ended with {other:?}"),
-    }
-    assert_eq!(failed[0].tokens, alone_greedy[0].tokens[..failed[0].tokens.len()]);
-    for index in [1, 2, 3] {
-        assert_eq!(failed[index].outcome.reason, FinishReason::Length, "request {index}");
-        assert_eq!(
-            failed[index].tokens, alone_greedy[index].tokens,
-            "request {index} next to a failure"
-        );
+    let victims: Vec<usize> = (0..SEQUENCES)
+        .filter(|&index| matches!(failed[index].outcome.reason, FinishReason::Failed(_)))
+        .collect();
+    assert_eq!(victims.len(), 1, "exactly one request fails, ended with {victims:?}");
+    for (index, recording) in failed.iter().enumerate() {
+        match &recording.outcome.reason {
+            FinishReason::Failed(why) => {
+                assert!(why.contains("panicked"), "{why}");
+                assert!(recording.tokens.len() < alone_greedy[index].tokens.len());
+                assert_eq!(recording.tokens, alone_greedy[index].tokens[..recording.tokens.len()]);
+            }
+            other => {
+                assert_eq!(*other, FinishReason::Length, "request {index} next to a failure");
+                assert_eq!(
+                    recording.tokens, alone_greedy[index].tokens,
+                    "request {index} next to a failure"
+                );
+            }
+        }
     }
 
-    // Every sequence went back to the pool: all four are idle, and each is clean.
-    for index in 0..SEQUENCES {
+    // Every sequence went back to the pool: all are idle, and each is clean: no quantum in flight, no selection leased,
+    // no row readback leased.
+    for index in 0..runtime.sequences() {
         let state = runtime
-            .inspect_sequence_at(index, |sequence| sequence.row_readbacks.leased())
+            .inspect_sequence_at(index, |sequence| {
+                (
+                    sequence.in_flight(),
+                    sequence.selections.leased(),
+                    sequence.row_readbacks.leased(),
+                )
+            })
             .expect("the sequence is idle");
-        assert_eq!(state, 0, "sequence {index} holds no row readback");
+        assert_eq!(
+            state,
+            (0, 0, 0),
+            "sequence {index} holds no quantum, selection or readback"
+        );
     }
     let (after, _) = together(&runtime, &prompts, Speculation::Off, &greedy, &[None; SEQUENCES]);
     for (index, recording) in after.iter().enumerate() {
@@ -940,6 +967,81 @@ fn concurrent_sequences_match_alone() {
             "request {index} after the failure"
         );
     }
+}
+
+/// Two plain decodes are in flight together: the request that started first, with a budget that runs to the end of the
+/// context, is ended by the second one's fourth token. Run one after the other, the first would end at its budget with
+/// `Length`; the cancel from the second request's tokens can only reach it while it is still decoding.
+#[test]
+#[ignore = "needs a GPU, the native library, the RCO artifact and the prompt"]
+fn plain_decodes_of_two_requests_run_in_flight_together() {
+    let Some(machine) = machine() else { return };
+    let (_card, runtime) = rig::resident(&machine);
+    let prompt = CHAT_PROMPT.to_vec();
+    let budget = rig::CONTEXT - prompt.len() as u32 - 8;
+
+    let cancel_first = CancelHandle::default();
+    let (first, watcher) = rig::Watcher::request(prompt.clone(), budget, 1);
+    runtime
+        .generate_cancellable(first, cancel_first.clone())
+        .expect("the first request is admitted");
+    watcher
+        .reported
+        .wait(WAIT)
+        .expect("the first request never reported its first token");
+
+    // The second request cancels the first at its fourth token.
+    let second = submit_cancelling(&runtime, &prompt, 8, &cancel_first, 4);
+    let second = second.wait(WAIT).expect("the second request never ended");
+    let first = watcher
+        .done
+        .wait(WAIT)
+        .expect("the first request never ended after the cancel");
+    assert_eq!(
+        second.outcome.reason,
+        FinishReason::Length,
+        "the second request ran its budget"
+    );
+    assert_eq!(
+        first.reason,
+        FinishReason::Cancelled,
+        "the first request ended at its budget before the second one's fourth token"
+    );
+    assert!(first.generated < budget as usize, "the cancel cut the first request");
+}
+
+/// A greedy request of `max_tokens` tokens that cancels `target` when it has reported `after` tokens.
+fn submit_cancelling(
+    runtime: &EngineRuntime,
+    prompt: &[u32],
+    max_tokens: u32,
+    target: &CancelHandle,
+    after: usize,
+) -> Arc<Handoff<Recording>> {
+    let done = Handoff::new();
+    runtime
+        .generate(GenerationRequest {
+            prompt: prompt.to_vec(),
+            max_tokens,
+            stop_tokens: Vec::new(),
+            speculation: Speculation::Off,
+            sampling: SamplingConfig::greedy(0),
+            constraint: None,
+            listener: Box::new(Recorder {
+                tokens: Vec::new(),
+                token_times: Vec::new(),
+                events: Vec::new(),
+                verifications: Vec::new(),
+                prefill_done: None,
+                began: Instant::now(),
+                done: Some(Arc::clone(&done)),
+                cancel_after: Some((target.clone(), after)),
+                cancel_in_pass: None,
+                hold: None,
+            }),
+        })
+        .expect("the second request is admitted");
+    done
 }
 
 /// The prompt and the tokens a resident engine selects after it: what a run with weights in the file must also give.
@@ -1240,9 +1342,7 @@ fn multi_row_teacher_forcing_matches_the_one_row_path_alone_and_batched() {
     let Some(machine) = machine() else { return };
     let (_card, runtime) = rig::resident(&machine);
     let tokenizer = tokenizer(&machine.artifact);
-    let document =
-        fs::read_to_string(repository_root().join("rust/resources/bench/chat-corpus-v1-document.md")).unwrap();
-    let document = tokenizer.encode(&document).unwrap();
+    let document = tokenizer.encode(DOCUMENT).unwrap();
     let (prefix, steps) = (96, 37);
     let first = &document[..prefix];
     let forced_a = &document[prefix..prefix + steps];
@@ -1371,9 +1471,7 @@ fn forced_hidden_rows_are_the_same_alone_and_beside_another_request() {
     let Some(machine) = machine() else { return };
     let (_card, runtime) = rig::resident(&machine);
     let tokenizer = tokenizer(&machine.artifact);
-    let document =
-        fs::read_to_string(repository_root().join("rust/resources/bench/chat-corpus-v1-document.md")).unwrap();
-    let document = tokenizer.encode(&document).unwrap();
+    let document = tokenizer.encode(DOCUMENT).unwrap();
     let (prefix, steps) = (96, 24);
     let first = &document[..prefix];
     let forced = &document[prefix..prefix + steps];

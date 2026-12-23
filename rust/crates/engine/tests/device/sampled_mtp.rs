@@ -1,11 +1,11 @@
 //! Sampled requests that speculate on a GPU: with the artifact's draft layer, a request's tokens for a seed are the
-//! tokens it has without speculation. The tests are `#[ignore]`d and run locally, on the shared engines of the rig (an engine loads the 12 GB
-//! artifact), through the system arbiter:
-//! `system-run --gpu shared:16 --mem 24G --est 600 --who <name> -- cargo test -p euhedral-inference-engine --test device -- --ignored sampled_mtp::`.
+//! tokens it has without speculation. The tests are `#[ignore]`d and run locally on the resident engine of the rig,
+//! through the system arbiter:
+//! `system-run --gpu shared:18 --mem 24G --est 600 --who <name> -- <device binary> --ignored sampled_mtp::`.
 //!
 //! The drafts are greedy; each verified row is sampled at the position of the token it chooses, so a draft is kept only
-//! when the sampler would have drawn it. The prompts are the chat corpus of the benchmark crate. The artifact comes from
-//! `euhedral.qwen.rco-artifact` and the library from `euhedral.cuda.library`.
+//! when the sampler would have drawn it. The prompts are the chat corpus of the benchmark crate. The artifact comes
+//! from `euhedral.qwen.rco-artifact` and the library from `euhedral.cuda.library`.
 
 #![allow(
     clippy::unwrap_used,

@@ -1,7 +1,7 @@
 //! Hidden rows on a GPU: a generation hands the post-final-norm hidden state of every row it runs to a sink, with the
-//! logits of the rows that select. The tests are `#[ignore]`d and run locally, on the shared engines of the rig (an engine loads the 12 GB
-//! artifact), through the system arbiter:
-//! `system-run --gpu shared:14 --mem 24G --est 300 --who <name> -- cargo test -p euhedral-inference-engine --test device -- --ignored hidden::`.
+//! logits of the rows that select. The tests are `#[ignore]`d and run locally on the resident engine of the rig,
+//! through the system arbiter:
+//! `system-run --gpu shared:18 --mem 24G --est 300 --who <name> -- <device binary> --ignored hidden::`.
 //!
 //! The artifact comes from `euhedral.qwen.rco-artifact` and the library from `euhedral.cuda.library`.
 
@@ -21,7 +21,7 @@ use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::rig::{self, Gate, WAIT, machine};
+use crate::rig::{self, Gate, Opening, WAIT, machine};
 
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
@@ -473,6 +473,8 @@ fn together(
     cancel_last: Option<usize>,
 ) -> Vec<(Recording, Vec<Delivered>)> {
     let gate = Arc::new(Gate::default());
+    // A test that fails before it opens the gate still lets the held requests go.
+    let _opening = Opening(Arc::clone(&gate));
     let running: Vec<Running> = prompts
         .iter()
         .enumerate()
@@ -562,6 +564,7 @@ fn a_hidden_request_shares_passes_with_a_sampled_speculative_one() {
 
     // Both requests hold their sequences at their first token until both are admitted, so they overlap.
     let gate = Arc::new(Gate::default());
+    let _opening = Opening(Arc::clone(&gate));
     let before = runtime.pass_statistics();
     let done = Handoff::new();
     let mut speculative = request(&speculative_ids, NEW_TOKENS, Speculation::Artifact, sampled(), &done);

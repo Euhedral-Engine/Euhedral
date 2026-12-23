@@ -1,12 +1,13 @@
-//! Cancelling a generation on a GPU. The tests are `#[ignore]`d and run locally, on the shared engines of the rig (an engine loads the 12 GB
-//! artifact), through the system arbiter:
-//! `system-run --gpu shared:16 --mem 24G --est 300 --who <name> -- cargo test -p euhedral-inference-engine --test device -- --ignored cancel::`.
+//! Cancelling a generation on a GPU. The tests are `#[ignore]`d and run locally on the resident engine of the rig,
+//! through the system arbiter:
+//! `system-run --gpu shared:18 --mem 24G --est 300 --who <name> -- <device binary> --ignored cancel::`.
 //!
-//! A generation is cancelled at a point its listener sees (a token, a prompt chunk's quantum) or from the test's thread.
-//! Each time the generation must end through its listener once, as `Cancelled`, with the tokens it had reported (a prefix
-//! of what the generation selects uncancelled), and leave the sequence free: the next generation on the same engine
-//! selects the tokens of a generation that no cancel preceded. The artifact comes from `euhedral.qwen.rco-artifact` and
-//! the library from `euhedral.cuda.library`.
+//! A generation is cancelled at a point its listener sees (a token, a prompt chunk's quantum) or from the test's
+//! thread.
+//! Each time the generation must end through its listener once, as `Cancelled`, with the tokens it had reported (a
+//! prefix of what the generation selects uncancelled), and leave the sequence free: the next generation on the same
+//! engine selects the tokens of a generation that no cancel preceded. The artifact comes from
+//! `euhedral.qwen.rco-artifact` and the library from `euhedral.cuda.library`.
 
 #![allow(
     clippy::unwrap_used,
@@ -389,11 +390,11 @@ fn a_cancel_ends_a_sampled_generation_and_frees_the_sequence() {
 }
 
 /// The cancels of every way, with the captured graphs turned off for good, give the tokens of those with them: the
-/// engine is the test's own from then on, so no later test runs on it; it ends with a forced close of the idle
-/// engine, which frees every byte it claimed.
+/// engine is the test's own from then on, so no later test runs on it. It ends with a close while a request decodes,
+/// which cancels the request, frees the sequence and every byte the engine claimed.
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn cancels_without_captured_graphs_end_cleanly_and_a_forced_close_of_the_idle_engine_frees_its_memory() {
+fn cancels_without_captured_graphs_end_cleanly_and_closing_the_engine_mid_decode_frees_its_memory() {
     let Some(machine) = machine() else { return };
     let (mut card, runtime) = rig::resident(&machine);
     let short = prompt(40);
@@ -413,10 +414,21 @@ fn cancels_without_captured_graphs_end_cleanly_and_a_forced_close_of_the_idle_en
         cancel_all_ways(&runtime, speculation, &short, &long, &references);
     }
 
+    // A request that would run for thousands of tokens: only the close ends it.
+    let (request, watcher) = rig::Watcher::request(prompt(40), 3000, 4);
+    runtime.generate(request).expect("the request is admitted");
+    watcher
+        .reported
+        .wait(WAIT)
+        .expect("the decode never reported its fourth token");
     let teardown = runtime.teardown();
-    closer
-        .shutdown_forced(runtime)
-        .expect("an idle engine's forced close frees its memory");
+    closer.shutdown(runtime).expect("the engine shuts down");
+    let outcome = watcher
+        .done
+        .take()
+        .expect("the listener was told before the close returned");
+    assert_eq!(outcome.reason, FinishReason::Cancelled);
+    assert!(outcome.generated < 3000, "the close cut the generation");
     assert_eq!(
         teardown.leaked_bytes(),
         Some(0),

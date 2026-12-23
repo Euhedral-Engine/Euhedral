@@ -1,15 +1,16 @@
 //! What the engine device tests share: the machine they run on, the three engines they run on, and a gate that holds a
 //! request at a point the test chooses.
 //!
-//! An engine is reused by the next test only when its settings are equal (see `common::engine`), so each of the three is
-//! one definition here, and a test takes its engine from [`Kind`]:
-//! - [`Kind::Resident`]: every weight on the device, four sequences, a context of 4096 tokens.
+//! An engine is reused by the next test only when its settings are equal (see `common::engine`), so each of the three
+//! is one definition here, and a test takes its engine from [`Kind`]:
+//! - [`Kind::Resident`]: every weight on the device, as many sequences as an 18 GiB budget holds (at least four), a
+//!   context of 4096 tokens.
 //! - [`Kind::Staged`]: projections staged through a ring, two sequences.
 //! - [`Kind::Disk`]: part of the weights left in the artifact file, four sequences.
 //!
-//! All three prefill in chunks of [`common::PREFILL_CHUNK`], verify up to [`FORCED_ROWS`] rows a step, and run without a
-//! prefix cache: a repeated prompt is prefilled again, whole, so a count of chunks is the prompt's. The prefix cache has
-//! its own tests.
+//! All three prefill in chunks of [`common::PREFILL_CHUNK`], verify up to [`FORCED_ROWS`] rows a step, and run without
+//! a prefix cache: a repeated prompt is prefilled again, whole, so a count of chunks is the prompt's. The prefix cache
+//! has its own tests.
 
 #![allow(
     clippy::unwrap_used,
@@ -38,13 +39,15 @@ use euhedral_inference_runtime::Handoff;
 use euhedral_inference_settings::{Auto, ByteSize, ModelSettings, Settings};
 use euhedral_inference_tokenizer::Tokenizer;
 
-/// The longest a device test waits for one hand-off or one gate; past it the test fails.
-pub const WAIT: Duration = Duration::from_secs(20 * 60);
+/// The longest a device test waits for one hand-off or one gate; past it the test fails, naming what never happened.
+/// It is shorter than the harness's guard on a held card, so a stalled test fails on its own message first.
+pub const WAIT: Duration = Duration::from_secs(4 * 60);
 
 /// The rows a sequence verifies in one step, at most, on every engine: more than the draft depth asks for.
 pub const FORCED_ROWS: u32 = 8;
 
-/// The sequences of the resident and the disk engines, and of the staged one.
+/// The sequences of the disk engine, and the fewest the resident one holds (its count is the plan's, see
+/// [`RESIDENT_BUDGET`]).
 pub const SEQUENCES: usize = 4;
 pub const STAGED_SEQUENCES: usize = 2;
 
@@ -55,6 +58,9 @@ pub const LIMITED_CONTEXT: u32 = 2048;
 /// Bytes the device is short of the resident need in the staged and disk runs: projections leave the device through a
 /// ring.
 const STAGED_SHORT: u64 = 1 << 30;
+
+/// The device budget of the resident engine, whose sequence count is automatic: the count is what fits in it.
+const RESIDENT_BUDGET: u64 = 18 << 30;
 
 /// The bytes of the host arena the disk engine leaves in the artifact file: about 0.6 GiB.
 const ON_DISK: u64 = 600 << 20;
@@ -95,13 +101,14 @@ fn settings_of(machine: &Machine, kind: Kind) -> (Settings, Option<u64>) {
     settings.batching.forced_rows = FORCED_ROWS;
     settings.prefix_cache.size = ByteSize(0);
     let (context, sequences) = match kind {
-        Kind::Resident => (CONTEXT, SEQUENCES),
+        Kind::Resident => (CONTEXT, 0),
         Kind::Staged => (LIMITED_CONTEXT, STAGED_SEQUENCES),
         Kind::Disk => (LIMITED_CONTEXT, SEQUENCES),
     };
     settings.context.max_tokens = context;
     settings.batching.max_sequences = sequences as u32;
     if kind == Kind::Resident {
+        common::limit_gpu(&mut settings, RESIDENT_BUDGET);
         return (settings, None);
     }
     let limit = common::limit_to_stage(&machine.library, &settings, STAGED_SHORT);
@@ -187,6 +194,16 @@ impl Gate {
     /// [`Gate::wait`], and the test fails when the gate never opened.
     pub fn pass(&self) {
         assert!(self.wait(), "the gate was never opened");
+    }
+}
+
+/// Opens a gate when it is dropped, so a test that fails while requests wait at the gate lets them go and the engine
+/// closes with the test.
+pub struct Opening(pub Arc<Gate>);
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.0.open();
     }
 }
 

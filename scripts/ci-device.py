@@ -4,7 +4,7 @@
   ci-device.py run GROUP
       Runs `bazel test --config=gpu` on each target of the group, one invocation per target, and stops at the first
       failure. BAZEL_FLAGS (split like a shell line) is added to every invocation. The run fails when Bazel fails, when a
-      target ran no test, or when a test printed `skipped:` and the line names none of ALLOWED_SKIPS.
+      target ran no test, or when a test printed `skipped:`.
   ci-device.py check
       Fails unless every module of the engine's device binary is in exactly one engine group.
   ci-device.py groups
@@ -71,10 +71,7 @@ GROUPS = {
     "engine-cuts": [(ENGINE_DEVICE, CUTS_ENGINE_MODULES)],
 }
 
-# A test that prints `skipped:` (or `skipped,` after what it skipped) did not run. No skip is expected: a line names
-# one of these markers to be allowed, and no test has a measurement that runs only on request any more.
-ALLOWED_SKIPS: tuple[str, ...] = ()
-
+# A test that prints `skipped:` (or `skipped,` after what it skipped) did not run: every such line fails the run.
 SKIPPED = re.compile(r"skipped[:,] .*")
 STARTED = re.compile(r"\btest (\w+)::")
 PASSED = re.compile(r"test result: \w+\. (\d+) passed")
@@ -106,8 +103,7 @@ def problems(output, modules=None):
     `modules`, each of them must have started a test: a filter that matches nothing passes with the tests of the others."""
     found = []
     for line in sorted({match.group(0) for match in SKIPPED.finditer(output)}):
-        if not any(allowed in line for allowed in ALLOWED_SKIPS):
-            found.append(f"a test skipped, and device tests must run: {line}")
+        found.append(f"a test skipped, and device tests must run: {line}")
     if sum(int(count) for count in PASSED.findall(output)) == 0:
         found.append("the target ran no test")
     started = set(STARTED.findall(output))
