@@ -708,48 +708,34 @@ fn batched_verification_equals_each_sequence_verified_alone() {
     };
     // 24 rows run on the wide verify view; 16 on it as well; 6 on the decode view.
     rounds_equal(&world, &[[8, 8, 8], [5, 8, 3], [1, 2, 3]], None);
-    world.close();
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn batched_segments_commit_only_their_accepted_rows() {
-    let _light = common::light();
-    let Some(world) = World::open_with(&batch_options()) else {
-        return;
-    };
     // The rows of each round and the rows each sequence commits; a partial acceptance is replayed by the next round.
     rounds_equal(
         &world,
         &[[8, 8, 8], [5, 8, 3], [1, 1, 1]],
         Some(&[[3, 8, 1], [5, 2, 3], [1, 1, 1]]),
     );
+    each_segment_resolves_its_own_greedy_acceptance(&world);
     world.close();
 }
 
-#[test]
-#[ignore = "needs a GPU, the native library and the RCO artifact"]
-fn batched_segments_resolve_their_own_greedy_acceptance() {
-    let _light = common::light();
-    let Some(world) = World::open_with(&batch_options()) else {
-        return;
-    };
-    let mut alone: Vec<Run> = PREFIXES.iter().map(|prefix| prefilled(&world, *prefix)).collect();
-    let mut batched: Vec<Run> = PREFIXES.iter().map(|prefix| prefilled(&world, *prefix)).collect();
+/// Three sequences verify five rows each, with a wrong draft at different places: each takes its own acceptance.
+fn each_segment_resolves_its_own_greedy_acceptance(world: &World) {
+    let mut alone: Vec<Run> = PREFIXES.iter().map(|prefix| prefilled(world, *prefix)).collect();
+    let mut batched: Vec<Run> = PREFIXES.iter().map(|prefix| prefilled(world, *prefix)).collect();
     // The index of each sequence's wrong draft; 0 is none.
     let wrong = [2usize, 0, 1];
     let vocabulary = world.config.vocab_size as u32;
     let mut rows_of = Vec::new();
     for (sequence, prefix) in PREFIXES.iter().enumerate() {
         // The model's own next four tokens after the document's, found one row at a time on a throwaway sequence.
-        let mut probe = prefilled(&world, *prefix);
+        let mut probe = prefilled(world, *prefix);
         let mut tokens = vec![token(*prefix)];
         for _ in 1..5 {
             probe.tokens = Some(vec![*tokens.last().unwrap()]);
-            let out = probe.step(&world, Step::Verify { rows: 1, commit: 1 });
+            let out = probe.step(world, Step::Verify { rows: 1, commit: 1 });
             tokens.push(token_of(out.keys[0]).expect("the probe selected a token"));
         }
-        probe.close(&world);
+        probe.close(world);
         if wrong[sequence] > 0 {
             tokens[wrong[sequence]] = (tokens[wrong[sequence]] + 1) % vocabulary;
         }
@@ -758,13 +744,13 @@ fn batched_segments_resolve_their_own_greedy_acceptance() {
     let wanted: Vec<Outcome> = (0..3)
         .map(|sequence| {
             alone[sequence].tokens = Some(rows_of[sequence].clone());
-            alone[sequence].step(&world, Step::Greedy(5))
+            alone[sequence].step(world, Step::Greedy(5))
         })
         .collect();
     for (sequence, run) in batched.iter_mut().enumerate() {
         run.tokens = Some(rows_of[sequence].clone());
     }
-    let mut runner = Runner::new(&world);
+    let mut runner = Runner::new(world);
     let members: Vec<Member> = (0..3)
         .map(|_| Member {
             rows: 5,
@@ -772,7 +758,7 @@ fn batched_segments_resolve_their_own_greedy_acceptance() {
             cancel: None,
         })
         .collect();
-    let (quantum, actual) = batch(&world, &mut runner, &mut batched, &members);
+    let (quantum, actual) = batch(world, &mut runner, &mut batched, &members);
     let mut accepted = Vec::new();
     for sequence in 0..3 {
         let what = format!("sequence {sequence}");
@@ -787,7 +773,7 @@ fn batched_segments_resolve_their_own_greedy_acceptance() {
             accepted[sequence].count, actual[sequence].committed,
             "{what}: the committed rows"
         );
-        assert_state_equal(&world, &alone[sequence], &batched[sequence], &what);
+        assert_state_equal(world, &alone[sequence], &batched[sequence], &what);
     }
     println!(
         "accepted drafts per sequence: {:?}",
@@ -804,9 +790,8 @@ fn batched_segments_resolve_their_own_greedy_acceptance() {
     drop(quantum);
     drop(runner);
     for run in alone.into_iter().chain(batched) {
-        run.close(&world);
+        run.close(world);
     }
-    world.close();
 }
 
 #[test]
