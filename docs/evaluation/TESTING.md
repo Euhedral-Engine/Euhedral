@@ -58,7 +58,7 @@ the cgroup has left. Inside a job one test runs at a time.
 The jobs of a CI run:
 
 - `card-build` builds every card target once, without the card. On a pull request every Bazel command of the build and
-  of the card jobs adds `--disk_cache=/cache/bazel-disk` with a 30G bound (`ci-device.py flags`: only for a pull request,
+  of the card jobs adds `--disk_cache=/cache/bazel-disk` with a 30G bound that Bazel enforces at once, without its five-minute idle delay (a small bound on a scratch store shrank from 118 MB to 102 MB before the command returned) (`ci-device.py flags`: only for a pull request,
   only where `/cache` is a writable directory), the repository's store, so the card jobs find the build's outputs and
   compile nothing, and the next run finds them too. A card test is `external` and `no-cache`: no test result enters the
   store or comes from it. A push and a dispatch use no disk cache.
@@ -72,9 +72,12 @@ The jobs of a CI run:
   is in no package or is the input of no target, and when anything in the pick fails. Files under `docs/` pick nothing; other `.md` files go through the same query.
   The pick is sound because a green run counts as tested only through a base that was tested: a run that skipped groups
   had a tested base at its start, so by induction the tree is the tested base plus the groups its diff reaches.
-  What Bazel cannot see is not covered: the model artifacts and the golden files that the tests read through the
-  `EUHEDRAL_TEST_*` settings (outside the repository), the driver and the card. A change to them is noticed only by a run
-  that runs everything (a global path, or a dispatch).
+  What Bazel cannot see is not covered, and a change of it alone picks no group: the Actions variables that name the
+  model artifacts and settings (`EUHEDRAL_TEST_*`), the model files and goldens they point to (outside the repository), the
+  driver, the card and the job image. Such a change is noticed only by a run that runs everything: a global path in the
+  same pull request, or a dispatched run, which runs every group. Run one by hand after changing any of them.
+  Which jobs run at all is a separate rule: every change except `docs/` and `.github/` runs `rust`, `native-package`,
+  the card jobs' build and `gate`, so a Bazel input that nobody listed is not skipped.
 - `card-light`, `card-rco` and `card-draft` run the groups above (`scripts/ci-card.sh JOB` does the steps they share).
 - `device` is the one status to require for the card tests: it fails unless every job above passed.
 - `gate`, `windows`, `gate-ok` and `land-guard` are the Bazel gate and the landing guard, as before.

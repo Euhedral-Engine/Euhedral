@@ -2,7 +2,9 @@
 every group."""
 
 import importlib.util
+import os
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -235,3 +237,39 @@ class LinesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InputFilterTest(unittest.TestCase):
+    """`changes` runs the source jobs for every change except the listed non-inputs, so an input nobody listed cannot be
+    skipped. The list stays short, and no path the picker calls global may be in it."""
+
+    def specs(self):
+        text = (SCRIPTS.parent / ".gitea/workflows/ci.yaml").read_text()
+        line = next(line for line in text.splitlines() if line.strip().startswith("non_inputs=("))
+        return line.split("(", 1)[1].rsplit(")", 1)[0].replace("'", "").split()
+
+    def test_the_filter_only_excludes_documents_and_github_files(self):
+        self.assertEqual(sorted(self.specs()), [":(exclude,glob).github/**", ":(exclude,glob)docs/**"])
+
+    def test_no_global_path_of_the_picker_is_excluded(self):
+        for spec in self.specs():
+            prefix = spec.removeprefix(":(exclude,glob)").removesuffix("**")
+            self.assertFalse(ci_pick.is_global(prefix + "x"), spec)
+
+    def test_git_reports_every_change_outside_the_list_and_none_inside_it(self):
+        def git(directory, *args):
+            return subprocess.run(["git", "-C", directory, *args], capture_output=True, text=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            for name in ("config/a.yaml", "native/src/b.cuh", "docs/c.md", ".github/d.yaml", "scripts/e.json"):
+                (Path(directory) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(directory) / name).write_text("0")
+            git(directory, "add", ".")
+            subprocess.run(["git", "-C", directory, "commit", "-q", "-m", "base"], check=True, env=env)
+            for name, differs in (("config/a.yaml", True), ("native/src/b.cuh", True), ("scripts/e.json", True), ("docs/c.md", False), (".github/d.yaml", False)):
+                (Path(directory) / name).write_text("1")
+                code = git(directory, "diff", "--quiet", "HEAD", "--", ".", *self.specs()).returncode
+                self.assertEqual(code, 1 if differs else 0, name)
+                git(directory, "checkout", "--", name)

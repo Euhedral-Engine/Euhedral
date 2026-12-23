@@ -11,7 +11,6 @@ landing a pull request tests it, because its CI runs every group while main's he
 run, another label's run (its `land-guard` fails) and a run of another head do not count.
 
 usage: ci-landed.py SHA   (environment: GITEA_TOKEN, API_URL such as http://host/api/v1, REPOSITORY owner/name)
-       ci-landed.py --tested-tree SHA   the same rule for a commit of main (the head of main): is its tree a tested one?
        ci-landed.py --probe SHA   the rule of the first form, answered quietly (a notice, not an error): is this commit of the
                                   target branch a tested tree? ci-pick.py asks it while it looks for the base of a diff
 exit 0: landed (tested), 1: not landed (untested; one line says why), 2: the check could not be made
@@ -114,15 +113,14 @@ def is_on_main(sha):
 
 
 def main(argv):
-    main_head = argv[:1] == ["--tested-tree"]
     probe = argv[:1] == ["--probe"]
-    if len(argv) != (2 if main_head or probe else 1):
+    if len(argv) != (2 if probe else 1):
         print(__doc__, file=sys.stderr)
         return 2
     try:
         token, api, repository = (os.environ[name] for name in ("GITEA_TOKEN", "API_URL", "REPOSITORY"))
     except KeyError as error:
-        print(unmade(f"{error} is not set", "notice" if main_head or probe else "error"), file=sys.stderr)
+        print(unmade(f"{error} is not set", "notice" if probe else "error"), file=sys.stderr)
         return 2
 
     def runs_page(commit, limit):
@@ -134,11 +132,11 @@ def main(argv):
 
     return check(
         argv[-1],
-        (lambda sha: True) if main_head else is_on_main,
+        is_on_main,
         lambda sha: git("rev-list", "--parents", "-n", "1", sha).split()[1:],
         lambda commit: git("rev-parse", f"{commit}^{{tree}}"),
         runs_page,
-        "notice" if main_head or probe else "error",
+        "notice" if probe else "error",
     )
 
 

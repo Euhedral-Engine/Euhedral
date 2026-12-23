@@ -14,7 +14,7 @@
 # when its tree is a tested one (it or a parent with its tree had a green push run: the promoted integration head). A merge
 # commit that `rollover promote` made on main because main had commits the integration branch lacked has a tree no run saw, so
 # `landed` fails there until a pull request is landed; that land run runs every group because main's head is untested (the
-# `changes` step asks `ci-landed.py --tested-tree`), so it tests the tree. The push run is what `rollover promote` needs
+# `changes` step finds no tested base on main), so it tests the tree. The push run is what `rollover promote` needs
 # (require_run = ["ci.yaml"] in .gitea/rollover.toml: the latest run with event push, on the integration branch, for
 # the promoted commit, must be a success; a dispatched run does not count). A push to main starts nothing: promotion
 # moves main to the integration head that already passed, or to a merge commit that `landed` refuses until a land run tests it.
@@ -45,7 +45,7 @@
 #
 # The Bazel labels give a job no token and no secret, so it has no `actions/checkout` and no artifact upload: it copies the
 # runner's read-only checkout, and what a job hands to another goes through the actions cache. A pull-request job reads the
-# CI Bazel cache server and never writes it, so a job's own build is not seen by another job of the run, except through the run's Bazel folder (the card jobs, below).
+# CI Bazel cache server and never writes it, so a job's own build is not seen by another job of the run, except through the shared disk cache of a pull request (the card jobs, below).
 name: ci
 
 on:
@@ -96,7 +96,7 @@ jobs:
         run: python3 -m unittest scripts/test_lint_workflows.py
       - name: Lint the memory asks
         run: python3 scripts/lint-workflows.py .gitea/workflows
-      - name: Test the trigger lint
+      - name: Test the CI scripts and their lints
         run: python3 -m unittest scripts/test_lint_ci_triggers.py scripts/test_lint_warm_cache.py scripts/test_ci_landed.py scripts/test_ci_device.py scripts/test_ci_pick.py
       - name: Check the device groups
         run: python3 scripts/ci-device.py check
@@ -117,23 +117,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          # The path groups of each job. mise.toml and rust/** are in every group.
-          rust_paths=(
-            ':(glob)rust/**' ':(glob)native/include/**' ':(glob)mise.toml' ':(glob).gitea/workflows/ci.yaml'
-          )
-          # The device jobs also depend on the Bazel files, the test settings of .bazelrc and the scripts that run the groups.
-          native_paths=(
-            ':(glob)native/**' ':(glob)mise.toml' ':(glob)rust/**' ':(glob).gitea/workflows/ci.yaml'
-            ':(glob)MODULE.bazel' ':(glob)MODULE.bazel.lock' ':(glob).bazelrc' ':(glob).bazelversion' ':(glob).bazelignore'
-            ':(glob)BUILD.bazel' ':(glob)bazel/**' ':(glob)scripts/ci-device.py' ':(glob)scripts/ci-device-groups.json' ':(glob)scripts/ci-card.sh' ':(glob)scripts/ci-pick.py'
-          )
-
-          # The Bazel gate: the workspace and the Bazel files.
-          bazel_paths=(
-            ':(glob)rust/**' ':(glob)MODULE.bazel' ':(glob)MODULE.bazel.lock' ':(glob).bazelrc' ':(glob).bazelversion'
-            ':(glob).bazelignore' ':(glob)BUILD.bazel' ':(glob)bazel/**' ':(glob).gitattributes' ':(glob)mise.toml'
-            ':(glob).gitea/workflows/ci.yaml'
-          )
+          # What is no input of any job: the documents and what runs on GitHub. A change of anything else runs every job that
+          # tests the source (the workspace, the Bazel files, the native library, the settings, the scripts and the model
+          # files), so an input that nobody listed cannot be skipped. scripts/test_ci_pick.py pins this list.
+          non_inputs=(':(exclude,glob)docs/**' ':(exclude,glob).github/**')
 
           # Guard: an integration branch other than the current one runs nothing heavy.
           if [ "$EVENT" = push ]; then
@@ -152,8 +139,8 @@ jobs:
           fi
 
           # Base: what the groups are compared with.
-          #   pull request  the newest commit of main before the merge base whose tree is tested (the merge base itself when it
-          #                 is one): a commit that reached the integration branch untested cannot be hidden by a later pull
+          #   pull request  the newest commit of the target branch, from the merge base back along first parents, whose tree is
+          #                 tested (the merge base itself when it is one): a commit that reached the integration branch untested cannot be hidden by a later pull
           #                 request that touches no group. None tested, or no answer: every group runs
           #   push          nothing: an integration branch push runs no tests, `landed` checks it
           #   dispatch      everything
@@ -167,8 +154,12 @@ jobs:
               if [ -z "$base" ]; then
                 all=true
               else
-                paths=$(git diff --name-only --no-renames "$base" HEAD | tr '\n' ' ') || { all=true; base=; }
                 count=$(git diff --name-only --no-renames "$base" HEAD | wc -l) || { all=true; base=; }
+                # One environment variable holds the list, and the limit of a variable is about 128 KB: above the limit no list
+                # is passed, and ci-pick.py runs every group for a list that does not match its count.
+                if [ "$count" -le 500 ]; then
+                  paths=$(git diff --name-only --no-renames "$base" HEAD | tr '\n' ' ') || { all=true; base=; }
+                fi
               fi
               ;;
             push)
@@ -190,9 +181,10 @@ jobs:
               *) echo "::error::git diff $base failed ($rc)" >&2; return 1 ;;
             esac
           }
-          rust=$(changed "${rust_paths[@]}")
-          native=$(changed "${native_paths[@]}")
-          bazel=$(changed "${bazel_paths[@]}")
+          inputs=$(changed . "${non_inputs[@]}")
+          rust=$inputs
+          native=$inputs
+          bazel=$inputs
           echo "event=$EVENT ref=$REF_NAME all=$all base=${base:-none} rust=$rust native=$native bazel=$bazel"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "native=$native" >> "$GITHUB_OUTPUT"
@@ -297,8 +289,8 @@ jobs:
   # nothing, and the next run finds them too. The card tests are `external` and `no-cache`: no test result enters it.
   # The three card jobs: `card-light` (the kernels, and the rig, which holds the card without a model), `card-rco` (the groups
   # that load the model artifact) and `card-draft` (the DFlash2 groups, the cuts and the servers, which load it with the draft).
-  # Their asks are the peaks measured on the card and the host (the model file's 15.8 GB in the page cache included) with 15%
-  # above; a smaller host ask made the loads read the file from disk again.
+  # Their asks are the largest card peak of their groups plus 1.5 GB and the largest memory their processes held plus a
+  # quarter: the model file's page cache is not counted, the kernel takes it back.
   # `device` is the one check to require: it fails unless every job passed, a skipped job included.
   # The kernel compiler (NVRTC) is in the job image, where the loader finds it. Every other location comes from the Actions
   # variables below; the jobs write none. Each is passed to the tests only when set; a test whose artifact is missing fails
@@ -378,7 +370,7 @@ jobs:
         if: always()
         run: bazel shutdown
 
-  # The CUDA crate kernels, the quantization kernels and the rig. Card: the 3.85 GB peak of the rig and 1.5 GB more. Host: the rig's 9.24 GB held by its processes and a quarter (the model file's page cache is not counted: the kernel takes it back). Est: twice the holds of its groups, about 300 s.
+  # The CUDA crate kernels, the quantization kernels and the rig. Card: the 3.85 GB peak of the rig and 1.5 GB more. Host: the rig's 9.24 GB held by its processes and a quarter (page cache not counted, as above). Est: twice the holds of its groups, about 300 s.
   card-light:
     name: card-light
     needs: [changes, device-native, card-build]
@@ -431,7 +423,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           CARD_GROUPS: ${{ needs.card-build.outputs.card-rco }}
-          BAZEL_MEMORY_MB: "12288"
+          BAZEL_MEMORY_MB: "4096"
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: scripts/ci-card.sh card-rco
@@ -460,7 +452,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           CARD_GROUPS: ${{ needs.card-build.outputs.card-draft }}
-          BAZEL_MEMORY_MB: "9216"
+          BAZEL_MEMORY_MB: "4096"
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: scripts/ci-card.sh card-draft

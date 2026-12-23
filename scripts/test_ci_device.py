@@ -109,7 +109,8 @@ class CacheTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             flags = ci_device.disk_cache_flags("pull_request", Path(folder))
             self.assertEqual(flags[0], f"--disk_cache={folder}/bazel-disk")
-            self.assertEqual(len(flags), 2)
+            self.assertIn("--experimental_disk_cache_gc_idle_delay=0s", flags)
+            self.assertEqual(len(flags), 3)
 
     def test_a_push_a_dispatch_and_a_missing_cache_use_no_disk_cache(self):
         with tempfile.TemporaryDirectory() as folder:

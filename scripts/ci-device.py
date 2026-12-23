@@ -161,7 +161,12 @@ def disk_cache_flags(event, cache=CACHE_DIR):
     directory. Empty otherwise, and the commands then use the remote cache alone."""
     if event != "pull_request" or not (cache.is_dir() and os.access(cache, os.W_OK)):
         return []
-    return [f"--disk_cache={cache}/bazel-disk", f"--experimental_disk_cache_gc_max_size={DISK_CACHE_MAX}"]
+    # Bazel collects after an idle delay of five minutes by default, and a job shuts it down sooner: no delay.
+    return [
+        f"--disk_cache={cache}/bazel-disk",
+        f"--experimental_disk_cache_gc_max_size={DISK_CACHE_MAX}",
+        "--experimental_disk_cache_gc_idle_delay=0s",
+    ]
 
 
 def bazel_command(table, job, flags, only=None):
