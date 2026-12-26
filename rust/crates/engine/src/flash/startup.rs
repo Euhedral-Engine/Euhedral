@@ -190,6 +190,13 @@ impl FlashModel {
             let decided = before.unwrap_or_else(|close_engine| {
                 Release::decide(close_engine(Duration::ZERO), || self.cache_ended(Duration::ZERO))
             });
+            let decided = if matches!(decided, Release::Free)
+                && self.held.cache.as_deref().is_some_and(|cache| !cache.writes_retired())
+            {
+                Release::Keep("the device did not confirm every expert write")
+            } else {
+                decided
+            };
             conclude(decided, allocated, self, FlashModel::release, mem::forget)
         });
         counted(&result, &teardown.device_bytes, allocated);

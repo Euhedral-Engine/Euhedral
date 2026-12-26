@@ -221,6 +221,7 @@ impl FileRecordSource {
         let shared = Arc::new(Shared {
             pending: AtomicUsize::new(count + 1),
             leaked: AtomicBool::new(false),
+            missing_callbacks: AtomicUsize::new(0),
             skipped: AtomicBool::new(false),
             uncopied: AtomicBool::new(false),
             failure: OnceLock::new(),
@@ -253,7 +254,10 @@ impl FileRecordSource {
                 |_| (),
                 move |(), finished| {
                     if finished.is_none() {
-                        shared.leaked.store(true, Ordering::Release);
+                        shared.fail(shared.read_error(&io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "the expert load completion did not run",
+                        )));
                     }
                     shared.finish();
                 },
@@ -281,6 +285,7 @@ struct Shared {
     pending: AtomicUsize,
     /// Some part's memory was leaked by the ring.
     leaked: AtomicBool,
+    missing_callbacks: AtomicUsize,
     /// Some part was not read because the load was cancelled.
     skipped: AtomicBool,
     /// Some part was read but not copied to staging because the load was cancelled.
@@ -354,7 +359,7 @@ impl Shared {
             return;
         };
         drop(claim);
-        let outcome = if self.leaked.load(Ordering::Acquire) {
+        let outcome = if self.leaked.load(Ordering::Acquire) || self.missing_callbacks.load(Ordering::Acquire) > 0 {
             ReadOutcome::Lost
         } else if self.skipped.load(Ordering::Acquire) {
             ReadOutcome::Cancelled { filled: false }
@@ -365,6 +370,33 @@ impl Shared {
         };
         drop((destination, copy_to));
         done(outcome);
+    }
+}
+
+/// Balances the submitting part after its synchronous result is known.
+struct PartSubmission<'a>(&'a Shared);
+
+impl Drop for PartSubmission<'_> {
+    fn drop(&mut self) {
+        self.0.tick();
+    }
+}
+
+/// Balances the callback independently of whether I/O built its frame.
+struct PartArrival {
+    shared: Arc<Shared>,
+    pending: bool,
+    missing: bool,
+}
+
+impl Drop for PartArrival {
+    fn drop(&mut self) {
+        if self.pending {
+            if self.missing {
+                self.shared.missing_callbacks.fetch_add(1, Ordering::AcqRel);
+            }
+            self.shared.tick();
+        }
     }
 }
 
@@ -379,7 +411,13 @@ fn submit(shared: &Arc<Shared>, job: PartJob) {
         memory,
     } = job;
     let wanted = memory.len();
-    let ended = Arc::clone(shared);
+    let _submission = PartSubmission(shared);
+    shared.pending.fetch_add(1, Ordering::AcqRel);
+    let arrival = PartArrival {
+        shared: Arc::clone(shared),
+        pending: true,
+        missing: true,
+    };
     let then: Continuation<IoDoneOwned<WritePart>> = Box::new(move |done| {
         let end = PartEnd {
             index,
@@ -392,18 +430,25 @@ fn submit(shared: &Arc<Shared>, job: PartJob) {
         transition(
             Kind::ExpertRead,
             index,
-            (ended, Some((end, done))),
-            |(ended, part)| part.take().and_then(|(end, done)| arrived(ended, end, done)),
-            move |(ended, part), retry| {
-                if let Some(Some(job)) = retry {
-                    submit(&ended, job);
-                } else {
-                    if retry.is_none() {
-                        ended.leaked.store(true, Ordering::Release);
+            (arrival, Some((end, done))),
+            |(arrival, part)| part.take().and_then(|(end, done)| arrived(&arrival.shared, end, done)),
+            move |(mut arrival, part), retry| {
+                match retry {
+                    Some(Some(job)) => {
+                        // The retry takes this part's count, and records its own callback before the I/O offer.
+                        arrival.pending = false;
+                        submit(&arrival.shared, job);
                     }
-                    drop(part);
-                    ended.tick();
+                    Some(None) => arrival.missing = false,
+                    None if part.as_ref().is_some_and(|(_, done)| done.buf.is_some()) => {
+                        arrival.missing = false;
+                        let error =
+                            io::Error::new(io::ErrorKind::Interrupted, "the expert part completion did not run");
+                        arrival.shared.fail(arrival.shared.read_error(&error));
+                    }
+                    None => {}
                 }
+                drop(part);
             },
         )
         .into_box()
@@ -412,7 +457,8 @@ fn submit(shared: &Arc<Shared>, job: PartJob) {
         // Nothing started: the memory and the frame are gone, unrun.
         let error = shared.read_error(&error);
         shared.fail(error);
-        shared.tick();
+        // The rejected offer dropped its callback before returning. Its missing memory is accounted for by the error.
+        shared.missing_callbacks.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

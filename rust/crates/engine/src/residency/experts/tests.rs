@@ -1463,3 +1463,6 @@ fn a_shard_whose_slots_hold_all_its_records_is_assigned_them_whatever_the_whole_
     }
     assert!(held > 0, "the case has a shard that holds all its records");
 }
+
+#[path = "../../../tests/unit/residency/expert_read_settlement.rs"]
+mod read_settlement;

@@ -1370,3 +1370,6 @@ fn the_pool_must_hold_the_slots_and_the_slots_the_record() {
     .expect("a free list longer than the arena");
     assert_eq!(error, CacheError::StagingSlots { free_list: 3, arena: 2 });
 }
+
+#[path = "../../../tests/unit/residency/expert_destination.rs"]
+mod destination_settlement;

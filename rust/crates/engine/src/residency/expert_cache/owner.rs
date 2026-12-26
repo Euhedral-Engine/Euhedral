@@ -20,7 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Display, Formatter};
 use std::mem::{self, forget};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use euhedral_data_structures::queues::{Consumer, Single};
@@ -227,6 +227,17 @@ struct Load {
     copy_offered: bool,
 }
 
+enum Keep {
+    Neither,
+    Staging,
+    Copy,
+}
+
+struct Quarantined {
+    staging: SlotLease,
+    destination: Option<(u32, u64)>,
+}
+
 /// A request that could not start, and what it waits for.
 struct Waiting {
     request: Request,
@@ -246,6 +257,7 @@ pub(super) struct Parts {
     pub frames: Arc<dyn Frames>,
     pub copier: Arc<dyn CopyLane>,
     pub stats: Arc<CacheStats>,
+    pub writes: Arc<AtomicUsize>,
 }
 
 pub(crate) struct Owner {
@@ -268,7 +280,8 @@ pub(crate) struct Owner {
     loads: HashMap<ExpertId, Load>,
     blocked: VecDeque<Waiting>,
     /// Staging slots a copy may still read, by slot index, with the lease that keeps them from the free list.
-    quarantined: HashMap<u32, SlotLease>,
+    quarantined: HashMap<u32, Quarantined>,
+    writes: Arc<AtomicUsize>,
     /// Staging slots that are never used again.
     lost: u32,
     /// How many times each cause (by [`Cause`] order) has changed.
@@ -297,6 +310,7 @@ impl Owner {
             frames,
             copier,
             stats,
+            writes,
         } = parts;
         let record = layout.max_record_bytes();
         if device.slot_bytes() < record {
@@ -341,6 +355,7 @@ impl Owner {
             loads: HashMap::new(),
             blocked: VecDeque::new(),
             quarantined: HashMap::new(),
+            writes,
             lost: 0,
             epochs: [0; 4],
             told: Vec::new(),
@@ -426,6 +441,7 @@ impl Owner {
             Message::RetirementLost { id } => {
                 self.poison("an expert copy's retirement was not confirmed");
                 if let Some(load) = self.loads.remove(&id) {
+                    self.lose_destination(load.slot, load.generation);
                     forget(load.staging);
                 }
             }
@@ -704,8 +720,10 @@ impl Owner {
                 self.end_load(id, None, Outcome::Failed(failure));
             }
             ReadOutcome::Lost => {
+                let staging = load.staging.index();
                 let failure = self.failure(id, "the read's memory was lost");
-                self.end_load(id, None, Outcome::Failed(failure));
+                self.finish_load(id, None, Outcome::Failed(failure), Keep::Staging);
+                self.lost_slot(staging);
             }
         }
     }
@@ -738,6 +756,7 @@ impl Owner {
                 id,
                 chain: slot as usize,
                 staging: staging_slot as u32,
+                writes: Arc::clone(&self.writes),
             },
             job,
         );
@@ -770,7 +789,8 @@ impl Owner {
         match result {
             Err(Unsubmitted { why, quarantined }) => {
                 let failure = self.failure(id, why);
-                self.finish_load(id, None, Outcome::Failed(failure), quarantined);
+                let keep = if quarantined { Keep::Copy } else { Keep::Neither };
+                self.finish_load(id, None, Outcome::Failed(failure), keep);
             }
             Ok(marker) => {
                 if let Err(error) = self.shard.submitted(slot, generation, marker) {
@@ -821,21 +841,24 @@ impl Owner {
 
     /// Ends the load of `id` that has not submitted its copy, as `outcome`, telling its request if it still waits.
     fn end_load(&mut self, id: ExpertId, settle: Option<TierSettle>, outcome: Outcome) {
-        self.finish_load(id, settle, outcome, false);
+        self.finish_load(id, settle, outcome, Keep::Neither);
     }
 
     /// As [`end_load`](Owner::end_load); with `quarantined` the staging slot is held out of the free list, as the device
     /// may still read it, until [`Message::Unquarantined`] or [`Message::Lost`] says what became of the copy.
-    fn finish_load(&mut self, id: ExpertId, settle: Option<TierSettle>, outcome: Outcome, quarantined: bool) {
+    fn finish_load(&mut self, id: ExpertId, settle: Option<TierSettle>, outcome: Outcome, keep: Keep) {
         let Some(mut load) = self.loads.remove(&id) else {
             return;
         };
         if let Some(settle) = settle {
             self.settle_of(id, settle);
         }
-        if let Err(error) = self.shard.abandon(load.slot, load.generation) {
-            log::error!("{error}");
-        }
+        let destination = if matches!(keep, Keep::Copy) {
+            Some((load.slot, load.generation))
+        } else {
+            self.release_destination(load.slot, load.generation);
+            None
+        };
         match &outcome {
             Outcome::Failed(CacheError::Transfer { .. } | CacheError::Abandoned { .. }) => self.stats.failed_transfer(),
             _ => self.stats.cancelled_miss(),
@@ -843,33 +866,60 @@ impl Owner {
         if let Some(request) = load.request.take() {
             self.told.push(Finished::Told(request.reply, outcome));
         }
-        if quarantined {
-            self.quarantined.insert(load.staging.index(), load.staging);
+        if !matches!(keep, Keep::Neither) {
+            self.quarantined.insert(
+                load.staging.index(),
+                Quarantined {
+                    staging: load.staging,
+                    destination,
+                },
+            );
         } else {
             drop(load);
+            self.changed(Cause::Staging);
+        }
+    }
+
+    fn release_destination(&mut self, slot: u32, generation: u64) {
+        if let Err(error) = self.shard.abandon(slot, generation) {
+            log::error!("{error}");
         }
         self.changed(Cause::Slots);
         self.changed(Cause::Copying);
-        self.changed(Cause::Staging);
     }
 
-    /// A copy that may have read staging slot `staging` has retired: the slot is free again.
+    fn lose_destination(&mut self, slot: u32, generation: u64) {
+        if let Err(error) = self.shard.lose(slot, generation) {
+            log::error!("{error}");
+        }
+        self.changed(Cause::Slots);
+        self.changed(Cause::Copying);
+    }
+
+    /// A quarantined copy has retired. Gives back its destination and staging slot.
     fn unquarantined(&mut self, staging: u32) {
-        if self.quarantined.remove(&staging).is_none() {
+        let Some(held) = self.quarantined.remove(&staging) else {
             log::error!("staging slot {staging} was released from a quarantine it was not in");
             return;
+        };
+        if let Some((slot, generation)) = held.destination {
+            self.release_destination(slot, generation);
         }
+        drop(held.staging);
         self.changed(Cause::Staging);
     }
 
     /// Staging slot `staging` can never be said free: its lease is forgotten, so it never returns to the free list. When
     /// every slot is gone, the requests that wait for one are told so: nothing would ever end their wait.
     fn lost_slot(&mut self, staging: u32) {
-        let Some(lease) = self.quarantined.remove(&staging) else {
+        let Some(held) = self.quarantined.remove(&staging) else {
             log::error!("staging slot {staging} was lost from a quarantine it was not in");
             return;
         };
-        forget(lease);
+        if let Some((slot, generation)) = held.destination {
+            self.lose_destination(slot, generation);
+        }
+        forget(held.staging);
         self.lost += 1;
         if !self.staging_gone() {
             return;
@@ -903,12 +953,12 @@ impl Owner {
 
     /// Whether a close was applied and nothing is in flight: the owner has nothing more to do.
     pub(super) fn is_shut(&self) -> bool {
-        self.closed && self.loads.is_empty()
+        self.closed && self.loads.is_empty() && self.quarantined.is_empty()
     }
 
     /// Tells the handoffs of a close once nothing is in flight, and forces the leases still out shut.
     fn signal_closed(&mut self) {
-        if !self.closed || !self.loads.is_empty() {
+        if !self.is_shut() {
             return;
         }
         if let Err(error) = self.shard.close() {
@@ -932,19 +982,20 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
 }
 
 /// What a copy frame knows of its load.
-#[derive(Clone, Copy)]
 struct Copy {
     id: ExpertId,
     /// The copy lane's chain: the load's device slot.
     chain: usize,
     /// The load's staging slot.
     staging: u32,
+    writes: Arc<AtomicUsize>,
 }
 
 /// The frame that submits `job` on the copy lane and tells the owner. A lane with no room hands the job to a frame
 /// that runs once there is; nothing waits. It only posts: every outcome is applied by the owner's turn.
 fn copy_frame(copier: Arc<dyn CopyLane>, frames: Arc<dyn Frames>, owner: Arc<Inbox>, copy: Copy, job: CopyJob) -> Task {
     let Copy { id, chain, .. } = copy;
+    copy.writes.fetch_add(1, Ordering::AcqRel);
     transition(
         Kind::ExpertSubmit,
         chain,
@@ -970,19 +1021,23 @@ fn copy_frame(copier: Arc<dyn CopyLane>, frames: Arc<dyn Frames>, owner: Arc<Inb
                         copier,
                         owner,
                         job,
-                        Message::Retired { id },
-                        Message::RetirementLost { id },
+                        copy.writes,
+                        (Message::Retired { id }, Message::RetirementLost { id }),
                     ),
                 );
             }
             Some(Err(SubmitFailure::Busy)) => {
+                copy.writes.fetch_sub(1, Ordering::AcqRel);
                 let again = copy_frame(Arc::clone(&copier), frames, owner, copy, job);
                 copier.when_room(again);
             }
-            Some(Err(SubmitFailure::Refused(why))) => owner.post(Message::Submitted {
-                id,
-                result: Err(Unsubmitted::refused(why)),
-            }),
+            Some(Err(SubmitFailure::Refused(why))) => {
+                copy.writes.fetch_sub(1, Ordering::AcqRel);
+                owner.post(Message::Submitted {
+                    id,
+                    result: Err(Unsubmitted::refused(why)),
+                });
+            }
             Some(Err(SubmitFailure::Uncertain(why))) => {
                 // The copy may be queued and has no marker: the owner keeps its staging slot out of the free list, and the
                 // next marker of the lane gives it back.
@@ -1011,6 +1066,7 @@ fn copy_frame(copier: Arc<dyn CopyLane>, frames: Arc<dyn Frames>, owner: Arc<Inb
                 owner.post(Message::Lost { staging: copy.staging });
             }
             None => {
+                copy.writes.fetch_sub(1, Ordering::AcqRel);
                 drop(job);
                 owner.post(Message::Submitted {
                     id,
@@ -1028,8 +1084,8 @@ fn retirement(
     copier: Arc<dyn CopyLane>,
     owner: Arc<Inbox>,
     job: CopyJob,
-    retired: Message,
-    lost: Message,
+    writes: Arc<AtomicUsize>,
+    (retired, lost): (Message, Message),
 ) -> Task {
     transition(
         Kind::ExpertRetire,
@@ -1039,6 +1095,7 @@ fn retirement(
         move |(copier, job), confirmed| {
             if confirmed.unwrap_or_else(|| copier.confirmed(marker)) {
                 drop(job);
+                writes.fetch_sub(1, Ordering::AcqRel);
                 owner.post(retired);
             } else {
                 forget(job);
@@ -1075,7 +1132,9 @@ impl Quarantine {
         } = self;
         match copier.mark() {
             Ok(marker) => {
-                let Copy { chain, staging, .. } = copy;
+                let Copy {
+                    chain, staging, writes, ..
+                } = copy;
                 frames.after_marker(
                     marker,
                     retirement(
@@ -1084,8 +1143,8 @@ impl Quarantine {
                         copier,
                         owner,
                         job,
-                        Message::Unquarantined { staging },
-                        Message::Lost { staging },
+                        writes,
+                        (Message::Unquarantined { staging }, Message::Lost { staging }),
                     ),
                 );
             }

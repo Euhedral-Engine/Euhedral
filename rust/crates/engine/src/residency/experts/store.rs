@@ -10,6 +10,7 @@
 //! write lease can be taken is free. Choosing the staging slot, and bounding the loads in flight, are the owner's.
 
 use std::fmt::{self, Formatter};
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -125,6 +126,7 @@ impl ExpertStore {
                         needed: bytes,
                     });
                 }
+                let layout = Arc::clone(&self.layout);
                 Ok(Started::Frame(transition(
                     Kind::ExpertCopy,
                     slot,
@@ -147,7 +149,14 @@ impl ExpertStore {
                     },
                     move |job, outcome| {
                         drop(job);
-                        finish(outcome.unwrap_or(ReadOutcome::Lost));
+                        finish(outcome.unwrap_or_else(|| {
+                            ReadOutcome::Failed(ExpertError::Read {
+                                bank: layout.bank_name(id.bank).to_owned(),
+                                expert: id.expert,
+                                kind: io::ErrorKind::Interrupted,
+                                message: "the expert host copy did not run".to_string(),
+                            })
+                        }));
                     },
                 )))
             }
