@@ -29,7 +29,8 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      ARBITER_ARGS: "--threads 8 --mem 8G"
+      # Match the host gate lease. Its build and tests peaked at 9.23 GiB with eight threads.
+      ARBITER_ARGS: "--threads 8 --mem 16G"
       ARBITER_EST: "900"
     steps:
       - name: Copy the runner's checkout
