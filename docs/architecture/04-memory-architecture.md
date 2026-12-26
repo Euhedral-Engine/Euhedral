@@ -1,6 +1,6 @@
 # Memory architecture
 
-This is the dense Qwen3.8 weight and state hierarchy. Residency is planned at load from free device memory, artifact formats, context length, sequence count and a host budget. Flash-Next uses a separate expert cache hierarchy; see its existing [residency design](../flash-next/FLASH_NEXT_RESIDENCY.md).
+Dense Qwen3.8 residency is planned at load from free device memory, artifact formats, context length, sequence count, and a host budget. Flash-Next uses a separate [expert cache hierarchy](../flash-next/FLASH_NEXT_RESIDENCY.md).
 
 ```mermaid
 %%{init: {"flowchart": {"nodeSpacing": 16, "rankSpacing": 28}}}%%
@@ -34,13 +34,11 @@ flowchart LR
     Host <-->|KV pages / prefix checkpoints| GPU
 ```
 
-The columns show storage tiers; arrows show data movement between tiers. The sections below describe the individual transfer paths.
-
-`ResidencyPlanner` reserves room for KV pages, sequence state, workspaces, staging, scratch and modules, then chooses an offloaded weight selection that fits. Selected weights occupy pinned host memory up to the host budget; remaining supported weights stay in the artifact and use a pinned disk window. The planner can refuse a configuration that cannot fit its required resources.
+`ResidencyPlanner` reserves room for KV pages, sequence state, workspaces, staging, scratch and modules, then chooses an offloaded weight selection that fits. Selected weights occupy pinned host memory up to the host budget; remaining supported weights stay in the artifact and use a pinned disk window. The planner refuses configurations that exceed available storage after considering offload.
 
 If the full cache and weights do not fit, the planner first tries spilling attention pages beyond `context.kv-cache-on-gpu-tokens` into pinned host memory within the host budget. Each sequence slot keeps host pages per attention layer and one device region reused across those layers. Before attention, the layer's visible host pages are copied into that region; appended rows are copied back afterward. Carried-state edges order reuse across layers and quanta. If spilling cannot cover the deficit, the planner also offloads weights. The cache format (`context.kv-cache-format`) can be NVFP4, FP8 or BF16; NVFP4 uses H256-rotated INT4 midrise codes with E4M3 scales, FP8 H256-rotated E4M3 codes with a power-of-two scale per 16 values (272 bytes per head row).
 
-`WeightStaging` currently defines four aligned device slots. Transfers follow each slot's last reader, including readers in previously admitted graphs. A consumer follows its transfer. Disk-backed transfers also wait for the corresponding window payload to become ready. These dependencies protect reuse while allowing copies ahead of compute.
+`WeightStaging` currently defines four aligned device slots. Transfers follow each slot's last reader, including readers in previously admitted graphs. A consumer follows its transfer. Disk-backed transfers also wait for the corresponding window payload to become ready. These dependencies allow copies ahead of compute. A disk window slot returns after the submitted copy is confirmed, and its staging destination remains owned through its last use.
 
 Every payload read resolves its file per object through the artifact's per-object source path: a plain `.edrl` reads everything from itself, while an artifact assembled from several calibrated sources (the quantization `assemble` command) names a source file for each object it took elsewhere. Loading, segment validation, host-backed staging and the disk reader all read through it; the disk reader opens each named file once.
 
@@ -52,9 +50,7 @@ With host KV pages, prefix checkpoints stop at the device-resident page frontier
 
 ## Implementation anchors
 
-- [residency planner](../../rust/crates/engine/src/residency/planner.rs), [loader](../../rust/crates/engine/src/residency/loader.rs) and [budget](../../rust/crates/engine/src/residency/budget.rs): where each weight lives.
-- [disk window](../../rust/crates/engine/src/residency/disk.rs) and [offload](../../rust/crates/engine/src/residency/offload.rs): weight staging from host and disk.
-- [state](../../rust/crates/engine/src/state/mod.rs), [KV state](../../rust/crates/engine/src/state/kv.rs) and [prefix cache](../../rust/crates/engine/src/prefix/cache.rs): sequence state and prefix reuse.
+- [residency planner](../../rust/crates/model/src/residency/planner.rs), [loader](../../rust/crates/engine/src/residency/loader.rs) and [budget](../../rust/crates/model/src/residency/budget.rs): where each weight lives.
+- [disk window](../../rust/crates/engine/src/residency/disk.rs) and [offload](../../rust/crates/model/src/residency/offload.rs): weight staging from host and disk.
+- [state](../../rust/crates/engine/src/state/mod.rs), [KV state](../../rust/crates/model/src/state/kv.rs) and [prefix cache](../../rust/crates/engine/src/prefix/cache.rs): sequence state and prefix reuse.
 - [memory settings](../../rust/crates/settings/src/model.rs): the memory settings and their sizes ([sizes](../../rust/crates/settings/src/sizes.rs)).
-
-This diagram shows ownership and data movement, not a fixed allocation size or a performance prediction. Actual byte budgets depend on the artifact and configured context.

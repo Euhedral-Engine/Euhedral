@@ -98,24 +98,19 @@ device cache. The n-gram tables are mapped read-only from the file unless every 
 
 ## Expert cache
 
-`ExpertCache` holds `slotCount x slotBytes` device bytes in one allocation, sliced into equal slots that each hold the largest record
-(2,768,896 bytes). Keys are `(bank ordinal, expert)`; the directory is an `int[]` over all experts and slot metadata is in primitive
-arrays, so 25,088 experts cost no objects. States: empty, loading, resident, in use. Replacement is least recently used over
-resident, unpinned slots only.
+The device expert cache is an allocation divided into equal slots sized for the largest record. Its owner tracks
+the slot and its readers for each requested expert. Replacement is shard-local S3-FIFO. A loading or leased slot
+stays protected.
 
-- A hit pins its slot and returns a lease; a miss reserves a free slot, else evicts the least recently used one, opens the record in
-  the host store and starts the transfer outside the cache's lock.
-- Concurrent misses for one expert coalesce into one transfer; each waiter holds its own claim.
-- A loading or leased slot is never evicted or refilled. An interrupted or timed-out acquirer drops only its own claim; a started
-  transfer completes and the expert stays resident. A failed transfer fails its waiters, empties the slot and leaves nothing behind.
-- `lease.close(fence)` records that device work read the slot; the next refill's copy stream waits for the fence on the device (the host
-  never waits), so a refill cannot overtake the kernels reading the slot.
-- `GpuExpertTransfer` copies on its own stream and completes on a thread that is not the CUDA driver's.
-- `close()` rejects new requests, waits for transfers in flight, invalidates open leases and frees the slab, the stores and the stream
-  exactly once.
+A resident hit grants a lease. A miss reserves a slot and starts a load. The cache can grant the lease after copy
+submission with a marker that the compute stream waits on. A lease release carries the expert stage's last-use
+marker so the next refill follows those reads on the device. A request without resources waits for the owner to
+observe their release.
 
-Telemetry (`Qwen4Model.telemetry()`): fixed device bytes, fixed host-backed bytes, host-mapped bytes, context reserve, expert-cache
-bytes and slots, hits, misses, evictions, transfer bytes, transfer time, wait time, n-gram bytes staged and rows gathered.
+The cache stops accepting new requests on close and settles its outstanding loads. Engine shutdown also needs proof
+that submitted expert writes retired before freeing model storage. See [cache ownership](FLASH_NEXT_LATTICE.md#expert-loads),
+[replacement policy](../../rust/crates/engine/src/residency/expert_cache/shard.rs), and
+[Flash-Next shutdown](../../rust/crates/engine/src/flash/startup.rs).
 
 ## N-gram tables
 

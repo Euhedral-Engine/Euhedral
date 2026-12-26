@@ -1,6 +1,6 @@
 # CUDA execution
 
-This diagram shows dense linear dispatch and device ordering. Artifact format, layout, row count and the quantum's numerical contract select the route. Attention, GDN and elementwise stages use the same stream and dependency machinery but have their own kernels.
+Dense linear dispatch uses the artifact format, layout, row count, and the quantum's numerical contract to select the route. Attention, GDN and elementwise stages use the same stream and dependency machinery but have their own kernels.
 
 ```mermaid
 flowchart TB
@@ -24,23 +24,22 @@ flowchart TB
     Pred[Predecessor markers] --> Wait[Cross-stream event waits]
     Wait --> Lane
     Native --> Marker[Record submission marker]
-    Marker --> Successor[Publish ready successor frames]
+    Marker --> Successor[Stage finalizer releases submission edges]
     Native --> Completion[Asynchronous completion and retirement]
+    Completion -->|Confirmed| Reuse[Allow host reads or buffer reuse]
 ```
 
-The `cuda` crate binds the stable C ABI. Device addresses are opaque longs. Kernel launches use the stream selected for the calling stage; direct operations without a selected stream are synchronous diagnostic paths.
+The `cuda` crate binds the native C ABI. Kernel launches use the stream selected for the calling stage.
 
 NVFP4 dispatch distinguishes its plain and compressed scale layouts and selects compatible kernels. Production multi-row prefill can use accelerated numerical routes; verification requires row-exact execution. Optional native routes can report unavailable so a supported fallback can run. Row-exact verification and diagnostic scalar exact numerics are distinct contracts.
 
 Trellis weights carry the packed object plus rotation and segment companions. Small-row execution uses rotations, FP16 operands and FP32 sums on the trellis tensor-core path. At the whole-K threshold, production prefill uses block-scaled FP8 kernels when available, otherwise the FP16 whole-K kernels; verification retains FP16 operands and FP32 sums to match one-row execution. Above `kernels.trellis.tensor-core-max-tokens`, non-row-exact launches decode weights into BF16 scratch and run GEMM. The defaults keep the full 512-row prefill chunk on the tensor-core route, with whole-K blocks from 64 rows and wider blocks from 128. `TrellisSettings` derives thresholds from the settings tree and device geometry.
 
-A stage first awaits predecessor markers from other streams, then submits work and satisfies submission edges. This permits successors to enqueue GPU work before earlier device work finishes, while preserving CUDA dependencies. Retirement waits for completion before publishing the quantum's outcome and recycling storage. Eligible shapes can replay a captured CUDA graph instead of repeating stage submissions.
+Before launching its work, a stage enqueues CUDA event waits for the required predecessor markers on other streams. The stage finalizer releases submission edges so other workers can enqueue dependent work while the device is still executing their predecessors. A confirmed retirement permits successful host consumption and storage reuse. A fault can wake the retirement path to report failure while keeping its storage withheld. Eligible shapes can replay a captured CUDA graph instead of repeating stage submissions.
 
 ## Implementation anchors
 
-- [formats](../../rust/crates/engine/src/formats/mod.rs): the [NVFP4](../../rust/crates/engine/src/formats/nvfp4.rs), [trellis](../../rust/crates/engine/src/formats/trellis.rs) and [Q3](../../rust/crates/engine/src/formats/q3.rs) linear formats.
+- [formats](../../rust/crates/model/src/formats/mod.rs): the [NVFP4](../../rust/crates/model/src/formats/nvfp4.rs), [trellis](../../rust/crates/model/src/formats/trellis.rs) and [Q3](../../rust/crates/model/src/formats/q3.rs) linear formats.
 - [cuda crate](../../rust/crates/cuda/src/lib.rs), [launch table](../../rust/crates/cuda/src/launch/table.rs) and the [C ABI](../../native/include/euhedral_cuda.h).
 - [Native implementations](../../native/src), especially `trellis`, `nvfp4`, `nvfp4_native`, `q3` and `reference`.
 - [frames](../../rust/crates/engine/src/frames.rs), [runtime lanes](../../rust/crates/engine/src/runtime.rs) and [CUDA graphs](../kernels/CUDA_GRAPHS.md).
-
-This is a dispatch map rather than an exhaustive kernel catalog. It omits block geometry, tuning measurements and native build steps.

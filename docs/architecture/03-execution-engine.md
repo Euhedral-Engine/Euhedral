@@ -10,12 +10,15 @@ flowchart TB
     Admit --> Bind
     Bind --> Roots[Publish eligible root stages]
     Roots --> Submit[Worker submits a stage]
-    Submit -->|Submission edge| Ready[Finalizer publishes eligible successors]
+    Submit --> Finalize[Stage finalizer]
+    Finalize -->|Submission edge| Ready[Offer eligible successors]
     Ready --> Submit
     Submit --> Device[CUDA streams and event waits]
-    Device -->|Completion edge| Ready
-    Device --> Retire[Retire graph and release storage]
-    Retire --> Commit[Commit sequence results in admission order]
+    Device -->|Confirmed completion edge| Ready
+    Finalize -->|Graph work settles| Retire[Settle graph retirement]
+    Device -->|Completion or fault| Retire
+    Retire -->|Last use confirmed| Reuse[Permit storage reuse]
+    Retire --> Commit[Publish sequence results in admission order]
     Commit --> Seq
 ```
 
@@ -23,7 +26,7 @@ The workspace owner claims its mailbox to assemble passes and bind graphs. Admis
 
 A stage submission can make another stage eligible when the latter only needs its device work queued. The stage finalizer releases the submission edge, and CUDA stream order or a cross-stream event wait orders the device accesses. A consumer that needs data on the host, or permission to reuse a buffer, follows a confirmed completion marker. File I/O similarly supplies the continuation with the completed read, write, or sync.
 
-The sequence's ordered completion drains the contiguous prefix of admitted work even when its quanta finish out of order. A split prefix-cache copy settles its submission and every copy group before publishing one aggregate result to that completion order. Disk-backed stages wait for the required window slot and asynchronous read before submitting transfers. The window keeps a slot owned until its users settle.
+The sequence's ordered completion drains the contiguous prefix of admitted work even when its quanta finish out of order. A split prefix-cache copy settles its submission and every copy group before publishing one aggregate result to that completion order. Disk-backed stages wait for the required window slot and asynchronous read before submitting transfers. A submitted copy gives its window slot back only after the copy is confirmed.
 
 ## Implementation anchors
 
