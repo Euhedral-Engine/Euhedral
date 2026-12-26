@@ -1578,8 +1578,8 @@ pub(crate) fn hold_artifacts(base: &Path, composite: &Composite) -> Result<Vec<A
         .collect()
 }
 
-/// Builds the Flash core before artifact admission. Both Flash artifact families use the same
-/// operators, and their inventories and projection loader refuse Trellis weights.
+/// Builds the Flash core before artifact admission. The two Flash families reject Trellis and grouped
+/// Q3/Q4/Q5 projections, and the Flash generation path has no artifact drafter.
 pub(crate) fn build_flash(
     settings: &Settings,
     library_path: &Path,
