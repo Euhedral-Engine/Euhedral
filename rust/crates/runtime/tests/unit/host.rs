@@ -5,7 +5,6 @@
 // close starts. The order and once-only steps of the closes are proved over fake layers in `closing.rs`, the
 // admission count in `admission.rs`.
 
-use euhedral_core::generics::LatticeSource;
 use std::sync::atomic::AtomicBool;
 #[allow(
     clippy::disallowed_types,
@@ -580,6 +579,7 @@ fn a_continuation_an_io_completion_spawns_after_the_pool_ended_reaches_the_dead_
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
+    use euhedral_core::generics::LatticeSource;
     use euhedral_io::IoBuf;
 
     let lettered = Handoff::new();
