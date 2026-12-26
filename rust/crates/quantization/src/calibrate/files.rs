@@ -14,7 +14,7 @@ use super::driver::{Once, Then, end, single};
 use super::manifest::Manifest;
 use super::plan::{resume_at, resume_header};
 use crate::resume::{HEADER, Header, ResumeError, ResumeFile, Then as FileThen};
-use crate::step::idle;
+use crate::step::{Kind, follow, idle};
 
 /// A range of memory the calls read the resume file into or write it from.
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +40,11 @@ impl Region {
     /// Bytes in the region.
     pub fn len(&self) -> usize {
         self.length
+    }
+
+    unsafe fn copy_from(self, at: usize, length: usize, bytes: &[u8]) {
+        // SAFETY: the caller establishes that this range is within the region and is exclusively held.
+        unsafe { slice::from_raw_parts_mut(self.pointer.add(at), length) }.copy_from_slice(bytes);
     }
 
     /// Whether the region holds no bytes.
@@ -116,7 +121,7 @@ pub fn save_opened(file: ResumeFile, path: PathBuf, bytes: Vec<u8>, finish: &Arc
     }
 }
 
-/// The calls of the resume file that the states use; the file implements them, and a test's fake records them.
+/// The resume operations used by calibration. Each accepted completion supplies a frame to dispatch.
 pub trait StatesFile: Clone + Send + 'static {
     /// Reads the header.
     fn header(&self, then: FileThen<Header>) -> Result<(), ResumeError>;
@@ -146,6 +151,48 @@ impl StatesFile for ResumeFile {
     }
 }
 
+struct FileWork<T>(Option<Once<T>>);
+
+impl<T> Drop for FileWork<T> {
+    fn drop(&mut self) {
+        if let Some(then) = self.0.take() {
+            end(
+                &then,
+                Err(CalibrateError::failed("the resume file", ResumeError::Closed)),
+            );
+        }
+    }
+}
+
+fn from_file<T: Send + 'static, R: Send + 'static, P: Send + 'static>(
+    result: Result<R, ResumeError>,
+    then: Once<T>,
+    context: &'static str,
+    prepare: impl FnOnce(R) -> Result<P, CalibrateError> + Send + 'static,
+    next: impl FnOnce(P, Once<T>) + Send + 'static,
+) -> FrameBox {
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            end(&then, Err(CalibrateError::failed(context, error)));
+            return idle();
+        }
+    };
+    let held = FileWork(Some(then));
+    follow(
+        Kind::Resolve,
+        move || Some((held, prepare(value))),
+        move |(mut held, result)| {
+            if let Some(then) = held.0.take() {
+                match result {
+                    Ok(prepared) => next(prepared, then),
+                    Err(error) => end(&then, Err(error)),
+                }
+            }
+        },
+    )
+}
+
 /// Where a run of `layers` layers starts, from the resume file and the directory's `manifest` ([`resume_at`]): at a
 /// layer past 0 the file's states are read into `region` first; at 0 the region is left as it is, for the caller to
 /// fill from the tokens.
@@ -161,23 +208,25 @@ pub fn resume<F: StatesFile>(
     let failed = Arc::clone(&then);
     let reading = file.clone();
     let started = file.header(Box::new(move |header| {
-        let at = header
-            .map_err(|error| CalibrateError::failed("the resume header", error))
-            .and_then(|header| resume_at(&header, &manifest, layers));
-        match at {
-            Ok(0) => end(&then, Ok(0)),
-            Ok(done) => {
+        from_file(
+            header,
+            then,
+            "the resume header",
+            move |header| resume_at(&header, &manifest, layers),
+            move |at, then| {
+                if at == 0 {
+                    end(&then, Ok(0));
+                    return;
+                }
                 let ended = Arc::clone(&then);
                 read_states(
                     &reading,
                     region,
                     chunk,
-                    Box::new(move |read| end(&ended, read.map(|()| done))),
+                    Box::new(move |read| end(&ended, read.map(|()| at))),
                 );
-            }
-            Err(error) => end(&then, Err(error)),
-        }
-        idle()
+            },
+        )
     }));
     if let Err(error) = started {
         end(&failed, Err(CalibrateError::failed("the resume header", error)));
@@ -201,22 +250,23 @@ fn read_from<F: StatesFile>(file: F, region: Region, chunk: usize, at: usize, th
         HEADER + at as u64,
         length,
         Box::new(move |bytes| {
-            match bytes {
-                Err(error) => end(&then, Err(CalibrateError::failed("the resume states", error))),
-                Ok(bytes) if bytes.len() != length => end(
-                    &then,
-                    Err(CalibrateError::Failed(format!(
-                        "the resume states hold {} bytes at {at}, not {length}",
-                        bytes.len()
-                    ))),
-                ),
-                Ok(bytes) => {
+            from_file(
+                bytes,
+                then,
+                "the resume states",
+                move |bytes| {
+                    if bytes.len() != length {
+                        return Err(CalibrateError::Failed(format!(
+                            "the resume states hold {} bytes at {at}, not {length}",
+                            bytes.len()
+                        )));
+                    }
                     // SAFETY: the range is inside the region, which nothing else touches (the contract of `Region`).
-                    unsafe { slice::from_raw_parts_mut(region.pointer.add(at), length) }.copy_from_slice(&bytes);
-                    read_from(next, region, chunk, at + length, then);
-                }
-            }
-            idle()
+                    unsafe { region.copy_from(at, length, &bytes) };
+                    Ok(())
+                },
+                move |(), then| read_from(next, region, chunk, at + length, then),
+            )
         }),
     );
     if let Err(error) = started {
@@ -234,11 +284,9 @@ pub fn write_checkpoint<F: StatesFile>(file: &F, key: &str, region: Region, chun
     let started = file.set_header(
         &resume_header(&key, 0),
         Box::new(move |set| {
-            match set {
-                Err(error) => end(&then, Err(CalibrateError::failed("the resume header", error))),
-                Ok(()) => write_from(next, key, region, chunk.max(1), 0, done, then),
-            }
-            idle()
+            from_file(set, then, "the resume header", Ok, move |(), then| {
+                write_from(next, key, region, chunk.max(1), 0, done, then)
+            })
         }),
     );
     if let Err(error) = started {
@@ -280,11 +328,9 @@ fn write_from<F: StatesFile>(
         HEADER + at as u64,
         bytes,
         Box::new(move |wrote: Result<u64, ResumeError>| {
-            match wrote {
-                Err(error) => end(&then, Err(CalibrateError::failed("the resume states", error))),
-                Ok(_) => write_from(next, key, region, chunk, at + length, done, then),
-            }
-            idle()
+            from_file(wrote, then, "the resume states", Ok, move |_, then| {
+                write_from(next, key, region, chunk, at + length, done, then)
+            })
         }),
     );
     if let Err(error) = started {

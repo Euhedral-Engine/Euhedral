@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 use test_host::host_settings;
 
 use euhedral_core::frames::DummyFrame;
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_inference_quantization::calibrate::CalibrateError;
 use euhedral_inference_quantization::calibrate::files::{
     Region, Saved, StatesFile, read_states, resume, save, save_opened, write_checkpoint,
@@ -67,7 +69,7 @@ impl Fake {
 impl StatesFile for Fake {
     fn header(&self, then: Then<Header>) -> Result<(), ResumeError> {
         let header = self.header.lock().unwrap().clone();
-        drop(then(Ok(header)));
+        DefaultExecutor::new().run(then(Ok(header)));
         Ok(())
     }
 
@@ -75,7 +77,7 @@ impl StatesFile for Fake {
         let layers = header.get("layers").map(|layers| layers.parse().unwrap());
         self.calls.lock().unwrap().push(Call::Header(layers));
         *self.header.lock().unwrap() = header.clone();
-        drop(then(Ok(())));
+        DefaultExecutor::new().run(then(Ok(())));
         Ok(())
     }
 
@@ -85,14 +87,14 @@ impl StatesFile for Fake {
         let writes = calls.iter().filter(|call| matches!(call, Call::Write(..))).count();
         drop(calls);
         if self.fail_write == Some(writes) {
-            drop(then(Err(ResumeError::Busy)));
+            DefaultExecutor::new().run(then(Err(ResumeError::Busy)));
             return Ok(());
         }
         let mut held = self.bytes.lock().unwrap();
         let at = (offset - HEADER) as usize;
         held[at..at + bytes.len()].copy_from_slice(&bytes);
         drop(held);
-        drop(then(Ok(offset + bytes.len() as u64)));
+        DefaultExecutor::new().run(then(Ok(offset + bytes.len() as u64)));
         Ok(())
     }
 
@@ -103,7 +105,7 @@ impl StatesFile for Fake {
         let end = (at + len).min(held.len());
         let bytes = held[at.min(end)..end].to_vec();
         drop(held);
-        drop(then(Ok(bytes)));
+        DefaultExecutor::new().run(then(Ok(bytes)));
         Ok(())
     }
 }
