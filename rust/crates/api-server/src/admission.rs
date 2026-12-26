@@ -43,14 +43,13 @@ use euhedral_data_structures::sync::ClaimCell;
 use euhedral_inference_api_protocol::ApiError;
 
 use crate::backend::Backend;
-use crate::frames::{delivery, once_or_refused};
+use crate::frames::{delivery, once_or_refused, transition};
 use crate::limits::Limits;
 #[cfg(any(test, feature = "test-support"))]
 use crate::signal::Signal;
 use crate::timers::Timers;
 
-/// Turns one drive runs before it hands the rest to a new frame, so that a producer that never stops cannot hold a
-/// worker.
+/// Turns run in place before a refused drive offers another frame.
 const TURNS_PER_DRIVE: usize = 4;
 
 /// Slots in a chunk of the inbox.
@@ -435,7 +434,23 @@ impl Shared {
         let Some(shared) = self.me.upgrade() else {
             return;
         };
-        self.publish(move || shared.drive());
+        self.offer_frame(transition(
+            move |ran| {
+                if ran {
+                    let turn = shared.take_turn()?;
+                    Some((shared, turn))
+                } else {
+                    shared.drive_refused();
+                    None
+                }
+            },
+            |(next, effects)| {
+                next.deliver_effects(effects);
+                if next.pending.load(Ordering::SeqCst) {
+                    next.schedule();
+                }
+            },
+        ));
     }
 
     /// Publishes a frame of work that runs exactly once, on a worker or, if the lattice refuses it, on the thread that
@@ -451,38 +466,45 @@ impl Shared {
         }
     }
 
-    fn drive(self: &Arc<Self>) {
+    fn take_turn(&self) -> Option<Vec<Effect>> {
+        let mut claim = self.owner.try_claim()?;
+        self.pending.swap(false, Ordering::SeqCst);
+        let mut effects = Vec::new();
+        claim.turn(
+            self.rules,
+            self.timers.now(),
+            self.backend.max_active_generations().max(1),
+            &mut effects,
+        );
+        self.active.store(claim.running.len(), Ordering::Release);
+        self.waiting.store(claim.waiting.len(), Ordering::Release);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(signal) = self.signal.get() {
+            signal.record_queue(claim.running.len(), claim.waiting.len());
+        }
+        claim.release_seq_cst();
+        Some(effects)
+    }
+
+    fn deliver_effects(self: &Arc<Self>, effects: Vec<Effect>) {
+        let mut panic = None;
+        for effect in effects {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.carry_out(effect))) {
+                panic.get_or_insert(payload);
+            }
+        }
+        if let Some(payload) = panic {
+            self.schedule();
+            resume_unwind(payload);
+        }
+    }
+
+    fn drive_refused(self: &Arc<Self>) {
         for _ in 0..TURNS_PER_DRIVE {
-            let Some(mut claim) = self.owner.try_claim() else {
+            let Some(effects) = self.take_turn() else {
                 return;
             };
-            self.pending.swap(false, Ordering::SeqCst);
-            let mut effects = Vec::new();
-            claim.turn(
-                self.rules,
-                self.timers.now(),
-                self.backend.max_active_generations().max(1),
-                &mut effects,
-            );
-            self.active.store(claim.running.len(), Ordering::Release);
-            self.waiting.store(claim.waiting.len(), Ordering::Release);
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(signal) = self.signal.get() {
-                signal.record_queue(claim.running.len(), claim.waiting.len());
-            }
-            // The claim goes back before `pending` is loaded and before anyone is told.
-            claim.release_seq_cst();
-            // An effect that panics (a refused frame runs an entry's work in place) must not lose the others.
-            let mut panic = None;
-            for effect in effects {
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.carry_out(effect))) {
-                    panic.get_or_insert(payload);
-                }
-            }
-            if let Some(payload) = panic {
-                self.schedule();
-                resume_unwind(payload);
-            }
+            self.deliver_effects(effects);
             if !self.pending.load(Ordering::SeqCst) {
                 return;
             }

@@ -268,7 +268,8 @@ fn stop_on(transport: &impl Transport, admission: &Admission, sink: &Arc<QueueIn
 }
 
 /// [`ApiServer::stop_now`] over `transport`: admission is forced only by the transport's report, run or dropped, and
-/// `stopped` goes to `sink` only when the report ran.
+/// `stopped` goes to `sink` once the transport reported and the entries accepted their interruptions. An answer
+/// latches its cut and posts the interruption before returning. Backend cancellation can follow when launch ends.
 fn kill_on(transport: &impl Transport, admission: &Admission, sink: &Arc<QueueIngestSink>, stopped: FrameBox) {
     let admission = admission.clone();
     let sink = sink.clone();
