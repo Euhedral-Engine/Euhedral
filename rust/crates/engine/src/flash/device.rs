@@ -172,8 +172,16 @@ impl DeviceStepper {
             0,
         )
         .map_err(refuse("the cache"))?;
-        #[cfg(test)]
-        super::engine::tests::assert_allocated_cache_format(&kv, model.plan.kv_format);
+        if kv.format() != model.plan.kv_format {
+            return Err(FlashError::refused(
+                "Flash-Next sequence",
+                format!(
+                    "the allocated KV cache format is {:?}; the residency plan requires {:?}",
+                    kv.format(),
+                    model.plan.kv_format
+                ),
+            ));
+        }
         let fresh_context = ngram_ids(config)?.fresh_context();
         let state = SequenceState::new(state_buffer, layout, kv, fresh_context.clone())?;
 

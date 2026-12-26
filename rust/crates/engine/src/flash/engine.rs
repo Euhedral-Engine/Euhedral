@@ -130,4 +130,4 @@ impl<S: Stepper> FlashEngine<S> {
 #[cfg(test)]
 mod contract;
 #[cfg(test)]
-pub(super) mod tests;
+mod tests;
