@@ -223,13 +223,23 @@ fn the_qwen4_table_entries_are_the_native_table_in_order() {
         "ngram_expand_fp8",
         "expert_gather_bf16",
         "expert_weight_bf16",
+        "calibrated_mma_gate_up",
+        "calibrated_mma_down",
+        "grouped_calibrated_quantize",
+        "grouped_calibrated_gate_up",
+        "grouped_calibrated_down",
     ];
     let table: Vec<String> = qwen4_table().iter().map(|kernel| kernel.name.to_string()).collect();
     let expected: Vec<String> = names.iter().map(|name| format!("euhedral_q4_{name}")).collect();
     assert_eq!(table, expected);
     for kernel in qwen4_table() {
         assert_eq!(kernel.family, Family::Qwen4Table);
-        assert_eq!(kernel.module, Module::Qwen4);
+        let expected_module = if kernel.name.starts_with("euhedral_q4_calibrated_mma_") {
+            Module::Nvfp4Native
+        } else {
+            Module::Qwen4
+        };
+        assert_eq!(kernel.module, expected_module);
         assert!(!kernel.pdl_registered);
     }
     // One unit's three warps.

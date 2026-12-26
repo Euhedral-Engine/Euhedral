@@ -446,6 +446,7 @@ impl MoeLayer {
         first_pair: u32,
         rows: u32,
         pairs: u32,
+        exact: bool,
     ) -> Result<[Launch; 6], FlashError> {
         let Some(calibrated) = self.shape.calibrated else {
             return Err(FlashError::refused(LAYER, "this layer has no calibrated expert route"));
@@ -484,7 +485,7 @@ impl MoeLayer {
         let output = self.scratch.experts.offset(first * row_bytes);
         let scratch = self.scratch.calibrated.offset(first * calibrated.scratch_per_pair);
         let [gate_up_scale, down_scale] = calibrated.scale_bits.map(f32::from_bits);
-        let [pack_gate, gate_up, pack_down, down] = ops::calibrated_expert(
+        let [pack_gate, gate_up, pack_down, down] = ops::calibrated_expert_for_device(
             gathered,
             record.offset(geometry.gate_up_offset()),
             record.offset(geometry.down_offset()),
@@ -494,6 +495,7 @@ impl MoeLayer {
             geometry,
             gate_up_scale,
             down_scale,
+            self.device.supports_native() && !exact,
         )?;
         Ok([
             ops::expert_gather(pair_rows, self.regions.mixed, gathered, rows, geometry)?,
@@ -503,6 +505,42 @@ impl MoeLayer {
             down,
             ops::expert_weight(pair_rows, output, rows, geometry)?,
         ])
+    }
+
+    pub(super) fn grouped_calibrated_launches(
+        &self,
+        records: &[DevicePtr],
+        first_pair: u32,
+        pairs: u32,
+    ) -> Result<[Launch; 6], FlashError> {
+        let Some(calibrated) = self.shape.calibrated else {
+            return Err(FlashError::refused(LAYER, "this layer has no calibrated expert route"));
+        };
+        if pairs > self.shape.layout.max_pairs()
+            || first_pair
+                .checked_add(records.len() as u32)
+                .is_none_or(|end| end > pairs)
+        {
+            return Err(FlashError::refused(LAYER, "group exceeds the block's pair span"));
+        }
+        let first = u64::from(first_pair);
+        let geometry = self.shape.geometry;
+        let row_bytes = BF16 * u64::from(geometry.hidden());
+        ops::grouped_calibrated_experts(
+            ops::GroupedExpertBuffers {
+                pairs: self
+                    .scratch
+                    .descriptor
+                    .offset(self.shape.layout.pairs_offset() as u64 + 8 * first),
+                input: self.regions.mixed,
+                gathered: self.scratch.gathered.offset(first * row_bytes),
+                scratch: self.scratch.calibrated.offset(first * calibrated.scratch_per_pair),
+                output: self.scratch.experts.offset(first * row_bytes),
+            },
+            records,
+            geometry,
+            calibrated.scale_bits.map(f32::from_bits),
+        )
     }
 
     /// The ordered sum of the block's experts' outputs, combined with the shared expert's gated output into the block's

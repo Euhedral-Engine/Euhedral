@@ -246,3 +246,85 @@ fn calibrated_scratch_fits_the_down_pack_when_the_intermediate_is_wider() {
     let launches = calibrated_expert(at(A), at(B), at(C), at(D), at(E), rows, geometry, 1.0, 1.0).unwrap();
     assert!(launches[2].line().contains("args=p4360,p4000,i3,i512,"));
 }
+
+#[test]
+fn calibrated_tensor_cores_cover_row_tails_and_preserve_the_scalar_path_for_narrow_rows() {
+    let geometry = ExpertGeometry::new(2048, 512, 0, 256).unwrap();
+    let plan = |rows, scratch, allow_mma| {
+        calibrated_expert_for_device(
+            at(A),
+            at(B),
+            at(C),
+            at(scratch),
+            at(E),
+            rows,
+            geometry,
+            0.125,
+            0.25,
+            allow_mma,
+        )
+        .unwrap()
+    };
+    for (rows, scratch, enabled) in [(1, D, true), (7, D, true), (17, D + 2, true), (17, D, false)] {
+        let launch = plan(rows, scratch, enabled);
+        assert_eq!(launch[1].symbol, Qwen4Kernel::CalibratedGateUpSwiglu.symbol());
+        assert_eq!(launch[3].symbol, Qwen4Kernel::CalibratedDown.symbol());
+    }
+    for rows in [8, 16, 17, 345] {
+        let launch = plan(rows, D, true);
+        let scalar = plan(rows, D, false);
+        assert_eq!(launch[0].line(), scalar[0].line());
+        assert_eq!(launch[2].line(), scalar[2].line());
+        assert_eq!(launch[1].symbol, Qwen4Kernel::CalibratedMmaGateUp.symbol());
+        assert_eq!(launch[1].grid, [16, rows.div_ceil(16), 1]);
+        assert_eq!(launch[3].symbol, Qwen4Kernel::CalibratedMmaDown.symbol());
+        assert_eq!(launch[3].grid, [64, rows.div_ceil(16), 1]);
+        let scalar_project = |step: usize| scalar[step].line().split("args=").nth(1).unwrap().to_owned();
+        assert!(launch[1].line().ends_with(&scalar_project(1)));
+        assert!(launch[3].line().ends_with(&scalar_project(3)));
+    }
+}
+
+fn group_buffers(scratch: DevicePtr) -> GroupedExpertBuffers {
+    GroupedExpertBuffers {
+        pairs: at(A),
+        input: at(B),
+        gathered: at(C),
+        scratch,
+        output: at(E),
+    }
+}
+
+#[test]
+fn grouped_experts_keep_their_own_record_addresses_and_scratch_stride() {
+    let geometry = ExpertGeometry::new(2048, 512, 0, 256).unwrap();
+    let records = [at(0x10000), at(0x40000), at(0x20000)];
+    let launches = grouped_calibrated_experts(group_buffers(at(D)), &records, geometry, [0.125, 0.25]).unwrap();
+    assert_eq!(launches[1].grid, [3, 1, 1]);
+    assert_eq!(launches[2].grid, [128, 3, 1]);
+    assert_eq!(launches[4].grid, [512, 3, 1]);
+    assert!(
+        launches[1]
+            .line()
+            .ends_with("args=p3000,p4000,i2048,i2176,i2048,i1040187392")
+    );
+    assert!(launches[2].line().ends_with("p10000,p40000,p20000,p0,p0,p0,p0,p0"));
+    assert!(launches[4].line().ends_with("p10100,p40100,p20100,p0,p0,p0,p0,p0"));
+}
+
+#[test]
+fn grouped_experts_refuse_invalid_width_alignment_scale_and_scratch_span() {
+    let geometry = ExpertGeometry::new(2048, 512, 0, 256).unwrap();
+    let plan = |records: &[DevicePtr], scratch: DevicePtr, scales| {
+        grouped_calibrated_experts(group_buffers(scratch), records, geometry, scales)
+    };
+    let records = [at(0x10000); 9];
+    for count in [0, 1, 9] {
+        assert!(plan(&records[..count], at(D), [1.0, 1.0]).is_err());
+    }
+    for record in [DevicePtr::NULL, at(0x10001), at(u64::MAX - 255)] {
+        assert!(plan(&[records[0], record], at(D), [1.0, 1.0]).is_err());
+    }
+    assert!(plan(&records[..2], at(u64::MAX - 2047), [1.0, 1.0]).is_err());
+    assert!(plan(&records[..2], at(D), [f32::INFINITY, 1.0]).is_err());
+}

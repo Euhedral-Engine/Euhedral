@@ -53,11 +53,16 @@ pub enum Qwen4Kernel {
     NgramExpandFp8 = 41,
     ExpertGather = 42,
     ExpertWeight = 43,
+    CalibratedMmaGateUp = 44,
+    CalibratedMmaDown = 45,
+    GroupedCalibratedQuantize = 46,
+    GroupedCalibratedGateUp = 47,
+    GroupedCalibratedDown = 48,
 }
 
 impl Qwen4Kernel {
     /// Every kernel the engine launches from the table.
-    pub const ALL: [Qwen4Kernel; 44] = [
+    pub const ALL: [Qwen4Kernel; 49] = [
         Qwen4Kernel::LinearBf16,
         Qwen4Kernel::GroupedRmsNorm,
         Qwen4Kernel::ScaledSilu,
@@ -102,6 +107,11 @@ impl Qwen4Kernel {
         Qwen4Kernel::NgramExpandFp8,
         Qwen4Kernel::ExpertGather,
         Qwen4Kernel::ExpertWeight,
+        Qwen4Kernel::CalibratedMmaGateUp,
+        Qwen4Kernel::CalibratedMmaDown,
+        Qwen4Kernel::GroupedCalibratedQuantize,
+        Qwen4Kernel::GroupedCalibratedGateUp,
+        Qwen4Kernel::GroupedCalibratedDown,
     ];
 
     /// The kernel's index in the table.
@@ -156,6 +166,11 @@ impl Qwen4Kernel {
             Qwen4Kernel::NgramExpandFp8 => "euhedral_q4_ngram_expand_fp8",
             Qwen4Kernel::ExpertGather => "euhedral_q4_expert_gather_bf16",
             Qwen4Kernel::ExpertWeight => "euhedral_q4_expert_weight_bf16",
+            Qwen4Kernel::CalibratedMmaGateUp => "euhedral_q4_calibrated_mma_gate_up",
+            Qwen4Kernel::CalibratedMmaDown => "euhedral_q4_calibrated_mma_down",
+            Qwen4Kernel::GroupedCalibratedQuantize => "euhedral_q4_grouped_calibrated_quantize",
+            Qwen4Kernel::GroupedCalibratedGateUp => "euhedral_q4_grouped_calibrated_gate_up",
+            Qwen4Kernel::GroupedCalibratedDown => "euhedral_q4_grouped_calibrated_down",
         }
     }
 

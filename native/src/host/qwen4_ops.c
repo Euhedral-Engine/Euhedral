@@ -2,8 +2,8 @@
 
 #include <stddef.h>
 
-/* The names of the Flash-Next (qwen4_exp) kernels of native/src/qwen4/kernels.cu. The Rust engine launches them
- * itself; the library reports the names, in this order. */
+/* The names of the Flash-Next kernels. The Rust engine launches them; the library reports the names in table order.
+ * The calibrated MMA kernels are compiled with the architecture-specific NVFP4 module. */
 static const char* const kernels[] = {
     "euhedral_q4_linear_bf16",
     "euhedral_q4_grouped_rms_norm_bf16",
@@ -49,6 +49,11 @@ static const char* const kernels[] = {
     "euhedral_q4_ngram_expand_fp8",
     "euhedral_q4_expert_gather_bf16",
     "euhedral_q4_expert_weight_bf16",
+    "euhedral_q4_calibrated_mma_gate_up",
+    "euhedral_q4_calibrated_mma_down",
+    "euhedral_q4_grouped_calibrated_quantize",
+    "euhedral_q4_grouped_calibrated_gate_up",
+    "euhedral_q4_grouped_calibrated_down",
 };
 
 #define KERNEL_COUNT ((int)(sizeof(kernels) / sizeof(kernels[0])))

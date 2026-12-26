@@ -13,7 +13,7 @@
 //! expert fetches, the plan that reads the route's copy), a device-completion edge, kernel arguments the host
 //! decides from the route (an expert's pair range, the finish's pair count) and the position as a kernel argument in
 //! the sparse attention, so no one body holds for every quantum of a key.
-//! There are no decode-only prefetch or group stages and no scratch chain over the layer stages of 9 or more rows.
+//! The one-row calibrated graph claims ready experts in a batch before the ordinary per-expert stages.
 
 use std::fmt;
 use std::sync::Arc;
@@ -125,7 +125,11 @@ impl Buckets {
                 format!("{bucket} rows is not one of the buckets {:?}", self.sizes()),
             ));
         }
-        DensePlan::with_moe(config, self.expert_width(bucket))
+        let width = self.expert_width(bucket);
+        if bucket == 1 && config.qwen4_moe.is_some() && (2..=8).contains(&width) {
+            return DensePlan::with_grouped_moe(config, width);
+        }
+        DensePlan::with_moe(config, width)
     }
 
     /// The stage whose marker covers the device work of a step of `bucket` rows: what a [`Started`] names as its sink,
