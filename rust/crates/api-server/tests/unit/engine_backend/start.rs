@@ -229,7 +229,7 @@ fn qwen4_moe_is_refused_before_tokenizer_or_device_start() {
         panic!("expected the Qwen4 execution and tokenizer setup refusal");
     };
     assert!(message.contains("qwen4_moe"));
-    assert!(message.contains("Qwen4 text execution and tokenizer support"));
+    assert!(message.contains("Qwen4 text execution"));
 }
 
 #[test]

@@ -45,6 +45,7 @@ use self::owner::{Command, Effect, Ending, Opened, Owner, Settled};
 use self::reply::{Completed, body};
 use self::stream::{Encoder, Streamer, head};
 use crate::admission::{Admission, Counts, Entry, Interruption, Slot};
+use crate::backend::DecodedText;
 use crate::backend::{Backend, BackendError, Generation, GenerationResult, TextListener};
 use crate::endpoint::Endpoint;
 use crate::frames::{once, once_or_refused, transition};
@@ -394,11 +395,25 @@ impl Listener {
         }
     }
 
-    fn push(&mut self, text: &str) {
+    fn receive(&mut self, process: impl FnOnce(&mut TextPipeline) -> Result<Vec<Piece>, PipelineError>) {
+        if self.done || self.panicked || self.failure.is_some() || self.pipeline.ended() || self.client_dropped {
+            return;
+        }
+        if catch_unwind(AssertUnwindSafe(|| self.push(process))).is_err() {
+            error!(target: "euhedral.requests", "{} {}: the text pipeline panicked", self.shared.api.label(), self.shared.planned.id);
+            self.panicked = true;
+        }
+        self.write();
+        if self.panicked || self.failure.is_some() || self.pipeline.ended() {
+            self.cancel();
+        }
+    }
+
+    fn push(&mut self, process: impl FnOnce(&mut TextPipeline) -> Result<Vec<Piece>, PipelineError>) {
         if self.first_token_ns == 0 {
             self.first_token_ns = self.shared.nanos();
         }
-        match self.pipeline.push(text) {
+        match process(&mut self.pipeline) {
             Ok(pieces) => self.parts.extend(pieces),
             Err(PipelineError::MalformedToolCall { message, cut, emitted }) => {
                 self.parts.extend(emitted);
@@ -514,16 +529,18 @@ impl Listener {
 
 impl TextListener for Listener {
     fn text(&mut self, text: &str) {
-        if self.done || self.panicked || self.failure.is_some() || self.pipeline.ended() || self.client_dropped {
-            return;
-        }
-        if catch_unwind(AssertUnwindSafe(|| self.push(text))).is_err() {
-            error!(target: "euhedral.requests", "{} {}: the text pipeline panicked", self.shared.api.label(), self.shared.planned.id);
-            self.panicked = true;
-        }
-        self.write();
-        if self.panicked || self.failure.is_some() || self.pipeline.ended() {
-            self.cancel();
+        self.receive(|pipeline| pipeline.push(text));
+    }
+
+    fn decoded(&mut self, event: DecodedText) {
+        match event {
+            DecodedText::Text(text) => self.text(&text),
+            DecodedText::Literal(text) => self.receive(|pipeline| pipeline.push_literal(&text)),
+            DecodedText::ThinkEnd(text) => self.receive(|pipeline| {
+                let pieces = pipeline.push_literal(&text)?;
+                pipeline.close_reasoning_by_id();
+                Ok(pieces)
+            }),
         }
     }
 
