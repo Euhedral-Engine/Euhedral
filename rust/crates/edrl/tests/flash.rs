@@ -435,3 +435,14 @@ fn qwen4_moe_requires_an_embedded_tokenizer() {
     tiny.tokenizer = false;
     assert!(invalid(tiny.image().open().unwrap_err()).contains("require an embedded tokenizer"));
 }
+
+#[test]
+fn qwen4_moe_refuses_input_scales_with_subnormal_calibration() {
+    let mut tiny = tiny_qwen4_moe();
+    tiny.metadata.insert(
+        "moe.activation_scale_bits",
+        MetadataValue::Ints(vec![0x0080_0000, 0x3f80_0000, 0x3f80_0000, 0x3f80_0000]),
+    );
+    tiny.layout();
+    assert!(invalid(tiny.image().open().unwrap_err()).contains("keep calibrated reciprocals normal"));
+}
