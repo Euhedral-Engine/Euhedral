@@ -130,7 +130,13 @@ impl Launch<FlashQuantum> for Queued<'_> {
             } => {
                 let ops = self
                     .layer
-                    .calibrated_launches(record, first_pair, rows, pairs)
+                    .calibrated_launches(
+                        record,
+                        first_pair,
+                        rows,
+                        pairs,
+                        kernels.exact_numerics() || kernels.row_exact(),
+                    )
                     .map_err(fatal)?
                     .map(Op::Launch);
                 queue_all(&ops, kernels)

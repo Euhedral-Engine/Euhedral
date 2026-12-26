@@ -12,6 +12,8 @@ from test_qwen4_experts import Gpu, UNAVAILABLE, bf16, bf16_bits, from_bits, np
 QUANTIZE = "euhedral_q4_calibrated_quantize"
 GATE_UP = "euhedral_q4_calibrated_gate_up_swiglu"
 DOWN = "euhedral_q4_calibrated_down"
+MMA_GATE_UP = "euhedral_q4_calibrated_mma_gate_up"
+MMA_DOWN = "euhedral_q4_calibrated_mma_down"
 FP4 = (0, 0.5, 1, 1.5, 2, 3, 4, 6)
 
 
@@ -150,11 +152,11 @@ class CalibratedExpertTest(unittest.TestCase):
             for got, expected in zip(actual, quantize(bf16(x), 1.0)):
                 np.testing.assert_array_equal(got, expected)
 
-    def expert(self, parameters, rows):
+    def expert(self, parameters, rows, tensor_core=False):
         gate_up, down = parameters
         hidden, inter = down[0].shape[0], down[0].shape[1] * 2
         rng = np.random.default_rng(8675309)
-        x = bf16(rng.normal(0, 0.4, (9, hidden)).astype(np.float32)[:rows])
+        x = bf16(rng.normal(0, 0.4, (rows, hidden)).astype(np.float32))
         with contextlib.ExitStack() as scope:
             def alloc(data):
                 ptr = self.gpu.zeros(data, 0xA5) if isinstance(data, int) else self.gpu.upload(data)
@@ -162,15 +164,28 @@ class CalibratedExpertTest(unittest.TestCase):
                 return ptr
 
             pack_bytes = rows * max(hidden, inter) * 9 // 16
-            packed = alloc(pack_bytes + 2 * rows * inter)
+            packed = alloc(pack_bytes + 2 * rows * inter + 16)
             act = packed + pack_bytes
-            src, dest = alloc(bf16_bits(x).tobytes()), alloc(2 * rows * hidden)
+            src, dest = alloc(bf16_bits(x).tobytes()), alloc(2 * rows * hidden + 16)
             wu, wd = [alloc(weight_tensor(*parameters[:3])) for parameters in (gate_up, down)]
 
             def project(name, weights, out, k, n, scale):
-                self.gpu.launch(name, (n // 4, rows), [C.c_uint64(packed), C.c_uint64(weights), C.c_uint64(out),
-                                                      C.c_uint(rows), C.c_uint(k), C.c_uint(n), C.c_float(scale)])
-                return from_bits(np.frombuffer(self.gpu.download(out, 2 * rows * n), dtype="<u2").reshape(rows, n))
+                grid = (n // 32, (rows + 15) // 16) if tensor_core else (n // 4, rows)
+                args = [C.c_uint64(packed), C.c_uint64(weights), C.c_uint64(out),
+                        C.c_uint(rows), C.c_uint(k), C.c_uint(n), C.c_float(scale)]
+                self.gpu.launch(name, grid, args, block=128)
+                data = self.gpu.download(out, 2 * rows * n + 16)
+                self.assertEqual(data[-16:], bytes([0xA5]) * 16)
+                return from_bits(np.frombuffer(data[:-16], dtype="<u2").reshape(rows, n))
+
+            def assert_projection(actual, reference):
+                if not tensor_core:
+                    np.testing.assert_array_equal(actual, reference)
+                    return
+                # FP32 MMA and blockwise scalar/FP64 sums may round differently at BF16 boundaries.
+                error = actual.astype(np.float64) - reference
+                self.assertLessEqual(np.linalg.norm(error), 0.005 * np.linalg.norm(reference))
+                self.assertLessEqual(np.max(np.abs(error)), 0.008 * np.max(np.abs(reference)))
 
             packed_x = self.capture_quantized(src, packed, rows, hidden, gate_up[3])
             assert_quantized(packed_x, x, gate_up[3])
@@ -184,8 +199,8 @@ class CalibratedExpertTest(unittest.TestCase):
                 return bf16(bf16(silu) * up)
 
             reference_act = swiglu((dense_x @ weight_up.T) * alpha)
-            actual_act = project(GATE_UP, wu, act, hidden, inter, gate_up[3])
-            np.testing.assert_array_equal(actual_act, reference_act)
+            actual_act = project(MMA_GATE_UP if tensor_core else GATE_UP, wu, act, hidden, inter, gate_up[3])
+            assert_projection(actual_act, reference_act)
             w4a16 = swiglu((x @ weight_up.T) * gate_up[2])
             dynamic_x = np.concatenate([
                 expand(*quantize(row[None, :], global_scale)) * global_scale
@@ -196,13 +211,13 @@ class CalibratedExpertTest(unittest.TestCase):
             self.assertTrue(np.any(actual_act != dynamic_act))
 
             packed_act = self.capture_quantized(act, packed, rows, inter, down[3])
-            assert_quantized(packed_act, reference_act, down[3])
+            assert_quantized(packed_act, actual_act, down[3])
             wrong_down_scale = quantize(reference_act, gate_up[3])
             self.assertTrue(any(np.any(actual != wrong) for actual, wrong in zip(packed_act, wrong_down_scale)))
-            actual_out = project(DOWN, wd, dest, inter, hidden, down[3])
+            actual_out = project(MMA_DOWN if tensor_core else DOWN, wd, dest, inter, hidden, down[3])
             reference_out = bf16((expand(*packed_act) @ expand(*down[:2]).T)
                                  * (np.float32(down[2]) * np.float32(down[3])))
-            np.testing.assert_array_equal(actual_out, reference_out)
+            assert_projection(actual_out, reference_out)
             return actual_act[0], actual_out[0]
 
     def test_rows_keep_the_same_quantized_expert_result_when_batched(self):
@@ -217,3 +232,25 @@ class CalibratedExpertTest(unittest.TestCase):
         expert = source_expert(path)
         for single, grouped in zip(self.expert(expert, 1), self.expert(expert, 9)):
             np.testing.assert_array_equal(single, grouped)
+
+
+    def test_tensor_core_expert_preserves_calibration_across_row_tails(self):
+        from test_nvfp4_native import device_architecture
+
+        architecture = device_architecture()
+        if architecture is None:
+            self.skipTest("block-scaled FP4 MMA requires an sm_12x device")
+        base_gpu = self.gpu
+        mma_gpu = Gpu(b'#include "qwen4/calibrated_experts.cuh"\n#include "qwen4/calibrated_mma.cuh"\n',
+                      architecture=architecture)
+        try:
+            self.gpu = mma_gpu
+            for rows in (1, 7, 15, 16, 17, 33):
+                with self.subTest(rows=rows):
+                    self.expert(synthetic_expert(), rows, tensor_core=True)
+            shard = os.environ.get("EUHEDRAL_TEST_QWEN4_EXPERT_SHARD")
+            if shard is not None:
+                self.expert(source_expert(shard), 17, tensor_core=True)
+        finally:
+            mma_gpu.close()
+            self.gpu = base_gpu

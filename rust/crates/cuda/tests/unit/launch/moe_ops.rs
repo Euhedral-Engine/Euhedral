@@ -246,3 +246,41 @@ fn calibrated_scratch_fits_the_down_pack_when_the_intermediate_is_wider() {
     let launches = calibrated_expert(at(A), at(B), at(C), at(D), at(E), rows, geometry, 1.0, 1.0).unwrap();
     assert!(launches[2].line().contains("args=p4360,p4000,i3,i512,"));
 }
+
+#[test]
+fn calibrated_tensor_cores_cover_row_tails_and_preserve_the_scalar_path_for_narrow_rows() {
+    let geometry = ExpertGeometry::new(2048, 512, 0, 256).unwrap();
+    let plan = |rows, scratch, allow_mma| {
+        calibrated_expert_for_device(
+            at(A),
+            at(B),
+            at(C),
+            at(scratch),
+            at(E),
+            rows,
+            geometry,
+            0.125,
+            0.25,
+            allow_mma,
+        )
+        .unwrap()
+    };
+    for (rows, scratch, enabled) in [(1, D, true), (7, D, true), (17, D + 2, true), (17, D, false)] {
+        let launch = plan(rows, scratch, enabled);
+        assert_eq!(launch[1].symbol, Qwen4Kernel::CalibratedGateUpSwiglu.symbol());
+        assert_eq!(launch[3].symbol, Qwen4Kernel::CalibratedDown.symbol());
+    }
+    for rows in [8, 16, 17, 345] {
+        let launch = plan(rows, D, true);
+        let scalar = plan(rows, D, false);
+        assert_eq!(launch[0].line(), scalar[0].line());
+        assert_eq!(launch[2].line(), scalar[2].line());
+        assert_eq!(launch[1].symbol, Qwen4Kernel::CalibratedMmaGateUp.symbol());
+        assert_eq!(launch[1].grid, [16, rows.div_ceil(16), 1]);
+        assert_eq!(launch[3].symbol, Qwen4Kernel::CalibratedMmaDown.symbol());
+        assert_eq!(launch[3].grid, [64, rows.div_ceil(16), 1]);
+        let scalar_project = |step: usize| scalar[step].line().split("args=").nth(1).unwrap().to_owned();
+        assert!(launch[1].line().ends_with(&scalar_project(1)));
+        assert!(launch[3].line().ends_with(&scalar_project(3)));
+    }
+}
