@@ -973,6 +973,16 @@ impl RuntimeOwner {
                     .to_string(),
             ));
         }
+        if runtime.weights().disk_tier().is_some_and(|tier| !tier.writes_retired()) {
+            if let Some(teardown) = &teardown {
+                teardown.log_leak();
+            }
+            mem::forget(runtime);
+            return Err(EngineError::Runtime(
+                "a disk copy did not retire: its device staging memory stays allocated until the process exits"
+                    .to_string(),
+            ));
+        }
         match Arc::try_unwrap(runtime) {
             Ok(runtime) => {
                 runtime.release();

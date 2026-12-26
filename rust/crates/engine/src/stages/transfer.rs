@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::mem;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use euhedral_graph::{GateRef, Marker, Stage, StageCx, StageError, Submitted, Timeline};
@@ -224,6 +224,7 @@ pub struct DiskTier {
 struct Copies {
     window: Arc<PinnedBuffer>,
     tasks: Arc<Tasks>,
+    writes: AtomicUsize,
 }
 
 impl fmt::Debug for DiskTier {
@@ -245,7 +246,11 @@ impl DiskTier {
     ) -> Arc<DiskTier> {
         Arc::new(DiskTier {
             reader,
-            copies: Some(Copies { window, tasks }),
+            copies: Some(Copies {
+                window,
+                tasks,
+                writes: AtomicUsize::new(0),
+            }),
             geometry,
             next: AtomicU64::new(0),
         })
@@ -296,11 +301,19 @@ impl DiskTier {
         self.reader.close()
     }
 
+    /// Whether every disk copy positively retired before its device staging allocation may be freed.
+    pub(crate) fn writes_retired(&self) -> bool {
+        self.copies
+            .as_ref()
+            .is_none_or(|copies| copies.writes.load(Ordering::Acquire) == 0)
+    }
+
     /// `slot` of the ledger goes back once the copy that `marker` ends is done.
     fn free_after(self: &Arc<Self>, marker: Marker, window_slot: usize, ledger: &Arc<DiskLedger>, use_index: usize) {
         let Some(copies) = &self.copies else {
             return;
         };
+        copies.writes.fetch_add(1, Ordering::AcqRel);
         let (tier, ledger) = (Arc::clone(self), Arc::clone(ledger));
         copies.tasks.after(
             marker,
@@ -320,6 +333,9 @@ impl DiskTier {
                             .is_some_and(|copies| copies.tasks.confirmed(marker))
                     });
                     if retired {
+                        if let Some(copies) = &tier.copies {
+                            copies.writes.fetch_sub(1, Ordering::AcqRel);
+                        }
                         ledger.freed(use_index, &tier.reader);
                     } else {
                         ledger.fail(format!(
