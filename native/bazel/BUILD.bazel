@@ -6,8 +6,8 @@ load(":native.bzl", "native_product")
 package(default_visibility = ["//visibility:public"])
 
 # The products `cargo xtask native` builds into build/native/<id>, built from the pinned Zig and CUDA archives. They
-# build on a Linux x86-64 host (Zig cross-compiles the Windows product there). They carry the `gpu` tag, which the commands
-# of the Windows and the other platforms' builds filter out; no target here names a platform, so `//...` lists them all.
+# build on a Linux x86-64 host (Zig cross-compiles the Windows product there). The `card-build` tag selects these
+# cacheable build outputs and the kernel images in the card build. Host wildcard builds exclude them.
 [
     native_product(
         name = id,
@@ -15,7 +15,7 @@ package(default_visibility = ["//visibility:public"])
         product = id,
         sources = "//:native_build_inputs",
         # The products are built where the card tests are (and on any Linux x86-64 host; the Windows commands skip them).
-        tags = ["gpu"],
+        tags = ["card-build"],
         zig = "@zig_linux_x86_64//:zig",
         zig_files = "@zig_linux_x86_64//:files",
     )
@@ -56,7 +56,7 @@ kernel_images(
         "reference/kernels.cu",
     ],
     product = ":linux-x64",
-    tags = ["gpu"],
+    tags = ["card-build"],
     tool = "//rust/crates/cuda:kernel_images",
 )
 

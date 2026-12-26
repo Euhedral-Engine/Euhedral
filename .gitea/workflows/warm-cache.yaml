@@ -3,7 +3,7 @@
 # call from another workflow cannot, because only a job of a protected ref holds the cache server's write credential, and a
 # pull request's job must never write the server (scripts/lint-warm-cache.py pins the trigger, and `ci.yaml` never calls this
 # file). It builds the workspace in the two configurations the CI runs use: `--config=ci`, the one of the gate (with the same
-# targets as its build step), and `--config=card-ci`, the card build's configuration for GPU targets.
+# targets as its build step), and `--config=card-ci`, the card build's configuration for GPU tests and their native build inputs.
 # The commands are the gate's and the card build's own, so their action keys are the ones those jobs look up.
 name: warm-cache
 

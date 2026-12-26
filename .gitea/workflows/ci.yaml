@@ -558,11 +558,11 @@ jobs:
       - name: Build the workspace for Windows
         shell: bash
         run: |
-          bazel build --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde,-linux-x64-host //...
+          bazel build --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-card-build,-exclusive,-sde,-linux-x64-host //...
       - name: Test the Windows-specific code
         shell: bash
         run: |
-          bazel test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde,-linux-x64-host \
+          bazel test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-card-build,-exclusive,-sde,-linux-x64-host \
             --test_tag_filters=windows,-gpu,-exclusive,-sde,-linux-x64-host //...
 
   # The one check to require for Bazel: a skipped gate, aarch64 build or Windows job (an `if:`) is a failure here, not a pass, unless no
