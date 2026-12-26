@@ -151,6 +151,26 @@ impl Startup {
         let core = Arc::clone(&self.core);
         core.tasks.run(Kind::Startup, 0, move || work(self));
     }
+
+    fn stage<T: Send + 'static, R: Send + 'static>(
+        self,
+        inputs: T,
+        run: impl FnOnce(&mut Startup, &mut T) -> Result<R, EngineError> + Send + 'static,
+        next: impl FnOnce(Startup, T, R) + Send + 'static,
+    ) {
+        let tasks = Arc::clone(&self.core.tasks);
+        tasks.offer(transition(
+            Kind::Startup,
+            0,
+            (self, inputs),
+            move |(startup, inputs)| run(startup, inputs),
+            move |(startup, inputs), result| match result {
+                Some(Ok(result)) => next(startup, inputs, result),
+                Some(Err(error)) => startup.fail(error),
+                None => startup.fail(EngineError::Runtime("a dense startup frame did not finish".to_string())),
+            },
+        ));
+    }
 }
 
 impl Drop for Startup {
@@ -563,7 +583,7 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
         speculation,
     };
     if objects.is_empty() && drafter.is_none() {
-        return startup.then(move |startup| plan(startup, artifact, HashMap::new()));
+        return plan(startup, artifact, HashMap::new());
     }
     let core = Arc::clone(&startup.core);
     let names: Vec<(String, u64, u64)> = objects
@@ -571,20 +591,21 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
         .map(|(name, n, rows, _, _)| (name.clone(), *n, *rows))
         .collect();
     let has_drafter = drafter.is_some();
-    let reads = SegmentReads::new(objects.len() + usize::from(has_drafter), move |mut parts| {
-        let config = if has_drafter { parts.pop().flatten() } else { None };
-        let mut artifact = artifact;
-        let checked = check_segments(&names, parts).and_then(|ends| {
-            if has_drafter {
-                artifact.config.dflash2 = Some(read_drafter(config)?);
-                validate_inventory(&artifact.config, &artifact.table)?;
-            }
-            Ok(ends)
-        });
-        startup.then(move |startup| match checked {
-            Ok(ends) => plan(startup, artifact, ends),
-            Err(error) => startup.fail(error),
-        });
+    let reads = SegmentReads::new(objects.len() + usize::from(has_drafter), move |parts| {
+        startup.stage(
+            (artifact, Some(parts)),
+            move |_, (artifact, parts)| {
+                let mut parts = parts.take().unwrap_or_default();
+                let config = if has_drafter { parts.pop().flatten() } else { None };
+                let ends = check_segments(&names, parts)?;
+                if has_drafter {
+                    artifact.config.dflash2 = Some(read_drafter(config)?);
+                    validate_inventory(&artifact.config, &artifact.table)?;
+                }
+                Ok(ends)
+            },
+            |startup, (artifact, _), ends| plan(startup, artifact, ends),
+        );
     });
     let reads_of = objects
         .into_iter()
@@ -731,17 +752,17 @@ fn check_segments(
 /// before the lanes exist, under the prefill chunk resolved against the same figure ([`resolved_settings`]). Allocates
 /// nothing on the device. The lanes open next, in a device frame.
 fn plan(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u32]>>) {
-    let core = Arc::clone(&startup.core);
-    let first = device_inputs(&core).and_then(|inputs| {
-        let stated = (core.settings.batching.max_sequences as usize).max(1);
-        let settings = resolved_settings(&artifact.config, &artifact.table, &core.settings, inputs, stated)?;
-        let first = resolve_sequences(&artifact.config, &artifact.table, &settings, inputs)?;
-        Ok(first)
-    });
-    match first {
-        Ok(first) => startup.then(move |startup| open_lanes(startup, artifact, ends, first)),
-        Err(error) => startup.fail(error),
-    }
+    startup.stage(
+        (artifact, ends),
+        |startup, (artifact, _)| {
+            let core = &startup.core;
+            let inputs = device_inputs(core)?;
+            let stated = (core.settings.batching.max_sequences as usize).max(1);
+            let settings = resolved_settings(&artifact.config, &artifact.table, &core.settings, inputs, stated)?;
+            resolve_sequences(&artifact.config, &artifact.table, &settings, inputs).map_err(EngineError::from)
+        },
+        |startup, (artifact, ends), first| open_lanes(startup, artifact, ends, first),
+    );
 }
 
 /// What the plan reads of the device now: the free memory (a failed read is an error, not zero).
@@ -760,58 +781,61 @@ pub(crate) fn device_inputs(core: &Core) -> Result<PlanInputs, EngineError> {
 /// memory, then reads the free memory again, which is the figure the plan is made from, and resolves the prefill chunk
 /// and an automatic count again ([`lane_sizing`]).
 fn open_lanes(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u32]>>, first: usize) {
-    let core = Arc::clone(&startup.core);
-    let compute = Plan::lane_width(artifact.speculation == Speculation::Dflash2);
-    let sized = core.open_lanes(first, compute).and_then(|()| {
-        let inputs = device_inputs(&core)?;
-        let (sizing, settings) = sized_settings(&artifact.config, &artifact.table, &core.settings, inputs, first)?;
-        Ok((inputs, sizing, settings))
-    });
-    match sized {
-        Ok((inputs, sizing, settings)) => {
-            startup.then(move |startup| plan_residency(startup, artifact, ends, inputs, sizing.sequences, &settings))
-        }
-        Err(error) => startup.fail(error),
-    }
+    startup.stage(
+        (artifact, ends),
+        move |startup, (artifact, _)| {
+            let core = &startup.core;
+            let compute = Plan::lane_width(artifact.speculation == Speculation::Dflash2);
+            core.open_lanes(first, compute)?;
+            let inputs = device_inputs(core)?;
+            let (sizing, settings) = sized_settings(&artifact.config, &artifact.table, &core.settings, inputs, first)?;
+            Ok((inputs, sizing.sequences, settings))
+        },
+        |startup, (artifact, ends), (inputs, sequences, settings)| {
+            plan_residency(startup, artifact, ends, inputs, sequences, settings);
+        },
+    );
 }
 
 /// Step 3c: plans residency against the device (as the lanes left it) and the host. Allocates nothing on the device.
 fn plan_residency(
-    mut startup: Startup,
+    startup: Startup,
     artifact: Artifact,
     ends: HashMap<String, Arc<[u32]>>,
     inputs: PlanInputs,
     sequences: usize,
-    settings: &Settings,
+    settings: Settings,
 ) {
-    let core = Arc::clone(&startup.core);
-    let planned = plan_with(
-        &artifact.config,
-        &artifact.table,
-        settings,
-        PlanInputs { sequences, ..inputs },
-    )
-    .map_err(EngineError::from)
-    .and_then(|plan| refuse_offload(&plan.offload).map(|()| plan).map_err(EngineError::from))
-    .and_then(|plan| refuse_replaced_on_disk(&plan.device, &artifact.source_of).map(|()| plan))
-    // The plan is admitted by the account: its allocations take their claims from the reservation.
-    .and_then(|plan| {
-        let reservation = core.account.admit(&plan)?;
-        let admitted = reservation.admitted();
-        log::info!(
-            "memory admitted: {} bytes on the device, {} bytes of pinned host memory",
-            admitted.device,
-            admitted.host
-        );
-        Ok((plan, reservation))
-    });
-    match planned {
-        Ok((plan, reservation)) => {
+    startup.stage(
+        (artifact, ends),
+        move |startup, (artifact, _)| {
+            let core = &startup.core;
+            plan_with(
+                &artifact.config,
+                &artifact.table,
+                &settings,
+                PlanInputs { sequences, ..inputs },
+            )
+            .map_err(EngineError::from)
+            .and_then(|plan| refuse_offload(&plan.offload).map(|()| plan).map_err(EngineError::from))
+            .and_then(|plan| refuse_replaced_on_disk(&plan.device, &artifact.source_of).map(|()| plan))
+            // The plan is admitted by the account: its allocations take their claims from the reservation.
+            .and_then(|plan| {
+                let reservation = core.account.admit(&plan)?;
+                let admitted = reservation.admitted();
+                log::info!(
+                    "memory admitted: {} bytes on the device, {} bytes of pinned host memory",
+                    admitted.device,
+                    admitted.host
+                );
+                Ok((plan, reservation))
+            })
+        },
+        |mut startup, (artifact, ends), (plan, reservation)| {
             startup.reservation = Some(reservation);
-            startup.then(move |startup| allocate(startup, artifact, plan, ends))
-        }
-        Err(error) => startup.fail(error),
-    }
+            allocate(startup, artifact, plan, ends);
+        },
+    );
 }
 
 /// Refuses a plan that holds weights this build cannot run from where they are. Objects in pinned host memory are
@@ -837,118 +861,123 @@ fn refuse_offload(offload: &Offload) -> Result<(), PlanError> {
 
 /// Step 4: allocates the weight arena, the workspace and the sequence state, and zeroes the state on the first
 /// transfer lane. The load begins when the zeroing has run.
-fn allocate(mut startup: Startup, artifact: Artifact, plan: ResidencyPlan, ends: HashMap<String, Arc<[u32]>>) {
-    let core = Arc::clone(&startup.core);
-    let allocated = (|| {
-        let reservation = startup.reservation()?;
-        let ring = Ring::sized(
-            core.settings.host.task_parallelism,
-            core.pool_bytes,
-            core.host_pinned_bytes.unwrap_or(u64::MAX),
-            core.transfer_lanes(),
-        );
-        // Every allocation takes its claim before it allocates: one larger than the plan fails here, naming its consumer.
-        let weights_claim = reservation.claim(Consumer::Weights, plan.arena_bytes)?;
-        let arena = DeviceBuffer::alloc(&core.library, plan.arena_bytes as usize)?;
-        // The ring the staged weights are copied into: claimed before it is allocated, like every other allocation.
-        let staging = match plan.offload.staging {
-            Some(ring) => {
-                let bytes = ring.bytes();
-                let claim = reservation.claim(Consumer::StagingRing, bytes)?;
-                let size = usize::try_from(bytes).map_err(|_| {
-                    EngineError::Runtime(format!("the staging ring of {bytes} bytes does not fit memory"))
-                })?;
-                Some((DeviceBuffer::alloc(&core.library, size)?, claim))
-            }
-            None => None,
-        };
-        // The host arena is one allocation made before any read, so the huge pages are likelier; the objects the plan
-        // holds on the host are read into it where kernels read them.
-        let host = match plan.offload.host_arena_bytes {
-            0 => None,
-            bytes => {
-                let claim = reservation.claim(Consumer::HostWeights, bytes)?;
-                let usize_bytes = usize::try_from(bytes).map_err(|_| {
-                    EngineError::Runtime(format!("the host arena of {bytes} bytes does not fit memory"))
-                })?;
-                Some((Arc::new(HostWeightsArena::alloc(&core.library, usize_bytes)?), claim))
-            }
-        };
-        // The window the artifact's objects are read into when the plan leaves some in the file, and the reader that fills
-        // it: allocated before any read, like the host arena.
-        let disk = match plan.offload.window {
-            Some(geometry) => Some(disk_tier(&core, reservation, geometry)?),
-            None => None,
-        };
-        // Every pinned allocation of the startup happens here: the ring of the upload, and the staging the cache's
-        // page tables will take. Once the chains run, the pool allocates nothing.
-        let loans = loader::acquire_loans(&core, &ring)?;
-        // The workspace's linear scratch is the plan's: the larger of the trellis routes' and the NVFP4 native route's at
-        // the chunk's rows; the second region is the tensor-core route alone.
-        let regions = [plan.scratch_bytes, plan.decode_scratch_bytes];
-        // A drafting sequence admits the quanta of a step together, each reading a record of its own; each sequence has
-        // records of its own.
-        let records = input_records_for(plan.draft_depth, plan.sequences);
-        // The first scratch region is the plan's scratch; the workspace's slots and the decode scratch are the runtime
-        // reserve's, which the plan sized for them.
-        let in_reserve =
-            Workspace::allocation_bytes(&artifact.config, plan.rows, &regions, records) - plan.scratch_bytes;
-        let scratch_claim = reservation.claim(Consumer::Scratch, plan.scratch_bytes)?;
-        let reserve_claim = reservation.claim(Consumer::RuntimeReserve, in_reserve)?;
-        let mut workspace =
-            Workspace::allocate_with_records(&core.library, &artifact.config, plan.rows, &regions, records)?;
-        workspace.hold(scratch_claim);
-        workspace.hold(reserve_claim);
-        let mut sequences = Vec::with_capacity(plan.sequences);
-        let queued = core.lane_table().submit_ops(core.transfer_lane(0), false, |kernels| {
-            // The first sequence's state and the MTP layer's cache at the longest context, which its pages grow to.
-            let first = plan.first_sequence_bytes(&artifact.config) + plan.mtp_cache_bytes_of(&artifact.config);
-            for index in 0..plan.sequences {
-                let mut claims = vec![reservation.claim(Consumer::Cache, plan.kv_device_bytes)?];
-                // The first sequence's state is the runtime reserve's; each one beyond it has its own share.
-                claims.push(match index {
-                    0 => reservation.claim(Consumer::RuntimeReserve, first)?,
-                    _ => reservation.claim(Consumer::ExtraSequences, plan.extra_sequence_bytes)?,
-                });
-                if plan.kv_host_bytes > 0 {
-                    claims.push(reservation.claim(Consumer::HostPages, plan.kv_host_bytes / plan.sequences as u64)?);
+fn allocate(startup: Startup, artifact: Artifact, plan: ResidencyPlan, ends: HashMap<String, Arc<[u32]>>) {
+    startup.stage(
+        (artifact, plan, ends),
+        |startup, (artifact, plan, _)| {
+            let core = Arc::clone(&startup.core);
+            let reservation = startup.reservation()?;
+            let ring = Ring::sized(
+                core.settings.host.task_parallelism,
+                core.pool_bytes,
+                core.host_pinned_bytes.unwrap_or(u64::MAX),
+                core.transfer_lanes(),
+            );
+            // Every allocation takes its claim before it allocates: one larger than the plan fails here, naming its consumer.
+            let weights_claim = reservation.claim(Consumer::Weights, plan.arena_bytes)?;
+            let arena = DeviceBuffer::alloc(&core.library, plan.arena_bytes as usize)?;
+            // The ring the staged weights are copied into: claimed before it is allocated, like every other allocation.
+            let staging = match plan.offload.staging {
+                Some(ring) => {
+                    let bytes = ring.bytes();
+                    let claim = reservation.claim(Consumer::StagingRing, bytes)?;
+                    let size = usize::try_from(bytes).map_err(|_| {
+                        EngineError::Runtime(format!("the staging ring of {bytes} bytes does not fit memory"))
+                    })?;
+                    Some((DeviceBuffer::alloc(&core.library, size)?, claim))
                 }
-                let mut state =
-                    SequenceState::allocate(&core.library, &core.released, &artifact.config, &plan, kernels)?;
-                for claim in claims {
-                    state = state.with_claim(claim);
+                None => None,
+            };
+            // The host arena is one allocation made before any read, so the huge pages are likelier; the objects the plan
+            // holds on the host are read into it where kernels read them.
+            let host = match plan.offload.host_arena_bytes {
+                0 => None,
+                bytes => {
+                    let claim = reservation.claim(Consumer::HostWeights, bytes)?;
+                    let usize_bytes = usize::try_from(bytes).map_err(|_| {
+                        EngineError::Runtime(format!("the host arena of {bytes} bytes does not fit memory"))
+                    })?;
+                    Some((Arc::new(HostWeightsArena::alloc(&core.library, usize_bytes)?), claim))
                 }
-                sequences.push(state);
-            }
-            // The sequences have one shape: the staging of all of them is taken together, once.
-            if let Some(first) = sequences.first() {
-                first.prime_staging(&core.pool, sequences.len())?;
-            }
-            Ok::<_, EngineError>(())
-        });
-        let marker = match queued {
-            Ok(((), marker)) => marker,
-            Err(error) => {
-                if !sequences.is_empty() {
-                    mem::forget(sequences);
+            };
+            // The window the artifact's objects are read into when the plan leaves some in the file, and the reader that fills
+            // it: allocated before any read, like the host arena.
+            let disk = match plan.offload.window {
+                Some(geometry) => Some(disk_tier(&core, reservation, geometry)?),
+                None => None,
+            };
+            // Every pinned allocation of the startup happens here: the ring of the upload, and the staging the cache's
+            // page tables will take. Once the chains run, the pool allocates nothing.
+            let loans = loader::acquire_loans(&core, &ring)?;
+            // The workspace's linear scratch is the plan's: the larger of the trellis routes' and the NVFP4 native route's at
+            // the chunk's rows; the second region is the tensor-core route alone.
+            let regions = [plan.scratch_bytes, plan.decode_scratch_bytes];
+            // A drafting sequence admits the quanta of a step together, each reading a record of its own; each sequence has
+            // records of its own.
+            let records = input_records_for(plan.draft_depth, plan.sequences);
+            // The first scratch region is the plan's scratch; the workspace's slots and the decode scratch are the runtime
+            // reserve's, which the plan sized for them.
+            let in_reserve =
+                Workspace::allocation_bytes(&artifact.config, plan.rows, &regions, records) - plan.scratch_bytes;
+            let scratch_claim = reservation.claim(Consumer::Scratch, plan.scratch_bytes)?;
+            let reserve_claim = reservation.claim(Consumer::RuntimeReserve, in_reserve)?;
+            let mut workspace =
+                Workspace::allocate_with_records(&core.library, &artifact.config, plan.rows, &regions, records)?;
+            workspace.hold(scratch_claim);
+            workspace.hold(reserve_claim);
+            let mut sequences = Vec::with_capacity(plan.sequences);
+            let queued = core.lane_table().submit_ops(core.transfer_lane(0), false, |kernels| {
+                // The first sequence's state and the MTP layer's cache at the longest context, which its pages grow to.
+                let first = plan.first_sequence_bytes(&artifact.config) + plan.mtp_cache_bytes_of(&artifact.config);
+                for index in 0..plan.sequences {
+                    let mut claims = vec![reservation.claim(Consumer::Cache, plan.kv_device_bytes)?];
+                    // The first sequence's state is the runtime reserve's; each one beyond it has its own share.
+                    claims.push(match index {
+                        0 => reservation.claim(Consumer::RuntimeReserve, first)?,
+                        _ => reservation.claim(Consumer::ExtraSequences, plan.extra_sequence_bytes)?,
+                    });
+                    if plan.kv_host_bytes > 0 {
+                        claims
+                            .push(reservation.claim(Consumer::HostPages, plan.kv_host_bytes / plan.sequences as u64)?);
+                    }
+                    let mut state =
+                        SequenceState::allocate(&core.library, &core.released, &artifact.config, plan, kernels)?;
+                    for claim in claims {
+                        state = state.with_claim(claim);
+                    }
+                    sequences.push(state);
                 }
-                return Err(error.into());
-            }
-        };
-        Ok::<_, EngineError>((
-            ring,
-            arena,
-            host,
-            (staging, disk),
-            weights_claim,
-            loans,
-            workspace,
-            sequences,
-            marker,
-        ))
-    })();
-    match allocated {
-        Ok((ring, arena, host, staging, weights_claim, loans, workspace, sequences, marker)) => {
+                // The sequences have one shape: the staging of all of them is taken together, once.
+                if let Some(first) = sequences.first() {
+                    first.prime_staging(&core.pool, sequences.len())?;
+                }
+                Ok::<_, EngineError>(())
+            });
+            let marker = match queued {
+                Ok(((), marker)) => marker,
+                Err(error) => {
+                    if !sequences.is_empty() {
+                        mem::forget(sequences);
+                    }
+                    return Err(error.into());
+                }
+            };
+            Ok::<_, EngineError>((
+                ring,
+                arena,
+                host,
+                (staging, disk),
+                weights_claim,
+                loans,
+                workspace,
+                sequences,
+                marker,
+            ))
+        },
+        |startup,
+         (artifact, plan, ends),
+         (ring, arena, host, staging, weights_claim, loans, workspace, sequences, marker)| {
+            let tasks = Arc::clone(&startup.core.tasks);
             // The state is zeroed when the lane reaches the marker; the load starts then.
             let frame = transition(
                 Kind::Startup,
@@ -1008,10 +1037,9 @@ fn allocate(mut startup: Startup, artifact: Artifact, plan: ResidencyPlan, ends:
                     }
                 },
             );
-            core.tasks.after(marker, frame);
-        }
-        Err(error) => startup.fail(error),
-    }
+            tasks.after(marker, frame);
+        },
+    );
 }
 
 /// The window of `geometry` in pinned host memory, claimed before it is allocated, and the reader of the artifact that

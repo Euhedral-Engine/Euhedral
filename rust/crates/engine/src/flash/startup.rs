@@ -329,6 +329,26 @@ impl Boot {
         core.tasks.run(Kind::Startup, 0, move || work(self));
     }
 
+    fn stage<T: Send + 'static, R: Send + 'static>(
+        self,
+        inputs: T,
+        run: impl FnOnce(&mut Boot, &mut T) -> Result<R, EngineError> + Send + 'static,
+        next: impl FnOnce(Boot, T, R) + Send + 'static,
+    ) {
+        let tasks = Arc::clone(&self.core.tasks);
+        tasks.offer(transition(
+            Kind::Startup,
+            0,
+            (self, inputs),
+            move |(boot, inputs)| run(boot, inputs),
+            move |(boot, inputs), result| match result {
+                Some(Ok(result)) => next(boot, inputs, result),
+                Some(Err(error)) => boot.fail(error),
+                None => boot.fail(EngineError::Runtime("a Flash startup frame did not finish".to_string())),
+            },
+        ));
+    }
+
     fn reservation(&mut self) -> Result<&mut PlanReservation, EngineError> {
         self.reservation
             .as_mut()
@@ -487,7 +507,7 @@ fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Ve
                 artifact: Arc::new(artifact),
             });
             match opened {
-                Ok(opened) => boot.then(move |boot| lanes(boot, opened)),
+                Ok(opened) => lanes(boot, opened),
                 Err(error) => boot.fail(error),
             }
         }
@@ -561,68 +581,70 @@ struct Planned {
 /// Step 3a, in a task of the engine's pool: refuses what the start cannot serve, opens the lanes (their rings take device
 /// memory), then reads the device's free memory, which is the figure the plan is made from.
 fn lanes(boot: Boot, opened: Opened) {
-    let core = Arc::clone(&boot.core);
-    let free = (|| {
-        // `start` checked the settings before the runtime was built.
-        core.open_lanes(1, core.settings.memory.weight_streaming.gpu_streams as usize)?;
-        Ok(startup::device_inputs(&core)?.device_free)
-    })();
-    match free {
-        Ok(free) => boot.then(move |boot| plan(boot, opened, free)),
-        Err(error) => boot.fail(error),
-    }
+    boot.stage(
+        opened,
+        |boot, _| {
+            let core = &boot.core;
+            core.open_lanes(1, core.settings.memory.weight_streaming.gpu_streams as usize)?;
+            Ok(startup::device_inputs(core)?.device_free)
+        },
+        plan,
+    );
 }
 
 /// Step 3b: plans the placement against the device (`device_free`, as the lanes left it) and the host, checks everything
 /// the later steps rely on, and admits the plan. Allocates nothing on the device.
-fn plan(mut boot: Boot, opened: Opened, device_free: u64) {
-    let core = Arc::clone(&boot.core);
-    let planned = (|| {
-        let dimensions = FlashModelConfig::from_flash(opened.artifact.config())?;
-        let tables = opened.artifact.tables();
-        let plan = plan_flash(
-            &dimensions,
-            tables.tensors(),
-            tables.banks(),
-            &core.settings.memory,
-            FlashPlanInputs {
-                device_free,
-                host: core.host_budget,
-                max_context_tokens: core.settings.context.max_tokens as usize,
-                mode: FlashMode::TEXT,
-            },
-        )?;
-        refuse_unserved(&plan, &core.host_budget)?;
-        let layout = FixedLayout::of(&plan, tables.tensors()).map_err(flash_failed)?;
-        let experts = Arc::new(ExpertLayout::new(tables.banks(), opened.length).map_err(expert_failed)?);
-        let streaming = &core.settings.memory.weight_streaming;
-        let piece = DiskReadPiece::from_setting(core.settings.memory.disk_read_piece).map_err(EngineError::Runtime)?;
-        check_cache(&plan, &experts, streaming.read_split, streaming.concurrent_reads)?;
-        check_ngram(opened.artifact.config(), |name| layout.home(name))?;
-        let reservation = core.account.admit_flash(&plan)?;
-        let admitted = reservation.admitted();
-        log::info!(
-            "memory admitted: {} bytes on the device, {} bytes of pinned host memory",
-            admitted.device,
-            admitted.host
-        );
-        Ok((dimensions, plan, layout, experts, piece, reservation))
-    })();
-    match planned {
-        Ok((dimensions, plan, layout, experts, piece, reservation)) => {
+fn plan(boot: Boot, opened: Opened, device_free: u64) {
+    boot.stage(
+        opened,
+        move |boot, opened| {
+            let core = &boot.core;
+            let dimensions = FlashModelConfig::from_flash(opened.artifact.config())?;
+            let tables = opened.artifact.tables();
+            let plan = plan_flash(
+                &dimensions,
+                tables.tensors(),
+                tables.banks(),
+                &core.settings.memory,
+                FlashPlanInputs {
+                    device_free,
+                    host: core.host_budget,
+                    max_context_tokens: core.settings.context.max_tokens as usize,
+                    mode: FlashMode::TEXT,
+                },
+            )?;
+            refuse_unserved(&plan, &core.host_budget)?;
+            let layout = FixedLayout::of(&plan, tables.tensors()).map_err(flash_failed)?;
+            let experts = Arc::new(ExpertLayout::new(tables.banks(), opened.length).map_err(expert_failed)?);
+            let streaming = &core.settings.memory.weight_streaming;
+            let piece =
+                DiskReadPiece::from_setting(core.settings.memory.disk_read_piece).map_err(EngineError::Runtime)?;
+            check_cache(&plan, &experts, streaming.read_split, streaming.concurrent_reads)?;
+            check_ngram(opened.artifact.config(), |name| layout.home(name))?;
+            let reservation = core.account.admit_flash(&plan)?;
+            let admitted = reservation.admitted();
+            log::info!(
+                "memory admitted: {} bytes on the device, {} bytes of pinned host memory",
+                admitted.device,
+                admitted.host
+            );
+            Ok((dimensions, plan, layout, experts, piece, reservation))
+        },
+        |mut boot, opened, (dimensions, plan, layout, experts, piece, reservation)| {
             boot.reservation = Some(reservation);
-            let planned = Planned {
-                opened,
-                dimensions,
-                plan,
-                layout,
-                experts,
-                piece,
-            };
-            boot.then(move |boot| allocate(boot, planned));
-        }
-        Err(error) => boot.fail(error),
-    }
+            allocate(
+                boot,
+                Planned {
+                    opened,
+                    dimensions,
+                    plan,
+                    layout,
+                    experts,
+                    piece,
+                },
+            );
+        },
+    );
 }
 
 /// Refuses an expert cache the plan sized for records the layout does not have, and a read setting of zero: the store
@@ -766,59 +788,62 @@ struct Memory {
 }
 
 /// Step 4: allocates, each after its claim: a claim larger than the plan's fails here, naming its consumer.
-fn allocate(mut boot: Boot, planned: Planned) {
-    let core = Arc::clone(&boot.core);
-    let allocated = (|| {
-        let reservation = boot.reservation()?;
-        let Planned { plan, layout, .. } = &planned;
-        let ring = Ring::sized(
-            core.settings.host.task_parallelism,
-            core.pool_bytes,
-            core.host_pinned_bytes.unwrap_or(u64::MAX),
-            core.transfer_lanes(),
-        );
-        let mut claims = vec![reservation.claim(Consumer::Weights, layout.device_bytes())?];
-        let arena = DeviceBuffer::alloc(&core.library, sized(layout.device_bytes(), "the weight arena")?)?;
-        let host = match layout.host_bytes() {
-            0 => None,
-            bytes => {
-                claims.push(reservation.claim(Consumer::HostWeights, bytes)?);
-                Some(Arc::new(HostWeightsArena::alloc(
-                    &core.library,
-                    sized(bytes, "the host arena")?,
-                )?))
-            }
-        };
-        // Every pinned allocation of the startup happens here: the ring of the upload and the experts' staging.
-        let loans = loader::acquire_loans(&core, &ring)?;
-        let staging_plan = plan.expert_staging;
-        let staging_claim = reservation.claim(Consumer::ExpertStaging, staging_plan.bytes())?;
-        let slot_bytes = sized(staging_plan.slot_bytes, "an expert staging slot")?;
-        let pinned = PinnedBuffer::alloc(&core.library, sized(staging_plan.bytes(), "the expert staging")?)?;
-        let staging = HostArena::over(staging_plan.slots, slot_bytes, pinned).map_err(expert_failed)?;
-        let cache = plan.expert_cache;
-        let expert_memory = DeviceBuffer::alloc(&core.library, sized(cache.bytes(), "the expert cache")?)?;
-        let count = u32::try_from(cache.slot_count)
-            .map_err(|_| EngineError::Runtime(format!("{} expert cache slots do not fit 32 bits", cache.slot_count)))?;
-        let pool = core
-            .account
-            .expert_pool(reservation, expert_memory.ptr().get(), cache.slot_bytes, count)?;
-        Ok::<_, EngineError>(Memory {
-            ring,
-            loans,
-            arena,
-            host,
-            expert_memory,
-            staging,
-            staging_claim,
-            pool,
-            claims,
-        })
-    })();
-    match allocated {
-        Ok(memory) => load(boot, planned, memory),
-        Err(error) => boot.fail(error),
-    }
+fn allocate(boot: Boot, planned: Planned) {
+    boot.stage(
+        planned,
+        |boot, planned| {
+            let core = Arc::clone(&boot.core);
+            let reservation = boot.reservation()?;
+            let Planned { plan, layout, .. } = planned;
+            let ring = Ring::sized(
+                core.settings.host.task_parallelism,
+                core.pool_bytes,
+                core.host_pinned_bytes.unwrap_or(u64::MAX),
+                core.transfer_lanes(),
+            );
+            let mut claims = vec![reservation.claim(Consumer::Weights, layout.device_bytes())?];
+            let arena = DeviceBuffer::alloc(&core.library, sized(layout.device_bytes(), "the weight arena")?)?;
+            let host = match layout.host_bytes() {
+                0 => None,
+                bytes => {
+                    claims.push(reservation.claim(Consumer::HostWeights, bytes)?);
+                    Some(Arc::new(HostWeightsArena::alloc(
+                        &core.library,
+                        sized(bytes, "the host arena")?,
+                    )?))
+                }
+            };
+            // Every pinned allocation of the startup happens here: the ring of the upload and the experts' staging.
+            let loans = loader::acquire_loans(&core, &ring)?;
+            let staging_plan = plan.expert_staging;
+            let staging_claim = reservation.claim(Consumer::ExpertStaging, staging_plan.bytes())?;
+            let slot_bytes = sized(staging_plan.slot_bytes, "an expert staging slot")?;
+            let pinned = PinnedBuffer::alloc(&core.library, sized(staging_plan.bytes(), "the expert staging")?)?;
+            let staging = HostArena::over(staging_plan.slots, slot_bytes, pinned).map_err(expert_failed)?;
+            let cache = plan.expert_cache;
+            let expert_memory = DeviceBuffer::alloc(&core.library, sized(cache.bytes(), "the expert cache")?)?;
+            let count = u32::try_from(cache.slot_count).map_err(|_| {
+                EngineError::Runtime(format!("{} expert cache slots do not fit 32 bits", cache.slot_count))
+            })?;
+            let pool = core
+                .account
+                .expert_pool(reservation, expert_memory.ptr().get(), cache.slot_bytes, count)?;
+            Ok::<_, EngineError>(Memory {
+                ring,
+                loans,
+                arena,
+                host,
+                expert_memory,
+                staging,
+                staging_claim,
+                pool,
+                claims,
+            })
+        },
+        |boot, planned, memory| {
+            boot.then(move |boot| load(boot, planned, memory));
+        },
+    );
 }
 
 fn sized(bytes: u64, what: &str) -> Result<usize, EngineError> {
