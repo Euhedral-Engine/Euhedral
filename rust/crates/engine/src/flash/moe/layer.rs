@@ -13,12 +13,13 @@ use super::ops::{self, ExpertGeometry, ExpertItems, ROUTER_MAX_EXPERTS, ROUTER_M
 use super::routing::DescriptorLayout;
 use super::source::ExpertSource;
 use crate::flash::FlashError;
+use crate::flash::load::FixedLinear;
 use crate::flash::ops::linear_bf16;
 use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes};
 use euhedral_inference_model::flash::sequence::{Op, OpList};
-use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 
 /// The rows from which the shared expert's down projection reads the activations padded to a multiple of 256 values:
 /// fewer rows take the unpadded weight.
@@ -87,11 +88,11 @@ impl MoeShape {
 pub struct MoeWeights {
     /// The router `[experts][hidden]`, BF16.
     pub router: Weight,
-    pub shared_gate: Nvfp4Weight,
-    pub shared_up: Nvfp4Weight,
-    pub shared_down: Nvfp4Weight,
+    pub shared_gate: FixedLinear,
+    pub shared_up: FixedLinear,
+    pub shared_down: FixedLinear,
     /// The shared down projection over inputs padded to [`MoeShape::padded_width`], for blocks of many rows.
-    pub shared_down_padded: Option<Nvfp4Weight>,
+    pub shared_down_padded: Option<FixedLinear>,
     /// The shared expert's gate `[1][hidden]`, BF16.
     pub shared_expert_gate: Weight,
 }
@@ -203,7 +204,7 @@ impl MoeLayer {
             ));
         }
         let held = regions.sizes();
-        let needed = Self::scratch_sizes(&shape, weights.shared_down_padded.is_some(), &device);
+        let needed = Self::scratch_sizes(&shape, &weights, &device);
         regions.require(LAYER, regions.shape(), needed).map_err(|error| {
             FlashError::refused(
                 LAYER,
@@ -227,20 +228,24 @@ impl MoeLayer {
     }
 
     /// The block scratch and expansion scratch a layer of `shape` needs from the regions, for sizing them.
-    pub fn scratch_sizes(shape: &MoeShape, padded_down: bool, device: &Nvfp4Device) -> ScratchSizes {
+    pub fn scratch_sizes(shape: &MoeShape, weights: &MoeWeights, device: &Nvfp4Device) -> ScratchSizes {
         ScratchSizes {
             hyper: 0,
             layer: MoeScratch::bytes(shape),
-            expansion: Self::expansion_bytes(shape, padded_down, device),
+            expansion: Self::expansion_bytes(shape, weights, device),
         }
     }
 
-    fn expansion_bytes(shape: &MoeShape, padded_down: bool, device: &Nvfp4Device) -> u64 {
+    fn expansion_bytes(shape: &MoeShape, weights: &MoeWeights, device: &Nvfp4Device) -> u64 {
         let (rows, hidden, inter) = (shape.layout.max_rows(), shape.hidden(), shape.shared_inter);
-        let down = if padded_down { shape.padded_width() } else { inter };
-        device
-            .expansion_bytes(rows, hidden, inter)
-            .max(device.expansion_bytes(rows, down, hidden))
+        let expansion = |weight: FixedLinear, k, n| weight.expansion_bytes(device, rows, k, n);
+        let padded = weights
+            .shared_down_padded
+            .map_or(0, |weight| expansion(weight, shape.padded_width(), hidden));
+        padded
+            .max(expansion(weights.shared_down, inter, hidden))
+            .max(expansion(weights.shared_gate, hidden, inter))
+            .max(expansion(weights.shared_up, hidden, inter))
     }
 
     pub fn shape(&self) -> &MoeShape {
@@ -301,23 +306,25 @@ impl MoeLayer {
         let (hidden, inter) = (shape.hidden(), shape.shared_inter);
         let (input, expansion) = (self.regions.mixed, self.regions.expansion_scratch());
         let mut list: OpList<'static> = smallvec![
-            self.device.linear(
+            weights.shared_gate.project(
+                &self.device,
                 input,
-                weights.shared_gate,
                 scratch.shared_gate,
                 rows,
                 hidden,
                 inter,
-                expansion
+                expansion,
+                exact
             )?,
-            self.device.linear(
+            weights.shared_up.project(
+                &self.device,
                 input,
-                weights.shared_up,
                 scratch.shared_up,
                 rows,
                 hidden,
                 inter,
-                expansion
+                expansion,
+                exact
             )?,
         ];
         match weights.shared_down_padded.filter(|_| rows > PREFILL_ROWS) {
@@ -331,14 +338,15 @@ impl MoeLayer {
                     inter,
                     width,
                 )?));
-                list.push(self.device.linear(
+                list.push(padded.project(
+                    &self.device,
                     scratch.shared_act,
-                    padded,
                     scratch.shared,
                     rows,
                     width,
                     hidden,
                     expansion,
+                    exact,
                 )?);
             }
             None => {
@@ -348,14 +356,15 @@ impl MoeLayer {
                     scratch.shared_act,
                     rows * inter,
                 )?));
-                list.push(self.device.linear(
+                list.push(weights.shared_down.project(
+                    &self.device,
                     scratch.shared_act,
-                    weights.shared_down,
                     scratch.shared,
                     rows,
                     inter,
                     hidden,
                     expansion,
+                    exact,
                 )?);
             }
         }

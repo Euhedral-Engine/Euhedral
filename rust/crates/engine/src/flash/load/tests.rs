@@ -284,6 +284,8 @@ fn padded_rig(width: u32, extra: Option<u64>) -> (FixedWeights, u32) {
             } else {
                 nvfp4_bytes(hidden, width)
             },
+            format: WeightFormat::Nvfp4,
+            layout: WeightLayout::RowSplitK128V1,
             ..tensor(name, ComponentGroup::FixedText, 0, 0)
         })
         .collect();

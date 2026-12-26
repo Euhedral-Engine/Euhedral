@@ -14,14 +14,15 @@
 use std::collections::HashMap;
 
 use euhedral_inference_cuda::DevicePtr;
-use euhedral_inference_edrl::{ComponentGroup, FlashTensor, WeightLayout};
+use euhedral_inference_edrl::{ComponentGroup, FlashTensor, WeightFormat, WeightLayout};
 
-use super::FlashError;
 use super::moe::ops::{nvfp4_bytes, nvfp4_pad_k};
+use super::{FlashError, ops};
 use crate::residency::loader::{self, Piece};
 use euhedral_inference_cuda::shapes::Launch;
-use euhedral_inference_model::flash::buffers::Weight;
-use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Weight;
+use euhedral_inference_model::flash::buffers::{Expansion, Weight};
+use euhedral_inference_model::flash::sequence::Op;
+use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
 use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
 use euhedral_inference_model::residency::flash::{FlashPlan, StorageClass};
 use euhedral_inference_model::residency::placement::{ARENA_ALIGNMENT, Placement, PlacementSource, Tier};
@@ -190,17 +191,16 @@ impl FixedLayout {
                 },
             );
         }
-        let sd4 = self
+        let formats = self
             .placements
             .iter()
-            .map(|placement| {
-                (
-                    placement.name.clone(),
-                    placement.layout == WeightLayout::RowSplitK128Sd4V1,
-                )
-            })
+            .map(|placement| (placement.name.clone(), (placement.format, placement.layout)))
             .collect();
-        Ok(FixedWeights { by_name, files, sd4 })
+        Ok(FixedWeights {
+            by_name,
+            files,
+            formats,
+        })
     }
 }
 
@@ -216,7 +216,7 @@ fn take(used: u64, tensor: &FlashTensor, alignment: u64) -> Result<u64, FlashErr
 pub struct FixedWeights {
     by_name: HashMap<String, Weight>,
     files: HashMap<String, (u64, u64)>,
-    sd4: HashMap<String, bool>,
+    formats: HashMap<String, (WeightFormat, WeightLayout)>,
 }
 
 impl FixedWeights {
@@ -226,7 +226,7 @@ impl FixedWeights {
         Self {
             by_name: HashMap::new(),
             files: HashMap::new(),
-            sd4: HashMap::new(),
+            formats: HashMap::new(),
         }
     }
 
@@ -238,11 +238,22 @@ impl FixedWeights {
             .ok_or_else(|| FlashError::refused(OP, format!("{name} is not a loaded weight of this plan")))
     }
 
-    /// The NVFP4 object `name` with its scale table's layout.
-    pub fn nvfp4(&self, name: &str) -> Result<Nvfp4Weight, FlashError> {
+    /// Resolves a fixed projection using its admitted tensor format.
+    pub fn linear(&self, name: &str) -> Result<FixedLinear, FlashError> {
         let weight = self.weight(name)?;
-        let sd4 = self.sd4.get(name).copied().unwrap_or(false);
-        Ok(Nvfp4Weight { weight, sd4 })
+        match self.formats.get(name) {
+            Some((WeightFormat::Bf16, WeightLayout::ContiguousLeV1)) => Ok(FixedLinear::Bf16(weight)),
+            Some((WeightFormat::Nvfp4, layout @ (WeightLayout::RowSplitK128V1 | WeightLayout::RowSplitK128Sd4V1))) => {
+                Ok(FixedLinear::Nvfp4(Nvfp4Weight {
+                    weight,
+                    sd4: *layout == WeightLayout::RowSplitK128Sd4V1,
+                }))
+            }
+            format => Err(FlashError::refused(
+                OP,
+                format!("{name} has unsupported projection format {format:?}"),
+            )),
+        }
     }
 
     /// The file range `(offset, bytes)` of the n-gram table `name`.
@@ -251,6 +262,48 @@ impl FixedWeights {
             .get(name)
             .copied()
             .ok_or_else(|| FlashError::refused(OP, format!("{name} is not an object read from the file")))
+    }
+}
+
+/// A fixed projection bound to its device arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixedLinear {
+    Bf16(Weight),
+    Nvfp4(Nvfp4Weight),
+}
+
+impl FixedLinear {
+    pub fn expansion_bytes(self, device: &Nvfp4Device, rows: u32, k: u32, n: u32) -> u64 {
+        match self {
+            Self::Bf16(_) => 0,
+            Self::Nvfp4(_) => device.expansion_bytes(rows, k, n),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "the operands of one linear")]
+    pub fn project(
+        self,
+        device: &Nvfp4Device,
+        input: DevicePtr,
+        output: DevicePtr,
+        rows: u32,
+        k: u32,
+        n: u32,
+        expansion: Expansion,
+        exact: bool,
+    ) -> Result<Op<'static>, FlashError> {
+        match self {
+            Self::Bf16(weight) => Ok(Op::Launch(ops::linear_bf16(
+                input,
+                weight.address,
+                output,
+                rows,
+                k,
+                n,
+                exact,
+            )?)),
+            Self::Nvfp4(weight) => device.linear(input, weight, output, rows, k, n, expansion),
+        }
     }
 }
 
@@ -279,7 +332,13 @@ pub fn padding(weights: &FixedWeights, layers: u32, hidden: u32, width: u32, pad
     let (mut jobs, mut total) = (Vec::new(), 0u64);
     for layer in 0..layers {
         let name = format!("{}moe/shared_expert/down_proj", layer_prefix(layer));
-        let Ok(source) = weights.weight(&name) else { continue };
+        let Ok(FixedLinear::Nvfp4(Nvfp4Weight {
+            weight: source,
+            sd4: false,
+        })) = weights.linear(&name)
+        else {
+            continue;
+        };
         if source.bytes != plain {
             continue;
         }

@@ -24,12 +24,13 @@ use self::ops::{
 };
 use super::FlashError;
 use super::block::{BlockBody, BlockCall};
+use super::load::FixedLinear;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{ALIGNMENT, Carver, bf16_bytes};
 use euhedral_inference_model::flash::chunk::ChunkAt;
 use euhedral_inference_model::flash::qsa_state::{QsaBuffers, QsaState, max_blocks};
 use euhedral_inference_model::flash::sequence::{Op, OpList};
-use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 
 const OP: &str = "qsa layer";
 /// The key and value head width, and the values RoPE rotates.
@@ -221,9 +222,10 @@ impl QsaShape {
 
     /// The linears of the layer as `(in_features, out_features)`: the query and gate, the key and the value (alike)
     /// and the output.
-    fn linear_shapes(&self) -> [(u32, u32); 3] {
+    fn linear_shapes(&self) -> [(u32, u32); 4] {
         [
             (self.hidden, 2 * self.query_width()),
+            (self.hidden, self.key_value_width()),
             (self.hidden, self.key_value_width()),
             (self.query_width(), self.hidden),
         ]
@@ -268,10 +270,10 @@ struct QsaScratch {
 /// norm weights are shared by all heads; `index` is `[(heads + 1) * 128][hidden]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QsaWeights {
-    pub query: Nvfp4Weight,
-    pub key: Nvfp4Weight,
-    pub value: Nvfp4Weight,
-    pub output: Nvfp4Weight,
+    pub query: FixedLinear,
+    pub key: FixedLinear,
+    pub value: FixedLinear,
+    pub output: FixedLinear,
     pub query_norm: Weight,
     pub key_norm: Weight,
     pub index: Weight,
@@ -351,8 +353,14 @@ impl BlockBody for QsaBody {
     fn expansion_bytes(&self, rows: u32) -> u64 {
         self.shape
             .linear_shapes()
-            .iter()
-            .map(|(k, n)| self.device.expansion_bytes(rows, *k, *n))
+            .into_iter()
+            .zip([
+                self.weights.query,
+                self.weights.key,
+                self.weights.value,
+                self.weights.output,
+            ])
+            .map(|((k, n), weight)| weight.expansion_bytes(&self.device, rows, k, n))
             .max()
             .unwrap_or(0)
     }
@@ -385,14 +393,15 @@ impl BlockBody for QsaBody {
         self.index_keys(rows, &chunk, &scratch, &mut list)?;
         let selecting = self.select(rows, start, &scratch, &mut list)?;
         self.attend(rows, format, &chunk, &scratch, selecting, &mut list)?;
-        list.push(self.device.linear(
+        list.push(self.weights.output.project(
+            &self.device,
             scratch.gated,
-            self.weights.output,
             call.output,
             rows,
             shape.query_width(),
             shape.hidden,
             call.expansion,
+            call.exact,
         )?);
         Ok(list)
     }
@@ -402,11 +411,17 @@ impl QsaBody {
     /// The query/gate, key and value projections and the indexer projection of `rows` rows.
     fn project(&self, call: &BlockCall, scratch: &QsaScratch, list: &mut OpList<'static>) -> Result<(), FlashError> {
         let (shape, weights, rows) = (&self.shape, &self.weights, call.rows);
-        let mut linear = |weight: Nvfp4Weight, output, n| -> Result<(), FlashError> {
-            list.push(
-                self.device
-                    .linear(call.input, weight, output, rows, shape.hidden, n, call.expansion)?,
-            );
+        let mut linear = |weight: FixedLinear, output, n| -> Result<(), FlashError> {
+            list.push(weight.project(
+                &self.device,
+                call.input,
+                output,
+                rows,
+                shape.hidden,
+                n,
+                call.expansion,
+                call.exact,
+            )?);
             Ok(())
         };
         linear(weights.query, scratch.query, 2 * shape.query_width())?;

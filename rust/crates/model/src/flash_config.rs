@@ -66,6 +66,12 @@ impl FlashModelConfig {
                 "qwen4_moe requires Qwen4 text execution".to_owned(),
             ));
         }
+        Self::from_flash_geometry(flash)
+    }
+
+    /// The checked text dimensions for internal planning and component binding.
+    /// Serving admission remains the responsibility of [`Self::from_flash`].
+    pub fn from_flash_geometry(flash: &FlashConfig) -> Result<Self, PlanError> {
         let sparse = flash
             .text
             .layer_types

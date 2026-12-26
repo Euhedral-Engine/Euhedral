@@ -110,12 +110,12 @@ fn a_layer_refuses_regions_that_are_too_small_or_of_another_width() {
     let device = Nvfp4Device::with_native_route(false, 8);
     let build =
         |regions: FlashRegions| MoeLayer::new(3, 5, shape(), weights(true), regions, device, Arc::clone(&source));
-    let mut sizes = MoeLayer::scratch_sizes(&shape(), true, &device);
+    let mut sizes = MoeLayer::scratch_sizes(&shape(), &weights(true), &device);
     sizes.layer -= 1;
     let small = FlashRegions::over(at(testing::REGIONS), 4, StreamShape::new(128, 2).unwrap(), sizes).unwrap();
     let error = build(small).unwrap_err().to_string();
     assert!(error.contains("layer 3") && error.contains("layer scratch"), "{error}");
-    let sizes = MoeLayer::scratch_sizes(&shape(), true, &device);
+    let sizes = MoeLayer::scratch_sizes(&shape(), &weights(true), &device);
     let narrow = FlashRegions::over(at(testing::REGIONS), 4, StreamShape::new(136, 2).unwrap(), sizes).unwrap();
     assert!(build(narrow).unwrap_err().to_string().contains("136"));
     let few = FlashRegions::over(at(testing::REGIONS), 2, StreamShape::new(128, 2).unwrap(), sizes).unwrap();

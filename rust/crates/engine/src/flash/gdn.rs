@@ -11,11 +11,12 @@ use euhedral_inference_model::flash::gdn_state::FlashGdnState;
 
 use super::FlashError;
 use super::block::{BlockBody, BlockCall};
+use super::load::FixedLinear;
 use super::ops;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, bf16_bytes, f32_bytes};
 use euhedral_inference_model::flash::sequence::{Op, OpList};
-use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 
 /// The kernel's key and value head width.
 const HEAD_DIM: u32 = 128;
@@ -155,15 +156,15 @@ struct GdnScratch {
 /// The weights of one GDN layer: the NVFP4 projections and the BF16 gate projections, convolution and norm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdnWeights {
-    pub qkv: Nvfp4Weight,
-    pub z: Nvfp4Weight,
+    pub qkv: FixedLinear,
+    pub z: FixedLinear,
     pub a: Weight,
     pub b: Weight,
     pub conv: Weight,
     pub a_log: Weight,
     pub dt_bias: Weight,
     pub norm: Weight,
-    pub out: Nvfp4Weight,
+    pub out: FixedLinear,
 }
 
 /// The GDN block as the body of a layer.
@@ -203,8 +204,9 @@ impl BlockBody for GdnBody {
 
     fn expansion_bytes(&self, rows: u32) -> u64 {
         self.linear_shapes()
-            .iter()
-            .map(|(k, n)| self.device.expansion_bytes(rows, *k, *n))
+            .into_iter()
+            .zip([self.weights.qkv, self.weights.z, self.weights.out])
+            .map(|((k, n), weight)| weight.expansion_bytes(&self.device, rows, k, n))
             .max()
             .unwrap_or(0)
     }
@@ -215,8 +217,8 @@ impl BlockBody for GdnBody {
         let (rows, exact) = (call.rows, call.exact);
         let scratch = shape.carve(&mut Carver::new(call.scratch), rows);
         let (channels, value_width, heads) = (shape.channels(), shape.value_width(), shape.value_heads);
-        let linear = |input, weight: Nvfp4Weight, output, k, n| {
-            self.device.linear(input, weight, output, rows, k, n, call.expansion)
+        let linear = |input, weight: FixedLinear, output, k, n| {
+            weight.project(&self.device, input, output, rows, k, n, call.expansion, exact)
         };
         let mut list = OpList::new();
         list.push(linear(call.input, weights.qkv, scratch.qkv, shape.hidden, channels)?);

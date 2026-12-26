@@ -50,11 +50,12 @@ pub enum Qwen4Kernel {
     CalibratedQuantize = 38,
     CalibratedGateUpSwiglu = 39,
     CalibratedDown = 40,
+    NgramExpandFp8 = 41,
 }
 
 impl Qwen4Kernel {
     /// Every kernel the engine launches from the table.
-    pub const ALL: [Qwen4Kernel; 41] = [
+    pub const ALL: [Qwen4Kernel; 42] = [
         Qwen4Kernel::LinearBf16,
         Qwen4Kernel::GroupedRmsNorm,
         Qwen4Kernel::ScaledSilu,
@@ -96,6 +97,7 @@ impl Qwen4Kernel {
         Qwen4Kernel::CalibratedQuantize,
         Qwen4Kernel::CalibratedGateUpSwiglu,
         Qwen4Kernel::CalibratedDown,
+        Qwen4Kernel::NgramExpandFp8,
     ];
 
     /// The kernel's index in the table.
@@ -147,6 +149,7 @@ impl Qwen4Kernel {
             Qwen4Kernel::CalibratedQuantize => "euhedral_q4_calibrated_quantize",
             Qwen4Kernel::CalibratedGateUpSwiglu => "euhedral_q4_calibrated_gate_up_swiglu",
             Qwen4Kernel::CalibratedDown => "euhedral_q4_calibrated_down",
+            Qwen4Kernel::NgramExpandFp8 => "euhedral_q4_ngram_expand_fp8",
         }
     }
 

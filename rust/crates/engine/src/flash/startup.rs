@@ -714,6 +714,7 @@ struct NgramGeometry {
     total_rows: u64,
     row_width: u32,
     parts: u32,
+    shared_scale: Option<f32>,
 }
 
 impl NgramGeometry {
@@ -731,12 +732,23 @@ impl NgramGeometry {
             total_rows,
             row_width,
             parts,
+            shared_scale: config
+                .qwen4_moe
+                .as_ref()
+                .map(|storage| f32::from_bits(storage.ple_scale_bits)),
         })
     }
 
     /// The bytes shard `shard` takes and where its scale is in it.
-    fn extent(&self, shard: u32) -> Result<(u64, u64), EngineError> {
-        NgramRows::shard_extent(u64::from(shard), self.shard_rows, self.total_rows, self.row_width)
+    fn extent(&self, shard: u32) -> Result<(u64, Option<u64>), EngineError> {
+        let shard = u64::from(shard);
+        if self.shared_scale.is_some() {
+            return NgramRows::fp8_shard_bytes(shard, self.shard_rows, self.total_rows, self.row_width)
+                .map(|bytes| (bytes, None))
+                .map_err(flash_failed);
+        }
+        NgramRows::shard_extent(shard, self.shard_rows, self.total_rows, self.row_width)
+            .map(|(bytes, trailer)| (bytes, Some(trailer)))
             .map_err(flash_failed)
     }
 }
@@ -774,13 +786,18 @@ fn scale_ranges(
 ) -> Result<Vec<(Range<u64>, &'static str)>, EngineError> {
     let geometry = NgramGeometry::of(config)?;
     let mut ranges = Vec::new();
+    if geometry.shared_scale.is_some() {
+        return Ok(ranges);
+    }
     for layer in ngram_layers(config) {
         for shard in 0..geometry.parts {
             let name = ngram_shard(layer, shard);
             let Some(Home::File { offset, .. }) = home(&name) else {
                 return Err(EngineError::Runtime(format!("the artifact has no n-gram shard {name}")));
             };
-            let (_, trailer) = geometry.extent(shard)?;
+            let Some(trailer) = geometry.extent(shard)?.1 else {
+                continue;
+            };
             let at = offset
                 .checked_add(trailer)
                 .ok_or_else(|| EngineError::Runtime(format!("the scale of {name} is past 64 bits")))?;
@@ -1199,16 +1216,27 @@ fn ngram_tables(
                 .map_err(|why| EngineError::Runtime(format!("sharing the artifact for {name}: {why}")))?;
             shards.push(Arc::new(part));
         }
-        let own = scales
-            .next()
-            .ok_or_else(|| EngineError::Runtime(format!("no scales were read for layer {layer}'s n-gram table")))?;
-        let rows = NgramRows::new(
-            shards,
-            geometry.shard_rows,
-            geometry.total_rows,
-            geometry.row_width,
-            own.to_vec(),
-        )
+        let rows = match geometry.shared_scale {
+            Some(scale) => NgramRows::fp8(
+                shards,
+                geometry.shard_rows,
+                geometry.total_rows,
+                geometry.row_width,
+                scale,
+            ),
+            None => {
+                let own = scales.next().ok_or_else(|| {
+                    EngineError::Runtime(format!("no scales were read for layer {layer}'s n-gram table"))
+                })?;
+                NgramRows::new(
+                    shards,
+                    geometry.shard_rows,
+                    geometry.total_rows,
+                    geometry.row_width,
+                    own.to_vec(),
+                )
+            }
+        }
         .map_err(flash_failed)?;
         out.push((layer, Arc::new(rows)));
     }

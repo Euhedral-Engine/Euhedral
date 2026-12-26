@@ -1,6 +1,7 @@
 use super::*;
 use euhedral_inference_model::flash::buffers::Expansion;
 use euhedral_inference_model::flash::sequence::lines;
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Weight;
 use euhedral_inference_settings::KvFormat;
 
 fn at(address: u64) -> DevicePtr {
@@ -15,11 +16,11 @@ fn weight(address: u64) -> Weight {
     }
 }
 
-fn nvfp4(address: u64) -> Nvfp4Weight {
-    Nvfp4Weight {
+fn nvfp4(address: u64) -> FixedLinear {
+    FixedLinear::Nvfp4(Nvfp4Weight {
         weight: weight(address),
         sd4: false,
-    }
+    })
 }
 
 fn attention() -> AttentionConfig {
