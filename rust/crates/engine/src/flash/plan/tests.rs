@@ -192,3 +192,6 @@ fn a_plan_is_admitted_up_to_the_stages_a_graph_holds_and_refused_one_node_pair_p
     let message = DensePlan::from_config(&config).unwrap_err().to_string();
     assert!(message.contains(&(MAX_NODES + 1).to_string()), "{message}");
 }
+
+#[path = "../../../tests/unit/flash/plan_grouped.rs"]
+mod grouped_tests;

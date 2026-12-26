@@ -46,6 +46,8 @@ pub enum NodeKind {
     MoePlan(usize),
     /// The `i`-th expert layer `n`'s block names, held in the device cache (host).
     MoeFetch(usize, u32),
+    MoeFetchAll(usize),
+    MoeGroup(usize),
     /// The kernels of the `i`-th expert of layer `n`'s block.
     MoeExpert(usize, u32),
     /// The sum of layer `n`'s experts, with the shared expert's gated output.
@@ -55,7 +57,10 @@ pub enum NodeKind {
 impl NodeKind {
     /// Whether the node runs on the host, with no lane.
     pub fn host(self) -> bool {
-        matches!(self, NodeKind::PleIds | NodeKind::PleGather(_) | NodeKind::MoeFetch(..))
+        matches!(
+            self,
+            NodeKind::PleIds | NodeKind::PleGather(_) | NodeKind::MoeFetch(..) | NodeKind::MoeFetchAll(_)
+        )
     }
 
     /// The node's name in the graph.
@@ -72,6 +77,8 @@ impl NodeKind {
             NodeKind::MoeRoute(_) => "flash moe route",
             NodeKind::MoeShared(_) => "flash moe shared",
             NodeKind::MoePlan(_) => "flash moe plan",
+            NodeKind::MoeFetchAll(_) => "flash moe fetch ready",
+            NodeKind::MoeGroup(_) => "flash moe group",
             NodeKind::MoeFetch(..) => "flash moe fetch",
             NodeKind::MoeExpert(..) => "flash moe expert",
             NodeKind::MoeFinish(_) => "flash moe finish",
@@ -108,7 +115,7 @@ pub struct DensePlan {
 impl DensePlan {
     /// The plan of `config`'s layers. The embedding of n-grams runs at the one layer `config.ple.layers` names; a configuration that names more is refused with the layers.
     pub fn from_config(config: &FlashConfig) -> Result<Self, FlashError> {
-        Self::build(config, None)
+        Self::build(config, None, false)
     }
 
     /// The plan of `config`'s layers with the MoE nodes of each layer, whose blocks name at most `width` experts.
@@ -116,10 +123,20 @@ impl DensePlan {
         if width == 0 {
             return Err(FlashError::refused("dense plan", "a MoE block of 0 experts".to_owned()));
         }
-        Self::build(config, Some(width))
+        Self::build(config, Some(width), false)
     }
 
-    fn build(config: &FlashConfig, moe_width: Option<u32>) -> Result<Self, FlashError> {
+    pub(super) fn with_grouped_moe(config: &FlashConfig, width: u32) -> Result<Self, FlashError> {
+        if !(2..=8).contains(&width) {
+            return Err(FlashError::refused(
+                "dense plan",
+                format!("invalid grouped MoE width {width}"),
+            ));
+        }
+        Self::build(config, Some(width), true)
+    }
+
+    fn build(config: &FlashConfig, moe_width: Option<u32>, grouped: bool) -> Result<Self, FlashError> {
         let layers = config.text.num_layers as usize;
         if layers == 0 {
             return Err(FlashError::refused("dense plan", "a model of 0 layers".to_owned()));
@@ -142,7 +159,7 @@ impl DensePlan {
             }
         };
         // The embedding, the final mix and the head; per layer a block and an end injection, and the MoE nodes.
-        let moe = moe_width.map_or(0, |width| 4 + 2 * u64::from(width));
+        let moe = moe_width.map_or(0, |width| 4 + 2 * u64::from(width) + 2 * u64::from(grouped));
         let ple = if ple_layer.is_some() { PARTS as u64 + 2 } else { 0 };
         let count = (layers as u64).saturating_mul(2 + moe).saturating_add(3 + ple);
         if count > MAX_NODES as u64 {
@@ -171,7 +188,7 @@ impl DensePlan {
             nodes.push(Node::new(NodeKind::Block(layer), vec![last]));
             last = nodes.len() - 1;
             if let Some(width) = moe_width {
-                last = Self::push_moe(&mut nodes, layer, last, width);
+                last = Self::push_moe(&mut nodes, layer, last, width, grouped);
             }
             nodes.push(Node::new(NodeKind::End(layer), vec![last]));
             last = nodes.len() - 1;
@@ -182,7 +199,7 @@ impl DensePlan {
     }
 
     /// Adds layer `layer`'s MoE nodes after node `block`, and returns the index of the finish.
-    fn push_moe(nodes: &mut Vec<Node>, layer: usize, block: usize, width: u32) -> usize {
+    fn push_moe(nodes: &mut Vec<Node>, layer: usize, block: usize, width: u32, grouped: bool) -> usize {
         let mut add = |node: Node| {
             nodes.push(node);
             nodes.len() - 1
@@ -195,8 +212,16 @@ impl DensePlan {
             completed: vec![route],
         });
         let mut finish_after = vec![shared];
+        let fetch_after = if grouped {
+            let fetch_all = add(Node::new(NodeKind::MoeFetchAll(layer), vec![plan]));
+            let group = add(Node::new(NodeKind::MoeGroup(layer), vec![fetch_all, plan]));
+            finish_after.push(group);
+            group
+        } else {
+            plan
+        };
         for index in 0..width {
-            let fetch = add(Node::new(NodeKind::MoeFetch(layer, index), vec![plan]));
+            let fetch = add(Node::new(NodeKind::MoeFetch(layer, index), vec![fetch_after]));
             // The expert's lane may differ from the plan's, so it waits for the plan's copy of the description itself.
             finish_after.push(add(Node::new(NodeKind::MoeExpert(layer, index), vec![fetch, plan])));
         }

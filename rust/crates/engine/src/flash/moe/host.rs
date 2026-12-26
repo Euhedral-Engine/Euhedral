@@ -36,6 +36,8 @@ pub enum MoeWork {
         rows: u32,
         pairs: u32,
     },
+    /// Contiguous groups of ready one-row expert pairs.
+    CalibratedGroups { records: [DevicePtr; 8], mask: u8 },
     /// The copy of the whole description to the device.
     Description,
 }
@@ -139,6 +141,18 @@ impl Launch<FlashQuantum> for Queued<'_> {
                     )
                     .map_err(fatal)?
                     .map(Op::Launch);
+                queue_all(&ops, kernels)
+            }
+            MoeWork::CalibratedGroups { records, mask } => {
+                let pairs = quantum.block_plan()?.pairs();
+                let mut ops = smallvec::SmallVec::<[Op<'_>; 24]>::new();
+                for (start, width) in super::group::runs(mask) {
+                    let launches = self
+                        .layer
+                        .grouped_calibrated_launches(&records[start..start + width], start as u32, pairs)
+                        .map_err(fatal)?;
+                    ops.extend(launches.map(Op::Launch));
+                }
                 queue_all(&ops, kernels)
             }
             MoeWork::Description => Op::Upload {

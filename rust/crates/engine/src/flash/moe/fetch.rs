@@ -51,6 +51,9 @@ impl<Q: MoeHost> Stage<Q> for MoeFetch {
                 return false;
             }
         };
+        if plan.grouped(self.index) || plan.ready(self.index) {
+            return true;
+        }
         let Some(expert) = plan.expert(self.index).filter(|_| !quantum.stopped()) else {
             return true;
         };

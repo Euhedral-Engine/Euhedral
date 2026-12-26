@@ -1383,3 +1383,6 @@ fn the_pool_must_hold_the_slots_and_the_slots_the_record() {
 
 #[path = "../../../tests/unit/residency/expert_destination.rs"]
 mod destination_settlement;
+
+#[path = "../../../tests/unit/residency/expert_cache_ready.rs"]
+mod ready_tests;

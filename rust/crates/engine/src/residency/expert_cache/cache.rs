@@ -1,6 +1,7 @@
 //! The cache's public face: built from the plan's memory and the store, asked for experts, closed. Every call posts a
 //! record to the owner and returns; the owner is a pool of the lattice (see `source`) and a worker applies the records.
 
+use std::array;
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
@@ -144,6 +145,51 @@ impl ExpertCache {
             reply: self.source.reply(listener),
         });
         Ok(())
+    }
+
+    /// Claims up to eight resident or already marked records in one owner turn. An absent record is answered
+    /// immediately, without starting a read or waiting for one. Each supplied listener settles independently.
+    pub fn claim_ready(&self, items: [Option<(ExpertId, Listener)>; 8], cancel: Arc<AtomicBool>) {
+        let layout = self.store.layout();
+        let requests = items.map(|item| {
+            let (id, listener) = item?;
+            if self.source.is_complete() {
+                listener(Outcome::Failed(CacheError::Closed));
+                return None;
+            }
+            match layout
+                .key(id)
+                .and_then(|key| layout.record(id).map(|record| (key, record.bytes)))
+            {
+                Ok((key, bytes)) => Some(Request {
+                    id,
+                    key,
+                    bytes,
+                    scan: false,
+                    cancel: Arc::clone(&cancel),
+                    reply: self.source.reply(listener),
+                }),
+                Err(error) => {
+                    listener(Outcome::Failed(CacheError::Transfer {
+                        bank: id.bank.to_string(),
+                        expert: id.expert,
+                        why: error.to_string(),
+                    }));
+                    None
+                }
+            }
+        });
+        let slots = array::from_fn::<_, 8, _>(|i| requests[i].as_ref().map(|request| request.reply.slot()));
+        if slots.iter().all(Option::is_none) {
+            return;
+        }
+        self.source.post(Message::Ready(Box::new(requests)));
+        fence(Ordering::SeqCst);
+        if self.source.is_complete() {
+            for slot in slots.iter().flatten() {
+                Reply::refuse(slot);
+            }
+        }
     }
 
     /// Posts `request`, then looks again at whether the source completed: a request posted after the owner's last drain

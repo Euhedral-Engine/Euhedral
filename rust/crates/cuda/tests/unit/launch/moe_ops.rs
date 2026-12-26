@@ -284,3 +284,47 @@ fn calibrated_tensor_cores_cover_row_tails_and_preserve_the_scalar_path_for_narr
         assert!(launch[3].line().ends_with(&scalar_project(3)));
     }
 }
+
+fn group_buffers(scratch: DevicePtr) -> GroupedExpertBuffers {
+    GroupedExpertBuffers {
+        pairs: at(A),
+        input: at(B),
+        gathered: at(C),
+        scratch,
+        output: at(E),
+    }
+}
+
+#[test]
+fn grouped_experts_keep_their_own_record_addresses_and_scratch_stride() {
+    let geometry = ExpertGeometry::new(2048, 512, 0, 256).unwrap();
+    let records = [at(0x10000), at(0x40000), at(0x20000)];
+    let launches = grouped_calibrated_experts(group_buffers(at(D)), &records, geometry, [0.125, 0.25]).unwrap();
+    assert_eq!(launches[1].grid, [3, 1, 1]);
+    assert_eq!(launches[2].grid, [128, 3, 1]);
+    assert_eq!(launches[4].grid, [512, 3, 1]);
+    assert!(
+        launches[1]
+            .line()
+            .ends_with("args=p3000,p4000,i2048,i2176,i2048,i1040187392")
+    );
+    assert!(launches[2].line().ends_with("p10000,p40000,p20000,p0,p0,p0,p0,p0"));
+    assert!(launches[4].line().ends_with("p10100,p40100,p20100,p0,p0,p0,p0,p0"));
+}
+
+#[test]
+fn grouped_experts_refuse_invalid_width_alignment_scale_and_scratch_span() {
+    let geometry = ExpertGeometry::new(2048, 512, 0, 256).unwrap();
+    let plan = |records: &[DevicePtr], scratch: DevicePtr, scales| {
+        grouped_calibrated_experts(group_buffers(scratch), records, geometry, scales)
+    };
+    let records = [at(0x10000); 9];
+    for count in [0, 1, 9] {
+        assert!(plan(&records[..count], at(D), [1.0, 1.0]).is_err());
+    }
+    for record in [DevicePtr::NULL, at(0x10001), at(u64::MAX - 255)] {
+        assert!(plan(&[records[0], record], at(D), [1.0, 1.0]).is_err());
+    }
+    assert!(plan(&records[..2], at(u64::MAX - 2047), [1.0, 1.0]).is_err());
+    assert!(plan(&records[..2], at(D), [f32::INFINITY, 1.0]).is_err());
+}

@@ -155,3 +155,6 @@ fn a_shape_the_router_cannot_serve_is_refused_naming_the_values_and_the_limits()
 #[cfg(test)]
 #[path = "../../../../tests/unit/flash/moe/bf16_shared.rs"]
 mod bf16_shared;
+
+#[path = "../../../../tests/unit/flash/moe/calibrated_groups.rs"]
+mod calibrated_groups;
