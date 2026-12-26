@@ -52,6 +52,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Single};
+use euhedral_data_structures::sync::Callback;
 use euhedral_graph::{Gate, StageError};
 use euhedral_inference_cuda::{PinnedBuffer, PinnedRange};
 use euhedral_io::{AsyncIo, IoDoneOwned, IoMemory, OwnedFile, ReadOptions, Refused};
@@ -584,6 +585,8 @@ pub enum DiskMessage {
     SlotFreed { slot: usize, ticket: u64 },
     /// Stop reading; `closed` is sent when no read is in flight.
     Close { closed: Arc<Handoff<()>> },
+    /// Stop reading and run the continuation after the last in-flight read settles.
+    CloseAfter { closed: Callback },
 }
 
 impl fmt::Debug for DiskMessage {
@@ -595,7 +598,7 @@ impl fmt::Debug for DiskMessage {
             DiskMessage::Killed { .. } => write!(formatter, "Killed"),
             DiskMessage::Arrived { slot, ticket, .. } => write!(formatter, "Arrived({slot}, {ticket})"),
             DiskMessage::SlotFreed { slot, ticket } => write!(formatter, "SlotFreed({slot}, {ticket})"),
-            DiskMessage::Close { .. } => write!(formatter, "Close"),
+            DiskMessage::Close { .. } | DiskMessage::CloseAfter { .. } => write!(formatter, "Close"),
         }
     }
 }
@@ -608,6 +611,7 @@ pub(crate) enum Finished {
     Release(Gate),
     /// A copy's stage will never get its read: its quantum fails.
     FailGate(Gate, StageError),
+    Closed(Callback),
 }
 
 impl Finished {
@@ -616,6 +620,7 @@ impl Finished {
             Finished::Fail(handle, why) => handle(why),
             Finished::Release(gate) => gate.release(),
             Finished::FailGate(gate, error) => gate.fail(error),
+            Finished::Closed(closed) => closed(),
         }
     }
 }
@@ -672,7 +677,7 @@ pub(crate) struct DiskOwner {
     highest: Option<u64>,
     direct_works: bool,
     closed: bool,
-    closed_signals: Vec<Arc<Handoff<()>>>,
+    closed_signals: Vec<Callback>,
     told: Vec<Finished>,
     /// The tickets that end when their kill flag is set.
     watching: Vec<(u64, Arc<AtomicBool>)>,
@@ -721,7 +726,8 @@ impl DiskOwner {
                     *state = State::Idle;
                 }
             }
-            DiskMessage::Close { closed } => self.close(closed),
+            DiskMessage::Close { closed } => self.close(Box::new(move || closed.send(()))),
+            DiskMessage::CloseAfter { closed } => self.close(closed),
         }
     }
 
@@ -953,7 +959,7 @@ impl DiskOwner {
         self.dispatch(slot);
     }
 
-    fn close(&mut self, closed: Arc<Handoff<()>>) {
+    fn close(&mut self, closed: Callback) {
         self.closed = true;
         self.closed_signals.push(closed);
         self.fail_waiting(&closed_error());
@@ -971,9 +977,7 @@ impl DiskOwner {
 
     fn signal_closed(&mut self) {
         if self.closed && self.in_flight() == 0 {
-            for closed in mem::take(&mut self.closed_signals) {
-                closed.send(());
-            }
+            self.told.extend(self.closed_signals.drain(..).map(Finished::Closed));
         }
     }
 }
@@ -1020,7 +1024,7 @@ impl Turn for DiskOwner {
 
     /// Stops reading; the hand-off is sent when no read is in flight.
     fn shut(&mut self, idle: Arc<Handoff<()>>) {
-        self.close(idle);
+        self.close(Box::new(move || idle.send(())));
         self.signal_closed();
     }
 
@@ -1150,6 +1154,11 @@ impl DiskReader {
             closed: Arc::clone(&closed),
         });
         closed
+    }
+
+    /// Stops reading and reports completion after releasing the owner's claim.
+    pub(crate) fn close_then(&self, closed: Callback) {
+        self.mailbox.post(DiskMessage::CloseAfter { closed });
     }
 
     /// Reads submitted and not yet ended.

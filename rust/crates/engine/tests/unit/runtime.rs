@@ -484,3 +484,6 @@ fn a_forced_close_with_a_read_in_flight_marks_the_disk_stuck_and_one_without_doe
     clean.close_by(Closing::Forced);
     assert!(!clean.disk_stuck(), "no read was in flight");
 }
+
+#[path = "runtime/overlap.rs"]
+mod overlap;
