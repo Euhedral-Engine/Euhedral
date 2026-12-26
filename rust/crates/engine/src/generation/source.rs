@@ -51,6 +51,7 @@ use std::time::{Duration, Instant};
 use euhedral_data_structures::queues::{Consumer, Single};
 use euhedral_gpu::Ran;
 use euhedral_graph::{Marker, QuantumOutcome};
+use euhedral_inference_cuda::lanes::SubmitError as LaneSubmitError;
 use euhedral_inference_cuda::{DevicePtr, SubmitMode};
 
 use super::conclusion::Conclusion;
@@ -66,7 +67,7 @@ use super::request::{
 };
 use super::sampled::{Answered, Guarded, LeasedRow, Prepared, Sampled, SampledRows, prepare_frame, sample_frame};
 use super::teacher_forced::LogitsSink;
-use crate::frames::{Kind, Task, step};
+use crate::frames::{Kind, transition};
 use crate::prefix::{
     CopyJob, FIRST_COPY_SERIAL, Hit, NodeId, PrefixCacheHandle, PromptCheckpoints, RestoreError, Restored,
     SequenceAddresses, Submit,
@@ -102,14 +103,18 @@ pub(crate) enum Message {
     Concluded(Box<Retired>),
     /// The hidden rows of a quantum reached pinned memory.
     HiddenCopied(Box<HiddenRows>),
+    HiddenCopyFailed {
+        unconfirmed: bool,
+    },
     /// The sink of a hidden request is free again: a delivery to it ended.
-    HiddenDelivered(Box<dyn HiddenSink>),
+    HiddenDelivered(Option<Box<dyn HiddenSink>>),
     /// The host selected the token of a sampled request (or could not).
     Sampled(Sampled),
     /// The host prepared the next mask of a constrained request (or could not).
     Prepared(Prepared),
     /// The work a parked quantum waited for on the owner's lane has run: the turn lets the quantum go.
     Reaped,
+    ReapLost(Marker),
     /// A quantum the owner admitted did not start.
     StartFailed(Box<StartFailed>),
     /// A prefix-cache copy job of this sequence to admit (see [`copy_submit`]).
@@ -152,10 +157,12 @@ impl fmt::Debug for Message {
         match self {
             Message::Concluded(_) => formatter.write_str("Message::Concluded"),
             Message::HiddenCopied(rows) => write!(formatter, "Message::HiddenCopied(position {})", rows.first_position),
+            Message::HiddenCopyFailed { .. } => formatter.write_str("Message::HiddenCopyFailed"),
             Message::HiddenDelivered(_) => formatter.write_str("Message::HiddenDelivered"),
             Message::Sampled(sampled) => write!(formatter, "Message::Sampled(step {})", sampled.step),
             Message::Prepared(prepared) => write!(formatter, "Message::Prepared(step {})", prepared.step),
             Message::Reaped => formatter.write_str("Message::Reaped"),
+            Message::ReapLost(marker) => formatter.debug_tuple("Message::ReapLost").field(marker).finish(),
             Message::StartFailed(failed) => write!(formatter, "Message::StartFailed({})", failed.serial),
             Message::Copy(_) => formatter.write_str("Message::Copy"),
             Message::CopyConcluded => formatter.write_str("Message::CopyConcluded"),
@@ -795,6 +802,7 @@ pub(crate) struct Owner {
     used: bool,
     pub(super) run: Option<Run>,
     parked: Vec<Parked>,
+    quarantined: bool,
     /// Outcomes to tell once the claim is released: a request's end, and the refusals of requests posted meanwhile.
     finished: VecDeque<Finished>,
     /// A shutdown's wait for the owner to be idle: sent after the last outcome is told.
@@ -843,6 +851,7 @@ impl Owner {
             used: false,
             run: None,
             parked: Vec::new(),
+            quarantined: false,
             finished: VecDeque::new(),
             watch: None,
             sample_steps: 0,
@@ -873,6 +882,12 @@ impl Owner {
     /// Ends the sequence: frees its caches and the graphs recorded against them. The last release of the pinned host
     /// arena waits for the device, so this is the owner's teardown, after the last quantum retired.
     pub(crate) fn close(self) {
+        if self.quarantined {
+            let Owner { sequence, shared, .. } = self;
+            shared.executor.clear_graphs();
+            mem::forget(sequence);
+            return;
+        }
         let sequence = self.release();
         if let Err(busy) = sequence.close() {
             log::error!(
@@ -1280,11 +1295,13 @@ impl Owner {
                 }
             }
             Message::HiddenCopied(rows) => self.hidden_copied(*rows),
+            Message::HiddenCopyFailed { unconfirmed } => self.hidden_copy_failed(unconfirmed),
             Message::HiddenDelivered(sink) => self.hidden_delivered(sink),
             Message::Sampled(sampled) => self.deliver_sample(sampled),
             Message::Prepared(prepared) => self.deliver_prepared(prepared),
             // The turn's `reap` is what the message is for.
             Message::Reaped => {}
+            Message::ReapLost(marker) => self.reap_lost(marker),
             Message::StartFailed(failed) => self.start_failed(*failed),
             Message::Copy(request) => self.admit_copy(*request),
             Message::CopyConcluded => self.copies = self.copies.saturating_sub(1),
@@ -1607,7 +1624,7 @@ impl Owner {
         constraining.preparing = Some(step);
         let address = Arc::clone(&self.shared.address);
         let frame = prepare_frame(self.id.0, step, constraint, move |prepared| {
-            address.post(Message::Prepared(prepared))
+            address.post_from_frame(Message::Prepared(prepared))
         });
         self.shared.core.tasks.offer(frame);
     }
@@ -1680,8 +1697,8 @@ impl Owner {
 
     /// Lets go of the quanta whose owner-lane work has run.
     fn reap(&mut self) {
-        let lanes = self.shared.core.lanes();
-        self.parked.retain(|parked| !lanes.reached(parked.marker));
+        let tasks = &self.shared.core.tasks;
+        self.parked.retain(|parked| !tasks.confirmed(parked.marker));
     }
 
     /// Keeps `quantum` until the work queued on the owner's lane for it has run. A frame posts to the owner when it
@@ -1696,7 +1713,7 @@ impl Owner {
     /// Keeps `quantum` and `retained` until the lane has reached `marker`, as `park` does for a quantum.
     fn keep(&mut self, marker: Marker, quantum: Option<Kept>, retained: KvRetained) {
         let core = &self.shared.core;
-        if core.lanes().reached(marker) {
+        if core.tasks.confirmed(marker) {
             return;
         }
         self.parked.push(Parked {
@@ -1707,8 +1724,41 @@ impl Owner {
         let address = Arc::clone(&self.shared.address);
         core.tasks.after(
             marker,
-            step(Kind::Reaped, self.id.0, move || address.post(Message::Reaped)),
+            transition(
+                Kind::Reaped,
+                self.id.0,
+                Arc::clone(&core.tasks),
+                move |tasks| tasks.confirmed(marker),
+                move |tasks, confirmed| {
+                    let reached = confirmed.unwrap_or_else(|| tasks.confirmed(marker));
+                    address.post_from_frame(if reached {
+                        Message::Reaped
+                    } else {
+                        Message::ReapLost(marker)
+                    });
+                },
+            ),
         );
+    }
+
+    fn reap_lost(&mut self, marker: Marker) {
+        let mut lost = false;
+        self.parked.retain_mut(|parked| {
+            if parked.marker != marker {
+                return true;
+            }
+            lost = true;
+            if let Some(mut kept) = parked._quantum.take() {
+                kept.end_quarantined_flight();
+                mem::forget(kept);
+            }
+            mem::forget(mem::take(&mut parked._retained));
+            false
+        });
+        if lost {
+            self.quarantined = true;
+            self.fail("the owner's device work did not retire".to_string());
+        }
     }
 
     /// Ends the request as cancelled if a cancel was asked for: one relaxed atomic load. `conclude` calls it at the top
@@ -1978,7 +2028,7 @@ impl Owner {
                 sampler,
                 constraint.take(),
                 LeasedRow::new(Arc::clone(&lease), row),
-                move |sampled| address.post(Message::Sampled(sampled)),
+                move |sampled| address.post_from_frame(Message::Sampled(sampled)),
             );
             shared.core.tasks.offer(frame);
         }
@@ -2021,16 +2071,22 @@ impl Owner {
             }
             loan.buffer_mut().as_mut_slice()[hidden_bytes..hidden_bytes + logits_bytes].copy_from_slice(row);
         }
-        // One device copy is queued, so a failure to queue it leaves nothing pending on the loan.
-        let (_, marker) = core
-            .lane_table()
-            .submit_ops(core.owner_lane(), false, |kernels| {
-                // SAFETY: the loan is held by the message that follows the copy, which is offered only once the lane has
-                // reached the marker, and the next quantum, which overwrites the sources, is admitted after that message.
-                unsafe { kernels.copy_device_to_readback(loan.buffer_mut(), 0, seeds, hidden_bytes) }
-                    .map_err(why("queueing the hidden rows' copy"))
-            })
-            .map_err(why("the hidden rows' copy"))?;
+        let submission = core.lane_table().submit_ops(core.owner_lane(), false, |kernels| {
+            // SAFETY: the loan is held by the message that follows the copy, which is offered only once the lane has
+            // reached the marker, and the next quantum, which overwrites the sources, is admitted after that message.
+            unsafe { kernels.copy_device_to_readback(loan.buffer_mut(), 0, seeds, hidden_bytes) }
+                .map_err(why("queueing the hidden rows' copy"))
+        });
+        let marker = match submission {
+            Ok(((), marker)) => marker,
+            Err(error) => {
+                if matches!(&error, LaneSubmitError::Lane(_)) {
+                    mem::forget((loan, Arc::clone(&self.sequence.device)));
+                    self.hidden_copy_failed(true);
+                }
+                return Err(why("the hidden rows' copy")(error));
+            }
+        };
         let rows = HiddenRows {
             first_position: flying.start,
             rows: flying.rows,
@@ -2042,7 +2098,25 @@ impl Owner {
             hidden.copying = true;
         }
         let address = Arc::clone(&self.shared.address);
-        let frame = step_frame(self.id.0, move || address.post(Message::HiddenCopied(Box::new(rows))));
+        let tasks = Arc::clone(&core.tasks);
+        let source = Arc::clone(&self.sequence.device);
+        let frame = transition(
+            Kind::Logits,
+            self.id.0,
+            (rows, tasks),
+            move |(_, tasks)| tasks.confirmed(marker),
+            move |(rows, tasks), copied| {
+                if copied == Some(true) {
+                    address.post_from_frame(Message::HiddenCopied(Box::new(rows)));
+                } else {
+                    let unconfirmed = copied.is_some() || !tasks.confirmed(marker);
+                    if unconfirmed {
+                        mem::forget((rows, source));
+                    }
+                    address.post_from_frame(Message::HiddenCopyFailed { unconfirmed });
+                }
+            },
+        );
         core.tasks.after(marker, frame);
         Ok(())
     }
@@ -2055,10 +2129,20 @@ impl Owner {
         self.deliver_hidden();
     }
 
-    /// A delivery ended: the sink is back, and the rows that waited for it go.
-    fn hidden_delivered(&mut self, sink: Box<dyn HiddenSink>) {
+    fn hidden_copy_failed(&mut self, unconfirmed: bool) {
+        self.quarantined |= unconfirmed;
         if let Some(hidden) = self.run.as_mut().and_then(|run| run.hidden.as_mut()) {
-            hidden.returned(sink);
+            let why = hidden.copy_failed();
+            self.fail(why.to_string());
+        }
+    }
+
+    /// A delivery ended: if the sink returned successfully, the queued rows may go to it.
+    fn hidden_delivered(&mut self, sink: Option<Box<dyn HiddenSink>>) {
+        if let Some(hidden) = self.run.as_mut().and_then(|run| run.hidden.as_mut())
+            && let Some(why) = hidden.settle_delivery(sink)
+        {
+            self.fail(why.to_string());
         }
         self.deliver_hidden();
     }
@@ -2465,9 +2549,11 @@ impl Owner {
         }
         let Some(mut run) = self.run.take() else { return };
         run.leave_passes();
-        self.sequence.kv.discard();
-        if let Some(mtp) = self.sequence.mtp_kv.as_mut() {
-            mtp.discard();
+        if !self.quarantined {
+            self.sequence.kv.discard();
+            if let Some(mtp) = self.sequence.mtp_kv.as_mut() {
+                mtp.discard();
+            }
         }
         self.used = true;
         let cached_prompt_tokens = run.cached_prompt_tokens();
@@ -2476,14 +2562,20 @@ impl Owner {
             None if run.generated >= run.wanted => FinishReason::Length,
             None => FinishReason::ContextFull,
         };
-        let outcome = GenerationOutcome {
+        let mut outcome = GenerationOutcome {
             reason,
             prompt_tokens: run.prompt.len(),
             generated: run.generated,
             elapsed: run.began.elapsed(),
             cached_prompt_tokens,
         };
+        if let Some(hidden) = &run.hidden {
+            hidden.apply_delivery_result(&mut outcome);
+        }
         self.finished.push_back(run.mode.into_finished(outcome));
+        if self.quarantined {
+            mem::forget(run.lease);
+        }
     }
 }
 
@@ -2541,11 +2633,6 @@ fn next_rows(step: Step) -> usize {
         Step::Prefill { rows, .. } => rows,
         _ => 0,
     }
-}
-
-/// A frame that runs `work` once, in the control kind.
-fn step_frame(chain: usize, work: impl FnOnce() + Send + 'static) -> Task {
-    step(Kind::Logits, chain, work)
 }
 
 impl Turn for Owner {

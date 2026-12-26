@@ -9,6 +9,8 @@
     reason = "test fixture: the artifact is written and read with blocking calls, and the fake port's queue is a Mutex"
 )]
 
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::fs::write;
@@ -187,13 +189,13 @@ impl FakePort {
         let result = match fault {
             Fault::Os(code) => Err(io::Error::from_raw_os_error(code)),
             Fault::Leak => {
-                let mut frame = then(IoDoneOwned {
+                let frame = then(IoDoneOwned {
                     buf: None,
                     result: Err(io::Error::other("the ring broke")),
                     filled: 0,
                 });
                 forget(memory);
-                return frame.execute().expect("the frame runs");
+                return DefaultExecutor::new().run(frame);
             }
             Fault::Short(moved) => {
                 memory.bytes_mut()[..moved].copy_from_slice(&self.bytes[offset as usize..][..moved]);
@@ -208,12 +210,12 @@ impl FakePort {
             }
         };
         let filled = result.as_ref().map_or(0, |&moved| moved);
-        let mut frame = then(IoDoneOwned {
+        let frame = then(IoDoneOwned {
             buf: Some(memory),
             result,
             filled,
         });
-        frame.execute().expect("the frame runs");
+        DefaultExecutor::new().run(frame);
     }
 
     fn release_all(&self) {
@@ -540,10 +542,10 @@ fn when_every_part_ends_before_the_start_returns_the_start_hands_back_the_frame_
     let probe = Arc::new(Probe::default());
     let started = read(&source, &memory, 0, id(0, 0), None, &no_cancel(), &probe).expect("started");
     assert_eq!(probe.calls(), 0, "the end is never told inside the start");
-    let Started::Frame(mut frame) = started else {
+    let Started::Frame(frame) = started else {
         panic!("every start was refused: the load ended inside the start, and its frame was not handed back");
     };
-    frame.execute().expect("the frame runs");
+    DefaultExecutor::new().run(frame.into_box());
     assert_eq!(probe.calls(), 1);
     assert!(matches!(
         probe.outcome.get(),
@@ -668,11 +670,11 @@ fn a_bypass_cancelled_before_it_starts_submits_nothing_and_ends_cancelled() {
     let cancel = no_cancel();
     cancel.store(true, Ordering::Release);
     let started = read(&source, &memory, 0, id(0, 0), None, &cancel, &probe).expect("started");
-    let Started::Frame(mut frame) = started else {
+    let Started::Frame(frame) = started else {
         panic!("no read was submitted, yet the load did not end");
     };
     assert!(port.starts().is_empty());
-    frame.execute().expect("the frame runs");
+    DefaultExecutor::new().run(frame.into_box());
     assert_eq!(probe.outcome.get(), Some(&ReadOutcome::Cancelled { filled: false }));
     assert!(!memory.is_leased(0));
 }
@@ -1088,8 +1090,8 @@ impl Owner {
                 done: probe.load_done(),
             })
             .expect("started");
-        if let Started::Frame(mut frame) = started {
-            frame.execute().expect("the frame runs");
+        if let Started::Frame(frame) = started {
+            DefaultExecutor::new().run(frame.into_box());
         }
         self.port.release_all();
         (directive, probe)
@@ -1339,11 +1341,7 @@ fn drive(io: &Arc<AsyncIo>, ended: &dyn Fn() -> bool, what: &str) {
             io.pending()
         );
         io.reap();
-        io.pull(
-            &mut |mut frame| frame.execute().expect("the frame runs"),
-            &mut |_| false,
-            u64::MAX,
-        );
+        io.pull(&mut |frame| DefaultExecutor::new().run(frame), &mut |_| false, u64::MAX);
     }
 }
 
@@ -1362,10 +1360,8 @@ fn read_through_the_ring(options: AsyncIoOptions) -> bool {
     let memory = arena(&rig, 1);
     for target in (0..rig.layout().keys()).map(|key| rig.layout().id_of(key)) {
         let probe = Arc::new(Probe::default());
-        if let Started::Frame(mut frame) =
-            read(&source, &memory, 0, target, None, &no_cancel(), &probe).expect("started")
-        {
-            frame.execute().expect("the frame runs");
+        if let Started::Frame(frame) = read(&source, &memory, 0, target, None, &no_cancel(), &probe).expect("started") {
+            DefaultExecutor::new().run(frame.into_box());
         }
         drive(&io, &|| probe.calls() > 0, "the read of a record");
         assert_eq!(probe.outcome.get(), Some(&ReadOutcome::Complete), "{target:?}");
@@ -1467,3 +1463,6 @@ fn a_shard_whose_slots_hold_all_its_records_is_assigned_them_whatever_the_whole_
     }
     assert!(held > 0, "the case has a shard that holds all its records");
 }
+
+#[path = "../../../tests/unit/residency/expert_read_settlement.rs"]
+mod read_settlement;

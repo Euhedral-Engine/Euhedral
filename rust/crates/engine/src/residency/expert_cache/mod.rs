@@ -65,6 +65,8 @@ pub enum CacheError {
     Poisoned { why: String },
     #[error("every one of the {lost} staging slots is lost to a failed copy: no load can start")]
     StagingLost { lost: u32 },
+    #[error("every one of the {lost} expert device slots is lost to an unconfirmed write")]
+    DeviceSlotsLost { lost: usize },
     #[error("loading expert {expert} of bank {bank} failed: {why}")]
     Transfer { bank: String, expert: u32, why: String },
     #[error("{loads} expert transfers are still in flight")]

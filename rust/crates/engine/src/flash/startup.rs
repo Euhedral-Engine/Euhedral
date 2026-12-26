@@ -37,7 +37,7 @@ use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_lau
 use super::ple::{FileShard, NgramRows, ShardBytes};
 use super::start::{check_settings, family_of};
 use crate::error::EngineError;
-use crate::frames::{Kind, step};
+use crate::frames::{Kind, transition};
 use crate::residency::expert_cache::{
     CacheConfig, CacheError, CopyLane, DeviceSlots, ExpertCache, Frames, RuntimeLanes,
 };
@@ -190,6 +190,7 @@ impl FlashModel {
             let decided = before.unwrap_or_else(|close_engine| {
                 Release::decide(close_engine(Duration::ZERO), || self.cache_ended(Duration::ZERO))
             });
+            let decided = decided.after_teardown(|| self.held.cache.as_deref().is_none_or(ExpertCache::writes_retired));
             conclude(decided, allocated, self, FlashModel::release, mem::forget)
         });
         counted(&result, &teardown.device_bytes, allocated);
@@ -243,6 +244,14 @@ impl Release {
             return Release::Keep("the expert cache did not end its loads");
         }
         Release::Free
+    }
+
+    fn after_teardown(self, expert_writes_retired: impl FnOnce() -> bool) -> Release {
+        if matches!(self, Release::Free) && !expert_writes_retired() {
+            Release::Keep("the device did not confirm every expert write")
+        } else {
+            self
+        }
     }
 }
 
@@ -329,6 +338,26 @@ impl Boot {
         core.tasks.run(Kind::Startup, 0, move || work(self));
     }
 
+    fn stage<T: Send + 'static, R: Send + 'static>(
+        self,
+        inputs: T,
+        run: impl FnOnce(&mut Boot, &mut T) -> Result<R, EngineError> + Send + 'static,
+        next: impl FnOnce(Boot, T, R) + Send + 'static,
+    ) {
+        let tasks = Arc::clone(&self.core.tasks);
+        tasks.offer(transition(
+            Kind::Startup,
+            0,
+            (self, inputs),
+            move |(boot, inputs)| run(boot, inputs),
+            move |(boot, inputs), result| match result {
+                Some(Ok(result)) => next(boot, inputs, result),
+                Some(Err(error)) => boot.fail(error),
+                None => boot.fail(EngineError::Runtime("a Flash startup frame did not finish".to_string())),
+            },
+        ));
+    }
+
     fn reservation(&mut self) -> Result<&mut PlanReservation, EngineError> {
         self.reservation
             .as_mut()
@@ -393,42 +422,40 @@ fn open(boot: Boot) {
     let path = core.settings.model.artifact.clone();
     let named = path.clone();
     let then = Box::new(move |opened: io::Result<OwnedFile>| -> FrameBox {
-        step(Kind::Startup, 0, move || match opened {
-            Ok(file) => index(boot, path, file),
-            Err(error) => {
-                let what = format!("opening the artifact {}", path.display());
-                boot.fail(EngineError::io(what, error));
-            }
-        })
+        transition(
+            Kind::Startup,
+            0,
+            (boot, path, Some(opened)),
+            |(boot, path, opened)| {
+                opened.take().map(|opened| {
+                    let (file, length) = startup::size_opened(&boot.core.guards, path, opened)?;
+                    let probe = ReadPlan::probe_flash(length).map_err(|error| EngineError::artifact(path, error))?;
+                    let ranges = probe
+                        .reads()
+                        .iter()
+                        .zip(["header", "footer"])
+                        .map(|(planned, what)| (planned.range.clone(), what))
+                        .collect();
+                    Ok((file, length, ranges))
+                })
+            },
+            move |(boot, path, _), opened| match opened.flatten() {
+                Some(Ok((file, length, ranges))) => index(boot, path, file, length, ranges),
+                Some(Err(error)) => boot.fail(error),
+                None => boot.fail(EngineError::Runtime(format!(
+                    "opening {} did not finish",
+                    path.display()
+                ))),
+            },
+        )
         .into_box()
     });
     let _ = core.io.open_path(&named, OpenSpec::default(), then);
 }
 
-/// Reads the header and the footer, then the metadata, tables and tokenizer they locate, and parses them.
-fn index(boot: Boot, path: PathBuf, file: OwnedFile) {
-    // The open went by the name: it must have found the file the engine holds.
-    let (admitted, file) = startup::admitted(&boot.core.guards, &path, file);
-    if let Err(error) = admitted {
-        return boot.fail(error.into());
-    }
-    let (length, file) = startup::file_len(file);
-    let length = match length {
-        Ok(length) => length,
-        Err(error) => return boot.fail(EngineError::io(format!("measuring {}", path.display()), error)),
-    };
-    let file = Arc::new(file);
+/// Starts the index reads for the admitted Flash artifact.
+fn index(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, ranges: Vec<(Range<u64>, &'static str)>) {
     let core = Arc::clone(&boot.core);
-    let probe = match ReadPlan::probe_flash(length) {
-        Ok(probe) => probe,
-        Err(error) => return boot.fail(EngineError::artifact(&path, error)),
-    };
-    let ranges = probe
-        .reads()
-        .iter()
-        .zip(["header", "footer"])
-        .map(|(planned, what)| (planned.range.clone(), what))
-        .collect();
     let (named, handle) = (path.clone(), Arc::clone(&file));
     let heads: Reads = Box::new(move |read| match read {
         Ok(read) => locate(boot, named, handle, length, read),
@@ -439,63 +466,73 @@ fn index(boot: Boot, path: PathBuf, file: OwnedFile) {
 
 /// The header and the footer are in `read`: checks the family, then reads what they locate.
 fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Vec<Vec<u8>>) {
-    let located = (|| {
-        let [header_bytes, footer_bytes] = read.as_slice() else {
-            return Err(EngineError::Runtime(
-                "the header and footer reads came back short".to_string(),
-            ));
-        };
-        let head: [u8; DETECT_BYTES] = header_bytes
-            .get(..DETECT_BYTES)
-            .and_then(|head| head.try_into().ok())
-            .ok_or_else(|| EngineError::Runtime("the header read returned too few bytes".to_string()))?;
-        if family_of(&head)? != ModelFamily::FlashNextV3 {
-            return Err(EngineError::Runtime(
-                "the artifact is a dense model, not a Flash-Next one".to_string(),
-            ));
-        }
-        let header_bytes: [u8; FLASH_HEADER_BYTES] = header_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| EngineError::Runtime("the header read returned the wrong number of bytes".to_string()))?;
-        let footer_bytes: [u8; FOOTER_BYTES] = footer_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| EngineError::Runtime("the footer read returned the wrong number of bytes".to_string()))?;
-        let failed = |error| EngineError::artifact(&path, error);
-        let header = FlashHeader::parse(&header_bytes).map_err(failed)?;
-        let footer = TokenizerFooter::parse(&footer_bytes).map_err(failed)?;
-        let plan = ReadPlan::for_flash(&header, length, footer.as_ref()).map_err(failed)?;
-        content_end(length, footer.as_ref()).map_err(failed)?;
-        let ranges: Vec<(Range<u64>, &'static str)> = plan
-            .reads()
-            .iter()
-            .zip(["metadata", "tables", "tokenizer"])
-            .map(|(planned, what)| (planned.range.clone(), what))
-            .collect();
-        Ok((header, footer, ranges))
-    })();
-    let (header, footer, ranges) = match located {
-        Ok(located) => located,
-        Err(error) => return boot.fail(error),
-    };
-    let core = Arc::clone(&boot.core);
-    let (named, handle) = (path.clone(), Arc::clone(&file));
-    let regions: Reads = Box::new(move |read| match read {
-        Ok(read) => {
-            let opened = parse(&named, header, footer, read).map(|artifact| Opened {
-                file: handle,
-                length,
-                artifact: Arc::new(artifact),
-            });
-            match opened {
-                Ok(opened) => boot.then(move |boot| lanes(boot, opened)),
-                Err(error) => boot.fail(error),
+    boot.stage(
+        (path, file, read),
+        move |_, (path, _, read)| {
+            let [header_bytes, footer_bytes] = read.as_slice() else {
+                return Err(EngineError::Runtime(
+                    "the header and footer reads came back short".to_string(),
+                ));
+            };
+            let head: [u8; DETECT_BYTES] = header_bytes
+                .get(..DETECT_BYTES)
+                .and_then(|head| head.try_into().ok())
+                .ok_or_else(|| EngineError::Runtime("the header read returned too few bytes".to_string()))?;
+            if family_of(&head)? != ModelFamily::FlashNextV3 {
+                return Err(EngineError::Runtime(
+                    "the artifact is a dense model, not a Flash-Next one".to_string(),
+                ));
             }
-        }
-        Err(error) => boot.fail(error),
-    });
-    read_all(&core, file, path, ranges, Vec::new(), regions);
+            let header_bytes: [u8; FLASH_HEADER_BYTES] = header_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| EngineError::Runtime("the header read returned the wrong number of bytes".to_string()))?;
+            let footer_bytes: [u8; FOOTER_BYTES] = footer_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| EngineError::Runtime("the footer read returned the wrong number of bytes".to_string()))?;
+            let failed = |error| EngineError::artifact(path, error);
+            let header = FlashHeader::parse(&header_bytes).map_err(failed)?;
+            let footer = TokenizerFooter::parse(&footer_bytes).map_err(failed)?;
+            let plan = ReadPlan::for_flash(&header, length, footer.as_ref()).map_err(failed)?;
+            content_end(length, footer.as_ref()).map_err(failed)?;
+            let ranges: Vec<(Range<u64>, &'static str)> = plan
+                .reads()
+                .iter()
+                .zip(["metadata", "tables", "tokenizer"])
+                .map(|(planned, what)| (planned.range.clone(), what))
+                .collect();
+            Ok((header, footer, ranges))
+        },
+        move |boot, (path, file, _), (header, footer, ranges)| {
+            let core = Arc::clone(&boot.core);
+            let named = path.clone();
+            let handle = Arc::clone(&file);
+            let regions: Reads = Box::new(move |read| match read {
+                Ok(read) => boot.stage(
+                    Some(read),
+                    move |_, read| {
+                        let read = read.take().ok_or_else(|| {
+                            EngineError::Runtime("the Flash artifact regions are missing".to_string())
+                        })?;
+                        parse(&named, header, footer, read)
+                    },
+                    move |boot, _, artifact| {
+                        lanes(
+                            boot,
+                            Opened {
+                                file: handle,
+                                length,
+                                artifact: Arc::new(artifact),
+                            },
+                        )
+                    },
+                ),
+                Err(error) => boot.fail(error),
+            });
+            read_all(&core, file, path, ranges, Vec::new(), regions);
+        },
+    );
 }
 
 /// Step 2: the artifact from the regions read: metadata, tables and (when the file has one) the tokenizer.
@@ -563,68 +600,70 @@ struct Planned {
 /// Step 3a, in a task of the engine's pool: refuses what the start cannot serve, opens the lanes (their rings take device
 /// memory), then reads the device's free memory, which is the figure the plan is made from.
 fn lanes(boot: Boot, opened: Opened) {
-    let core = Arc::clone(&boot.core);
-    let free = (|| {
-        // `start` checked the settings before the runtime was built.
-        core.open_lanes(1, core.settings.memory.weight_streaming.gpu_streams as usize)?;
-        Ok(startup::device_inputs(&core)?.device_free)
-    })();
-    match free {
-        Ok(free) => boot.then(move |boot| plan(boot, opened, free)),
-        Err(error) => boot.fail(error),
-    }
+    boot.stage(
+        opened,
+        |boot, _| {
+            let core = &boot.core;
+            core.open_lanes(1, core.settings.memory.weight_streaming.gpu_streams as usize)?;
+            Ok(startup::device_inputs(core)?.device_free)
+        },
+        plan,
+    );
 }
 
 /// Step 3b: plans the placement against the device (`device_free`, as the lanes left it) and the host, checks everything
 /// the later steps rely on, and admits the plan. Allocates nothing on the device.
-fn plan(mut boot: Boot, opened: Opened, device_free: u64) {
-    let core = Arc::clone(&boot.core);
-    let planned = (|| {
-        let dimensions = FlashModelConfig::from_flash(opened.artifact.config())?;
-        let tables = opened.artifact.tables();
-        let plan = plan_flash(
-            &dimensions,
-            tables.tensors(),
-            tables.banks(),
-            &core.settings.memory,
-            FlashPlanInputs {
-                device_free,
-                host: core.host_budget,
-                max_context_tokens: core.settings.context.max_tokens as usize,
-                mode: FlashMode::TEXT,
-            },
-        )?;
-        refuse_unserved(&plan, &core.host_budget)?;
-        let layout = FixedLayout::of(&plan, tables.tensors()).map_err(flash_failed)?;
-        let experts = Arc::new(ExpertLayout::new(tables.banks(), opened.length).map_err(expert_failed)?);
-        let streaming = &core.settings.memory.weight_streaming;
-        let piece = DiskReadPiece::from_setting(core.settings.memory.disk_read_piece).map_err(EngineError::Runtime)?;
-        check_cache(&plan, &experts, streaming.read_split, streaming.concurrent_reads)?;
-        check_ngram(opened.artifact.config(), |name| layout.home(name))?;
-        let reservation = core.account.admit_flash(&plan)?;
-        let admitted = reservation.admitted();
-        log::info!(
-            "memory admitted: {} bytes on the device, {} bytes of pinned host memory",
-            admitted.device,
-            admitted.host
-        );
-        Ok((dimensions, plan, layout, experts, piece, reservation))
-    })();
-    match planned {
-        Ok((dimensions, plan, layout, experts, piece, reservation)) => {
+fn plan(boot: Boot, opened: Opened, device_free: u64) {
+    boot.stage(
+        opened,
+        move |boot, opened| {
+            let core = &boot.core;
+            let dimensions = FlashModelConfig::from_flash(opened.artifact.config())?;
+            let tables = opened.artifact.tables();
+            let plan = plan_flash(
+                &dimensions,
+                tables.tensors(),
+                tables.banks(),
+                &core.settings.memory,
+                FlashPlanInputs {
+                    device_free,
+                    host: core.host_budget,
+                    max_context_tokens: core.settings.context.max_tokens as usize,
+                    mode: FlashMode::TEXT,
+                },
+            )?;
+            refuse_unserved(&plan, &core.host_budget)?;
+            let layout = FixedLayout::of(&plan, tables.tensors()).map_err(flash_failed)?;
+            let experts = Arc::new(ExpertLayout::new(tables.banks(), opened.length).map_err(expert_failed)?);
+            let streaming = &core.settings.memory.weight_streaming;
+            let piece =
+                DiskReadPiece::from_setting(core.settings.memory.disk_read_piece).map_err(EngineError::Runtime)?;
+            check_cache(&plan, &experts, streaming.read_split, streaming.concurrent_reads)?;
+            check_ngram(opened.artifact.config(), |name| layout.home(name))?;
+            let reservation = core.account.admit_flash(&plan)?;
+            let admitted = reservation.admitted();
+            log::info!(
+                "memory admitted: {} bytes on the device, {} bytes of pinned host memory",
+                admitted.device,
+                admitted.host
+            );
+            Ok((dimensions, plan, layout, experts, piece, reservation))
+        },
+        |mut boot, opened, (dimensions, plan, layout, experts, piece, reservation)| {
             boot.reservation = Some(reservation);
-            let planned = Planned {
-                opened,
-                dimensions,
-                plan,
-                layout,
-                experts,
-                piece,
-            };
-            boot.then(move |boot| allocate(boot, planned));
-        }
-        Err(error) => boot.fail(error),
-    }
+            allocate(
+                boot,
+                Planned {
+                    opened,
+                    dimensions,
+                    plan,
+                    layout,
+                    experts,
+                    piece,
+                },
+            );
+        },
+    );
 }
 
 /// Refuses an expert cache the plan sized for records the layout does not have, and a read setting of zero: the store
@@ -768,59 +807,62 @@ struct Memory {
 }
 
 /// Step 4: allocates, each after its claim: a claim larger than the plan's fails here, naming its consumer.
-fn allocate(mut boot: Boot, planned: Planned) {
-    let core = Arc::clone(&boot.core);
-    let allocated = (|| {
-        let reservation = boot.reservation()?;
-        let Planned { plan, layout, .. } = &planned;
-        let ring = Ring::sized(
-            core.settings.host.task_parallelism,
-            core.pool_bytes,
-            core.host_pinned_bytes.unwrap_or(u64::MAX),
-            core.transfer_lanes(),
-        );
-        let mut claims = vec![reservation.claim(Consumer::Weights, layout.device_bytes())?];
-        let arena = DeviceBuffer::alloc(&core.library, sized(layout.device_bytes(), "the weight arena")?)?;
-        let host = match layout.host_bytes() {
-            0 => None,
-            bytes => {
-                claims.push(reservation.claim(Consumer::HostWeights, bytes)?);
-                Some(Arc::new(HostWeightsArena::alloc(
-                    &core.library,
-                    sized(bytes, "the host arena")?,
-                )?))
-            }
-        };
-        // Every pinned allocation of the startup happens here: the ring of the upload and the experts' staging.
-        let loans = loader::acquire_loans(&core, &ring)?;
-        let staging_plan = plan.expert_staging;
-        let staging_claim = reservation.claim(Consumer::ExpertStaging, staging_plan.bytes())?;
-        let slot_bytes = sized(staging_plan.slot_bytes, "an expert staging slot")?;
-        let pinned = PinnedBuffer::alloc(&core.library, sized(staging_plan.bytes(), "the expert staging")?)?;
-        let staging = HostArena::over(staging_plan.slots, slot_bytes, pinned).map_err(expert_failed)?;
-        let cache = plan.expert_cache;
-        let expert_memory = DeviceBuffer::alloc(&core.library, sized(cache.bytes(), "the expert cache")?)?;
-        let count = u32::try_from(cache.slot_count)
-            .map_err(|_| EngineError::Runtime(format!("{} expert cache slots do not fit 32 bits", cache.slot_count)))?;
-        let pool = core
-            .account
-            .expert_pool(reservation, expert_memory.ptr().get(), cache.slot_bytes, count)?;
-        Ok::<_, EngineError>(Memory {
-            ring,
-            loans,
-            arena,
-            host,
-            expert_memory,
-            staging,
-            staging_claim,
-            pool,
-            claims,
-        })
-    })();
-    match allocated {
-        Ok(memory) => load(boot, planned, memory),
-        Err(error) => boot.fail(error),
-    }
+fn allocate(boot: Boot, planned: Planned) {
+    boot.stage(
+        planned,
+        |boot, planned| {
+            let core = Arc::clone(&boot.core);
+            let reservation = boot.reservation()?;
+            let Planned { plan, layout, .. } = planned;
+            let ring = Ring::sized(
+                core.settings.host.task_parallelism,
+                core.pool_bytes,
+                core.host_pinned_bytes.unwrap_or(u64::MAX),
+                core.transfer_lanes(),
+            );
+            let mut claims = vec![reservation.claim(Consumer::Weights, layout.device_bytes())?];
+            let arena = DeviceBuffer::alloc(&core.library, sized(layout.device_bytes(), "the weight arena")?)?;
+            let host = match layout.host_bytes() {
+                0 => None,
+                bytes => {
+                    claims.push(reservation.claim(Consumer::HostWeights, bytes)?);
+                    Some(Arc::new(HostWeightsArena::alloc(
+                        &core.library,
+                        sized(bytes, "the host arena")?,
+                    )?))
+                }
+            };
+            // Every pinned allocation of the startup happens here: the ring of the upload and the experts' staging.
+            let loans = loader::acquire_loans(&core, &ring)?;
+            let staging_plan = plan.expert_staging;
+            let staging_claim = reservation.claim(Consumer::ExpertStaging, staging_plan.bytes())?;
+            let slot_bytes = sized(staging_plan.slot_bytes, "an expert staging slot")?;
+            let pinned = PinnedBuffer::alloc(&core.library, sized(staging_plan.bytes(), "the expert staging")?)?;
+            let staging = HostArena::over(staging_plan.slots, slot_bytes, pinned).map_err(expert_failed)?;
+            let cache = plan.expert_cache;
+            let expert_memory = DeviceBuffer::alloc(&core.library, sized(cache.bytes(), "the expert cache")?)?;
+            let count = u32::try_from(cache.slot_count).map_err(|_| {
+                EngineError::Runtime(format!("{} expert cache slots do not fit 32 bits", cache.slot_count))
+            })?;
+            let pool = core
+                .account
+                .expert_pool(reservation, expert_memory.ptr().get(), cache.slot_bytes, count)?;
+            Ok::<_, EngineError>(Memory {
+                ring,
+                loans,
+                arena,
+                host,
+                expert_memory,
+                staging,
+                staging_claim,
+                pool,
+                claims,
+            })
+        },
+        |boot, planned, memory| {
+            boot.then(move |boot| load(boot, planned, memory));
+        },
+    );
 }
 
 fn sized(bytes: u64, what: &str) -> Result<usize, EngineError> {
@@ -854,16 +896,14 @@ fn load(boot: Boot, planned: Planned, memory: Memory) {
     let chains = ring.depth;
     let done = move |outcome: LoadOutcome| {
         // The last frame of the load lets go: the next step is a frame of its own.
-        boot.then(move |boot| {
-            let kept = Kept {
-                expert_memory,
-                staging,
-                staging_claim,
-                pool,
-                claims,
-            };
-            assemble(boot, planned, kept, outcome);
-        });
+        let kept = Kept {
+            expert_memory,
+            staging,
+            staging_claim,
+            pool,
+            claims,
+        };
+        assemble(boot, planned, kept, outcome);
     };
     loader::start(&core, files, file_of, names, pieces, chains, arena, host, loans, done);
 }
@@ -879,24 +919,22 @@ struct Kept {
 
 /// Step 6: resolves the fixed weights by address.
 fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
-    let LoadOutcome { arena, host, result } = outcome;
-    if let Err(error) = result {
-        // Freeing the arena waits for the device: it is a task of the engine's pool.
-        return boot.then(move |boot| {
-            drop((arena, host, kept));
-            boot.fail(error);
-        });
-    }
-    let resolved = (|| {
-        let host_base = match &host {
-            // SAFETY: the arena is alive, and the model holds it until it is freed.
-            Some(host) => Some(unsafe { host.device_address() }?),
-            None => None,
-        };
-        planned.layout.resolve(arena.ptr(), host_base).map_err(flash_failed)
-    })();
-    match resolved {
-        Ok(weights) => {
+    boot.stage(
+        Some((planned, kept, outcome)),
+        |_, inputs| {
+            let (planned, kept, outcome) = inputs
+                .take()
+                .ok_or_else(|| EngineError::Runtime("the Flash startup's uploaded weights are missing".to_string()))?;
+            let LoadOutcome { arena, host, result } = outcome;
+            result?;
+            let arena =
+                arena.ok_or_else(|| EngineError::Runtime("the weight upload arena was quarantined".to_string()))?;
+            let host_base = match &host {
+                // SAFETY: the arena is alive, and the model holds it until it is freed.
+                Some(host) => Some(unsafe { host.device_address() }?),
+                None => None,
+            };
+            let weights = planned.layout.resolve(arena.ptr(), host_base).map_err(flash_failed)?;
             let held = Held {
                 cache: None,
                 expert_memory: kept.expert_memory,
@@ -910,13 +948,10 @@ fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
                 staging_claim: kept.staging_claim,
                 pool: kept.pool,
             };
-            boot.then(move |boot| pad(boot, planned, weights, held, rest));
-        }
-        Err(error) => boot.then(move |boot| {
-            drop((arena, host, kept));
-            boot.fail(error);
-        }),
-    }
+            Ok((planned, weights, held, rest))
+        },
+        |boot, _, (planned, weights, held, rest)| boot.then(move |boot| pad(boot, planned, weights, held, rest)),
+    );
 }
 
 /// What the cache is still to be built from.
@@ -945,15 +980,26 @@ fn pad(mut boot: Boot, planned: Planned, weights: FixedWeights, mut held: Held, 
         let region = DeviceBuffer::alloc(&core.library, sized(bytes, "the widened down projections")?)?;
         let base = region.ptr();
         let launches = pad_launches(&jobs, base, hidden, width, padded).map_err(flash_failed)?;
-        let (_, marker) = core
-            .lane_table()
-            .submit_ops(core.transfer_lane(0), false, |kernels| {
-                for launch in launches {
-                    Op::Launch(launch).queue(kernels).map_err(|error| error.to_string())?;
+        let mut launched = false;
+        let submitted = core.lane_table().submit_ops(core.transfer_lane(0), false, |kernels| {
+            for launch in launches {
+                Op::Launch(launch).queue(kernels).map_err(|error| error.to_string())?;
+                launched = true;
+            }
+            Ok::<_, String>(())
+        });
+        let marker = match submitted {
+            Ok(((), marker)) => marker,
+            Err(error) => {
+                if launched {
+                    held.claims.push(claim);
+                    held.pad = Some(region);
                 }
-                Ok::<_, String>(())
-            })
-            .map_err(|error| EngineError::Runtime(format!("widening the shared down projections: {error}")))?;
+                return Err(EngineError::Runtime(format!(
+                    "widening the shared down projections: {error}"
+                )));
+            }
+        };
         held.claims.push(claim);
         Ok::<_, EngineError>((PaddedDown { jobs, base: Some(base) }, Some((region, marker))))
     })();
@@ -962,13 +1008,30 @@ fn pad(mut boot: Boot, planned: Planned, weights: FixedWeights, mut held: Held, 
         Ok((padded_down, Some((region, marker)))) => {
             held.pad = Some(region);
             // The frame may run on any worker: the cache is built, and memory freed on failure, in the engine's pool.
-            let frame = step(Kind::Startup, 0, move || {
-                boot.then(move |boot| build_cache(boot, planned, weights, padded_down, held, rest));
-            });
+            let frame = transition(
+                Kind::Startup,
+                0,
+                (boot, planned, weights, padded_down, held, rest),
+                move |(boot, ..)| boot.core.tasks.confirmed(marker),
+                move |(boot, planned, weights, padded_down, held, rest), ready| {
+                    if ready == Some(true) {
+                        boot.then(move |boot| build_cache(boot, planned, weights, padded_down, held, rest));
+                    } else {
+                        if ready.is_some() || !boot.core.tasks.confirmed(marker) {
+                            mem::forget(held);
+                        }
+                        boot.fail(EngineError::Runtime(
+                            "the shared projection padding did not retire".to_string(),
+                        ));
+                    }
+                },
+            );
             core.tasks.after(marker, frame);
         }
         Err(error) => {
-            drop(held);
+            if held.pad.is_some() {
+                mem::forget(held);
+            }
             boot.fail(error);
         }
     }

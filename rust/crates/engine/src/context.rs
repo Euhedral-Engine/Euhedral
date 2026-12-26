@@ -26,6 +26,13 @@ impl DeviceContext {
             .is_none_or(|lanes| lanes.reached(marker) || lanes.is_dead())
     }
 
+    /// Whether the device confirmed the marker. Query before checking health because the query can poison the device.
+    pub(crate) fn confirmed(&self, marker: Marker, poisoned: impl FnOnce() -> bool) -> bool {
+        self.lanes
+            .as_ref()
+            .is_some_and(|lanes| lanes.reached(marker) && !poisoned() && !lanes.is_dead())
+    }
+
     /// Declares the lanes dead when the device `poisoned` them, which ends every wait on them (see
     /// [`is_over`](Self::is_over)). Idempotent; never blocks.
     pub(crate) fn check_health(&self, poisoned: bool) {

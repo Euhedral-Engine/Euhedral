@@ -2,14 +2,15 @@
 //! from the disk window the artifact was read into.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::mem;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use euhedral_graph::{GateRef, Marker, Stage, StageCx, StageError, Submitted, Timeline};
 use euhedral_inference_cuda::{DevicePtr, HostWeightsArena, KernelOps, PinnedBuffer};
 
 use super::{DenseQuantum, Launch, await_failed, fatal, run_stage};
-use crate::frames::{Kind, step};
+use crate::frames::{Kind, Task, transition};
 use crate::residency::disk::{Claimed, DiskError, DiskReader, DiskUse, FailHandle};
 use crate::tasks::Tasks;
 use euhedral_inference_model::residency::offload::WindowGeometry;
@@ -214,6 +215,7 @@ pub struct DiskTier {
     /// The pinned memory the copies read and where their completions are told; `None` for a tier that only registers
     /// (host tests).
     copies: Option<Copies>,
+    writes: AtomicUsize,
     geometry: WindowGeometry,
     /// The next ticket: taken as a quantum registers, so tickets grow with the order quanta start in.
     next: AtomicU64,
@@ -245,6 +247,7 @@ impl DiskTier {
         Arc::new(DiskTier {
             reader,
             copies: Some(Copies { window, tasks }),
+            writes: AtomicUsize::new(0),
             geometry,
             next: AtomicU64::new(0),
         })
@@ -255,6 +258,7 @@ impl DiskTier {
         Arc::new(DiskTier {
             reader,
             copies: None,
+            writes: AtomicUsize::new(0),
             geometry,
             next: AtomicU64::new(0),
         })
@@ -295,18 +299,76 @@ impl DiskTier {
         self.reader.close()
     }
 
-    /// `slot` of the ledger goes back once the copy that `marker` ends is done.
+    /// Whether every disk copy positively retired before its device staging allocation may be freed.
+    pub(crate) fn writes_retired(&self) -> bool {
+        self.writes.load(Ordering::Acquire) == 0
+    }
+
+    fn enqueue_copy<T>(
+        &self,
+        ledger: &DiskLedger,
+        use_index: usize,
+        enqueue: impl FnOnce() -> Result<(), T>,
+    ) -> Result<(), T> {
+        self.writes.fetch_add(1, Ordering::AcqRel);
+        match enqueue() {
+            Ok(()) => {
+                ledger.submitted(use_index);
+                Ok(())
+            }
+            Err(error) => {
+                self.writes.fetch_sub(1, Ordering::AcqRel);
+                Err(error)
+            }
+        }
+    }
+
+    /// Gives the window slot back only after its write is confirmed.
     fn free_after(self: &Arc<Self>, marker: Marker, window_slot: usize, ledger: &Arc<DiskLedger>, use_index: usize) {
         let Some(copies) = &self.copies else {
             return;
         };
-        let (tier, ledger) = (Arc::clone(self), Arc::clone(ledger));
+        let tasks = Arc::clone(&copies.tasks);
+        let window = Arc::clone(&copies.window);
         copies.tasks.after(
             marker,
-            step(Kind::DiskCopy, window_slot, move || {
-                ledger.freed(use_index, &tier.reader);
-            }),
+            self.retirement_frame(
+                window_slot,
+                ledger,
+                use_index,
+                move || tasks.confirmed(marker),
+                move || mem::forget(window),
+            ),
         );
+    }
+
+    fn retirement_frame(
+        self: &Arc<Self>,
+        window_slot: usize,
+        ledger: &Arc<DiskLedger>,
+        use_index: usize,
+        confirmed: impl Fn() -> bool + Send + 'static,
+        quarantine_window: impl FnOnce() + Send + 'static,
+    ) -> Task {
+        let tier = Arc::clone(self);
+        let ledger = Arc::clone(ledger);
+        transition(
+            Kind::DiskCopy,
+            window_slot,
+            confirmed,
+            |confirmed| confirmed(),
+            move |confirmed, retired| {
+                if retired.unwrap_or_else(confirmed) {
+                    tier.writes.fetch_sub(1, Ordering::AcqRel);
+                    ledger.freed(use_index, &tier.reader);
+                } else {
+                    ledger.fail(format!(
+                        "the disk copy from window slot {window_slot} was not confirmed"
+                    ));
+                    quarantine_window();
+                }
+            },
+        )
     }
 }
 
@@ -365,19 +427,21 @@ impl fmt::Debug for DiskTransfer {
 }
 
 impl Launch for DiskTransfer {
-    fn launch(&self, _quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
-        let window = self
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        let copies = self
             .tier
             .copies
             .as_ref()
-            .map(|copies| &copies.window)
             .ok_or_else(|| fatal(format!("{} has no disk window to be copied from", self.name)))?;
         let offset = usize::try_from(self.window_offset).map_err(fatal)?;
         let bytes = usize::try_from(self.bytes).map_err(fatal)?;
-        // SAFETY: the window holds the bytes (the stage's gate was released after the read arrived) and the reader does
-        // not read into the slot again until the copy's marker completion frees it; the plan orders the copy behind the
-        // last read of the staging slot and ahead of the next, so no other copy writes it meanwhile.
-        unsafe { kernels.copy_upload_to_device(self.destination, window, offset, bytes) }.map_err(fatal)
+        let ledger = self.admit(quantum.disk.as_ref())?;
+        self.tier
+            .enqueue_copy(ledger, self.use_index, || {
+                // SAFETY: the stage owns its window slot and the staging dependency protects the destination.
+                unsafe { kernels.copy_upload_to_device(self.destination, &copies.window, offset, bytes) }
+            })
+            .map_err(fatal)
     }
 }
 

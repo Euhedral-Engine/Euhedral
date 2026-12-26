@@ -76,24 +76,6 @@ fn a_forced_quantum_that_scores_nothing_copies_nothing() {
 }
 
 #[test]
-fn the_frames_of_two_sequences_are_never_on_one_chain() {
-    let hash = |frame: Task| frame.header().id_hash();
-    for kind in [Kind::Reaped, Kind::Logits] {
-        assert_ne!(hash(step(kind, 0, || {})), hash(step(kind, 1, || {})), "{kind:?}");
-    }
-    assert_ne!(
-        hash(step_frame(0, || {})),
-        hash(step_frame(1, || {})),
-        "the control frame"
-    );
-    assert_eq!(
-        hash(step_frame(2, || {})),
-        hash(step_frame(2, || {})),
-        "one sequence keeps its chain"
-    );
-}
-
-#[test]
 fn hidden_states_are_refused_with_speculation_or_without_a_draft_layer() {
     assert_eq!(hidden_refusal(false, &Speculation::Artifact, false), None);
     assert_eq!(hidden_refusal(true, &Speculation::Off, true), None);

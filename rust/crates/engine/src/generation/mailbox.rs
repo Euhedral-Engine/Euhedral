@@ -240,16 +240,29 @@ impl<O: Turn> Mailbox<O> {
         }
     }
 
-    /// Tells the owner `message` and runs its turns if no one else is running them. Never waits.
+    /// Tells the owner and runs its pending turns if the claim is free.
     pub(crate) fn post(self: &Arc<Self>, message: O::Message) {
+        if self.enqueue(message) {
+            self.drive();
+        }
+    }
+
+    /// Publishes an event from a completed frame and hands its turn to a worker.
+    fn post_from_frame(self: &Arc<Self>, message: O::Message) {
+        if self.enqueue(message) {
+            self.hand_on();
+        }
+    }
+
+    fn enqueue(&self, message: O::Message) -> bool {
         if self.inbox.offer(message).is_err() {
             log::error!("the owner's inbox refused a message");
-            return;
+            return false;
         }
         // The message is written before the claim is tried: see the module documentation.
         self.pending.store(true, Ordering::SeqCst);
         fence(Ordering::SeqCst);
-        self.drive();
+        true
     }
 
     /// Hands a frame that drives the mailbox to a worker. `false` when no worker will take it.
@@ -647,6 +660,13 @@ impl<O: Turn> Address<O> {
     pub(crate) fn post(&self, message: O::Message) {
         if let Some(mailbox) = self.mailbox() {
             mailbox.post(message);
+        }
+    }
+
+    /// Offers the turn made eligible by a frame's finalizer.
+    pub(crate) fn post_from_frame(&self, message: O::Message) {
+        if let Some(mailbox) = self.mailbox() {
+            mailbox.post_from_frame(message);
         }
     }
 }

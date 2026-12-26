@@ -15,7 +15,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
 use super::constraint::{ConstraintError, TokenConstraint};
-use crate::frames::{Kind, Task, step};
+use crate::frames::{Kind, Task, transition};
 use crate::stages::sampling::RowReadbackLease;
 use euhedral_inference_model::sampling::{TokenFilter, TokenSampler};
 
@@ -261,18 +261,16 @@ impl SampledRows {
 
 /// What the frame owns, and posts the answer however it ends.
 struct Sample<R: Row> {
-    step: u64,
     position: u64,
     row: Option<R>,
     sampler: Option<Box<TokenSampler>>,
     constraint: Option<Guarded>,
-    post: Option<Box<dyn FnOnce(Sampled) + Send>>,
 }
 
 impl<R: Row> Sample<R> {
-    fn run(mut self) {
+    fn select(&mut self, step: u64) -> Option<Sampled> {
         let (Some(row), Some(mut sampler)) = (self.row.take(), self.sampler.take()) else {
-            return;
+            return None;
         };
         let position = self.position;
         let mut constraint = self.constraint.take();
@@ -302,35 +300,18 @@ impl<R: Row> Sample<R> {
         });
         // The row goes back to its pool before the owner hears: its next quantum may take it at once.
         drop(row);
-        match selected {
-            Ok(token) => self.answer(Ok((token, sampler)), constraint),
-            Err(why) => {
-                drop(constraint);
-                self.answer(Err(why), None);
-            }
-        }
-    }
-
-    fn answer(&mut self, result: Result<(u32, Box<TokenSampler>), String>, constraint: Option<Guarded>) {
-        if let Some(post) = self.post.take() {
-            post(Sampled {
-                step: self.step,
-                result,
+        Some(match selected {
+            Ok(token) => Sampled {
+                step,
+                result: Ok((token, sampler)),
                 constraint,
-            });
-        }
-    }
-}
-
-impl<R: Row> Drop for Sample<R> {
-    fn drop(&mut self) {
-        if self.post.is_some() {
-            // Dropped before it ran (the lattice ended, or the frame was discarded): the request must still end.
-            self.row = None;
-            self.sampler = None;
-            self.constraint = None;
-            self.answer(Err("the selection was dropped before it ran".to_string()), None);
-        }
+            },
+            Err(why) => Sampled {
+                step,
+                result: Err(why),
+                constraint: None,
+            },
+        })
     }
 }
 
@@ -345,60 +326,35 @@ pub(crate) fn sample_frame<R: Row + 'static>(
     post: impl FnOnce(Sampled) + Send + 'static,
 ) -> Task {
     let sample = Sample {
-        step: step_number,
         position,
         row: Some(row),
         sampler: Some(sampler),
         constraint,
-        post: Some(Box::new(post)),
     };
-    step(Kind::Sample, chain, move || sample.run())
+    transition(
+        Kind::Sample,
+        chain,
+        sample,
+        move |sample| sample.select(step_number),
+        move |sample, selected| {
+            drop(sample);
+            post(selected.flatten().unwrap_or_else(|| Sampled {
+                step: step_number,
+                result: Err("the selection did not finish".to_string()),
+                constraint: None,
+            }));
+        },
+    )
 }
 
-/// What the frame that prepares a constraint owns, and posts the answer however it ends.
-struct Prepare {
-    step: u64,
-    constraint: Option<Guarded>,
-    post: Option<Box<dyn FnOnce(Prepared) + Send>>,
-}
-
-impl Prepare {
-    fn run(mut self) {
-        let Some(mut constraint) = self.constraint.take() else {
-            return;
-        };
-        let prepared = panic::catch_unwind(AssertUnwindSafe(|| constraint.prepare()));
-        match prepared {
-            Ok(Ok(())) => self.answer(Ok(constraint)),
-            Ok(Err(error)) => {
-                drop(constraint);
-                self.answer(Err(format!("preparing the constraint: {error}")));
-            }
-            Err(_) => {
-                drop(constraint);
-                self.answer(Err("the constraint panicked while preparing".to_string()));
-            }
-        }
-    }
-
-    fn answer(&mut self, result: Result<Guarded, String>) {
-        if let Some(post) = self.post.take() {
-            post(Prepared {
-                step: self.step,
-                result,
-            });
-        }
-    }
-}
-
-impl Drop for Prepare {
-    fn drop(&mut self) {
-        if self.post.is_some() {
-            // Dropped before it ran: the request must still end.
-            self.constraint = None;
-            self.answer(Err("the preparation was dropped before it ran".to_string()));
-        }
-    }
+fn prepare(constraint: &mut Option<Guarded>) -> Option<Result<Guarded, String>> {
+    let mut constraint = constraint.take()?;
+    let prepared = panic::catch_unwind(AssertUnwindSafe(|| constraint.prepare()));
+    Some(match prepared {
+        Ok(Ok(())) => Ok(constraint),
+        Ok(Err(error)) => Err(format!("preparing the constraint: {error}")),
+        Err(_) => Err("the constraint panicked while preparing".to_string()),
+    })
 }
 
 /// The frame that prepares `constraint` for the next selection and calls `post` with it, or with why it is not ready.
@@ -408,12 +364,21 @@ pub(crate) fn prepare_frame(
     constraint: Guarded,
     post: impl FnOnce(Prepared) + Send + 'static,
 ) -> Task {
-    let prepare = Prepare {
-        step: step_number,
-        constraint: Some(constraint),
-        post: Some(Box::new(post)),
-    };
-    step(Kind::Prepare, chain, move || prepare.run())
+    transition(
+        Kind::Prepare,
+        chain,
+        Some(constraint),
+        prepare,
+        move |constraint, prepared| {
+            drop(constraint);
+            post(Prepared {
+                step: step_number,
+                result: prepared
+                    .flatten()
+                    .unwrap_or_else(|| Err("the preparation did not finish".to_string())),
+            });
+        },
+    )
 }
 
 #[cfg(test)]

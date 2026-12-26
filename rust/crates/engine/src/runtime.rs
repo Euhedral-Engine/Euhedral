@@ -12,8 +12,8 @@ use std::mem::{self, ManuallyDrop};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
@@ -43,6 +43,7 @@ use crate::prefix::PrefixCacheStats;
 use crate::quantum::body_fault::{BodyFault, Defect, HoldEvent, RunSnapshot, Sighting};
 use crate::residency::disk::DiskReader;
 use crate::residency::weights::Weights;
+use crate::stages::transfer::DiskTier;
 use crate::startup;
 use crate::state::SequenceState;
 use crate::summary;
@@ -550,17 +551,32 @@ impl<Q: Send + Sync + 'static> Drains for StageGraph<Q> {
 
 /// Drains `layers` one after another, each once the one before it has ended, then runs `end`. Never waits: each step
 /// runs on the thread that ended the one before.
-fn drain_in_order(mut layers: VecDeque<Arc<dyn Drains>>, end: Callback) {
+fn drain_in_order(mut layers: VecDeque<Arc<dyn Drains>>, state: Arc<AtomicU8>, end: Callback) {
+    if state.load(Ordering::Acquire) != CloseState::Graceful as u8 {
+        return;
+    }
     let Some(layer) = layers.pop_front() else {
         end();
         return;
     };
     layer.drain();
-    let next: Callback = Box::new(move || drain_in_order(layers, end));
-    if let Err(next) = layer.when_drained(next) {
-        log::error!("a layer of the engine was asked twice to report its end: the close goes on without its report");
-        next();
+    let next: Callback = Box::new(move || drain_in_order(layers, state, end));
+    if layer.when_drained(next).is_err() {
+        log::error!("a layer of the engine was asked twice to report its end");
     }
+}
+
+#[repr(u8)]
+enum CloseState {
+    Open,
+    Graceful,
+    Forcing,
+    Complete,
+}
+
+struct CloseLayers {
+    disk: Option<DiskReader>,
+    layers: Vec<Arc<dyn Drains>>,
 }
 
 /// What stops an engine, and the count of device bytes that nothing has freed yet. Closing waits for the lattice's
@@ -589,6 +605,11 @@ pub struct Teardown {
     disk: Handoff<DiskReader>,
     /// The reader did not end its reads in time: nothing it reads into may be freed.
     disk_stuck: AtomicBool,
+    close_state: Arc<AtomicU8>,
+    closing_layers: OnceLock<Weak<CloseLayers>>,
+    closed: OnceLock<Ended>,
+    #[cfg(test)]
+    joined: OnceLock<Arc<Handoff<()>>>,
 }
 
 impl Teardown {
@@ -614,6 +635,11 @@ impl Teardown {
             cancel_bound,
             disk: Handoff::empty(),
             disk_stuck: AtomicBool::new(false),
+            close_state: Arc::new(AtomicU8::new(CloseState::Open as u8)),
+            closing_layers: OnceLock::new(),
+            closed: OnceLock::new(),
+            #[cfg(test)]
+            joined: OnceLock::new(),
         })
     }
 
@@ -653,67 +679,120 @@ impl Teardown {
         self.close_by(Closing::within(self.cancel_bound));
     }
 
-    /// Closes the engine as `closing` says, and reports whether the close was graceful. Idempotent. Waits for the
-    /// workers: never from a worker.
+    /// Closes the engine and returns its shared terminal result. Never call from a lattice worker.
     ///
-    /// - [`Closing::Within`]: the layers close from the top down; every wait ends at the deadline, and a close that has
-    ///   not reached the lattice by then is forced from the bottom up.
-    /// - [`Closing::Forced`]: the lattice closes first, then each layer drops what it holds; nothing is waited for
-    ///   but the lattice's workers.
+    /// The first Within caller owns the graceful deadline. Later graceful callers wait for the same result.
+    /// Forced takes over a close that is still underway. Calls made after completion return the existing result.
     pub fn close_by(&self, closing: Closing) -> Ended {
         match closing {
-            Closing::Within(deadline) => self.close_gracefully(deadline),
-            Closing::Forced => {
-                self.close_forcibly();
-                Ended::Forced
+            Closing::Within(deadline) => {
+                if self
+                    .close_state
+                    .compare_exchange(
+                        CloseState::Open as u8,
+                        CloseState::Graceful as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    self.close_gracefully(deadline)
+                } else {
+                    #[cfg(test)]
+                    if let Some(joined) = self.joined.get() {
+                        joined.send(());
+                    }
+                    *self.closed.wait()
+                }
             }
+            Closing::Forced => self.close_forcibly(),
         }
     }
 
     fn close_gracefully(&self, deadline: Instant) -> Ended {
-        let left = || deadline.saturating_duration_since(Instant::now());
-        // The quanta of the engine have ended by now (the owner stopped the request first), and the reads still in
-        // flight end on the lattice's frames: the reader is closed before the layers are, and its window is freed
-        // only with the weights, after both.
-        let reader = self.disk.take();
-        if let Some(reader) = &reader
-            && reader.close().wait(left()).is_err()
-        {
-            log::error!("the disk reader did not end its reads before the close's deadline");
-        }
+        let Some(plan) = self.close_layers() else {
+            return *self.closed.wait();
+        };
         let reached = Handoff::new();
         let signal = Arc::clone(&reached);
         if self.host.on_complete(Box::new(move || signal.send(()))).is_err() {
             log::error!("the lattice's close was asked twice to report its start");
         }
-        let held = self.held_layers();
-        let layers: VecDeque<_> = held.iter().cloned().collect();
+        let layers = plan.layers.iter().cloned().collect();
+        let state = Arc::clone(&self.close_state);
         let host = Arc::clone(&self.host);
-        drain_in_order(layers, Box::new(move || host.close_gracefully(deadline)));
-        let ended = match reached.wait(left()) {
-            Ok(()) => Ended::Graceful,
-            Err(_) => {
-                log::error!("the engine's layers did not end before the close's deadline: the close is forced");
-                self.force_bottom_up(&held);
-                Ended::Forced
-            }
-        };
+        let start: Callback = Box::new(move || {
+            drain_in_order(layers, state, Box::new(move || host.close_gracefully(deadline)));
+        });
+        if let Some(reader) = &plan.disk {
+            reader.close_then(start);
+        } else {
+            start();
+        }
+        if reached
+            .wait(deadline.saturating_duration_since(Instant::now()))
+            .is_err()
+        {
+            log::error!("the engine's layers did not end before the close's deadline: the close is forced");
+            return self.close_forcibly();
+        }
         self.host.lattice().close_gracefully(Duration::ZERO).wait();
-        self.mark_stuck_if_reading(reader.as_ref());
-        ended
+        if self
+            .close_state
+            .compare_exchange(
+                CloseState::Graceful as u8,
+                CloseState::Complete as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return *self.closed.wait();
+        }
+        self.mark_stuck_if_reading(plan.disk.as_ref());
+        let _ = self.closed.set(Ended::Graceful);
+        Ended::Graceful
     }
 
-    fn close_forcibly(&self) {
-        // The reader's reads end on the I/O the lattice's close ends: the close is posted and not waited for, and what
-        // is still in flight once the lattice is closed keeps the window from being freed.
-        let reader = self.disk.take();
-        if let Some(reader) = &reader {
+    fn close_forcibly(&self) -> Ended {
+        let claimed = self
+            .close_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                if state == CloseState::Open as u8 || state == CloseState::Graceful as u8 {
+                    Some(CloseState::Forcing as u8)
+                } else {
+                    None
+                }
+            });
+        if claimed.is_err() {
+            return *self.closed.wait();
+        }
+        let Some(plan) = self.close_layers() else {
+            return *self.closed.wait();
+        };
+        if let Some(reader) = &plan.disk {
             drop(reader.close());
         }
-        let held = self.held_layers();
-        self.force_bottom_up(&held);
+        self.force_bottom_up(&plan.layers);
         self.host.lattice().close_gracefully(Duration::ZERO).wait();
-        self.mark_stuck_if_reading(reader.as_ref());
+        self.mark_stuck_if_reading(plan.disk.as_ref());
+        self.close_state.store(CloseState::Complete as u8, Ordering::Release);
+        let _ = self.closed.set(Ended::Forced);
+        Ended::Forced
+    }
+
+    fn close_layers(&self) -> Option<Arc<CloseLayers>> {
+        let mut held = None;
+        let shared = self.closing_layers.get_or_init(|| {
+            let plan = Arc::new(CloseLayers {
+                disk: self.disk.take(),
+                layers: self.held_layers(),
+            });
+            let weak = Arc::downgrade(&plan);
+            held = Some(plan);
+            weak
+        });
+        held.or_else(|| shared.upgrade())
     }
 
     /// The window may still be written to when `reader` has a read in flight once the lattice, which ends the reads on
@@ -883,17 +962,12 @@ impl RuntimeOwner {
             }
             Closing::Forced => close_forced(&runtime.generations, teardown.as_deref()),
         };
-        if !stopped {
-            // A quantum may still be in flight: nothing it uses is freed. The runtime is forgotten, not dropped, because
-            // dropping it frees the sequence's buffers, which waits for the device.
+        if let Err(error) = dense_release(stopped, runtime.weights().disk_tier().map(Arc::as_ref)) {
             if let Some(teardown) = &teardown {
                 teardown.log_leak();
             }
             mem::forget(runtime);
-            return Err(EngineError::Runtime(
-                "a generation or a read of the disk did not end: the device memory stays allocated until the process exits"
-                    .to_string(),
-            ));
+            return Err(error);
         }
         match Arc::try_unwrap(runtime) {
             Ok(runtime) => {
@@ -914,6 +988,21 @@ impl RuntimeOwner {
             }
         }
     }
+}
+
+pub(crate) fn dense_release(stopped: bool, disk: Option<&DiskTier>) -> Result<(), EngineError> {
+    if !stopped {
+        return Err(EngineError::Runtime(
+            "a generation or a read of the disk did not end: the device memory stays allocated until the process exits"
+                .to_string(),
+        ));
+    }
+    if disk.is_some_and(|tier| !tier.writes_retired()) {
+        return Err(EngineError::Runtime(
+            "a disk copy did not retire: its device staging memory stays allocated until the process exits".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// The requests of a runtime, as its owner's forced close sees them.

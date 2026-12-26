@@ -293,6 +293,9 @@ fn a_row_that_cannot_start_fails_the_gather_once_and_ends_it_in_the_call() {
     assert!(error.contains("the read was refused"), "{error}");
 }
 
+#[path = "../../../../tests/unit/flash/ple/ngram_settlement.rs"]
+mod settlement;
+
 #[test]
 fn parts_arrive_in_any_order_and_join_in_row_order() {
     let permutations = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];

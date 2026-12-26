@@ -325,3 +325,6 @@ fn the_end_of_a_quantum_fails_the_copy_that_waits_and_frees_the_slot_for_the_nex
     assert_eq!(rig.reads.started(), 2);
     copy.ended(None);
 }
+
+#[path = "disk_write.rs"]
+mod disk_write;

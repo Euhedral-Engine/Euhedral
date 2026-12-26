@@ -195,7 +195,7 @@ impl DeviceStepper {
         let seat = core.graph_seat();
         let retiring = Arc::clone(address);
         let step = FlashStep::new(config, buckets, &seat, LaneId(0), &stages, move |quantum, outcome| {
-            retiring.post(Message::Retired(retired(&quantum, &outcome)));
+            retiring.post_from_frame(Message::Retired(retired(&quantum, &outcome)));
         })
         .map_err(refuse("the step"))?;
         core.teardown.hold_layers(step.layers());

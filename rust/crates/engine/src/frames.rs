@@ -1,13 +1,13 @@
-//! The frames the engine's host work is made of: one closure each, run once, with the id hash of its kind.
-//!
-//! A frame owns what it needs by value and hands it to the next frame it publishes; nothing is shared that a frame
-//! mutates. Frames with one id hash are ordered: they run in the order they were offered, on one CPU. Frames of
-//! different chains differ in their hash, so the chains spread over the CPUs.
+//! Engine host frames carry work and its continuation. Routing is independent of their logical kind and chain.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use euhedral_core::frames::{FrameHeader, TypedFrame};
 use euhedral_hashing::hasher_api;
 
 use crate::tasks::EngineTask;
+
+static NEXT_TASK_SEED: AtomicU64 = AtomicU64::new(0);
 
 /// What a frame of this engine does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +52,7 @@ pub(crate) enum Kind {
 
 /// The id hash of a frame of `kind` on chain `chain`: distinct per kind and chain, mixed so that the chains spread
 /// over the lattice's partitions.
-pub(crate) fn id_hash(kind: Kind, chain: usize) -> u64 {
+fn id_hash(kind: Kind, chain: usize) -> u64 {
     hasher_api::mix(((kind as u64) << 32) | chain as u64 | 1 << 63)
 }
 
@@ -61,20 +61,12 @@ pub(crate) type Task = TypedFrame<EngineTask>;
 
 /// A task of `kind` on `chain` that runs `work` once, if it runs at all.
 pub(crate) fn step(kind: Kind, chain: usize, work: impl FnOnce() + Send + 'static) -> Task {
-    TypedFrame::new(FrameHeader::new(id_hash(kind, chain)), EngineTask::new(once(work)))
+    TypedFrame::new(unordered_header(id_hash(kind, chain)), EngineTask::new(once(work)))
 }
 
-/// A task that keeps no order with any other: its routing hash comes from `seed`.
-pub(crate) fn unordered_step(seed: u64, work: impl FnOnce() + Send + 'static) -> Task {
-    let mut header = FrameHeader::new(0);
-    header.randomize_hash(seed);
-    TypedFrame::new(header, EngineTask::new(once(work)))
-}
-
-/// A task of `kind` on `chain` that calls `work` once with whether it ran: `false` when it ended without running (it was
-/// refused, or its pool ended while it was held).
-pub(crate) fn settled_step(kind: Kind, chain: usize, work: impl FnOnce(bool) + Send + 'static) -> Task {
-    TypedFrame::new(FrameHeader::new(id_hash(kind, chain)), EngineTask::new(work))
+/// A task with no logical chain.
+pub(crate) fn unordered_step(work: impl FnOnce() + Send + 'static) -> Task {
+    TypedFrame::new(unordered_header(0), EngineTask::new(once(work)))
 }
 
 /// `work` as the closure of a task: it runs only when the task does.
@@ -84,4 +76,28 @@ fn once(work: impl FnOnce() + Send + 'static) -> impl FnOnce(bool) + Send + 'sta
             work();
         }
     }
+}
+
+/// A task that publishes the result of its body from its finalizer. An unrun or panicked body has no result.
+pub(crate) fn transition<T, R>(
+    kind: Kind,
+    chain: usize,
+    state: T,
+    body: impl FnOnce(&mut T) -> R + Send + 'static,
+    settle: impl FnOnce(T, Option<R>) + Send + 'static,
+) -> Task
+where
+    T: Send + 'static,
+    R: Send + 'static,
+{
+    TypedFrame::new(
+        unordered_header(id_hash(kind, chain)),
+        EngineTask::transition(state, body, settle),
+    )
+}
+
+pub(crate) fn unordered_header(id: u64) -> FrameHeader {
+    let mut header = FrameHeader::new(id);
+    header.randomize_hash(NEXT_TASK_SEED.fetch_add(1, Ordering::Relaxed));
+    header
 }
