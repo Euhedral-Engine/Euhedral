@@ -40,7 +40,7 @@ use euhedral_inference_api_protocol::{ApiError, map_chat, map_count_tokens, map_
 
 use crate::backend::{Backend, BackendError, EncodedPrompt, GenerationConfig, OutputSpec};
 use crate::endpoint::Endpoint;
-use crate::frames::once_or_refused;
+use crate::frames::transition;
 
 /// What a request that states nothing takes, and the server's budget for the completion: settings of the server.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -216,16 +216,21 @@ fn now_seconds() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// A frame of the chain: `work` runs on a worker with the chain's end, or, if the lattice refuses the frame, the end
-/// is told the server is shutting down.
-fn step(finish: Finish, work: impl FnOnce(Finish) + Send + 'static) -> FrameBox {
-    once_or_refused(move |ran| {
-        if ran {
-            work(finish);
-        } else {
-            finish.fail(ApiError::shutting_down());
-        }
-    })
+type Proceed = Box<dyn FnOnce() + Send>;
+
+/// A frame of the chain: a successful step returns the work its finalizer hands off.
+fn step(finish: Finish, work: impl FnOnce(Finish) -> Option<Proceed> + Send + 'static) -> FrameBox {
+    transition(
+        move |ran| {
+            if ran {
+                work(finish)
+            } else {
+                finish.fail(ApiError::shutting_down());
+                None
+            }
+        },
+        |next| next(),
+    )
 }
 
 /// The backend's grammar and schema checks, with its refusals worded as the API words them.
@@ -339,8 +344,11 @@ impl Planner {
                     Kind::Count => MessagesRequest::parse(text).map(Parsed::Count),
                 });
             match parsed {
-                Ok(parsed) => planner.publish(planner.map(parsed, finish)),
-                Err(error) => finish.fail(error),
+                Ok(parsed) => Some(Box::new(move || planner.publish(planner.map(parsed, finish)))),
+                Err(error) => {
+                    finish.fail(error);
+                    None
+                }
             }
         })
     }
@@ -386,15 +394,19 @@ impl Planner {
                     let next = match finish {
                         Finish::Plan(_) => {
                             if let Some(error) = planner.inner.backend.refusal(mapped.endpoint, &mapped.request) {
-                                return finish.fail(error);
+                                finish.fail(error);
+                                return None;
                             }
                             planner.grammar(mapped, finish)
                         }
                         Finish::Count(_) => planner.template(mapped, None, finish),
                     };
-                    planner.publish(next);
+                    Some(Box::new(move || planner.publish(next)))
                 }
-                Err(error) => finish.fail(error),
+                Err(error) => {
+                    finish.fail(error);
+                    None
+                }
             }
         })
     }
@@ -405,8 +417,13 @@ impl Planner {
             let request = &mapped.request;
             let mut checks = BackendChecks(planner.inner.backend.as_ref());
             match OutputGrammar::for_request(&request.tools, &request.format, request.reasoning(), &mut checks) {
-                Ok(grammar) => planner.publish(planner.template(mapped, grammar, finish)),
-                Err(error) => finish.fail(error),
+                Ok(grammar) => Some(Box::new(move || {
+                    planner.publish(planner.template(mapped, grammar, finish))
+                })),
+                Err(error) => {
+                    finish.fail(error);
+                    None
+                }
             }
         })
     }
@@ -416,9 +433,12 @@ impl Planner {
         step(finish, move |finish| {
             let prompt = match render(&mapped.request.template, &mapped.request.thinking) {
                 Ok(prompt) => prompt,
-                Err(error) => return finish.fail(ApiError::from(error)),
+                Err(error) => {
+                    finish.fail(ApiError::from(error));
+                    return None;
+                }
             };
-            planner.encode(mapped, grammar, prompt, finish);
+            Some(Box::new(move || planner.encode(mapped, grammar, prompt, finish)))
         })
     }
 
@@ -452,13 +472,17 @@ impl Planner {
         guard: Guard<Planned>,
     ) -> FrameBox {
         let planner = self.clone();
-        once_or_refused(move |ran| {
-            if ran {
-                guard.finish(planner.planned(mapped, grammar, encoded));
-            } else {
-                guard.finish(Err(ApiError::shutting_down()));
-            }
-        })
+        transition(
+            move |ran| {
+                if ran {
+                    Some((guard, planner.planned(mapped, grammar, encoded)))
+                } else {
+                    guard.finish(Err(ApiError::shutting_down()));
+                    None
+                }
+            },
+            |(guard, result)| guard.finish(result),
+        )
     }
 
     /// The completion budget checked against the context, and the plan.

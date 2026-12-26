@@ -21,7 +21,7 @@ use crate::backend::{
     Backend, BackendError, EncodedPrompt, Generation, GenerationConfig, GenerationResult, Next, OutputSpec,
     TextListener,
 };
-use crate::frames::once_or_refused;
+use crate::frames::{once_or_refused, transition};
 use crate::report::EngineReport;
 use crate::signal::Signal;
 
@@ -570,9 +570,24 @@ struct Run {
 }
 
 impl Run {
-    /// Emits the next chunks or ends, and offers the following step.
-    fn step(mut self) {
-        let generation = self.generation.clone();
+    fn offer(self) {
+        let sink = Arc::clone(&self.generation.sink);
+        drop(sink.offer(transition(
+            move |ran| {
+                if ran {
+                    self.step()
+                } else {
+                    self.refuse();
+                    None
+                }
+            },
+            Self::offer,
+        )));
+    }
+
+    /// Emits the next chunks or ends. The finalizer offers any following step.
+    fn step(mut self) -> Option<Self> {
+        let generation = &self.generation;
         if self.index == 0 {
             for _ in 0..generation.prefill_quanta {
                 self.listener.prefilled();
@@ -581,20 +596,20 @@ impl Run {
         for _ in 0..generation.quantum {
             let cancelled = generation.is_cancelled();
             if cancelled || self.index == self.max_new_tokens {
-                return self.finish(false);
+                self.finish(false);
+                return None;
             }
             let Some(chunk) = generation.script.chunk(self.index) else {
                 let stop = generation.script.stop_token();
-                return self.finish(stop);
+                self.finish(stop);
+                return None;
             };
             generation.emitted.fetch_add(1, Ordering::AcqRel);
             self.index += 1;
             self.listener.text(&chunk);
             generation.signal.notify();
         }
-        drop(generation.sink.offer(once_or_refused(
-            move |ran| if ran { self.step() } else { self.refuse() },
-        )));
+        Some(self)
     }
 
     /// The lattice would not run the next step: the listener hears it failed.
@@ -648,10 +663,7 @@ impl Generation for ScriptedGeneration {
             index: 0,
             max_new_tokens,
         };
-        drop(
-            self.sink
-                .offer(once_or_refused(move |ran| if ran { run.step() } else { run.refuse() })),
-        );
+        run.offer();
     }
 
     fn cached_prompt_tokens(&self) -> usize {

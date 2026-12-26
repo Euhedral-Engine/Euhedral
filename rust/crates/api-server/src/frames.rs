@@ -69,3 +69,59 @@ impl Drop for Acknowledge {
         }
     }
 }
+
+/// Runs a step and transfers its result to the successor from the finalizer. A step dropped unrun receives false.
+pub(crate) fn transition<T, W, N>(work: W, next: N) -> FrameBox
+where
+    T: Send + 'static,
+    W: FnOnce(bool) -> Option<T> + Send + 'static,
+    N: FnOnce(T) + Send + 'static,
+{
+    let mut header = FrameHeader::new(0);
+    header.randomize_hash(SEEDS.fetch_add(1, Ordering::Relaxed));
+    TypedFrame::new(
+        header,
+        Transition {
+            work: Some(work),
+            ready: None,
+            next: Some(next),
+        },
+    )
+    .into_box()
+}
+
+struct Transition<T, W: FnOnce(bool) -> Option<T>, N> {
+    work: Option<W>,
+    ready: Option<T>,
+    next: Option<N>,
+}
+
+impl<T, W, N> Frame for Transition<T, W, N>
+where
+    T: Send + 'static,
+    W: FnOnce(bool) -> Option<T> + Send + 'static,
+    N: FnOnce(T) + Send + 'static,
+{
+    fn execute(&mut self, _: &mut FrameHeader) -> Result<(), FrameError> {
+        if let Some(work) = self.work.take() {
+            self.ready = work(true);
+        }
+        Ok(())
+    }
+
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        if let Some(ready) = frame.ready.take()
+            && let Some(next) = frame.next.take()
+        {
+            next(ready);
+        }
+    }
+}
+
+impl<T, W: FnOnce(bool) -> Option<T>, N> Drop for Transition<T, W, N> {
+    fn drop(&mut self) {
+        if let Some(work) = self.work.take() {
+            drop(work(false));
+        }
+    }
+}
