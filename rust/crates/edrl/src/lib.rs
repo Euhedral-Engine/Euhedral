@@ -42,10 +42,11 @@ pub use family::{DETECT_BYTES, ModelFamily};
 pub use flash::artifact::FlashArtifact;
 pub use flash::config::{
     ARCHITECTURE, AttentionConfig, FlashConfig, FlashLayerType, GdnConfig, HyperConnectionConfig, MoeConfig, MtpConfig,
-    NgramConfig, PleConfig, QsaConfig, TextConfig, VisionConfig,
+    NgramConfig, PleConfig, QsaConfig, Qwen4MoeStorage, TextConfig, VisionConfig,
 };
 pub use flash::header::{
-    ARCHITECTURE_QWEN4_EXP, DATA_ALIGNMENT, FLASH_HEADER_BYTES, FLASH_VERSION, FlashHeader, OBJECT_ALIGNMENT,
+    ARCHITECTURE_QWEN4_EXP, ARCHITECTURE_QWEN4_MOE, DATA_ALIGNMENT, FLASH_HEADER_BYTES, FLASH_VERSION, FlashHeader,
+    OBJECT_ALIGNMENT,
 };
 pub use flash::inventory::{ExpectedBank, ExpectedInventory, ExpectedTensor, InventoryReport, shard_name};
 pub use flash::metadata::{FlashMetadata, MetadataReader, MetadataValue};

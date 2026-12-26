@@ -61,6 +61,11 @@ impl FlashModelConfig {
     ///
     /// [`check_supported`]: FlashModelConfig::check_supported
     pub fn from_flash(flash: &FlashConfig) -> Result<Self, PlanError> {
+        if flash.qwen4_moe.is_some() {
+            return Err(PlanError::Unsupported(
+                "qwen4_moe requires Qwen4 text execution".to_owned(),
+            ));
+        }
         let sparse = flash
             .text
             .layer_types

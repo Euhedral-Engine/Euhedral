@@ -2,8 +2,8 @@ use std::ops::Range;
 
 use crate::error::EdrlError;
 use crate::flash::config::FlashConfig;
-use crate::flash::header::FLASH_HEADER_BYTES;
 use crate::flash::header::FlashHeader;
+use crate::flash::header::{ARCHITECTURE_QWEN4_MOE, FLASH_HEADER_BYTES};
 use crate::flash::inventory::{ExpectedInventory, InventoryReport};
 use crate::flash::metadata::FlashMetadata;
 use crate::flash::tables::FlashTables;
@@ -79,6 +79,11 @@ impl FlashArtifact {
             return Err(EdrlError::Truncated { what: "metadata" });
         }
         let config = FlashConfig::from_metadata(&FlashMetadata::decode(metadata)?)?;
+        if (header.architecture() == ARCHITECTURE_QWEN4_MOE) != config.qwen4_moe.is_some() {
+            return Err(EdrlError::invalid(
+                "the EDRL header and metadata name different architectures",
+            ));
+        }
         let tables = FlashTables::parse(tables, &header)?;
         let report = ExpectedInventory::from_config(&config)?.validate(&tables)?;
         Ok(FlashArtifact {

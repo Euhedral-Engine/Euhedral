@@ -85,6 +85,7 @@ pub fn family_name(family: ModelFamily) -> &'static str {
     match family {
         ModelFamily::DenseV2 => "dense",
         ModelFamily::FlashNextV3 => "flash-next",
+        ModelFamily::Qwen4MoeV3 => "qwen4-moe",
     }
 }
 

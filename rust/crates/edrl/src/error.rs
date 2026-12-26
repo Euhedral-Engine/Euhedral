@@ -118,8 +118,8 @@ pub enum EdrlError {
         "unsupported artifact version {found}: the dense reader takes version 2 and the Flash-Next reader version 3"
     )]
     UnsupportedVersion { found: u32 },
-    /// A version 3 file names an architecture other than `qwen4_exp`.
-    #[error("unsupported artifact architecture {found}: only qwen4_exp (1) is supported")]
+    /// A version 3 file names an unknown architecture.
+    #[error("unsupported artifact architecture {found}: expected qwen4_exp (1) or qwen4_moe (2)")]
     UnsupportedArchitecture { found: u32 },
     /// The tables do not hold the inventory the configuration implies.
     #[error("{}", describe(problems))]

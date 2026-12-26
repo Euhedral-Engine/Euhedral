@@ -1,5 +1,5 @@
 use crate::error::EdrlError;
-use crate::flash::header::{ARCHITECTURE_QWEN4_EXP, FLASH_VERSION};
+use crate::flash::header::{ARCHITECTURE_QWEN4_EXP, ARCHITECTURE_QWEN4_MOE, FLASH_VERSION};
 use crate::header::{COMPACT_VERSION, MAGIC};
 use crate::reader::Reader;
 
@@ -14,6 +14,8 @@ pub enum ModelFamily {
     /// Flash-Next (`qwen4_exp`, container version 3): read with [`FlashHeader`](crate::FlashHeader) and
     /// [`FlashArtifact`](crate::FlashArtifact).
     FlashNextV3,
+    /// Qwen4 MoE text (container version 3).
+    Qwen4MoeV3,
 }
 
 impl ModelFamily {
@@ -30,6 +32,7 @@ impl ModelFamily {
         match version {
             COMPACT_VERSION => Ok(ModelFamily::DenseV2),
             FLASH_VERSION if architecture == ARCHITECTURE_QWEN4_EXP => Ok(ModelFamily::FlashNextV3),
+            FLASH_VERSION if architecture == ARCHITECTURE_QWEN4_MOE => Ok(ModelFamily::Qwen4MoeV3),
             FLASH_VERSION => Err(EdrlError::UnsupportedArchitecture { found: architecture }),
             _ => Err(EdrlError::UnsupportedVersion { found: version }),
         }

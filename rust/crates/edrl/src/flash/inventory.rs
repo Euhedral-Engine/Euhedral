@@ -9,6 +9,7 @@ use crate::format::{TensorDataType, WeightFormat, WeightLayout};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedTensor {
     pub shape: Vec<u64>,
+    pub dtype: TensorDataType,
     pub format: WeightFormat,
     pub layout: WeightLayout,
     pub group: ComponentGroup,
@@ -51,6 +52,7 @@ fn mul(a: u64, b: u64) -> Result<u64, EdrlError> {
 }
 
 struct Builder {
+    qwen4_moe: bool,
     tensors: HashMap<String, ExpectedTensor>,
     banks: Vec<ExpectedBank>,
 }
@@ -61,6 +63,10 @@ impl Builder {
     }
 
     fn quant(&mut self, name: String, group: ComponentGroup, rows: u64, k: u64) {
+        if self.qwen4_moe {
+            self.add(name, group, &[rows, k]);
+            return;
+        }
         self.put(
             name,
             group,
@@ -71,8 +77,14 @@ impl Builder {
     }
 
     fn put(&mut self, name: String, group: ComponentGroup, shape: &[u64], format: WeightFormat, layout: WeightLayout) {
+        let dtype = match format {
+            WeightFormat::Fp8E4m3 => TensorDataType::Fp8E4m3,
+            WeightFormat::Fp32 => TensorDataType::Fp32,
+            _ => TensorDataType::Bf16,
+        };
         let expected = ExpectedTensor {
             shape: shape.to_vec(),
+            dtype,
             format,
             layout,
             group,
@@ -90,6 +102,7 @@ impl ExpectedInventory {
     pub fn from_config(config: &FlashConfig) -> Result<ExpectedInventory, EdrlError> {
         config.validate()?;
         let mut b = Builder {
+            qwen4_moe: config.qwen4_moe.is_some(),
             tensors: HashMap::new(),
             banks: Vec::new(),
         };
@@ -123,26 +136,28 @@ impl ExpectedInventory {
                 ngram_objects(&mut b, &format!("{prefix}/ple"), config, hidden, width)?;
             }
         }
-        for (layer, kind) in config.mtp.layer_types.iter().enumerate() {
-            let prefix = format!("mtp/layers/{layer}");
-            layer_objects(
-                &mut b,
-                &prefix,
-                layer,
-                config,
-                *kind,
-                ComponentGroup::Mtp,
-                Some(ComponentGroup::Mtp),
-            )?;
+        if !b.qwen4_moe {
+            for (layer, kind) in config.mtp.layer_types.iter().enumerate() {
+                let prefix = format!("mtp/layers/{layer}");
+                layer_objects(
+                    &mut b,
+                    &prefix,
+                    layer,
+                    config,
+                    *kind,
+                    ComponentGroup::Mtp,
+                    Some(ComponentGroup::Mtp),
+                )?;
+            }
+            if config.mtp.num_layers > 0 {
+                b.quant("mtp/fc_embedding".into(), ComponentGroup::Mtp, hidden, hidden);
+                b.quant("mtp/fc_hidden".into(), ComponentGroup::Mtp, hidden, hidden);
+                b.add("mtp/pre_fc_norm_embedding".into(), ComponentGroup::Mtp, &[hidden]);
+                b.add("mtp/pre_fc_norm_hidden".into(), ComponentGroup::Mtp, &[width]);
+                hyper_connection_mixer(&mut b, "mtp/hyper_connection_mixer", config, ComponentGroup::Mtp)?;
+            }
+            vision_objects(&mut b, config)?;
         }
-        if config.mtp.num_layers > 0 {
-            b.quant("mtp/fc_embedding".into(), ComponentGroup::Mtp, hidden, hidden);
-            b.quant("mtp/fc_hidden".into(), ComponentGroup::Mtp, hidden, hidden);
-            b.add("mtp/pre_fc_norm_embedding".into(), ComponentGroup::Mtp, &[hidden]);
-            b.add("mtp/pre_fc_norm_hidden".into(), ComponentGroup::Mtp, &[width]);
-            hyper_connection_mixer(&mut b, "mtp/hyper_connection_mixer", config, ComponentGroup::Mtp)?;
-        }
-        vision_objects(&mut b, config)?;
         Ok(ExpectedInventory {
             tensors: b.tensors,
             banks: b.banks,
@@ -179,11 +194,11 @@ impl ExpectedInventory {
                     expected: want.shape.clone(),
                 });
             }
-            if tensor.dtype != TensorDataType::Bf16 {
+            if tensor.dtype != want.dtype {
                 problems.push(InventoryProblem::DataType {
                     name: name.clone(),
                     found: tensor.dtype,
-                    expected: TensorDataType::Bf16,
+                    expected: want.dtype,
                 });
             }
             if (tensor.format, tensor.layout) != (want.format, want.layout) {
@@ -487,13 +502,18 @@ fn ngram_objects(
     let row_width = hidden / config.ngram.heads();
     // The configuration is validated: the shard rows are positive.
     let rows = config.ngram.shard_rows.unsigned_abs();
+    let (format, layout) = if b.qwen4_moe {
+        (WeightFormat::Fp8E4m3, WeightLayout::Fp8SharedScaleV1)
+    } else {
+        (WeightFormat::Nvfp4, WeightLayout::RowInterleavedNvfp4V1)
+    };
     for shard in 0..config.ngram.split_parts {
         b.put(
             format!("{prefix}/ngram/{}", shard_name(shard)),
             ComponentGroup::Ngram,
             &[rows, row_width],
-            WeightFormat::Nvfp4,
-            WeightLayout::RowInterleavedNvfp4V1,
+            format,
+            layout,
         );
     }
     Ok(())

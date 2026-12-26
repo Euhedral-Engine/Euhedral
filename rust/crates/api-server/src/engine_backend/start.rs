@@ -393,6 +393,9 @@ pub fn begin_start_with_images(
         return Err(StartError::Setup(problem));
     }
     let family = family_at(&settings.model.artifact)?;
+    if family == ModelFamily::Qwen4MoeV3 {
+        return Err(qwen4_not_supported());
+    }
     let section =
         read_artifact_section(&settings.model.artifact).map_err(|error| StartError::Tokenizer(error.to_string()))?;
     let tokenizer = checked_tokenizer(&section)?;
@@ -410,6 +413,7 @@ pub fn begin_start_with_images(
                 ready,
             })
         }
+        ModelFamily::Qwen4MoeV3 => return Err(qwen4_not_supported()),
         ModelFamily::FlashNextV3 => {
             let (owner, ready) = start_flash(settings, library, close_timeout);
             Pending::Flash(FlashPending {
@@ -423,6 +427,10 @@ pub fn begin_start_with_images(
         tokenizer,
         settings: settings.clone(),
     })
+}
+
+fn qwen4_not_supported() -> StartError {
+    StartError::Setup("qwen4_moe artifacts require Qwen4 text execution and tokenizer support".to_owned())
 }
 
 /// The tokenizer of `section`, once its chat template passes the fragment check and every control token the

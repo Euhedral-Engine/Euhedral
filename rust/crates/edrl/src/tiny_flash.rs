@@ -33,6 +33,7 @@ pub const TOKENIZER: TokenizerTexts<'static> = TokenizerTexts {
 /// second layer, one MTP layer and one vision block.
 pub fn tiny_config() -> FlashConfig {
     FlashConfig {
+        qwen4_moe: None,
         text: TextConfig {
             vocab_size: 32,
             hidden_size: 128,
