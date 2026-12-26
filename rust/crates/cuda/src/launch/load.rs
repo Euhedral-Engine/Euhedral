@@ -608,7 +608,7 @@ pub fn load(gpu: &Arc<CudaGpu>, sources: &KernelSources) -> Result<KernelTable, 
     // The architecture-specific modules need a compute capability 12.x device (block-scaled FP4 `mma.sync`) and a compiler
     // that lists its `sm_XYa` target; without either only those modules are unavailable, as in the native loader.
     let architecture_target = gpu.arch().0 == 12 && nvrtc.arch_specific_target_for(gpu.arch()).is_ok();
-    let (modules, timings) = compile_all(gpu, sources, architecture_target, None)?;
+    let (modules, timings) = compile_all(gpu, sources, architecture_target, sources.modules, None)?;
     resolve(gpu, sources, modules, timings, architecture_target)
 }
 
@@ -626,12 +626,22 @@ fn load_images(
         compiler: bundled_version(bundled).ok_or(ImageError::CompilerUnknown)?,
         target: target_name(gpu.arch()),
     };
+    let selection = verify_image_modules(images, &expected, architecture_target)?;
+    let (modules, timings) = compile_all(gpu, sources, architecture_target, selection, Some(images))?;
+    resolve(gpu, sources, modules, timings, architecture_target)
+}
+
+fn verify_image_modules(
+    images: &KernelImages,
+    expected: &Expected,
+    architecture_target: bool,
+) -> Result<ModuleSet, ImageError> {
+    let selection = ModuleSet::Complete;
     let needed = modules()
         .into_iter()
-        .filter(|module| module_gate(*module, ModuleSet::Complete, architecture_target).is_none());
-    images.verify(&expected, needed.map(Module::root))?;
-    let (modules, timings) = compile_all(gpu, sources, architecture_target, Some(images))?;
-    resolve(gpu, sources, modules, timings, architecture_target)
+        .filter(|module| module_gate(*module, selection, architecture_target).is_none());
+    images.verify(expected, needed.map(Module::root))?;
+    Ok(selection)
 }
 
 /// The table of the catalog's kernels in `modules`.
@@ -705,13 +715,9 @@ fn compile_all(
     gpu: &Arc<CudaGpu>,
     sources: &KernelSources,
     architecture_target: bool,
+    selection: ModuleSet,
     images: Option<&KernelImages>,
 ) -> Result<Compilations, LoadError> {
-    let selection = if images.is_some() {
-        ModuleSet::Complete
-    } else {
-        sources.modules
-    };
     on_compile_stack(sources.compile_stack, || -> Result<Compilations, LoadError> {
         let mut modules: Vec<(Module, Compiled)> = Vec::new();
         let mut timings = Vec::new();

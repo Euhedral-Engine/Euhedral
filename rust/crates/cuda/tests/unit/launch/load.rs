@@ -149,3 +149,43 @@ fn the_catalog_iterates_in_order_with_its_slots() {
     assert_eq!(table.iter().count(), KERNELS.len());
     assert!(table.iter().enumerate().all(|(index, (id, _))| id.index() == index));
 }
+
+#[test]
+fn a_prebuilt_catalog_requires_every_supported_trellis_module() {
+    use crate::launch::images::ImageManifest;
+
+    for (architecture_target, target) in [(false, "sm_90"), (true, "sm_120")] {
+        let expected = Expected {
+            digests: Digests {
+                sources: 1,
+                options: 2,
+                headers: 3,
+                nvrtc: 4,
+            },
+            compiler: (13, 1),
+            target: target.to_owned(),
+        };
+        for missing in [Module::Trellis, Module::TrellisFp8] {
+            let manifest = ImageManifest {
+                digests: expected.digests,
+                compiler: expected.compiler,
+                target: expected.target.clone(),
+                modules: modules()
+                    .into_iter()
+                    .filter(|module| *module != missing)
+                    .map(|module| (module.root().to_owned(), "module.cubin".to_owned()))
+                    .collect(),
+            };
+            let images = KernelImages::new(PathBuf::from("images"), manifest);
+            let selection = verify_image_modules(&images, &expected, architecture_target);
+            if missing == Module::Trellis || architecture_target {
+                assert!(matches!(
+                    selection,
+                    Err(ImageError::MissingModule { module }) if module == missing.root()
+                ));
+            } else {
+                assert!(matches!(selection, Ok(ModuleSet::Complete)));
+            }
+        }
+    }
+}

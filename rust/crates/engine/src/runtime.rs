@@ -1151,7 +1151,7 @@ impl EngineRuntime {
         close_timeout: Option<Duration>,
         composite: Composite,
     ) -> (RuntimeOwner, ReadyHandoff) {
-        Self::start_composite_with(settings, library, close_timeout, composite, None)
+        Self::start_composite_with(settings, library, close_timeout, composite, None, build_core)
     }
 
     /// [`start_composite`](EngineRuntime::start_composite) loading prebuilt kernel images instead of compiling the
@@ -1164,7 +1164,7 @@ impl EngineRuntime {
         composite: Composite,
         images: Option<KernelImages>,
     ) -> (RuntimeOwner, ReadyHandoff) {
-        Self::start_composite_with(settings, library, close_timeout, composite, images)
+        Self::start_composite_with(settings, library, close_timeout, composite, images, build_core)
     }
 
     fn start_composite_with(
@@ -1173,6 +1173,7 @@ impl EngineRuntime {
         close_timeout: Option<Duration>,
         composite: Composite,
         images: Option<KernelImages>,
+        build: CoreBuilder,
     ) -> (RuntimeOwner, ReadyHandoff) {
         let composite = if composite.is_empty() {
             Composite::default()
@@ -1187,7 +1188,7 @@ impl EngineRuntime {
             }
         };
         let ready = Handoff::new();
-        match build_core(
+        match build(
             settings,
             library,
             close_timeout,
@@ -1584,7 +1585,16 @@ pub(crate) fn build_flash(
     library_path: &Path,
     close_timeout: Option<Duration>,
 ) -> Result<Arc<Core>, EngineError> {
-    build_core(
+    build_flash_with(settings, library_path, close_timeout, build_core)
+}
+
+fn build_flash_with(
+    settings: &Settings,
+    library_path: &Path,
+    close_timeout: Option<Duration>,
+    build: CoreBuilder,
+) -> Result<Arc<Core>, EngineError> {
+    build(
         settings,
         library_path,
         close_timeout,
@@ -1593,6 +1603,15 @@ pub(crate) fn build_flash(
         ModuleSet::Flash,
     )
 }
+
+type CoreBuilder = fn(
+    &Settings,
+    &Path,
+    Option<Duration>,
+    &Composite,
+    Option<KernelImages>,
+    ModuleSet,
+) -> Result<Arc<Core>, EngineError>;
 
 /// Builds the core and holds each file the composite serves.
 fn build_core(

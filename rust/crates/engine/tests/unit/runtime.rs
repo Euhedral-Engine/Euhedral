@@ -487,3 +487,36 @@ fn a_forced_close_with_a_read_in_flight_marks_the_disk_stuck_and_one_without_doe
 
 #[path = "runtime/overlap.rs"]
 mod overlap;
+
+#[test]
+fn dense_start_requests_all_source_modules() {
+    let (_, ready) = EngineRuntime::start_composite_with(
+        &host_settings(),
+        Path::new("unused"),
+        None,
+        Composite::default(),
+        None,
+        |_, _, _, _, images, modules| {
+            assert!(images.is_none());
+            assert!(matches!(modules, ModuleSet::Complete));
+            Err(EngineError::Runtime("build observed".into()))
+        },
+    );
+    assert!(matches!(ready.take(), Some(Err(EngineError::Runtime(message))) if message == "build observed"));
+}
+
+#[test]
+fn flash_build_requests_only_flash_source_modules() {
+    let result = build_flash_with(
+        &host_settings(),
+        Path::new("unused"),
+        None,
+        |_, _, _, composite, images, modules| {
+            assert!(composite.is_empty());
+            assert!(images.is_none());
+            assert!(matches!(modules, ModuleSet::Flash));
+            Err(EngineError::Runtime("build observed".into()))
+        },
+    );
+    assert!(matches!(result, Err(EngineError::Runtime(message)) if message == "build observed"));
+}
