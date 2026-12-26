@@ -268,10 +268,11 @@ impl FlashQuantum {
         let record = encode_input_record(&self.tokens, u64::from(self.placement.start()));
         let mut loan = pool.acquire(record.len())?;
         loan.buffer_mut().as_mut_slice()[..record.len()].copy_from_slice(&record);
-        // SAFETY: the loan is held by the quantum, which is dropped only after its device work retired, and nothing
-        // writes it again.
-        unsafe { kernels.copy_upload_to_device(self.slot(BufferSlot::TokenIds), loan.buffer(), 0, record.len()) }?;
-        self.staging = Some(loan);
+        let destination = self.slot(BufferSlot::TokenIds);
+        // Keep the source even when the upload reports an error after enqueueing.
+        let loan = self.staging.insert(loan);
+        // SAFETY: the quantum retains the source through its preparation fence and nothing writes it again.
+        unsafe { kernels.copy_upload_to_device(destination, loan.buffer(), 0, record.len()) }?;
         self.uploaded = true;
         self.prepared = None;
         Ok(())

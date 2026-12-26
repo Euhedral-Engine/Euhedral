@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use euhedral_graph::Marker;
 use euhedral_inference_cuda::types::RecurrenceRecord;
 use euhedral_inference_cuda::{CudaError, CudaLibrary, DeviceBuffer, DevicePtr, KernelOps};
 use euhedral_inference_model::flash::buffers::Carver;
@@ -192,6 +193,8 @@ pub(super) struct Choices {
 #[derive(Debug)]
 pub struct Repaired {
     pub(super) id: u64,
+    pub(super) marker: Marker,
+    pub(super) confirmed: bool,
     pub(super) result: Result<(u32, Box<[i32]>), String>,
 }
 

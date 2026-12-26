@@ -63,6 +63,10 @@ pub trait Stepper: Send + 'static {
     fn commit(&mut self, next_context: &[i32]) -> Result<(), String>;
     /// Drops what a failed or cancelled quantum reserved.
     fn discard(&mut self);
+    /// Proves outstanding external submissions have stopped before shutdown releases their memory.
+    fn drain_external_at_shutdown(&mut self) -> bool {
+        true
+    }
 }
 
 /// What the owner is told about a quantum.
@@ -175,6 +179,10 @@ pub struct FlashOwner<S: Stepper> {
 }
 
 impl<S: Stepper> FlashOwner<S> {
+    pub(super) fn drain_external_at_shutdown(&mut self) -> bool {
+        self.stepper.drain_external_at_shutdown()
+    }
+
     pub fn new(stepper: S, inbox: Consumer<Message, Single>, limits: Limits) -> Self {
         Self {
             stepper,

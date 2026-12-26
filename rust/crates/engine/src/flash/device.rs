@@ -16,11 +16,12 @@
 
 use std::convert::Infallible;
 use std::fmt::{self, Debug, Display, Formatter};
-use std::mem::size_of;
+use std::mem::{forget, size_of};
 use std::sync::Arc;
 use std::time::Instant;
 
-use euhedral_graph::{LaneId, QuantumOutcome};
+use euhedral_gpu::Gpu;
+use euhedral_graph::{LaneId, Marker, QuantumOutcome};
 use euhedral_inference_cuda::{DeviceBuffer, SubmitMode};
 
 use super::FlashError;
@@ -92,10 +93,54 @@ struct InFlight {
     _retained: KvRetained,
 }
 
+/// Owner-lane work whose logical request failed before external retirement was established.
+struct Unsettled<T> {
+    marker: Option<Marker>,
+    held: Option<T>,
+}
+
+impl<T> Unsettled<T> {
+    fn new(marker: Option<Marker>, held: T) -> Self {
+        Self {
+            marker,
+            held: Some(held),
+        }
+    }
+
+    fn after_submit_error(entered: bool, replacement: impl FnOnce() -> Option<Marker>, held: T) -> Option<Self> {
+        entered.then(|| Self::new(replacement(), held))
+    }
+
+    fn reap(slot: &mut Option<Self>, confirm: impl FnOnce(Marker) -> bool) -> bool {
+        if slot.as_ref().and_then(|held| held.marker).is_some_and(confirm)
+            && let Some(mut held) = slot.take()
+        {
+            drop(held.held.take());
+            return true;
+        }
+        false
+    }
+}
+
+impl<T> Drop for Unsettled<T> {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            // The owner disappeared without a device completion proof. Never recycle these sources.
+            forget(held);
+        }
+    }
+}
+
+struct PreparedHold {
+    _retained: KvRetained,
+    _quantum: Option<Box<FlashQuantum>>,
+}
+
 struct Verifier {
     selection: Arc<Selection>,
     checkpoint: Arc<Checkpoint>,
     progress: Option<(Progress, CancelHandle)>,
+    repair_marker: Option<Marker>,
 }
 
 /// The separate allocation admitted for verifier state and the graph retirement destination.
@@ -129,6 +174,8 @@ pub struct DeviceStepper {
     flight: Option<InFlight>,
     verifier: Option<Verifier>,
     needs_reset: bool,
+    failed_preparation: Option<Unsettled<PreparedHold>>,
+    failed_repair: Option<Unsettled<InFlight>>,
     // Freed after the graphs and the state that address them.
     _logits: DeviceBuffer,
     _regions: DeviceBuffer,
@@ -267,6 +314,7 @@ impl DeviceStepper {
                 selection,
                 checkpoint,
                 progress: None,
+                repair_marker: None,
             })
         } else {
             None
@@ -292,6 +340,8 @@ impl DeviceStepper {
             flight: None,
             verifier,
             needs_reset: false,
+            failed_preparation: None,
+            failed_repair: None,
             _logits: logits,
             _regions: regions_buffer,
         };
@@ -327,9 +377,11 @@ impl DeviceStepper {
         let (state, fresh_context) = (&mut self.state, &self.fresh_context);
         let (workspace, config) = (&self.workspace, &self.config);
         let (selection, readback) = (&self.selection, &self.readback);
-        let (quantum, marker) = core
-            .lane_table()
-            .submit_ops(core.owner_lane(), false, |lane| {
+        let mut prepared = None;
+        let mut entered = false;
+        let submit = core.lane_table().submit_ops(core.owner_lane(), false, |lane| {
+            entered = true;
+            let work = (|| {
                 if step.fresh {
                     state.reset(lane, fresh_context).map_err(|error| error.to_string())?;
                 }
@@ -348,7 +400,7 @@ impl DeviceStepper {
                     (None, Score::Device) => Scoring::Device(Arc::clone(selection)),
                     (None, Score::Host) => Scoring::Host(Arc::clone(readback)),
                 };
-                let mut quantum = FlashQuantum::new(
+                let quantum = FlashQuantum::new(
                     step.tokens.clone(),
                     scoring,
                     Arc::new(placement),
@@ -361,6 +413,8 @@ impl DeviceStepper {
                     cancel.clone(),
                 )
                 .map_err(|error| error.to_string())?;
+                prepared = Some(quantum);
+                let quantum = prepared.as_mut().ok_or("missing prepared Flash quantum")?;
                 quantum.prepare(&core.pool, lane).map_err(|error| error.to_string())?;
                 let mut freed = Ok(());
                 core.released.drain(|buffer| {
@@ -368,20 +422,97 @@ impl DeviceStepper {
                         freed = Err(error.to_string());
                     }
                 });
-                freed.map(|()| quantum)
-            })
-            .map_err(|error| format!("preparing the quantum: {error}"))?;
-        let mut quantum = quantum;
+                freed
+            })();
+            Ok::<_, Infallible>(work)
+        });
+        let (result, marker) = match submit {
+            Ok(submitted) => submitted,
+            Err(error) => {
+                self.failed_preparation = Unsettled::after_submit_error(
+                    entered,
+                    || self.fence_after_owner_error(),
+                    PreparedHold {
+                        _retained: retained,
+                        _quantum: prepared.map(Box::new),
+                    },
+                );
+                self.needs_reset |= self.failed_preparation.is_some();
+                return Err(format!("preparing the quantum: {error}"));
+            }
+        };
+        let mut quantum = match (result, prepared) {
+            (Ok(()), Some(quantum)) => quantum,
+            (result, prepared) => {
+                self.fail_preparation(Some(marker), retained, prepared.map(Box::new));
+                return Err(result.err().unwrap_or_else(|| "missing prepared Flash quantum".into()));
+            }
+        };
         quantum.prepared_after(marker);
-        // Nothing depends on this quantum, and a held reference keeps it from retiring: let it go at once.
         let id = quantum.id();
-        let _ = self.step.start(quantum, &[]).map_err(|error| error.to_string())?;
+        if let Err((error, quantum)) = self.step.start(quantum, &[]) {
+            self.fail_preparation(Some(marker), retained, Some(quantum));
+            return Err(error.to_string());
+        }
         self.flight = Some(InFlight { _retained: retained });
         Ok(id)
     }
 
+    fn fence_after_owner_error(&self) -> Option<Marker> {
+        if self.core.gpu.poisoned().is_some() {
+            return None;
+        }
+        self.core
+            .lane_table()
+            .submit_ops(self.core.owner_lane(), false, |_| Ok::<_, Infallible>(()))
+            .ok()
+            .map(|(_, marker)| marker)
+    }
+
+    fn fail_preparation(&mut self, marker: Option<Marker>, retained: KvRetained, quantum: Option<Box<FlashQuantum>>) {
+        self.failed_preparation = Some(Unsettled::new(
+            marker,
+            PreparedHold {
+                _retained: retained,
+                _quantum: quantum,
+            },
+        ));
+        self.needs_reset = true;
+    }
+
+    fn reap_external_failure(&mut self) -> Result<(), String> {
+        let confirmed = |marker| self.core.tasks.confirmed(marker);
+        if Unsettled::reap(&mut self.failed_preparation, confirmed) {
+            self.state.discard();
+        }
+        if Unsettled::reap(&mut self.failed_repair, confirmed) {
+            self.abort_verification();
+        }
+        if self.failed_preparation.is_some() || self.failed_repair.is_some() {
+            return Err(if self.core.gpu.poisoned().is_some() {
+                "the Flash device is poisoned with owner work still retained"
+            } else {
+                "failed Flash owner work has not retired"
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    fn drain_owner_lane_at_shutdown(&mut self) -> bool {
+        if self.reap_external_failure().is_err() {
+            return false;
+        }
+        let Some(verifier) = &self.verifier else { return true };
+        verifier.progress.is_none()
+            || verifier
+                .repair_marker
+                .is_some_and(|marker| self.core.tasks.confirmed(marker))
+    }
+
     /// Begins an explicitly admitted attempt on a live sequence.
     pub fn begin_verification(&mut self, anchor: u32, proposed: u32, cancel: &CancelHandle) -> Result<(), String> {
+        self.reap_external_failure()?;
         let verifier = self
             .verifier
             .as_ref()
@@ -400,9 +531,7 @@ impl DeviceStepper {
             score: Score::Device,
             fresh: false,
         };
-        let id = self
-            .launch(&step, cancel, Some(staging))
-            .inspect_err(|_| self.abort_verification())?;
+        let id = self.launch(&step, cancel, Some(staging))?;
         if let Some(verifier) = self.verifier.as_mut() {
             verifier.progress = Some((Progress::Verifying { id, proposed }, cancel.clone()));
         }
@@ -449,19 +578,28 @@ impl DeviceStepper {
         let checkpoint = Arc::clone(&verifier.checkpoint);
         let core = &self.core;
         // A failed copy still needs a marker for any earlier copies in this submission.
+        let mut entered = false;
         let submitted = core.lane_table().submit_ops(core.owner_lane(), false, |lane| {
+            entered = true;
             Ok::<_, Infallible>(checkpoint.repair(lane).map_err(|error| error.to_string()))
         });
         let (queued, marker) = match submitted {
             Ok(submitted) => submitted,
             Err(error) => {
-                self.abort_verification();
+                self.failed_repair = self.flight.take().and_then(|flight| {
+                    Unsettled::after_submit_error(entered, || self.fence_after_owner_error(), flight)
+                });
+                if self.failed_repair.is_none() {
+                    self.abort_verification();
+                }
                 return Err(error.to_string());
             }
         };
         verifier.progress = Some((Progress::Repairing(verified.id), cancel.clone()));
+        verifier.repair_marker = Some(marker);
         let tasks = Arc::clone(&core.tasks);
         let check = Arc::clone(&tasks);
+        let copy_error = queued.as_ref().err().cloned();
         let task = transition(
             Kind::FlashPrefixRepair,
             0,
@@ -471,15 +609,22 @@ impl DeviceStepper {
                 let result = if confirmed == Some(true) {
                     queued.map(|()| (first, context))
                 } else {
-                    Err("verification prefix repair did not retire".into())
+                    queued.and(Err("verification prefix repair did not retire".into()))
                 };
                 notify(Repaired {
                     id: verified.id,
+                    marker,
+                    confirmed: confirmed == Some(true),
                     result,
                 });
             },
         );
-        tasks.after(marker, task);
+        if !tasks.after(marker, task) {
+            if let Some(flight) = self.flight.take() {
+                self.failed_repair = Some(Unsettled::new(Some(marker), flight));
+            }
+            return Err(copy_error.unwrap_or_else(|| "the verification repair retirement task was refused".into()));
+        }
         Ok(None)
     }
 
@@ -495,6 +640,18 @@ impl DeviceStepper {
             .filter(|(phase, _)| phase.repairing(repaired.id))
             .map(|(_, cancel)| cancel)
             .ok_or("repair retirement has no matching attempt")?;
+        if self.failed_repair.is_some() {
+            return Err("verification repair is already awaiting terminal retirement".into());
+        }
+        if !repaired.confirmed || self.core.gpu.poisoned().is_some() {
+            if let Some(flight) = self.flight.take() {
+                self.failed_repair = Some(Unsettled::new(Some(repaired.marker), flight));
+            }
+            return Err(repaired
+                .result
+                .err()
+                .unwrap_or_else(|| "verification prefix repair did not receive marker confirmation".into()));
+        }
         let result = if cancel.is_cancelled() {
             Err("verification repair was cancelled".into())
         } else {
@@ -523,6 +680,7 @@ impl DeviceStepper {
         self.flight = None;
         if let Some(verifier) = self.verifier.as_mut() {
             verifier.progress = None;
+            verifier.repair_marker = None;
         }
     }
 }
@@ -578,6 +736,7 @@ fn verified(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Verified {
 
 impl Stepper for DeviceStepper {
     fn begin(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String> {
+        self.reap_external_failure()?;
         if self
             .verifier
             .as_ref()
@@ -586,7 +745,7 @@ impl Stepper for DeviceStepper {
             return Err("a verification attempt still owns the sequence".into());
         }
         if self.needs_reset && !step.fresh {
-            return Err("the sequence needs a reset after an aborted verification".into());
+            return Err("the sequence needs a reset after failed owner-lane work".into());
         }
         self.flight = None;
         self.launch(step, cancel, None)?;
@@ -603,6 +762,7 @@ impl Stepper for DeviceStepper {
     }
 
     fn commit(&mut self, next_context: &[i32]) -> Result<(), String> {
+        self.reap_external_failure()?;
         if self
             .verifier
             .as_ref()
@@ -617,7 +777,14 @@ impl Stepper for DeviceStepper {
             .map_err(|error| error.to_string())
     }
 
+    fn drain_external_at_shutdown(&mut self) -> bool {
+        self.drain_owner_lane_at_shutdown()
+    }
+
     fn discard(&mut self) {
+        if self.failed_preparation.is_some() || self.failed_repair.is_some() {
+            return;
+        }
         if !self
             .verifier
             .as_ref()
@@ -628,3 +795,7 @@ impl Stepper for DeviceStepper {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/device_retirement.rs"]
+mod retirement_tests;

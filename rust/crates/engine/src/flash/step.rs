@@ -327,21 +327,27 @@ impl FlashStep {
 
     /// Starts `quantum`, whose input record the owner has prepared, on the graph of its bucket, behind `after` (the
     /// quantum before it on the workspace, until it retires).
-    pub fn start(&self, quantum: FlashQuantum, after: &[&Started]) -> Result<Started, StepError> {
-        let entry = match graph_index(&self.buckets, quantum.rows(), quantum.verifies())? {
-            GraphIndex::Ordinary(index) => self.graphs.get(index),
-            GraphIndex::Verification => self.verifier.as_ref(),
-        }
-        .ok_or_else(|| {
-            FlashError::refused(
-                OP,
-                format!(
-                    "no Flash graph for {} rows with verification={}",
-                    quantum.rows(),
-                    quantum.verifies(),
-                ),
-            )
-        })?;
+    pub fn start(&self, quantum: FlashQuantum, after: &[&Started]) -> Result<Started, (StepError, Box<FlashQuantum>)> {
+        let entry = graph_index(&self.buckets, quantum.rows(), quantum.verifies()).and_then(|index| {
+            match index {
+                GraphIndex::Ordinary(index) => self.graphs.get(index),
+                GraphIndex::Verification => self.verifier.as_ref(),
+            }
+            .ok_or_else(|| {
+                FlashError::refused(
+                    OP,
+                    format!(
+                        "no Flash graph for {} rows with verification={}",
+                        quantum.rows(),
+                        quantum.verifies(),
+                    ),
+                )
+            })
+        });
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return Err((error.into(), Box::new(quantum))),
+        };
         let serial = quantum.id();
         let predecessors: SmallVec<[Predecessor<'_>; 4]> = after
             .iter()
@@ -361,7 +367,7 @@ impl FlashStep {
         let reference = entry
             .graph
             .start(quantum, external, None)
-            .map_err(|refused| refused.error)?;
+            .map_err(|refused| (refused.error.into(), Box::new(refused.quantum)))?;
         Ok(Started {
             serial,
             reference,
