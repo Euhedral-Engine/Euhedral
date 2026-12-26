@@ -221,21 +221,35 @@ pub(crate) fn read_region(
     let length = (range.end - range.start) as usize;
     let path = path.to_path_buf();
     let done = Box::new(move |done: IoDone| -> FrameBox {
-        step(Kind::Startup, 0, move || {
-            let failed = |error: io::Error| EngineError::io(format!("reading the {what} of {}", path.display()), error);
-            then(match done.result {
-                Ok(read) if read == length => {
-                    let mut bytes = done.buf.bytes;
-                    bytes.truncate(read);
-                    Ok(bytes)
-                }
-                Ok(read) => Err(failed(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("{read} of {length} bytes arrived"),
-                ))),
-                Err(error) => Err(failed(error)),
-            });
-        })
+        transition(
+            Kind::Startup,
+            0,
+            (Some(done), path),
+            move |(done, path)| {
+                let done = done.take()?;
+                let failed =
+                    |error: io::Error| EngineError::io(format!("reading the {what} of {}", path.display()), error);
+                Some(match done.result {
+                    Ok(read) if read == length => {
+                        let mut bytes = done.buf.bytes;
+                        bytes.truncate(read);
+                        Ok(bytes)
+                    }
+                    Ok(read) => Err(failed(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("{read} of {length} bytes arrived"),
+                    ))),
+                    Err(error) => Err(failed(error)),
+                })
+            },
+            move |_, read| {
+                then(read.flatten().unwrap_or_else(|| {
+                    Err(EngineError::Runtime(format!(
+                        "the artifact's {what} read completion did not run"
+                    )))
+                }));
+            },
+        )
         .into_box()
     });
     let buf = IoBuf {
@@ -285,13 +299,31 @@ fn open_index(
     let core = Arc::clone(&startup.core);
     let named = path.clone();
     let then = Box::new(move |opened: io::Result<OwnedFile>| -> FrameBox {
-        step(Kind::Startup, 0, move || match opened {
-            Ok(file) => indexed(startup, path, file, with_metadata, next),
-            Err(error) => {
-                let what = format!("opening the artifact {}", path.display());
-                startup.fail(EngineError::io(what, error));
-            }
-        })
+        transition(
+            Kind::Startup,
+            0,
+            (startup, path, Some(opened)),
+            |(startup, path, opened)| {
+                opened.take().map(|opened| {
+                    let (file, length) = size_opened(&startup.core.guards, path, opened)?;
+                    let probe = ReadPlan::probe(length).map_err(|error| EngineError::artifact(path, error))?;
+                    let (Some(header), Some(footer)) =
+                        (probe.range(Region::Header), probe.range(Region::TokenizerFooter))
+                    else {
+                        return Err(EngineError::Runtime("the read plan names no header".to_string()));
+                    };
+                    Ok((file, length, header, footer))
+                })
+            },
+            move |(startup, path, _), opened| match opened.flatten() {
+                Some(Ok(checked)) => indexed(startup, path, checked, with_metadata, next),
+                Some(Err(error)) => startup.fail(error),
+                None => startup.fail(EngineError::Runtime(format!(
+                    "opening {} did not finish",
+                    path.display()
+                ))),
+            },
+        )
         .into_box()
     });
     let _ = core.io.open_path(&named, OpenSpec::default(), then);
@@ -333,33 +365,27 @@ pub(crate) fn open_artifact(guards: &[ArtifactGuard], path: &Path) -> Result<Art
     .map_err(|error| EngineError::io(format!("opening {}", path.display()), error))
 }
 
-/// Reads the header and the footer, then the metadata and the table they locate.
+pub(crate) fn size_opened(
+    guards: &[ArtifactGuard],
+    path: &Path,
+    opened: io::Result<OwnedFile>,
+) -> Result<(Arc<OwnedFile>, u64), EngineError> {
+    let file = opened.map_err(|error| EngineError::io(format!("opening the artifact {}", path.display()), error))?;
+    let (identity, file) = admitted(guards, path, file);
+    identity?;
+    let (length, file) = file_len(file);
+    let length = length.map_err(|error| EngineError::io(format!("measuring {}", path.display()), error))?;
+    Ok((Arc::new(file), length))
+}
+
+/// Starts the index reads for the artifact's admitted file.
 fn indexed(
     startup: Startup,
     path: PathBuf,
-    file: OwnedFile,
+    (file, length, header_range, footer_range): (Arc<OwnedFile>, u64, Range<u64>, Range<u64>),
     with_metadata: bool,
     next: impl FnOnce(Startup, Indexed) + Send + 'static,
 ) {
-    // The open went by the name: it must have found the file the engine holds.
-    let (admitted, file) = admitted(&startup.core.guards, &path, file);
-    if let Err(error) = admitted {
-        return startup.fail(error.into());
-    }
-    let (length, file) = file_len(file);
-    let length = match length {
-        Ok(length) => length,
-        Err(error) => return startup.fail(EngineError::io(format!("measuring {}", path.display()), error)),
-    };
-    let file = Arc::new(file);
-    let probe = match ReadPlan::probe(length) {
-        Ok(probe) => probe,
-        Err(error) => return startup.fail(EngineError::artifact(&path, error)),
-    };
-    let (Some(header_range), Some(footer_range)) = (probe.range(Region::Header), probe.range(Region::TokenizerFooter))
-    else {
-        return startup.fail(EngineError::Runtime("the read plan names no header".to_string()));
-    };
     let handle = Arc::clone(&file);
     let named = path.clone();
     read_range(
@@ -568,13 +594,25 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
         let length = (range.end - range.start) as usize;
         let arrival = Arrival::new(&reads, part);
         let then = Box::new(move |done: IoDone| -> FrameBox {
-            step(Kind::Segments, part, move || {
-                arrival.arrive(done.result.map(|read| {
-                    let mut bytes = done.buf.bytes;
-                    bytes.truncate(read);
-                    bytes
-                }));
-            })
+            transition(
+                Kind::Segments,
+                part,
+                (arrival, Some(done)),
+                |(_, done)| {
+                    done.take().map(|done| {
+                        done.result.map(|read| {
+                            let mut bytes = done.buf.bytes;
+                            bytes.truncate(read);
+                            bytes
+                        })
+                    })
+                },
+                |(arrival, _), bytes| {
+                    if let Some(bytes) = bytes.flatten() {
+                        arrival.arrive(bytes);
+                    }
+                },
+            )
             .into_box()
         });
         let buf = IoBuf {

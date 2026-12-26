@@ -37,7 +37,7 @@ use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_lau
 use super::ple::{FileShard, NgramRows, ShardBytes};
 use super::start::{check_settings, family_of};
 use crate::error::EngineError;
-use crate::frames::{Kind, step};
+use crate::frames::{Kind, step, transition};
 use crate::residency::expert_cache::{
     CacheConfig, CacheError, CopyLane, DeviceSlots, ExpertCache, Frames, RuntimeLanes,
 };
@@ -393,42 +393,40 @@ fn open(boot: Boot) {
     let path = core.settings.model.artifact.clone();
     let named = path.clone();
     let then = Box::new(move |opened: io::Result<OwnedFile>| -> FrameBox {
-        step(Kind::Startup, 0, move || match opened {
-            Ok(file) => index(boot, path, file),
-            Err(error) => {
-                let what = format!("opening the artifact {}", path.display());
-                boot.fail(EngineError::io(what, error));
-            }
-        })
+        transition(
+            Kind::Startup,
+            0,
+            (boot, path, Some(opened)),
+            |(boot, path, opened)| {
+                opened.take().map(|opened| {
+                    let (file, length) = startup::size_opened(&boot.core.guards, path, opened)?;
+                    let probe = ReadPlan::probe_flash(length).map_err(|error| EngineError::artifact(path, error))?;
+                    let ranges = probe
+                        .reads()
+                        .iter()
+                        .zip(["header", "footer"])
+                        .map(|(planned, what)| (planned.range.clone(), what))
+                        .collect();
+                    Ok((file, length, ranges))
+                })
+            },
+            move |(boot, path, _), opened| match opened.flatten() {
+                Some(Ok((file, length, ranges))) => index(boot, path, file, length, ranges),
+                Some(Err(error)) => boot.fail(error),
+                None => boot.fail(EngineError::Runtime(format!(
+                    "opening {} did not finish",
+                    path.display()
+                ))),
+            },
+        )
         .into_box()
     });
     let _ = core.io.open_path(&named, OpenSpec::default(), then);
 }
 
-/// Reads the header and the footer, then the metadata, tables and tokenizer they locate, and parses them.
-fn index(boot: Boot, path: PathBuf, file: OwnedFile) {
-    // The open went by the name: it must have found the file the engine holds.
-    let (admitted, file) = startup::admitted(&boot.core.guards, &path, file);
-    if let Err(error) = admitted {
-        return boot.fail(error.into());
-    }
-    let (length, file) = startup::file_len(file);
-    let length = match length {
-        Ok(length) => length,
-        Err(error) => return boot.fail(EngineError::io(format!("measuring {}", path.display()), error)),
-    };
-    let file = Arc::new(file);
+/// Starts the index reads for the admitted Flash artifact.
+fn index(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, ranges: Vec<(Range<u64>, &'static str)>) {
     let core = Arc::clone(&boot.core);
-    let probe = match ReadPlan::probe_flash(length) {
-        Ok(probe) => probe,
-        Err(error) => return boot.fail(EngineError::artifact(&path, error)),
-    };
-    let ranges = probe
-        .reads()
-        .iter()
-        .zip(["header", "footer"])
-        .map(|(planned, what)| (planned.range.clone(), what))
-        .collect();
     let (named, handle) = (path.clone(), Arc::clone(&file));
     let heads: Reads = Box::new(move |read| match read {
         Ok(read) => locate(boot, named, handle, length, read),
