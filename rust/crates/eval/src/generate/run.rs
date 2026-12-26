@@ -176,6 +176,7 @@ impl Drop for State {
 
 /// The run. See the module documentation.
 struct Generation {
+    host: Arc<HostRuntime>,
     options: Options,
     state: ClaimCell<State>,
     inbox: Producer<Record, Multi>,
@@ -201,6 +202,7 @@ pub fn start(
     };
     let queue = MpscQueue::<Record>::new(INBOX_CHUNK);
     let generation = Arc::new(Generation {
+        host: Arc::clone(host),
         state: ClaimCell::new(State {
             engine: Some(engine),
             writer: Some(writer),
@@ -242,25 +244,49 @@ impl Generation {
                 return;
             };
             self.pending.swap(false, Ordering::SeqCst);
-            claim.turn(self);
+            let append = claim.turn(self);
             claim.release_seq_cst();
+            if let Some((writer, sequence)) = append {
+                self.append(writer, sequence);
+            }
             if !self.pending.load(Ordering::SeqCst) {
                 return;
             }
         }
+    }
+    fn append(self: &Arc<Self>, writer: Writer, sequence: Sequence) {
+        let next = Arc::clone(self);
+        let answer = sequence.tokens.len() - sequence.prompt;
+        drop(self.host.spawn_unordered(move |ran| {
+            if ran {
+                writer.append(
+                    sequence,
+                    Box::new(move |writer, result| {
+                        next.post(Record::Written { writer, result, answer });
+                    }),
+                );
+            } else {
+                next.post(Record::Written {
+                    writer,
+                    result: Err(io::Error::other("the host runtime did not run the corpus append")),
+                    answer,
+                });
+            }
+        }));
     }
 }
 
 impl State {
     /// Takes in the records, hands a finished answer to the writer, starts prompts on the free lanes and ends the run
     /// when it is over.
-    fn turn(&mut self, this: &Arc<Generation>) {
+    fn turn(&mut self, this: &Arc<Generation>) -> Option<(Writer, Sequence)> {
         while let Some(record) = self.inbox.poll() {
             self.take(record);
         }
-        self.write_next(this);
+        let append = self.take_append();
         self.start_prompts(this);
         self.settle();
+        append
     }
 
     fn take(&mut self, record: Record) {
@@ -364,25 +390,18 @@ impl State {
         });
     }
 
-    /// Starts the append of the oldest finished answer, if the writer is free.
-    fn write_next(&mut self, this: &Arc<Generation>) {
+    /// Reserves the writer and its oldest finished answer for an append after the claim is released.
+    fn take_append(&mut self) -> Option<(Writer, Sequence)> {
         if self.writing {
-            return;
+            return None;
         }
-        let Some(writer) = self.writer.take() else {
-            return;
-        };
+        let writer = self.writer.take()?;
         let Some(sequence) = self.ready.pop_front() else {
             self.writer = Some(writer);
-            return;
+            return None;
         };
-        let answer = sequence.tokens.len() - sequence.prompt;
-        let next = Arc::clone(this);
         self.writing = true;
-        writer.append(
-            sequence,
-            Box::new(move |writer, result| next.post(Record::Written { writer, result, answer })),
-        );
+        Some((writer, sequence))
     }
 
     /// Starts prompts while a lane is free.

@@ -229,15 +229,14 @@ impl SafetensorsWriter {
             &part,
             spec,
             Box::new(move |opened| {
-                step(Kind::Resolve, move || {
-                    let Some(writing) = waiting.take() else {
-                        return;
-                    };
-                    match opened {
+                follow(
+                    Kind::Resolve,
+                    move || Some((waiting.take()?, opened)),
+                    move |(writing, opened)| match opened {
                         Ok(file) => writing.begin(file, head),
                         Err(error) => writing.end(Err(CheckpointError::io(format!("cannot create {context}"), error))),
-                    }
-                })
+                    },
+                )
             }),
         )
         .map_err(|refused| {

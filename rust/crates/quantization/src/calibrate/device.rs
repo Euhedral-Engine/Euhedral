@@ -39,7 +39,7 @@ use euhedral_memory::{LocationId, LocationKind, LocationSpec, OwnerSpec, Planner
 use super::draft_ids::check_draft_ids;
 use super::driver::{Once, Then, end, single};
 use super::embedding;
-use super::files::{Region, resume, save, write_checkpoint};
+use super::files::{Region, from_file, resume, save, write_checkpoint};
 use super::heads::{run as run_heads, run_trellis};
 use super::hessians::HessianSet;
 use super::manifest::{HEADS_DIRECTORY, Ledger, MANIFEST_FILE, Manifest, RESUME_FILE};
@@ -773,14 +773,10 @@ fn begin(inner: Arc<Inner>, layers: usize, then: Once<usize>) {
         &io,
         &path,
         Box::new(move |opened| {
-            match opened {
-                Err(error) => end(&then, Err(CalibrateError::failed("the resume file", error))),
-                Ok(file) => {
-                    opening.resume.send(file.clone());
-                    resume_or_embed(opening, &file, layers, then);
-                }
-            }
-            idle()
+            from_file(opened, then, "the resume file", Ok, move |file, then| {
+                opening.resume.send(file.clone());
+                resume_or_embed(opening, &file, layers, then);
+            })
         }),
     );
     if let Err(error) = opened {

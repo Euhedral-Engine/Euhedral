@@ -9,7 +9,7 @@ use euhedral_io::{AsyncIo, IoBuf, IoDone, OwnedFile};
 use super::AssembleError;
 use crate::checkpoint::CheckpointError;
 use crate::checkpoint::io::submit_error;
-use crate::step::{Kind, step};
+use crate::step::{Kind, follow};
 
 /// What follows a chunk read: the buffer, holding exactly the chunk, or why it could not be read.
 pub(crate) type Chunk = Box<dyn FnOnce(Result<Vec<u8>, AssembleError>) + Send>;
@@ -37,17 +37,21 @@ pub(crate) fn read_chunk(
             filled: 0,
         },
         Box::new(move |done: IoDone| {
-            step(Kind::Resolve, move || {
-                let _open = file;
-                then(match done.result {
-                    Ok(moved) if moved == length => Ok(done.buf.bytes),
-                    Ok(moved) => Err(CheckpointError::Format(format!(
-                        "{context}: the file ends after {moved} of {length} bytes"
-                    ))
-                    .into()),
-                    Err(error) => Err(CheckpointError::io(format!("cannot read {context}"), error).into()),
-                });
-            })
+            follow(
+                Kind::Resolve,
+                move || {
+                    let result = match done.result {
+                        Ok(moved) if moved == length => Ok(done.buf.bytes),
+                        Ok(moved) => Err(CheckpointError::Format(format!(
+                            "{context}: the file ends after {moved} of {length} bytes"
+                        ))
+                        .into()),
+                        Err(error) => Err(CheckpointError::io(format!("cannot read {context}"), error).into()),
+                    };
+                    Some((file, result))
+                },
+                move |(_open, result)| then(result),
+            )
         }),
     )
     .map_err(|refused| submit_error(&failed, refused.into_error()).into())

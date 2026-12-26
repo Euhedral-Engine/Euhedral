@@ -164,7 +164,7 @@ impl<T> Drop for FileWork<T> {
     }
 }
 
-fn from_file<T: Send + 'static, R: Send + 'static, P: Send + 'static>(
+pub(super) fn from_file<T: Send + 'static, R: Send + 'static, P: Send + 'static>(
     result: Result<R, ResumeError>,
     then: Once<T>,
     context: &'static str,

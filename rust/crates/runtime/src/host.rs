@@ -343,7 +343,7 @@ impl Drop for HostRuntime {
 /// and frames still held when it completes sent to `dead_letters`.
 fn pool_spec(partitions: usize, dead_letters: DeadLetterHandle) -> WorkPoolSpec<(), OnceFrame> {
     WorkPoolSpec::new(partitions, 0, Clock::wall(), |_recycler| {
-        FrameFactory::new(|id, ()| OnceFrame::ordered(id, |_| {}), |(), _frame| {})
+        FrameFactory::new(|id, ()| OnceFrame::unordered(id, |_| {}), |(), _frame| {})
     })
     .with_frame_capacity(0)
     .with_dead_letters(dead_letters)

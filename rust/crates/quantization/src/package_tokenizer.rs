@@ -671,34 +671,34 @@ impl Job {
                 io.file_len(
                     raw_file(&file),
                     Box::new(move |length| {
-                        let Some(job) = parked.take() else {
-                            return idle();
-                        };
-                        match length {
-                            Err(error) => job.fail(size_failure(error)),
-                            Ok(length) if length < HEADER_BYTES as u64 => {
-                                job.fail(PackageError::Format("artifact is truncated before the header"));
-                            }
-                            Ok(length) => {
-                                let io = Arc::clone(&job.io);
-                                let held_again = Arc::clone(&held);
-                                read_exact(
-                                    &io,
-                                    held,
-                                    0,
-                                    HEADER_BYTES,
-                                    Vec::new(),
-                                    Box::new(move |header| match header {
-                                        Err(error) => job.fail(PackageError::Io {
-                                            what: "cannot read the artifact's header",
-                                            source: error,
+                        follow(
+                            Kind::Resolve,
+                            move || Some((parked.take()?, length)),
+                            move |(job, length)| match length {
+                                Err(error) => job.fail(size_failure(error)),
+                                Ok(length) if length < HEADER_BYTES as u64 => {
+                                    job.fail(PackageError::Format("artifact is truncated before the header"));
+                                }
+                                Ok(length) => {
+                                    let io = Arc::clone(&job.io);
+                                    let held_again = Arc::clone(&held);
+                                    read_exact(
+                                        &io,
+                                        held,
+                                        0,
+                                        HEADER_BYTES,
+                                        Vec::new(),
+                                        Box::new(move |header| match header {
+                                            Err(error) => job.fail(PackageError::Io {
+                                                what: "cannot read the artifact's header",
+                                                source: error,
+                                            }),
+                                            Ok(header) => job.read_table(held_again, header, length, section),
                                         }),
-                                        Ok(header) => job.read_table(held_again, header, length, section),
-                                    }),
-                                );
-                            }
-                        }
-                        idle()
+                                    );
+                                }
+                            },
+                        )
                     }),
                 )
             },
@@ -821,14 +821,14 @@ impl Job {
                     raw,
                     0,
                     Box::new(move |cut| {
-                        let Some((job, source, target, part, out, section)) = parked.take() else {
-                            return idle();
-                        };
-                        match cut {
-                            Ok(()) => job.copy_content(source, target, part, out, content_end, section),
-                            Err(error) => job.fail_written(&written, failure(error)),
-                        }
-                        idle()
+                        follow(
+                            Kind::Resolve,
+                            move || Some((parked.take()?, cut)),
+                            move |((job, source, target, part, out, section), cut)| match cut {
+                                Ok(()) => job.copy_content(source, target, part, out, content_end, section),
+                                Err(error) => job.fail_written(&written, failure(error)),
+                            },
+                        )
                     }),
                 )
             },
@@ -867,17 +867,22 @@ impl Job {
                                 raw,
                                 content_end,
                                 Box::new(move |cut| {
-                                    let Some((mut job, target, artifact, section)) = parked.take() else {
-                                        return idle();
-                                    };
-                                    match cut {
-                                        Ok(()) => {
-                                            job.end.cut = true;
-                                            job.write_section(target, Written::InPlace(artifact), content_end, section);
-                                        }
-                                        Err(error) => job.fail(failure(error)),
-                                    }
-                                    idle()
+                                    follow(
+                                        Kind::Resolve,
+                                        move || Some((parked.take()?, cut)),
+                                        move |((mut job, target, artifact, section), cut)| match cut {
+                                            Ok(()) => {
+                                                job.end.cut = true;
+                                                job.write_section(
+                                                    target,
+                                                    Written::InPlace(artifact),
+                                                    content_end,
+                                                    section,
+                                                );
+                                            }
+                                            Err(error) => job.fail(failure(error)),
+                                        },
+                                    )
                                 }),
                             )
                         },

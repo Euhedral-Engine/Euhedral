@@ -144,12 +144,16 @@ pub fn write(
         &part,
         spec,
         Box::new(move |opened| {
-            step(Kind::Resolve, move || match opened {
-                Ok(file) => writing.start(file, head),
-                Err(error) => writing.end(Err(
-                    CheckpointError::io(format!("cannot create {context}"), error).into()
-                )),
-            })
+            follow(
+                Kind::Resolve,
+                move || Some((writing, opened)),
+                move |(writing, opened)| match opened {
+                    Ok(file) => writing.start(file, head),
+                    Err(error) => writing.end(Err(
+                        CheckpointError::io(format!("cannot create {context}"), error).into()
+                    )),
+                },
+            )
         }),
     )
     .map_err(|refused| submit_error(&out.display().to_string(), refused.into_error()).into())
@@ -253,17 +257,17 @@ impl Writing {
             raw,
             0,
             Box::new(move |emptied| {
-                step(Kind::Resolve, move || {
-                    if let Some(writing) = waiting.take() {
-                        match emptied {
-                            Ok(()) => writing.begin(head),
-                            Err(error) => {
-                                let context = format!("cannot empty {}", writing.part.display());
-                                writing.fail(CheckpointError::io(context, error).into());
-                            }
+                follow(
+                    Kind::Resolve,
+                    move || Some((waiting.take()?, emptied)),
+                    move |(writing, emptied)| match emptied {
+                        Ok(()) => writing.begin(head),
+                        Err(error) => {
+                            let context = format!("cannot empty {}", writing.part.display());
+                            writing.fail(CheckpointError::io(context, error).into());
                         }
-                    }
-                })
+                    },
+                )
             }),
         );
         if let Err(refused) = started
