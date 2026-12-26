@@ -18,7 +18,7 @@ flowchart TB
 
 | Resource or state | Owner and ordering rule |
 |---|---|
-| Request admission and answers | The admission inbox preserves waiting-request order. Each answer owns its commands and terminal response. Effects leave the owner after the claim is released. |
+| Request admission and answers | The admission inbox preserves waiting-request order. Each answer owns its commands and terminal response. It cancels the generation while holding the claim so closing cannot overtake cancellation. Other effects leave after the claim is released. |
 | Workspace and pass assembly | The workspace owner tracks users of each slot. Each sequence uses a fixed slot. Independent slots can have work in flight together. |
 | Persistent sequence state | The sequence owner controls the reserved, submitted, and committed frontiers. The sequence's ordered completion publishes results in admission order. |
 | Graphs, device buffers, and DMA loans | A frame or retirement parcel holds them through the last use. Device stream ordering governs device access. A confirmed completion governs host reuse and publication. |

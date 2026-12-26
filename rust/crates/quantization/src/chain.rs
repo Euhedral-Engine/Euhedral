@@ -9,7 +9,7 @@
 //! A chain that cannot arm its retirement ends at once, but the copies and launches it enqueued are still on the
 //! stream and write into its pinned staging. That staging must not go back to the shared pool where another lane could
 //! take it: the state is parked in the lane's [`Unsettled`], and the lane's next confirmed retirement (which the
-//! stream's order puts behind that work) releases it. At shutdown the lane waits for the stream first.
+//! stream's order puts behind that work) releases it. Shutdown quiesces the stream and quarantines unconfirmed state.
 
 use std::any::Any;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
@@ -112,7 +112,6 @@ pub(crate) trait ChainError: From<GpuError> + Send + 'static {
 #[derive(Default)]
 pub(crate) struct Unsettled {
     held: Vec<Box<dyn Any + Send>>,
-    lost_retirement: bool,
     #[cfg(feature = "test-hooks")]
     refuse_next: bool,
 }
@@ -125,7 +124,6 @@ impl Unsettled {
     /// Releases what is parked: the stream has retired everything enqueued before now.
     fn release(&mut self) {
         self.held.clear();
-        self.lost_retirement = false;
     }
 
     /// Makes the lane's next chain fail to arm its retirement.
@@ -144,26 +142,14 @@ impl Unsettled {
         self.held.len()
     }
 
-    /// For a shutdown: calls `before_wait` if anything is parked, then waits for the stream. A poisoned stream or a
-    /// lost retirement cannot establish a completion proof at shutdown; its state is quarantined on drop.
-    pub(crate) fn settle<Q: Stream>(&mut self, stream: &mut Q, before_wait: impl FnOnce()) {
-        let lost_retirement = self.lost_retirement;
-        self.settle_after(before_wait, || {
-            stream.quiesce();
-            !lost_retirement && stream.gpu().poisoned().is_none()
-        });
-    }
-
-    /// [`settle`](Self::settle) with the wait given as a call: `before_wait`, then `wait`, then the release, in that
-    /// order when anything is parked and the wait confirmed completion.
-    pub(crate) fn settle_after(&mut self, before_wait: impl FnOnce(), wait: impl FnOnce() -> bool) {
+    /// At shutdown, call `before_wait` and quiesce the stream if anything is parked. Quiescence supplies no
+    /// completion status, so parked state remains quarantined on drop.
+    pub(crate) fn settle<Q: Stream>(&self, stream: &mut Q, before_wait: impl FnOnce()) {
         if self.held.is_empty() {
             return;
         }
         before_wait();
-        if wait() {
-            self.release();
-        }
+        stream.quiesce();
     }
 }
 
@@ -410,7 +396,6 @@ fn resume<L, P, S, T, E, Q>(
     let confirmed = stream.confirm_retired(ticket);
     if poisoned {
         let error = confirmed.unwrap_or_else(|| GpuError::Invalid("the retirement has no completion proof".into()));
-        link.parts.unsettled().lost_retirement = true;
         return finish_unsettled(stream, link, error);
     }
     // The stream has run everything enqueued before this retirement, what an earlier failed arm left included.

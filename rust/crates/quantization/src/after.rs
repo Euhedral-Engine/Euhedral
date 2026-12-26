@@ -35,15 +35,18 @@ struct Waiting {
     lanes: Arc<LanePool>,
     held: Option<Held>,
     ready: Option<WaitOutcome>,
+    poisoned: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Frame for Waiting {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.ready = self.held.as_ref().map(|held| {
-            if self.lanes.reached(held.marker) {
-                WaitOutcome::Reached
-            } else {
+            // The timeline query can discover a fault and return the issued frontier.
+            let reached = self.lanes.reached(held.marker);
+            if (self.poisoned)() || self.lanes.is_dead() || !reached {
                 WaitOutcome::Dead
+            } else {
+                WaitOutcome::Reached
             }
         });
         Ok(())
@@ -105,28 +108,7 @@ impl AfterMarker {
         lanes: &Arc<LanePool>,
         partitions: usize,
     ) -> Result<Arc<AfterMarker>, WorkPoolError> {
-        let held = Arc::clone(lanes);
-        let check = health_check(gpu, lanes);
-        let spec = WorkPoolSpec::<Held, Waiting>::new(partitions, lanes.len(), Clock::wall(), move |_recycler| {
-            let lanes = Arc::clone(&held);
-            FrameFactory::without_origin(
-                move |id, held| {
-                    let mut header = FrameHeader::new(id);
-                    header.randomize_hash(id);
-                    TypedFrame::new(
-                        header,
-                        Waiting {
-                            lanes: Arc::clone(&lanes),
-                            held: Some(held),
-                            ready: None,
-                        },
-                    )
-                },
-                |held, frame| frame.parts_mut().1.held = Some(held),
-            )
-        })
-        .with_frame_capacity(0)
-        .with_readiness(move |_partition, _limit, _emit| check());
+        let spec = waiting_spec(gpu, lanes, partitions);
         WorkPool::attached(host.lattice(), spec).map(|pool| {
             Arc::new(AfterMarker {
                 pool,
@@ -159,6 +141,35 @@ impl AfterMarker {
         });
         self.pool.offer(partition, frame).is_ok()
     }
+}
+
+fn waiting_spec<G: Gpu>(gpu: &Arc<G>, lanes: &Arc<LanePool>, partitions: usize) -> WorkPoolSpec<Held, Waiting> {
+    let held = Arc::clone(lanes);
+    let check = health_check(gpu, lanes);
+    let gpu = Arc::clone(gpu);
+    let poisoned: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || gpu.poisoned().is_some());
+    WorkPoolSpec::<Held, Waiting>::new(partitions, lanes.len(), Clock::wall(), move |_recycler| {
+        let lanes = Arc::clone(&held);
+        let poisoned = Arc::clone(&poisoned);
+        FrameFactory::without_origin(
+            move |id, held| {
+                let mut header = FrameHeader::new(id);
+                header.randomize_hash(id);
+                TypedFrame::new(
+                    header,
+                    Waiting {
+                        lanes: Arc::clone(&lanes),
+                        held: Some(held),
+                        ready: None,
+                        poisoned: Arc::clone(&poisoned),
+                    },
+                )
+            },
+            |held, frame| frame.parts_mut().1.held = Some(held),
+        )
+    })
+    .with_frame_capacity(0)
+    .with_readiness(move |_partition, _limit, _emit| check())
 }
 
 #[cfg(test)]

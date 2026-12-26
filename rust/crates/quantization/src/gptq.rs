@@ -228,8 +228,7 @@ impl GptqLane {
     /// given up are freed in stream order first, and the error of that, if any, comes back with the parts. A [`Factor`]
     /// must not outlive its lane: when it is dropped after this, its memory is freed with the plain `cudaFree`.
     ///
-    /// State parked by a failed chain is released only after the stream has run its queued work. This is a shutdown
-    /// call, so it waits for the stream here; no frame calls it.
+    /// This shutdown call waits for the stream. State still parked without a confirmed retirement is quarantined.
     pub fn into_parts(mut self) -> (CudaStream, LaneHandles, Result<u64, GptqError>) {
         #[cfg(feature = "test-hooks")]
         let probe = self.parts.shutdown_probe.take();

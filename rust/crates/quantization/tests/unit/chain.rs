@@ -269,52 +269,8 @@ fn lane_stream() -> FakeStream {
     streams.remove(0)
 }
 
-/// Stamps the step at which it is dropped.
-struct Stamped(Arc<AtomicUsize>, Arc<AtomicUsize>);
-
-impl Drop for Stamped {
-    fn drop(&mut self) {
-        self.0
-            .store(self.1.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-    }
-}
-
 #[test]
-fn a_settle_calls_its_hook_then_waits_then_releases_the_state() {
-    let clock = Arc::new(AtomicUsize::new(0));
-    let (hook_at, wait_at, released_at) = (
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-    );
-    let mut unsettled = Unsettled::default();
-    unsettled.park(Box::new(Stamped(Arc::clone(&released_at), Arc::clone(&clock))));
-    let stamp = |at: &Arc<AtomicUsize>| {
-        let (at, clock) = (Arc::clone(at), Arc::clone(&clock));
-        move || at.store(clock.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst)
-    };
-
-    unsettled.settle_after(stamp(&hook_at), || {
-        stamp(&wait_at)();
-        true
-    });
-
-    let (hook, wait, released) = (
-        hook_at.load(Ordering::SeqCst),
-        wait_at.load(Ordering::SeqCst),
-        released_at.load(Ordering::SeqCst),
-    );
-    assert!(hook > 0 && wait > 0, "the hook and the wait each ran: {hook}, {wait}");
-    assert_eq!(
-        (hook, wait, released),
-        (1, 2, 3),
-        "the hook, then the wait, then the release of the state"
-    );
-    assert_eq!(unsettled.len(), 0);
-}
-
-#[test]
-fn a_settle_through_a_stream_runs_its_hook_and_releases_the_state() {
+fn a_shutdown_quarantines_parked_state_when_quiesce_has_no_completion_status() {
     let dropped = Arc::new(AtomicUsize::new(0));
     let mut unsettled = Unsettled::default();
     unsettled.park(Box::new(Probe(Arc::clone(&dropped))));
@@ -327,8 +283,9 @@ fn a_settle_through_a_stream_runs_its_hook_and_releases_the_state() {
     });
 
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the hook runs once");
-    assert_eq!(dropped.load(Ordering::SeqCst), 1, "the state was released");
-    assert_eq!(unsettled.len(), 0);
+    assert_eq!(unsettled.len(), 1);
+    drop(unsettled);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0, "the state was quarantined");
 }
 
 #[test]
@@ -344,7 +301,7 @@ fn a_settle_with_nothing_parked_does_not_wait() {
 }
 
 #[test]
-fn a_missing_retirement_parks_both_chains_until_a_confirmed_settlement() {
+fn a_missing_retirement_keeps_both_chains_parked_through_shutdown() {
     let mut rig = rig();
     let drops = Arc::new(AtomicUsize::new(0));
     rig.parts.as_mut().unwrap().unsettled().refuse_next_arming();
@@ -357,10 +314,9 @@ fn a_missing_retirement_parks_both_chains_until_a_confirmed_settlement() {
     assert_eq!(rig.stages.load(Ordering::SeqCst), 2);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
 
-    let unsettled = rig.parts.as_mut().unwrap().unsettled();
-    unsettled.settle_after(|| {}, || false);
+    let mut parts = rig.parts.take().unwrap();
+    parts.unsettled().settle(rig.stream.as_mut().unwrap(), || {});
+    assert_eq!(parts.unsettled().len(), 2);
+    drop(parts);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
-    rig.gpu.run_until_idle();
-    unsettled.settle_after(|| {}, || true);
-    assert_eq!(drops.load(Ordering::SeqCst), 2);
 }

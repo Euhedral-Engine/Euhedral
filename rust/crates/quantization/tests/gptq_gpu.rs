@@ -626,7 +626,7 @@ fn a_step_refused_for_a_short_pinned_claim_allocates_no_pinned_memory() {
 
 #[test]
 #[ignore = "needs a GPU, the native library, the math libraries and the bundled NVRTC"]
-fn shutdown_settles_a_failed_chains_staging_and_holds_it_until_its_hook_has_run() {
+fn shutdown_quarantines_a_failed_chains_staging_without_a_confirmed_retirement() {
     let p = problem();
     let mut rig = rig(GptqSettings::default());
     let hessian = rig.upload(&floats(&p.h));
@@ -634,8 +634,6 @@ fn shutdown_settles_a_failed_chains_staging_and_holds_it_until_its_hook_has_run(
     let failed = rig.factor(&hessian, p.k, p.damp, false);
     assert!(matches!(failed, Err(GptqError::Gpu(_))), "{failed:?}");
     assert_eq!(rig.unsettled(), 1);
-    // The probe is the shutdown's hook, called before the wait: the staging must still be parked then. That the wait comes
-    // before the release is the host test of `Unsettled::settle_after`.
     let pool = Arc::clone(&rig.pinned);
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&calls);
@@ -653,8 +651,9 @@ fn shutdown_settles_a_failed_chains_staging_and_holds_it_until_its_hook_has_run(
         1,
         "shutdown did not call the hook of a settle"
     );
-    assert!(
-        rig.pinned.held_bytes() > 0,
-        "the staging came back to the pool when shutdown released it"
+    assert_eq!(
+        rig.pinned.held_bytes(),
+        0,
+        "shutdown returned unconfirmed staging to the pool"
     );
 }
