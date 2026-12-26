@@ -16,10 +16,11 @@ pub use euhedral_inference_cuda::launch::qsa_ops as ops;
 
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::{AttentionConfig, QsaConfig};
+use euhedral_inference_settings::KvFormat;
 
 use self::ops::{
-    Attention, BLOCK_TOKENS, HeadNormRope, INDEX_HEADS, INDEX_WIDTH, PARTIAL_FLOATS, POSITION_LIMIT, Scores,
-    completed_blocks,
+    Attention, BLOCK_TOKENS, HeadNormRope, INDEX_HEADS, INDEX_WIDTH, PARTIAL_FLOATS, POSITION_LIMIT, QsaCacheFormat,
+    Scores, completed_blocks,
 };
 use super::FlashError;
 use super::block::{BlockBody, BlockCall};
@@ -360,11 +361,17 @@ impl BlockBody for QsaBody {
         let shape = &self.shape;
         let (rows, start, chunk) = (call.rows, call.chunk.start, call.chunk);
         self.check_chunk(rows, &chunk)?;
+        let format = match chunk.kv_format {
+            KvFormat::Nvfp4 => QsaCacheFormat::Nvfp4,
+            KvFormat::Fp8 => QsaCacheFormat::Fp8,
+            KvFormat::Bf16 => return Err(FlashError::refused(OP, "BF16 cache pages are unsupported")),
+        };
         let scratch = shape.carve(&mut Carver::new(call.scratch), rows);
         let mut list = OpList::new();
         self.project(call, &scratch, &mut list)?;
         self.norm_and_rope(rows, start, &scratch, &mut list)?;
         list.push(Op::Launch(ops::kv_append(
+            format,
             scratch.key_normed,
             scratch.value,
             chunk.key_table,
@@ -377,7 +384,7 @@ impl BlockBody for QsaBody {
         )?));
         self.index_keys(rows, &chunk, &scratch, &mut list)?;
         let selecting = self.select(rows, start, &scratch, &mut list)?;
-        self.attend(rows, &chunk, &scratch, selecting, &mut list)?;
+        self.attend(rows, format, &chunk, &scratch, selecting, &mut list)?;
         list.push(self.device.linear(
             scratch.gated,
             self.weights.output,
@@ -595,6 +602,7 @@ impl QsaBody {
     fn attend(
         &self,
         rows: u32,
+        format: QsaCacheFormat,
         chunk: &ChunkAt,
         scratch: &QsaScratch,
         selecting: bool,
@@ -615,6 +623,7 @@ impl QsaBody {
         };
         list.push(Op::Launch(
             Attention {
+                format,
                 queries: scratch.query,
                 gate,
                 key_pages: chunk.key_table,

@@ -28,7 +28,7 @@ use euhedral_inference_edrl::{
     DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig, FlashHeader, ModelFamily, ReadPlan,
     TokenizerFooter, TokenizerSection, content_end, shard_name,
 };
-use euhedral_inference_settings::Settings;
+use euhedral_inference_settings::{KvFormat, Settings};
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
@@ -301,14 +301,17 @@ fn counted(result: &Result<(), EngineError>, device_bytes: &AtomicU64, allocated
 pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration>) -> (RuntimeOwner, FlashReady) {
     let ready: FlashReady = Handoff::new();
     // The settings are refused before the runtime is built: nothing is opened or allocated for a start that cannot serve them.
-    if let Err(error) = check_settings(settings) {
-        ready.send(Err(error));
-        return (RuntimeOwner::idle(), ready);
-    }
+    let kv_format = match check_settings(settings) {
+        Ok((_, kv_format)) => kv_format,
+        Err(error) => {
+            ready.send(Err(error));
+            return (RuntimeOwner::idle(), ready);
+        }
+    };
     match build(settings, library, close_timeout) {
         Ok(core) => {
             let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
-            begin(core, Arc::clone(&ready));
+            begin(core, Arc::clone(&ready), kv_format);
             (owner, ready)
         }
         Err(error) => {
@@ -320,6 +323,7 @@ pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration
 
 /// The start in flight: the shared parts and the hand-off to send.
 struct Boot {
+    kv_format: KvFormat,
     core: Arc<Core>,
     ready: Option<FlashReady>,
     reservation: Option<PlanReservation>,
@@ -376,8 +380,9 @@ impl Drop for Boot {
     }
 }
 
-fn begin(core: Arc<Core>, ready: FlashReady) {
+fn begin(core: Arc<Core>, ready: FlashReady, kv_format: KvFormat) {
     let boot = Boot {
+        kv_format,
         core,
         ready: Some(ready),
         reservation: None,
@@ -626,6 +631,7 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 tables.banks(),
                 &core.settings.memory,
                 FlashPlanInputs {
+                    kv_format: boot.kv_format,
                     device_free,
                     host: core.host_budget,
                     max_context_tokens: core.settings.context.max_tokens as usize,
@@ -643,9 +649,10 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             let reservation = core.account.admit_flash(&plan)?;
             let admitted = reservation.admitted();
             log::info!(
-                "memory admitted: {} bytes on the device, {} bytes of pinned host memory",
+                "memory admitted: {} bytes on the device, {} bytes of pinned host memory, {:?} KV cache",
                 admitted.device,
-                admitted.host
+                admitted.host,
+                plan.kv_format
             );
             Ok((dimensions, plan, layout, experts, piece, reservation))
         },

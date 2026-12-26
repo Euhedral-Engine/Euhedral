@@ -45,11 +45,13 @@ pub enum Qwen4Kernel {
     LinearTcRowsSplit = 33,
     LinearSplit4 = 34,
     LinearSplit8 = 35,
+    QsaAttentionFp8 = 36,
+    QsaKvAppendFp8 = 37,
 }
 
 impl Qwen4Kernel {
     /// Every kernel the engine launches from the table.
-    pub const ALL: [Qwen4Kernel; 36] = [
+    pub const ALL: [Qwen4Kernel; 38] = [
         Qwen4Kernel::LinearBf16,
         Qwen4Kernel::GroupedRmsNorm,
         Qwen4Kernel::ScaledSilu,
@@ -86,6 +88,8 @@ impl Qwen4Kernel {
         Qwen4Kernel::LinearTcRowsSplit,
         Qwen4Kernel::LinearSplit4,
         Qwen4Kernel::LinearSplit8,
+        Qwen4Kernel::QsaAttentionFp8,
+        Qwen4Kernel::QsaKvAppendFp8,
     ];
 
     /// The kernel's index in the table.
@@ -132,6 +136,8 @@ impl Qwen4Kernel {
             Qwen4Kernel::LinearTcRowsSplit => "euhedral_q4_linear_tc_rows_split_bf16",
             Qwen4Kernel::LinearSplit4 => "euhedral_q4_linear_split4_bf16",
             Qwen4Kernel::LinearSplit8 => "euhedral_q4_linear_split8_bf16",
+            Qwen4Kernel::QsaAttentionFp8 => "euhedral_q4_qsa_attention_fp8",
+            Qwen4Kernel::QsaKvAppendFp8 => "euhedral_q4_qsa_kv_append_fp8",
         }
     }
 

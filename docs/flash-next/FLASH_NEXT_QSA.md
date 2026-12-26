@@ -105,7 +105,7 @@ Scores are tiled over rows so that the scratch stays bounded: the FP32 scores of
   `inv_freq = 1 / theta^(2 i / 64)` in FP32, the phase `position * inv_freq` rounded to FP32, `cosf`/`sinf`, rounded to BF16.
   Checked against torch for 765,216 table entries (23,913 positions up to 262,143, all 32 frequencies): identical to torch's CPU
   computation; 3 cosines and 4 sines differ from torch's CUDA results at BF16 rounding boundaries.
-- The cache is the dense engine's NVFP4 codec with E2M1 codes (Hadamard-rotated rows, E4M3 scale per 16; the Flash-Next module
+- The default cache uses the dense engine's NVFP4 codec with E2M1 codes (Hadamard-rotated rows, E4M3 scale per 16; the Flash-Next module
   pins the E2M1 grid, where the dense engine's caches use INT4 midrise codes): queries are rotated by the
   same transform, the output is rotated back. The decoded pages equal the fixtures' codec emulation to 1.7e-3 relative RMS, the
   BF16 rounding the fixtures apply to the decoded cache.
@@ -130,7 +130,10 @@ loop and attention, written with PyTorch's rounding.
   chunkings of a 2,300-token random sequence, and at the end of the maximum context (261,632 tokens of random rows through the
   layer, then a chunk of 8 rows: selection and attention against references computed from the device's own block keys and cache).
 
-The fixtures in `~/fixtures/flash-next/layer_qsa_*` were recorded with the BF16 cache; the engine's cache is NVFP4, which moves the
+With `context.kv-cache-format: fp8`, keys and values use 272-byte rows with H256-rotated E4M3 codes and one
+power-of-two scale per 16 values. The same block selection and tail determine which cached tokens each query sees.
+
+The fixtures in `~/fixtures/flash-next/layer_qsa_*` were recorded with the BF16 cache; the default cache is NVFP4, which moves the
 layer output by about 15%, so the tests prefer fixtures recorded with `--kv-format nvfp4` (`~/fixtures/flash-next-qsa-nvfp4`, or
 the root named by `-Deuhedral.qwen4.fixtures`). The harness's light chunks of the long case omit the attention input, which the
 test needs to replay the layer from the first chunk: the fixtures used here were made by adding `L{n}/attn/in`,

@@ -6,12 +6,13 @@
 //! [`check_supported`]: FlashModelConfig::check_supported
 
 use euhedral_inference_edrl::{FlashConfig, FlashLayerType, FlashMetadata};
+use euhedral_inference_settings::KvFormat;
 
 use crate::error::PlanError;
 use crate::flash::qsa_sizing::indexer_layer_bytes;
-use crate::residency::layout::PAGE_TOKENS;
+use crate::residency::layout::{PAGE_TOKENS, head_row_bytes};
 
-/// The width of the values one NVFP4 row of the sequence's KV pages holds: a token stores one key row and one value row
+/// The width of the values one cache row of the sequence's KV pages holds: a token stores one key row and one value row
 /// per this many values of each KV head.
 pub const KV_ROW_VALUES: u64 = 256;
 
@@ -142,7 +143,7 @@ impl FlashModelConfig {
         let overflow = |what: &str| PlanError::Unsupported(format!("the {what} of this geometry overflows 64 bits"));
         let longest = usize::try_from(self.max_position_embeddings).unwrap_or(usize::MAX);
         SequenceState::new(self)
-            .context_bytes(longest)
+            .context_bytes(longest, KvFormat::Fp8)
             .ok_or_else(|| overflow("sequence state"))?;
         SequenceState::new(self)
             .workspace_bytes(LARGEST_PREFILL_CHUNK_TOKENS)
@@ -153,9 +154,6 @@ impl FlashModelConfig {
         Ok(())
     }
 }
-
-/// The bytes of one NVFP4 row of [`KV_ROW_VALUES`] values: codes, scales and the global.
-const KV_ROW_BYTES: u64 = 144;
 
 /// Prefill tokens an execution step holds at once unless the plan finds room for more.
 pub const PREFILL_CHUNK_TOKENS: u64 = 512;
@@ -172,7 +170,7 @@ pub const LARGEST_PREFILL_CHUNK_TOKENS: u64 = 4096;
 /// The device bytes a running sequence and the execution workspaces need, from the configuration alone: what the
 /// residency plan sets aside beside the weights.
 ///
-/// - Attention keys and values live in NVFP4 pages of [`PAGE_TOKENS`] tokens: a row of 256 values takes 144 bytes, and
+/// - Attention keys and values live in pages of [`PAGE_TOKENS`] tokens, and
 ///   a token stores one key row and one value row per 256 values of each KV head, in every sparse-attention layer.
 /// - The indexer keeps one BF16 key of `qsa.head_dim` per `qsa.kv_heads` for every complete block of
 ///   `qsa.compress_ratio` tokens of each sparse-attention layer, and two raw tails of the incomplete block's keys.
@@ -192,14 +190,14 @@ impl<'a> SequenceState<'a> {
     }
 
     /// Key and value bytes of one sequence of `tokens` positions, in whole pages.
-    pub fn kv_bytes(&self, tokens: usize) -> Option<u64> {
+    pub fn kv_bytes(&self, tokens: usize, format: KvFormat) -> Option<u64> {
         let config = self.config;
         let pages = (tokens as u64).div_ceil(PAGE_TOKENS);
         let rows_per_token = config.kv_heads.checked_mul(config.head_dim)? / KV_ROW_VALUES;
         config
             .sparse_attention_layers
             .checked_mul(pages)?
-            .checked_mul(PAGE_TOKENS * 2 * KV_ROW_BYTES)?
+            .checked_mul(PAGE_TOKENS * 2 * head_row_bytes(format))?
             .checked_mul(rows_per_token)
     }
 
@@ -228,8 +226,8 @@ impl<'a> SequenceState<'a> {
     }
 
     /// Everything that grows with, or is held for, one sequence of `tokens` positions.
-    pub fn context_bytes(&self, tokens: usize) -> Option<u64> {
-        self.kv_bytes(tokens)?
+    pub fn context_bytes(&self, tokens: usize, format: KvFormat) -> Option<u64> {
+        self.kv_bytes(tokens, format)?
             .checked_add(self.indexer_bytes(tokens)?)?
             .checked_add(self.gdn_state_bytes()?)
     }

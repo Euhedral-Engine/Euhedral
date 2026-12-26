@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use euhedral_inference_settings::{ModelSettings, Settings};
+use euhedral_inference_settings::{Auto, ByteSize, KvFormat, ModelSettings, Settings};
 
 use super::FlashEngine;
 use crate::flash::startup::start;
@@ -29,10 +29,10 @@ use euhedral_inference_model::sampling::SamplingConfig;
 use euhedral_inference_runtime::Handoff;
 
 /// The longest the proof run waits for the load.
-const WAIT: Duration = Duration::from_secs(20 * 60);
+const WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// The longest it waits for one generation: a hang guard only, far above what a debug build needs.
-const GENERATION: Duration = Duration::from_secs(10 * 60);
+const GENERATION: Duration = Duration::from_secs(60);
 
 /// The prompt: a one-turn chat with an empty think block (`<|im_start|>user\nWhat is 17 times 23?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`),
 /// as the Flash-Next tokenizer encodes it (the `prompt_ids` of the greedy reference's last entry).
@@ -83,7 +83,7 @@ fn generate(engine: &FlashEngine, wanted: u32, stops: &[u32]) -> (Vec<u32>, Gene
 
 #[test]
 #[ignore = "needs a GPU, the native library and the Flash-Next artifact"]
-fn a_short_prompt_generates_the_same_tokens_twice() {
+fn fp8_cache_serves_the_same_short_prompt_twice() {
     let Some(library) = test_support::require_property("euhedral.cuda.library") else {
         return;
     };
@@ -95,11 +95,15 @@ fn a_short_prompt_generates_the_same_tokens_twice() {
         name: "test".to_string(),
     });
     settings.context.max_tokens = 4096;
+    settings.context.kv_cache_format = Auto::Value(KvFormat::Fp8);
+    settings.memory.gpu_limit = Auto::Value(ByteSize::gib(18));
+    settings.memory.host_limit = Auto::Value(ByteSize::mib(24_000));
     let (owner, ready) = start(&settings, &PathBuf::from(library), None);
     let model = ready
         .wait(WAIT)
         .expect("the start never reported")
         .expect("the model starts");
+    assert_eq!(model.plan.kv_format, KvFormat::Fp8);
     println!("device plan: {:?}", model.plan.device);
     let engine = FlashEngine::new(&model).expect("the sequence is allocated");
     let (first, outcome) = generate(&engine, 16, &STOP);

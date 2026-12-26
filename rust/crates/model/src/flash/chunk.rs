@@ -3,6 +3,7 @@
 
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_cuda::flash_error::FlashError;
+use euhedral_inference_settings::KvFormat;
 
 /// Where a call's rows lie in their sequence, and the per-chunk device state of that sequence a token mixer reads. The
 /// sequence's owner makes it (for sparse attention from [`QsaState::begin_chunk`](super::qsa_state::QsaState) and the
@@ -14,6 +15,7 @@ pub struct ChunkAt {
     /// The device tables of the K and V page addresses of the layer's cache.
     pub key_table: DevicePtr,
     pub value_table: DevicePtr,
+    pub kv_format: KvFormat,
     /// The slot (0 or 1) of the raw indexer tail the chunk reads; it writes the other.
     pub tail_slot: u32,
 }
@@ -25,6 +27,7 @@ impl Default for ChunkAt {
             start: 0,
             key_table: DevicePtr::NULL,
             value_table: DevicePtr::NULL,
+            kv_format: KvFormat::Nvfp4,
             tail_slot: 0,
         }
     }
@@ -36,6 +39,7 @@ impl Default for ChunkAt {
 pub struct ChunkPlacement {
     start: u32,
     tail_slot: u32,
+    kv_format: KvFormat,
     /// The K and V page tables of each cache layer, by cache layer index.
     tables: Vec<(DevicePtr, DevicePtr)>,
 }
@@ -43,7 +47,12 @@ pub struct ChunkPlacement {
 impl ChunkPlacement {
     /// The placement of a chunk starting at `start`, reading raw tail slot `tail_slot` (0 or 1), over `tables`.
     /// Refuses a slot that is neither.
-    pub fn new(start: u32, tail_slot: u32, tables: Vec<(DevicePtr, DevicePtr)>) -> Result<Self, FlashError> {
+    pub fn new(
+        start: u32,
+        tail_slot: u32,
+        kv_format: KvFormat,
+        tables: Vec<(DevicePtr, DevicePtr)>,
+    ) -> Result<Self, FlashError> {
         if tail_slot > 1 {
             return Err(FlashError::refused(
                 "chunk placement",
@@ -53,6 +62,7 @@ impl ChunkPlacement {
         Ok(Self {
             start,
             tail_slot,
+            kv_format,
             tables,
         })
     }
@@ -74,6 +84,7 @@ impl ChunkPlacement {
             start: self.start,
             key_table: *key_table,
             value_table: *value_table,
+            kv_format: self.kv_format,
             tail_slot: self.tail_slot,
         })
     }

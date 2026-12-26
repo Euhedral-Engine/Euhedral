@@ -367,7 +367,7 @@ impl SequenceState {
             .map(|layer| self.kv.key_table(layer).zip(self.kv.value_table(layer)))
             .collect::<Option<Vec<_>>>();
         match tables {
-            Some(tables) => ChunkPlacement::new(begun.start, begun.tail_slot, tables),
+            Some(tables) => ChunkPlacement::new(begun.start, begun.tail_slot, self.kv.format(), tables),
             None => {
                 self.discard();
                 Err(FlashError::refused(

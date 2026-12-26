@@ -20,7 +20,6 @@ use std::time::Instant;
 
 use euhedral_graph::{LaneId, QuantumOutcome};
 use euhedral_inference_cuda::{DeviceBuffer, SubmitMode};
-use euhedral_inference_settings::KvFormat;
 
 use super::FlashError;
 use super::assembly::{Blueprint, Ingredients, ngram_ids, sequence_spec};
@@ -168,7 +167,7 @@ impl DeviceStepper {
             &core.released,
             attention_layers,
             kv_width,
-            KvFormat::Nvfp4,
+            model.plan.kv_format,
             u64::from(max_tokens),
             0,
         )

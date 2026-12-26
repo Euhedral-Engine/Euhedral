@@ -61,28 +61,23 @@ pub fn no_chunked_recurrence(kernels: &KernelSettings) -> Result<(), EngineError
     ))
 }
 
-/// Refuses an explicit FP8 attention cache: the Flash-Next sequence stores NVFP4 whatever the setting says, so FP8
-/// would be planned but never used.
-pub fn no_fp8_cache(context: &ContextSettings) -> Result<(), EngineError> {
-    if context.kv_cache_format != Auto::Value(KvFormat::Fp8) {
-        return Ok(());
+/// Resolves the Flash-Next cache format before the runtime opens.
+pub fn cache_format(context: &ContextSettings) -> Result<KvFormat, EngineError> {
+    match context.kv_cache_format {
+        Auto::Auto | Auto::Value(KvFormat::Nvfp4) => Ok(KvFormat::Nvfp4),
+        Auto::Value(KvFormat::Fp8) => Ok(KvFormat::Fp8),
+        Auto::Value(KvFormat::Bf16) => Err(EngineError::Runtime(
+            "context.kv-cache-format is `bf16`; Flash-Next accepts `auto`, `nvfp4` or `fp8`".to_owned(),
+        )),
     }
-    Err(EngineError::Runtime(
-        "context.kv-cache-format is `fp8`, but a Flash-Next engine's attention stages read only the NVFP4 cache; set it \
-         to `nvfp4` or `auto`"
-            .to_owned(),
-    ))
 }
 
-/// Refuses the settings a Flash-Next engine cannot serve, before anything is opened or allocated: the sequences
-/// ([`one_sequence`]), the single-term mask ([`no_single_term`]), the chunked recurrence ([`no_chunked_recurrence`]), the cache format ([`no_fp8_cache`]) and the streams
-/// ([`compute_streams`], returned).
-pub fn check_settings(settings: &Settings) -> Result<usize, EngineError> {
+/// Validates the settings before opening the artifact and returns the stream count and resolved cache format.
+pub fn check_settings(settings: &Settings) -> Result<(usize, KvFormat), EngineError> {
     one_sequence(&settings.batching)?;
     no_single_term(&settings.kernels)?;
     no_chunked_recurrence(&settings.kernels)?;
-    no_fp8_cache(&settings.context)?;
-    compute_streams(&settings.memory)
+    Ok((compute_streams(&settings.memory)?, cache_format(&settings.context)?))
 }
 
 /// The family's name as the server reports it (the `family` label of `euhedral_engine_info` and the startup summary).

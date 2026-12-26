@@ -1,9 +1,9 @@
 #pragma once
 #include "qwen4/common.cuh"
-#include "attention/nvfp4_kv.cuh"
+#include "attention/fp8_kv.cuh"
 #include "attention/nvfp4_pipe.cuh"
 
-// QSA attention over the NVFP4 KV pages (docs/flash-next/FLASH_NEXT_QSA.md).
+// QSA attention over NVFP4 or FP8 KV pages (docs/flash-next/FLASH_NEXT_QSA.md).
 //
 // Query row p attends the tokens of its selected blocks and the incomplete tail block: with nb = (p + 1) / 4 and the
 // c selected block ids b_0 < ... < b_{c-1}, the key set is
@@ -17,17 +17,9 @@
 namespace q4qsa {
 
 constexpr int D = 256, KT = 16, STRIDE = D + 8;
-constexpr unsigned kRawBytes = KT * 144;  // 16 cache rows of one plane
+template<bool Fp8> constexpr unsigned kRowBytes = Fp8 ? fp8kv::kRowBytes : 144u;
 constexpr unsigned kStages = 2;           // raw K tiles and raw V tiles in flight
 constexpr unsigned kTileBytes = KT * STRIDE * 2;  // one expanded FP16 V tile
-// Shared memory of one unit's CTA: raw K stages, raw V stages, two expanded V tiles, two score slots (a lane's
-// 2 x 4 scores), the mbarriers.
-constexpr unsigned kRawOffset = 0;
-constexpr unsigned kValueRawOffset = kStages * kRawBytes;
-constexpr unsigned kTilesOffset = 2 * kStages * kRawBytes;
-constexpr unsigned kScoresOffset = kTilesOffset + 2 * kTileBytes;
-constexpr unsigned kBarrierOffset = kScoresOffset + 2 * 32 * 32;
-constexpr unsigned kUnitSharedBytes = kBarrierOffset + 8 * 8;
 // mbarrier slots: scores full [0, 2), scores empty [2, 4), V full [4, 6), V empty [6, 8); 32 arrivals each.
 enum { kScoresFull = 0, kScoresEmpty = 2, kValuesFull = 4, kValuesEmpty = 6 };
 
@@ -52,11 +44,6 @@ static __device__ __forceinline__ unsigned pack_half2(float low, float high) {
     return *reinterpret_cast<unsigned*>(&h);
 }
 
-static __device__ __forceinline__ const unsigned char* cache_row(
-        const unsigned char* const* pages, unsigned int token, unsigned int head, unsigned int heads) {
-    return pages[token >> 8] + (((token & 255u) * heads + head) * 144u);
-}
-
 // The cache token of virtual key t of a row: selected block slot t / 4 (ids == null: the block itself), or the tail.
 static __device__ __forceinline__ unsigned int token_of(
         const int* ids, unsigned int count, unsigned int nb, unsigned int t) {
@@ -68,33 +55,58 @@ static __device__ __forceinline__ unsigned int token_of(
 // The cache row of one plane that this lane copies for the 16 virtual keys at `base`: key lane % 16 (null past
 // `end`). Computed a tile ahead of its use, so the loads of the selected block ids and of the page table run while
 // the warp computes.
+template<bool Fp8>
 static __device__ __forceinline__ const unsigned char* tile_source(const unsigned char* const* pages, const int* ids,
         unsigned int count, unsigned int nb, unsigned int base, unsigned int end, unsigned int head,
         unsigned int heads, unsigned int lane) {
     const unsigned int key = lane & 15u;
     if (base + key >= end) return nullptr;
-    return cache_row(pages, token_of(ids, count, nb, base + key), head, heads);
+    const unsigned int token = token_of(ids, count, nb, base + key);
+    return pages[token >> 8] + (((token & 255u) * heads + head) * kRowBytes<Fp8>);
 }
 
-// Starts the copy of this lane's part of its key's 144-byte row (nine 16-byte chunks; lanes 16 to 31 take the last
-// four) into the raw tile buffer.
+// Two lanes copy each raw row in 16-byte chunks.
+template<bool Fp8>
 static __device__ __forceinline__ void issue_tile(unsigned char* raw, const unsigned char* source, unsigned int lane) {
     if (source == nullptr) return;
-    const unsigned int first = (lane >> 4) != 0u ? 5u : 0u, last = (lane >> 4) != 0u ? 9u : 5u;
-    unsigned char* destination = raw + (lane & 15u) * 144u;
+    constexpr unsigned chunks = kRowBytes<Fp8> / 16;
+    constexpr unsigned middle = (chunks + 1) / 2;
+    const unsigned int first = (lane >> 4) != 0u ? middle : 0u;
+    const unsigned int last = (lane >> 4) != 0u ? chunks : middle;
+    unsigned char* destination = raw + (lane & 15u) * kRowBytes<Fp8>;
     for (unsigned int j = first; j < last; j++) cp_async16_ca(destination + 16u * j, source + 16u * j);
+}
+
+static __device__ __forceinline__ unsigned fp8_pair(
+        const unsigned char* row, unsigned int group, unsigned int pair) {
+    const unsigned scale = fp8kv::scale_half2(row[fp8kv::kCodeBytes + group]);
+    const unsigned codes = reinterpret_cast<const unsigned short*>(row + group * fp8kv::kGroup)[pair];
+    return fp8kv::half2_multiply(fp8kv::e4m3x2_to_half2(codes), scale);
 }
 
 // Expands the 16 raw rows of one plane into FP16 rows of `tile` (exact products, nvfp4_pipe.cuh); keys at or past
 // `valid` become zero rows.
+template<bool Fp8>
 static __device__ __forceinline__ void expand_tile(__half* tile, const unsigned char* raw, const unsigned* pairs,
         unsigned int valid, unsigned int lane) {
 #pragma unroll
     for (unsigned int it = 0; it < 8u; it++) {
         const unsigned int key = 2u * it + (lane >> 4), group = lane & 15u;
+        uint4* destination = reinterpret_cast<uint4*>(tile + key * STRIDE + group * 16u);
+        if constexpr (Fp8) {
+            uint4 low = make_uint4(0, 0, 0, 0), high = low;
+            if (key < valid) {
+                const unsigned char* row = raw + key * kRowBytes<Fp8>;
+                fp8kv::dequantize16_f16(reinterpret_cast<const uint4*>(row)[group],
+                        fp8kv::scale_half2(row[fp8kv::kCodeBytes + group]), low, high);
+            }
+            destination[0] = low;
+            destination[1] = high;
+            continue;
+        }
         unsigned int out[8];
         if (key < valid) {
-            const unsigned char* row = raw + key * 144u;
+            const unsigned char* row = raw + key * kRowBytes<Fp8>;
             const uint2 codes = *reinterpret_cast<const uint2*>(row + group * 8u);
             const unsigned scale = nvfp4pipe::scale_pair(row[128u + group]);
             const unsigned words[2] = {codes.x, codes.y};
@@ -106,7 +118,6 @@ static __device__ __forceinline__ void expand_tile(__half* tile, const unsigned 
 #pragma unroll
             for (int i = 0; i < 8; i++) out[i] = 0u;
         }
-        uint4* destination = reinterpret_cast<uint4*>(tile + key * STRIDE + group * 16u);
         destination[0] = make_uint4(out[0], out[1], out[2], out[3]);
         destination[1] = make_uint4(out[4], out[5], out[6], out[7]);
     }
@@ -148,8 +159,9 @@ static __device__ __forceinline__ void write_row(float (&values)[8], unsigned in
 //   splits == 1: the finished rows are written to core (may be null) and gated, [rows][query_heads * 256];
 //   splits  > 1: unnormalized partial (256 values, max, sum) per (row, head, split) to `partial`,
 //                [row][head][split][258] floats, for euhedral_q4_qsa_merge.
-//   grid rows * key_heads * splits, block 96; dynamic shared memory kUnitSharedBytes.
-extern "C" __global__ __launch_bounds__(96) void euhedral_q4_qsa_attention(
+//   grid rows * key_heads * splits, block 96; dynamic shared memory for the selected row format.
+template<bool Fp8>
+static __device__ __forceinline__ void qsa_attention(
         const unsigned short* __restrict__ q, const unsigned short* __restrict__ gate,
         const unsigned char* const* key_pages, const unsigned char* const* value_pages, const int* __restrict__ ids,
         const int* __restrict__ counts, float* __restrict__ partial, unsigned short* __restrict__ core,
@@ -159,6 +171,12 @@ extern "C" __global__ __launch_bounds__(96) void euhedral_q4_qsa_attention(
     using namespace q4qsa;
     extern __shared__ __align__(16) unsigned char shared[];
     __shared__ __align__(16) unsigned pairs[256];
+    constexpr unsigned kRawOffset = 0;
+    constexpr unsigned kRawBytes = KT * kRowBytes<Fp8>;
+    constexpr unsigned kValueRawOffset = kStages * kRawBytes;
+    constexpr unsigned kTilesOffset = 2 * kStages * kRawBytes;
+    constexpr unsigned kScoresOffset = kTilesOffset + 2 * kTileBytes;
+    constexpr unsigned kBarrierOffset = kScoresOffset + 2 * 32 * 32;
     unsigned char* key_raw = shared + kRawOffset;
     unsigned char* value_raw = shared + kValueRawOffset;
     __half* tiles_shared = reinterpret_cast<__half*>(shared + kTilesOffset);
@@ -166,7 +184,8 @@ extern "C" __global__ __launch_bounds__(96) void euhedral_q4_qsa_attention(
     unsigned long long* barriers = reinterpret_cast<unsigned long long*>(shared + kBarrierOffset);
     const unsigned int lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const unsigned int g = lane >> 2, tig = lane & 3u;
-    for (unsigned int i = threadIdx.x; i < 256u; i += blockDim.x) pairs[i] = nvfp4pipe::code_pair_bits(i);
+    if constexpr (!Fp8)
+        for (unsigned int i = threadIdx.x; i < 256u; i += blockDim.x) pairs[i] = nvfp4pipe::code_pair_bits(i);
     if (threadIdx.x == 0)
         for (int i = 0; i < 8; i++) nvfp4pipe::mbarrier_init(&barriers[i], 32);
     const unsigned long long unit = blockIdx.x;
@@ -193,11 +212,11 @@ extern "C" __global__ __launch_bounds__(96) void euhedral_q4_qsa_attention(
 #pragma unroll
         for (unsigned int stage = 0; stage + 1 < kStages; stage++) {
             const unsigned char* source =
-                    tile_source(pages, row_ids, count, nb, begin + stage * KT, end, kh, key_heads, lane);
-            if (stage < tiles) issue_tile(raw + stage * kRawBytes, source, lane);
+                    tile_source<Fp8>(pages, row_ids, count, nb, begin + stage * KT, end, kh, key_heads, lane);
+            if (stage < tiles) issue_tile<Fp8>(raw + stage * kRawBytes, source, lane);
             nvfp4pipe::cp_async_commit();
         }
-        ahead = tile_source(pages, row_ids, count, nb, begin + (kStages - 1) * KT, end, kh, key_heads, lane);
+        ahead = tile_source<Fp8>(pages, row_ids, count, nb, begin + (kStages - 1) * KT, end, kh, key_heads, lane);
     }
     if (warp == 0u) {
         __half* staging = tiles_shared;
@@ -228,33 +247,41 @@ extern "C" __global__ __launch_bounds__(96) void euhedral_q4_qsa_attention(
         for (unsigned int index = 0; index < tiles; index++) {
             const unsigned int slot = index & 1u;
             const unsigned int base = begin + index * KT;
-            if (index + kStages - 1 < tiles) issue_tile(key_raw + ((index + kStages - 1) % kStages) * kRawBytes, ahead, lane);
+            if (index + kStages - 1 < tiles) issue_tile<Fp8>(key_raw + ((index + kStages - 1) % kStages) * kRawBytes, ahead, lane);
             nvfp4pipe::cp_async_commit();
-            ahead = tile_source(key_pages, row_ids, count, nb, base + kStages * KT, end, kh, key_heads, lane);
+            ahead = tile_source<Fp8>(key_pages, row_ids, count, nb, base + kStages * KT, end, kh, key_heads, lane);
             nvfp4pipe::cp_async_wait<kStages - 1>();
             __syncwarp();
             const unsigned char* stage = key_raw + (index % kStages) * kRawBytes;
             // B fragments of k16 step k: lane (key g, quad lane tig) holds the dimensions 16 k + 2 tig, + 1 (code
             // byte 8 k + tig) and 16 k + 8 + 2 tig, + 1 (byte 8 k + 4 + tig) of its key, whose scale is group k.
-            const unsigned char* row0 = stage + g * 144u;
-            const unsigned char* row1 = stage + (8u + g) * 144u;
-            const uint4 scale_bytes0 = *reinterpret_cast<const uint4*>(row0 + 128);
-            const uint4 scale_bytes1 = *reinterpret_cast<const uint4*>(row1 + 128);
-            const unsigned scale_words0[4] = {scale_bytes0.x, scale_bytes0.y, scale_bytes0.z, scale_bytes0.w};
-            const unsigned scale_words1[4] = {scale_bytes1.x, scale_bytes1.y, scale_bytes1.z, scale_bytes1.w};
+            const unsigned char* row0 = stage + g * kRowBytes<Fp8>;
+            const unsigned char* row1 = stage + (8u + g) * kRowBytes<Fp8>;
             float s[2][4];
 #pragma unroll
             for (int i = 0; i < 2; i++) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.0f;
+            if constexpr (Fp8) {
 #pragma unroll
-            for (int k = 0; k < 16; k++) {
-                const uint2 codes0 = *reinterpret_cast<const uint2*>(row0 + 8 * k);
-                const uint2 codes1 = *reinterpret_cast<const uint2*>(row1 + 8 * k);
-                const unsigned scale0 = nvfp4pipe::scale_pair((scale_words0[k >> 2] >> (8 * (k & 3))) & 0xFFu);
-                const unsigned scale1 = nvfp4pipe::scale_pair((scale_words1[k >> 2] >> (8 * (k & 3))) & 0xFFu);
-                mma16816(s[0], qa[k], nvfp4pipe::half2_multiply(pairs[(codes0.x >> (8 * tig)) & 0xFFu], scale0),
-                        nvfp4pipe::half2_multiply(pairs[(codes0.y >> (8 * tig)) & 0xFFu], scale0));
-                mma16816(s[1], qa[k], nvfp4pipe::half2_multiply(pairs[(codes1.x >> (8 * tig)) & 0xFFu], scale1),
-                        nvfp4pipe::half2_multiply(pairs[(codes1.y >> (8 * tig)) & 0xFFu], scale1));
+                for (int k = 0; k < 16; k++) {
+                    mma16816(s[0], qa[k], fp8_pair(row0, k, tig), fp8_pair(row0, k, tig + 4));
+                    mma16816(s[1], qa[k], fp8_pair(row1, k, tig), fp8_pair(row1, k, tig + 4));
+                }
+            } else {
+                const uint4 scale_bytes0 = *reinterpret_cast<const uint4*>(row0 + 128);
+                const uint4 scale_bytes1 = *reinterpret_cast<const uint4*>(row1 + 128);
+                const unsigned scale_words0[4] = {scale_bytes0.x, scale_bytes0.y, scale_bytes0.z, scale_bytes0.w};
+                const unsigned scale_words1[4] = {scale_bytes1.x, scale_bytes1.y, scale_bytes1.z, scale_bytes1.w};
+#pragma unroll
+                for (int k = 0; k < 16; k++) {
+                    const uint2 codes0 = *reinterpret_cast<const uint2*>(row0 + 8 * k);
+                    const uint2 codes1 = *reinterpret_cast<const uint2*>(row1 + 8 * k);
+                    const unsigned scale0 = nvfp4pipe::scale_pair((scale_words0[k >> 2] >> (8 * (k & 3))) & 0xFFu);
+                    const unsigned scale1 = nvfp4pipe::scale_pair((scale_words1[k >> 2] >> (8 * (k & 3))) & 0xFFu);
+                    mma16816(s[0], qa[k], nvfp4pipe::half2_multiply(pairs[(codes0.x >> (8 * tig)) & 0xFFu], scale0),
+                            nvfp4pipe::half2_multiply(pairs[(codes0.y >> (8 * tig)) & 0xFFu], scale0));
+                    mma16816(s[1], qa[k], nvfp4pipe::half2_multiply(pairs[(codes1.x >> (8 * tig)) & 0xFFu], scale1),
+                            nvfp4pipe::half2_multiply(pairs[(codes1.y >> (8 * tig)) & 0xFFu], scale1));
+                }
             }
             if (index >= 2u) nvfp4pipe::mbarrier_wait(&barriers[kScoresEmpty + slot], ((index >> 1) - 1u) & 1u);
             scores_shared[(slot * 32u + lane) * 2u] = make_float4(s[0][0], s[0][1], s[0][2], s[0][3]);
@@ -268,13 +295,13 @@ extern "C" __global__ __launch_bounds__(96) void euhedral_q4_qsa_attention(
         for (unsigned int index = 0; index < tiles; index++) {
             const unsigned int slot = index & 1u;
             const unsigned int base = begin + index * KT;
-            if (index + kStages - 1 < tiles) issue_tile(value_raw + ((index + kStages - 1) % kStages) * kRawBytes, ahead, lane);
+            if (index + kStages - 1 < tiles) issue_tile<Fp8>(value_raw + ((index + kStages - 1) % kStages) * kRawBytes, ahead, lane);
             nvfp4pipe::cp_async_commit();
-            ahead = tile_source(value_pages, row_ids, count, nb, base + kStages * KT, end, kh, key_heads, lane);
+            ahead = tile_source<Fp8>(value_pages, row_ids, count, nb, base + kStages * KT, end, kh, key_heads, lane);
             nvfp4pipe::cp_async_wait<kStages - 1>();
             __syncwarp();
             if (index >= 2u) nvfp4pipe::mbarrier_wait(&barriers[kValuesEmpty + slot], ((index >> 1) - 1u) & 1u);
-            expand_tile(tiles_shared + slot * KT * STRIDE, value_raw + (index % kStages) * kRawBytes, pairs, end - base, lane);
+            expand_tile<Fp8>(tiles_shared + slot * KT * STRIDE, value_raw + (index % kStages) * kRawBytes, pairs, end - base, lane);
             nvfp4pipe::mbarrier_arrive(&barriers[kValuesFull + slot]);
             __syncwarp();
         }
@@ -387,6 +414,28 @@ extern "C" __global__ __launch_bounds__(96) void euhedral_q4_qsa_attention(
     }
 }
 
+extern "C" __global__ __launch_bounds__(96) void euhedral_q4_qsa_attention(
+        const unsigned short* __restrict__ q, const unsigned short* __restrict__ gate,
+        const unsigned char* const* key_pages, const unsigned char* const* value_pages, const int* __restrict__ ids,
+        const int* __restrict__ counts, float* __restrict__ partial, unsigned short* __restrict__ core,
+        unsigned short* __restrict__ gated, unsigned int rows, unsigned int query_heads, unsigned int key_heads,
+        unsigned int start, unsigned int splits, unsigned int budget, unsigned int q_row_stride,
+        unsigned int q_head_stride, unsigned int gate_row_stride, unsigned int gate_head_stride) {
+    qsa_attention<false>(q, gate, key_pages, value_pages, ids, counts, partial, core, gated, rows, query_heads,
+            key_heads, start, splits, budget, q_row_stride, q_head_stride, gate_row_stride, gate_head_stride);
+}
+
+extern "C" __global__ __launch_bounds__(96) void euhedral_q4_qsa_attention_fp8(
+        const unsigned short* __restrict__ q, const unsigned short* __restrict__ gate,
+        const unsigned char* const* key_pages, const unsigned char* const* value_pages, const int* __restrict__ ids,
+        const int* __restrict__ counts, float* __restrict__ partial, unsigned short* __restrict__ core,
+        unsigned short* __restrict__ gated, unsigned int rows, unsigned int query_heads, unsigned int key_heads,
+        unsigned int start, unsigned int splits, unsigned int budget, unsigned int q_row_stride,
+        unsigned int q_head_stride, unsigned int gate_row_stride, unsigned int gate_head_stride) {
+    qsa_attention<true>(q, gate, key_pages, value_pages, ids, counts, partial, core, gated, rows, query_heads,
+            key_heads, start, splits, budget, q_row_stride, q_head_stride, gate_row_stride, gate_head_stride);
+}
+
 // Combines the key splits of euhedral_q4_qsa_attention and finishes the rows like its one-split path.
 //   partial [row][head][split][258] floats; grid ceil(rows * query_heads / 4), block 128 (a warp per row and head).
 extern "C" __global__ __launch_bounds__(128) void euhedral_q4_qsa_merge(
@@ -422,7 +471,8 @@ extern "C" __global__ __launch_bounds__(128) void euhedral_q4_qsa_merge(
 // Appends BF16 K and V rows (NVFP4 rotated rows, the dense engine's codec) to the sequence's cache pages: row r goes to
 // position start + r. K and V rows have `key_heads` heads of 256 values at the given row strides.
 //   grid ceil(rows * key_heads / 4), block 128.
-extern "C" __global__ __launch_bounds__(128) void euhedral_q4_qsa_kv_append(
+template<bool Fp8>
+static __device__ __forceinline__ void qsa_kv_append(
         const unsigned short* __restrict__ keys, const unsigned short* __restrict__ values,
         unsigned char* const* key_pages, unsigned char* const* value_pages, unsigned int rows,
         unsigned int key_heads, unsigned int key_row_stride, unsigned int value_row_stride, unsigned int start) {
@@ -431,12 +481,31 @@ extern "C" __global__ __launch_bounds__(128) void euhedral_q4_qsa_kv_append(
     if (unit >= rows * key_heads) return;
     const unsigned int row = unit / key_heads, head = unit % key_heads;
     const unsigned int position = start + row;
-    const unsigned int offset = ((position & 255u) * key_heads + head) * 144u;
+    const unsigned int offset = ((position & 255u) * key_heads + head) * q4qsa::kRowBytes<Fp8>;
     unsigned char* key = key_pages[position >> 8] + offset;
     unsigned char* value = value_pages[position >> 8] + offset;
-    __shared__ float scratch[4][256];
-    nvfp4kv::quantize_row(reinterpret_cast<const __nv_bfloat16*>(keys + (unsigned long long)row * key_row_stride + head * 256u),
-            key, key + 128, scratch[warp], lane);
-    nvfp4kv::quantize_row(reinterpret_cast<const __nv_bfloat16*>(values + (unsigned long long)row * value_row_stride + head * 256u),
-            value, value + 128, scratch[warp], lane);
+    const auto* key_source = reinterpret_cast<const __nv_bfloat16*>(keys + (unsigned long long)row * key_row_stride + head * 256u);
+    const auto* value_source = reinterpret_cast<const __nv_bfloat16*>(values + (unsigned long long)row * value_row_stride + head * 256u);
+    if constexpr (Fp8) {
+        fp8kv::quantize_row(key_source, key, lane);
+        fp8kv::quantize_row(value_source, value, lane);
+    } else {
+        __shared__ float scratch[4][256];
+        nvfp4kv::quantize_row(key_source, key, key + 128, scratch[warp], lane);
+        nvfp4kv::quantize_row(value_source, value, value + 128, scratch[warp], lane);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void euhedral_q4_qsa_kv_append(
+        const unsigned short* __restrict__ keys, const unsigned short* __restrict__ values,
+        unsigned char* const* key_pages, unsigned char* const* value_pages, unsigned int rows,
+        unsigned int key_heads, unsigned int key_row_stride, unsigned int value_row_stride, unsigned int start) {
+    qsa_kv_append<false>(keys, values, key_pages, value_pages, rows, key_heads, key_row_stride, value_row_stride, start);
+}
+
+extern "C" __global__ __launch_bounds__(128) void euhedral_q4_qsa_kv_append_fp8(
+        const unsigned short* __restrict__ keys, const unsigned short* __restrict__ values,
+        unsigned char* const* key_pages, unsigned char* const* value_pages, unsigned int rows,
+        unsigned int key_heads, unsigned int key_row_stride, unsigned int value_row_stride, unsigned int start) {
+    qsa_kv_append<true>(keys, values, key_pages, value_pages, rows, key_heads, key_row_stride, value_row_stride, start);
 }

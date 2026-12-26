@@ -3,6 +3,7 @@
 //! selection (ties included) at a decode and a prefill row count, and the attention over the NVFP4 pages with its split
 //! merge. The budget is a launch argument, so a few blocks make the rows choose at tens of tokens.
 
+use euhedral_inference_cuda::launch::qsa_ops::QsaCacheFormat;
 use std::iter::repeat_n;
 
 use euhedral_inference_cuda::shapes::Launch;
@@ -484,6 +485,7 @@ struct Fixture {
 /// `ids` is the per-row selected blocks (`None`: every block). Returns the device's gated output and the host's.
 fn attend(
     rig: &Rig,
+    format: QsaCacheFormat,
     random: &mut Random,
     start: usize,
     rows: usize,
@@ -510,18 +512,27 @@ fn attend(
     }
     let queries_d = on_device(rig, &query_rows);
     let (keys_d, values_d) = (on_device(rig, &fixture.keys), on_device(rig, &fixture.values));
-    let page_bytes = 256 * KEY_HEADS * PAGE_ROW_BYTES;
-    assert!(end <= 256, "one page");
-    let (key_page, value_page) = (
-        upload(&rig.library, &vec![0u8; page_bytes]),
-        upload(&rig.library, &vec![0u8; page_bytes]),
-    );
-    let key_table = upload(&rig.library, &key_page.ptr().get().to_le_bytes());
-    let value_table = upload(&rig.library, &value_page.ptr().get().to_le_bytes());
+    let row_bytes = match format {
+        QsaCacheFormat::Nvfp4 => PAGE_ROW_BYTES,
+        QsaCacheFormat::Fp8 => 272,
+    };
+    let page_bytes = 256 * KEY_HEADS * row_bytes;
+    let pages = || -> Vec<DeviceBuffer> {
+        (0..end.div_ceil(256))
+            .map(|_| upload(&rig.library, &vec![0u8; page_bytes]))
+            .collect()
+    };
+    let (key_pages, value_pages) = (pages(), pages());
+    let table = |pages: &[DeviceBuffer]| {
+        let bytes: Vec<u8> = pages.iter().flat_map(|page| page.ptr().get().to_le_bytes()).collect();
+        upload(&rig.library, &bytes)
+    };
+    let (key_table, value_table) = (table(&key_pages), table(&value_pages));
     launch(
         rig,
         vec![
             kv_append(
+                format,
                 keys_d.ptr(),
                 values_d.ptr(),
                 key_table.ptr(),
@@ -535,22 +546,46 @@ fn attend(
             .unwrap(),
         ],
     );
-    let mut host_keys = vec![0u8; page_bytes];
-    let mut host_values = vec![0u8; page_bytes];
-    key_page.copy_to_host(0, &mut host_keys).unwrap();
-    value_page.copy_to_host(0, &mut host_values).unwrap();
-    let (rotated_keys, rotated_values) = (decode_plane(&host_keys, end), decode_plane(&host_values, end));
-    // The append is the codec of the cache: the decoded rows, rotated back, are the BF16 rows to the codec's accuracy.
-    let mut back = Vec::new();
-    for row in &rotated_keys {
-        let mut row = row.clone();
-        hadamard(&mut row);
-        back.extend(row);
+    let decode = |pages: &[DeviceBuffer]| {
+        let mut decoded = Vec::new();
+        let mut bytes = vec![0u8; page_bytes];
+        for (index, page) in pages.iter().enumerate() {
+            page.copy_to_host(0, &mut bytes).unwrap();
+            let tokens = (end - index * 256).min(256);
+            match format {
+                QsaCacheFormat::Nvfp4 => decoded.extend(decode_plane(&bytes, tokens)),
+                QsaCacheFormat::Fp8 => {
+                    for row in bytes.chunks_exact(row_bytes).take(tokens * KEY_HEADS) {
+                        assert!(row[256..].iter().all(|scale| (113..=134).contains(scale)));
+                        decoded.push(
+                            (0..HEAD)
+                                .map(|i| {
+                                    assert_ne!(row[i] & 0x7f, 0x7f, "FP8 encoding emitted NaN");
+                                    let magnitude = e4m3(row[i]) * 2.0f32.powi(i32::from(row[256 + i / 16]) - 127);
+                                    if row[i] & 0x80 == 0 { magnitude } else { -magnitude }
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        }
+        decoded
+    };
+    let (rotated_keys, rotated_values) = (decode(&key_pages), decode(&value_pages));
+    let tolerance = if format == QsaCacheFormat::Fp8 { 0.04 } else { 0.2 };
+    for (input, cached) in [(&fixture.keys, &rotated_keys), (&fixture.values, &rotated_values)] {
+        let mut back = Vec::new();
+        for row in cached {
+            let mut row = row.clone();
+            hadamard(&mut row);
+            back.extend(row);
+        }
+        assert!(
+            relative_rms(input, &back) < tolerance,
+            "{format:?} cached rows match the input"
+        );
     }
-    assert!(
-        relative_rms(&fixture.keys, &back) < 0.2,
-        "the cached keys are the appended keys"
-    );
 
     let ids_flat: Vec<i32> = ids.map_or_else(Vec::new, |ids| {
         ids.iter()
@@ -566,6 +601,7 @@ fn attend(
     let gate = queries_d.ptr().offset((HEAD * 2) as u64);
     let mut launches = vec![
         Attention {
+            format,
             queries: queries_d.ptr(),
             gate,
             key_pages: key_table.ptr(),
@@ -684,11 +720,11 @@ fn attention_over_the_selected_blocks_and_the_tail_matches_the_host_reference_fo
     let mut random = Random::new(75);
     // Position 41 sees 10 blocks and keeps 4, plus a tail of two: 18 keys in 3 splits, the last one empty.
     let ids = random_ids(&mut random, 41, 1, 4);
-    attend(&rig, &mut random, 41, 1, 4, Some(&ids), 3);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 41, 1, 4, Some(&ids), 3);
     // Two splits that both hold keys, and one split.
     let ids = random_ids(&mut random, 100, 1, 8);
-    attend(&rig, &mut random, 100, 1, 8, Some(&ids), 2);
-    attend(&rig, &mut random, 100, 1, 8, Some(&ids), 1);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 100, 1, 8, Some(&ids), 2);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 100, 1, 8, Some(&ids), 1);
 }
 
 #[test]
@@ -699,9 +735,9 @@ fn attention_over_the_selected_blocks_and_the_tail_matches_the_host_reference_fo
     let mut random = Random::new(76);
     // Rows 30..41: the first see at most the budget's blocks and list them, the later ones choose.
     let ids = random_ids(&mut random, 30, 12, 8);
-    attend(&rig, &mut random, 30, 12, 8, Some(&ids), 1);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 30, 12, 8, Some(&ids), 1);
     // The same rows in two splits through the merge.
-    attend(&rig, &mut random, 30, 12, 8, Some(&ids), 2);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 30, 12, 8, Some(&ids), 2);
 }
 
 #[test]
@@ -710,8 +746,21 @@ fn attention_without_ids_is_the_dense_causal_prefix() {
     let _card = common::card();
     let Some(rig) = rig() else { return };
     let mut random = Random::new(77);
-    attend(&rig, &mut random, 3, 5, 4, None, 1);
-    attend(&rig, &mut random, 0, 70, 4, None, 2);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 3, 5, 4, None, 1);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 0, 70, 4, None, 2);
+}
+
+#[test]
+#[ignore = "needs a GPU and the native library"]
+fn fp8_selected_attention_reads_both_pages_and_the_tail() {
+    let _card = common::card();
+    let Some(rig) = rig() else { return };
+    let mut random = Random::new(79);
+    // Blocks 0..7 use the first page, block 64 uses the second page, and the two tail tokens follow it.
+    let ids = [(0..8).chain([64]).collect()];
+    for splits in [1, 3] {
+        attend(&rig, QsaCacheFormat::Fp8, &mut random, 261, 1, 9, Some(&ids), splits);
+    }
 }
 
 #[test]
@@ -736,6 +785,7 @@ fn appended_rows_land_at_their_positions_in_every_page() {
         &rig,
         vec![
             kv_append(
+                QsaCacheFormat::Nvfp4,
                 keys_d.ptr(),
                 values_d.ptr(),
                 key_table.ptr(),
