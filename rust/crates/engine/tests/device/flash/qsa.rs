@@ -4,6 +4,7 @@
 //! merge. The budget is a launch argument, so a few blocks make the rows choose at tens of tokens.
 
 use std::iter::repeat_n;
+use std::ops::Range;
 
 use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
 use euhedral_inference_cuda::launch::qsa_ops::QsaCacheFormat;
@@ -482,19 +483,18 @@ struct Fixture {
     values: Vec<f32>,
 }
 
-/// One attention call at `start` over `rows` rows, with the cache holding every position up to the last row.
-/// `ids` is the per-row selected blocks (`None`: every block). Returns the device's gated output and the host's.
+/// Compares device attention against the host for `positions`, with the cache filled through that range.
+/// `ids` selects the blocks per row, or every block when absent.
 fn attend(
     rig: &Rig,
     format: QsaCacheFormat,
     random: &mut Random,
-    start: usize,
-    rows: usize,
+    positions: Range<usize>,
     budget: usize,
     ids: Option<&[Vec<i32>]>,
     splits: usize,
 ) {
-    let end = start + rows;
+    let (start, end, rows) = (positions.start, positions.end, positions.len());
     let fixture = Fixture {
         queries: gaussians(random, rows * QUERY_ROW, 1.0),
         gate: gaussians(random, rows * QUERY_ROW, 1.0),
@@ -725,11 +725,11 @@ fn attention_over_the_selected_blocks_and_the_tail_matches_the_host_reference_fo
     let mut random = Random::new(75);
     // Position 41 sees 10 blocks and keeps 4, plus a tail of two: 18 keys in 3 splits, the last one empty.
     let ids = random_ids(&mut random, 41, 1, 4);
-    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 41, 1, 4, Some(&ids), 3);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 41..42, 4, Some(&ids), 3);
     // Two splits that both hold keys, and one split.
     let ids = random_ids(&mut random, 100, 1, 8);
-    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 100, 1, 8, Some(&ids), 2);
-    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 100, 1, 8, Some(&ids), 1);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 100..101, 8, Some(&ids), 2);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 100..101, 8, Some(&ids), 1);
 }
 
 #[test]
@@ -740,9 +740,9 @@ fn attention_over_the_selected_blocks_and_the_tail_matches_the_host_reference_fo
     let mut random = Random::new(76);
     // Rows 30..41: the first see at most the budget's blocks and list them, the later ones choose.
     let ids = random_ids(&mut random, 30, 12, 8);
-    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 30, 12, 8, Some(&ids), 1);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 30..42, 8, Some(&ids), 1);
     // The same rows in two splits through the merge.
-    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 30, 12, 8, Some(&ids), 2);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 30..42, 8, Some(&ids), 2);
 }
 
 #[test]
@@ -751,8 +751,8 @@ fn attention_without_ids_is_the_dense_causal_prefix() {
     let _card = common::card();
     let Some(rig) = rig() else { return };
     let mut random = Random::new(77);
-    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 3, 5, 4, None, 1);
-    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 0, 70, 4, None, 2);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 3..8, 4, None, 1);
+    attend(&rig, QsaCacheFormat::Nvfp4, &mut random, 0..70, 4, None, 2);
 }
 
 #[test]
@@ -772,10 +772,10 @@ fn fp8_selected_attention_reads_both_pages_and_the_tail() {
     // Blocks 0..7 use the first page, block 64 uses the second page, and the two tail tokens follow it.
     let ids = [(0..8).chain([64]).collect()];
     for splits in [1, 3] {
-        attend(&rig, QsaCacheFormat::Fp8, &mut random, 261, 1, 9, Some(&ids), splits);
+        attend(&rig, QsaCacheFormat::Fp8, &mut random, 261..262, 9, Some(&ids), splits);
     }
     // Every query in a prefill chunk reads its causal prefix, including rows appended on either side of the page boundary.
-    attend(&rig, QsaCacheFormat::Fp8, &mut random, 253, 9, 0, None, 1);
+    attend(&rig, QsaCacheFormat::Fp8, &mut random, 253..262, 0, None, 1);
 }
 
 #[test]
