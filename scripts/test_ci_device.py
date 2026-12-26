@@ -61,16 +61,21 @@ class OutputTest(unittest.TestCase):
 class GroupWrapperTest(unittest.TestCase):
     def test_a_group_runs_ordinary_and_ignored_cases_in_its_modules(self):
         wrapper = ROOT / "rust/crates/engine/tests/device_group.sh"
+        gpu_args = [
+            line.split("=", 1)[1]
+            for line in (ROOT / ".bazelrc").read_text().splitlines()
+            if line.startswith("test:gpu --test_arg=")
+        ]
         with tempfile.TemporaryDirectory() as runfiles:
             binary = Path(runfiles) / "device_test"
             binary.write_text(
                 '#!/usr/bin/env bash\n'
-                '[[ "$1" == --include-ignored && "$2" == chosen:: && "$3" == --nocapture && "$#" == 3 ]] || exit 1\n'
+                '[[ "$1" == chosen:: && "$2" == --include-ignored && "$3" == --nocapture && "$#" == 3 ]] || exit 1\n'
                 'printf "%s\\n" "chosen::ordinary" "chosen::ignored"\n'
             )
             binary.chmod(0o755)
             result = subprocess.run(
-                ["bash", str(wrapper), binary.name, "chosen::", "--ignored", "--nocapture"],
+                ["bash", str(wrapper), binary.name, "chosen::", *gpu_args],
                 env={**os.environ, "TEST_SRCDIR": runfiles},
                 capture_output=True,
                 text=True,

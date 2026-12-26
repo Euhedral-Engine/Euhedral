@@ -18,12 +18,12 @@ test --test_tag_filters=-gpu,-exclusive
 test --test_output=errors
 test:gpu --test_tag_filters=gpu
 test:gpu --test_env=CUDA_VISIBLE_DEVICES
-# The device tests: every `#[ignore]`d test of a gpu target runs, and its output (the `skipped:` lines of a test that did
+# GPU targets run ordinary and `#[ignore]`d cases, and their output (the `skipped:` lines of a test that did
 # not run) is kept; scripts/ci-device.py fails a run that skipped. They take the native library and the prebuilt kernel images
 # from the build (the rule's environment); the artifacts come from the environment of the command (`EUHEDRAL_TEST_<KEY>` is
 # the setting `euhedral.<key>`), which the CI job and a local run set.
 # A machine whose loader does not find NVRTC also sets `EUHEDRAL_NVRTC` and `LD_LIBRARY_PATH`.
-test:gpu --test_arg=--ignored
+test:gpu --test_arg=--include-ignored
 test:gpu --test_arg=--nocapture
 test:gpu --test_output=all
 test:gpu --cache_test_results=no
