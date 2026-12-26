@@ -93,7 +93,7 @@ static __device__ __forceinline__ void expand_tile(__half* tile, const unsigned 
     for (unsigned int it = 0; it < 8u; it++) {
         const unsigned int key = 2u * it + (lane >> 4), group = lane & 15u;
         uint4* destination = reinterpret_cast<uint4*>(tile + key * STRIDE + group * 16u);
-        if constexpr (Fp8) {
+        if (Fp8) {
             uint4 low = make_uint4(0, 0, 0, 0), high = low;
             if (key < valid) {
                 const unsigned char* row = raw + key * kRowBytes<Fp8>;
@@ -184,7 +184,7 @@ static __device__ __forceinline__ void qsa_attention(
     unsigned long long* barriers = reinterpret_cast<unsigned long long*>(shared + kBarrierOffset);
     const unsigned int lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const unsigned int g = lane >> 2, tig = lane & 3u;
-    if constexpr (!Fp8)
+    if (!Fp8)
         for (unsigned int i = threadIdx.x; i < 256u; i += blockDim.x) pairs[i] = nvfp4pipe::code_pair_bits(i);
     if (threadIdx.x == 0)
         for (int i = 0; i < 8; i++) nvfp4pipe::mbarrier_init(&barriers[i], 32);
@@ -260,7 +260,7 @@ static __device__ __forceinline__ void qsa_attention(
             float s[2][4];
 #pragma unroll
             for (int i = 0; i < 2; i++) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.0f;
-            if constexpr (Fp8) {
+            if (Fp8) {
 #pragma unroll
                 for (int k = 0; k < 16; k++) {
                     mma16816(s[0], qa[k], fp8_pair(row0, k, tig), fp8_pair(row0, k, tig + 4));
@@ -486,7 +486,7 @@ static __device__ __forceinline__ void qsa_kv_append(
     unsigned char* value = value_pages[position >> 8] + offset;
     const auto* key_source = reinterpret_cast<const __nv_bfloat16*>(keys + (unsigned long long)row * key_row_stride + head * 256u);
     const auto* value_source = reinterpret_cast<const __nv_bfloat16*>(values + (unsigned long long)row * value_row_stride + head * 256u);
-    if constexpr (Fp8) {
+    if (Fp8) {
         fp8kv::quantize_row(key_source, key, lane);
         fp8kv::quantize_row(value_source, value, lane);
     } else {

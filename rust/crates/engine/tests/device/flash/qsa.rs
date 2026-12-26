@@ -1,11 +1,12 @@
 //! The sparse-attention launches of Flash-Next on a GPU, each against a host reference at a small synthetic shape: the
 //! per-head norm and RoPE, the block-key pooling and raw tail across chunkings, the block scores, the exact top-k
-//! selection (ties included) at a decode and a prefill row count, and the attention over the NVFP4 pages with its split
+//! selection (ties included) at a decode and a prefill row count, and the attention over NVFP4 and FP8 pages with its split
 //! merge. The budget is a launch argument, so a few blocks make the rows choose at tens of tokens.
 
-use euhedral_inference_cuda::launch::qsa_ops::QsaCacheFormat;
 use std::iter::repeat_n;
 
+use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
+use euhedral_inference_cuda::launch::qsa_ops::QsaCacheFormat;
 use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr};
 use euhedral_inference_engine::flash::qsa::ops::{
@@ -755,6 +756,14 @@ fn attention_without_ids_is_the_dense_causal_prefix() {
 fn fp8_selected_attention_reads_both_pages_and_the_tail() {
     let _card = common::card();
     let Some(rig) = rig() else { return };
+    for kernel in [Qwen4Kernel::QsaAttentionFp8, Qwen4Kernel::QsaKvAppendFp8] {
+        assert_eq!(
+            rig.library.qwen4_kernel_name(kernel.index() as usize).as_deref(),
+            Some(kernel.symbol()),
+            "native Qwen4 kernel table entry {}",
+            kernel.index()
+        );
+    }
     let mut random = Random::new(79);
     // Blocks 0..7 use the first page, block 64 uses the second page, and the two tail tokens follow it.
     let ids = [(0..8).chain([64]).collect()];
