@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import math
@@ -14,7 +15,23 @@ from euhedral_artifacts.qwen4_source import (
 )
 
 SOURCE_REVISION = "00b1f612ea8c24739c2fc38d010d92ce54349e22"
+FIXTURE_REVISION = "synthetic-fixture"
 ARCHITECTURE = "qwen4_moe"
+# Digests from the pinned NVIDIA repository. Validate the bytes independently of local manifests.
+SOURCE_SHA256 = {
+    "config.json": "1066b73057d266cc59c722ba2c0372f79c9928e9a0b95d15c91bdf78e9ad4e79",
+    "hf_quant_config.json": "0748e1791d339962c1654745ac25544bb17528fe63f47b8a0dbd48dc2c3ff87e",
+    "model.safetensors.index.json": "9e6f00c4c192b22d7afefff639fd8cbe6d55d4f8d7585aad53f8759778c01b52",
+    "model-00001-of-00004.safetensors": "18e032207305f8b8c5f544c29edc2d9d239d0aa043a46d50b7ce3529690307d7",
+    "model-00002-of-00004.safetensors": "861eff72c0a56f389155d972b44a24337f25bff458db29ab03739c0a418c2d27",
+    "model-00003-of-00004.safetensors": "b5ae34bb832c9dce29e84f21fff93959dbf67bb6e5c7e595cecbca303c625a7e",
+    "model-00004-of-00004.safetensors": "0fb81e2c2937cf96bd6a0a45b764cd842b9db8c413aeb9cacd5d773e724a8b33",
+    "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+    "tokenizer-compat/tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+    "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+    "tokenizer-compat/chat_template.jinja": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+    "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+}
 PLE_LAYOUT = "fp8-shared-scale-v1"
 TOKENIZER_FILES = {
     "tiktoken.model": "tiktoken.model",
@@ -33,7 +50,35 @@ _SHARD = re.compile(r"ngram_embedding\.shard_(\d+)\.weight")
 _NGRAM_FIELDS = ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
 
 
-def tokenizer_assets(directory: Path) -> dict:
+def source_identity(directory: Path, names: list[str]) -> tuple[tuple, ...]:
+    """File identities used to detect changes between input validation and the final rename."""
+    result = []
+    for name in names:
+        status = (directory / name).stat()
+        result.append((name, status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns))
+    return tuple(result)
+
+
+def _check_digest(name: str, actual: str) -> None:
+    expected = SOURCE_SHA256[name]
+    if actual != expected:
+        fail(f"Qwen4 source {name} has SHA-256 {actual}, expected {expected} for revision {SOURCE_REVISION}")
+
+
+def check_pinned_source(directory: Path) -> None:
+    """Verify every imported source file against the pinned export."""
+    for name in SOURCE_SHA256:
+        _check_digest(name, sha256(directory / name))
+
+
+def _numeric_index(value: str, name: str) -> int:
+    index = int(value)
+    if str(index) != value:
+        fail(f"noncanonical numeric index {value} in Qwen4 tensor {name}")
+    return index
+
+
+def tokenizer_assets(directory: Path, *, fixture: bool = False) -> dict:
     """The official tokenizer input contract for the runtime tokenizer importer."""
     config = json.loads((directory / "tokenizer_config.json").read_bytes())
     generation = json.loads((directory / "generation_config.json").read_bytes())
@@ -47,19 +92,25 @@ def tokenizer_assets(directory: Path) -> dict:
     fallback = json.loads((directory / TOKENIZER_FILES["tokenizer.json"]).read_bytes())
     if fallback.get("model", {}).get("type") != "BPE" or fallback.get("normalizer") is not None:
         fail("Qwen4 compatibility tokenizer must be BPE without Unicode normalization")
-    return {"protocol": "qwen4-tiktoken", "files": {
-        name: sha256(directory / source) for name, source in TOKENIZER_FILES.items()
-    },
+    files = {name: sha256(directory / source) for name, source in TOKENIZER_FILES.items()}
+    if not fixture:
+        for name, source in TOKENIZER_FILES.items():
+            _check_digest(source, files[name])
+    return {"protocol": "qwen4-tiktoken", "files": files,
             "controls": controls, "stop_ids": generation["eos_token_id"]}
 
 
-def tokenizer_texts(directory: Path) -> tuple[str, str, str, str]:
+def tokenizer_texts(directory: Path, *, fixture: bool = False) -> tuple[str, str, str, str]:
     """The existing EDRL footer entries carrying the Qwen4 tokenizer data."""
-    tokenizer, config, template = (
-        (directory / TOKENIZER_FILES[name]).read_text(encoding="utf-8")
-        for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
-    )
-    generation = json.loads((directory / TOKENIZER_FILES["generation_config.json"]).read_bytes())
+    def text(name: str) -> str:
+        source = TOKENIZER_FILES[name]
+        data = (directory / source).read_bytes()
+        if not fixture:
+            _check_digest(source, hashlib.sha256(data).hexdigest())
+        return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+    tokenizer, config, template = (text(name) for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"))
+    generation = json.loads(text("generation_config.json"))
     special = {name: generation[name] for name in ("bos_token_id", "eos_token_id", "pad_token_id") if name in generation}
     return tokenizer, config, template, json.dumps(special, separators=(",", ":"))
 
@@ -100,7 +151,11 @@ def expert_bank(
                 if (tensor.dtype, tensor.shape) != (dtype, shape):
                     fail(f"{part} must be {dtype} {shape}, got {tensor.dtype} {tensor.shape}")
             globals_[projection] = scale_bits(source, global_, ())
-            inputs[projection] = scale_bits(source, input_, ())
+            bits = scale_bits(source, input_, ())
+            # Keep the smallest scaled E4M3 block normal and the calibrated reciprocal normal.
+            if not 0x05800000 <= bits <= 0x7E800000:
+                fail(f"{input_} bits {bits:#010x} are outside the calibrated input scale range")
+            inputs[projection] = bits
             items[projection] = {"packed": packed, "scale": scales, "scale_2": global_}
         for field, values in [("weight_scale_2", globals_), ("input_scale", inputs)]:
             if values["gate"] != values["up"]:
@@ -124,11 +179,27 @@ def _validate_recipe(source: SourceCheckpoint, layers: int, ple_layer: int) -> N
         for layer in range(layers)
     }
     expected[f"{_PREFIX}{ple_layer}.ple.ple_embedding.ngram_embedding"] = {"quant_algo": "FP8"}
-    if (source.config["quantization_config"].get("quant_method") != "modelopt"
+    config = source.config["quantization_config"]
+    if (config.get("quant_method") != "modelopt"
+            or config.get("quant_algo") != "MIXED_PRECISION"
             or recipe.get("quant_algo") != "MIXED_PRECISION"
             or recipe.get("kv_cache_quant_algo") is not None
-            or recipe.get("quantized_layers") != expected):
+            or recipe.get("quantized_layers") != expected
+            or config.get("quantized_layers") != expected):
         fail("Qwen4 requires the ModelOpt NVFP4 expert and FP8 PLE export recipe")
+    expert = {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16}
+    ple = {"dynamic": False, "num_bits": 8, "type": "float"}
+    groups = config.get("config_groups", {})
+    for name, targets, settings in [
+        ("group_0", sorted(f"{_PREFIX}{layer}.mlp.experts" for layer in range(layers)), expert),
+        ("group_1", [f"{_PREFIX}{ple_layer}.ple.ple_embedding.ngram_embedding"], ple),
+    ]:
+        group = groups.get(name, {})
+        if (sorted(group.get("targets", [])) != targets or group.get("weights") != settings
+                or group.get("input_activations") != settings):
+            fail(f"Qwen4 quantization {name} has unsupported weights, input_activations or targets")
+    if set(groups) != {"group_0", "group_1"}:
+        fail("Qwen4 requires exactly the expert and PLE quantization config groups")
 
 
 def _fixed_shapes(text: dict, ple_layer: int) -> dict[str, tuple[int, ...]]:
@@ -178,12 +249,18 @@ def _fixed_shapes(text: dict, ple_layer: int) -> dict[str, tuple[int, ...]]:
     return shapes
 
 
-def build_moe_plan(source: SourceCheckpoint) -> Plan:
+def build_moe_plan(source: SourceCheckpoint, *, fixture: bool = False) -> Plan:
     config = source.config
     text = config["text_config"]
     if (config.get("model_type") != ARCHITECTURE or text.get("model_type") != "qwen4_moe_text"
             or config.get("architectures") != ["Qwen4MoeForConditionalGeneration"]):
         fail("source is not a Qwen4MoeForConditionalGeneration checkpoint")
+    if text["hidden_act"] != "silu" or text.get("norm_topk_prob", True) is not True:
+        fail("Qwen4 requires SiLU and normalized top-k expert weights")
+    if fixture and (text["num_hidden_layers"] > 4 or text["num_experts"] > 8 or text["hidden_size"] > 256):
+        fail("synthetic Qwen4 fixtures are limited to 4 layers, 8 experts and hidden size 256")
+    if not fixture:
+        check_pinned_source(source.directory)
     if len(text["ple_layer_ids"]) != 1:
         fail("Qwen4 text export requires one shared-scale PLE layer")
     layer_count, expert_count = text["num_hidden_layers"], text["num_experts"]
@@ -204,12 +281,12 @@ def build_moe_plan(source: SourceCheckpoint) -> Plan:
         expert = _EXPERT.fullmatch(name)
         if expert:
             layer, slot, projection, part = expert.groups()
-            expert_entries.add((int(layer), int(slot), projection, part))
+            expert_entries.add((_numeric_index(layer, name), _numeric_index(slot, name), projection, part))
             continue
         ple = _PLE.fullmatch(name)
         if ple:
             layer, local = ple.groups()
-            if int(layer) != ple_layer:
+            if _numeric_index(layer, name) != ple_layer:
                 fail(f"{name} is outside the configured PLE layer {ple_layer}")
             if local in _NGRAM_FIELDS:
                 if tensor.dtype != "I64" or len(tensor.shape) != 1:
@@ -221,7 +298,7 @@ def build_moe_plan(source: SourceCheckpoint) -> Plan:
                 continue
             shard = _SHARD.fullmatch(local)
             if shard and tensor.dtype == "F8_E4M3" and len(tensor.shape) == 2:
-                index = int(shard[1])
+                index = _numeric_index(shard[1], name)
                 if index in shard_shapes:
                     fail(f"duplicate numeric PLE shard {index}")
                 shard_shapes[index] = tensor.shape
@@ -278,6 +355,6 @@ def build_moe_plan(source: SourceCheckpoint) -> Plan:
         activation.extend(pair)
     metadata = build_metadata(config, ngram_tables, [ple_layer], rows)
     metadata.update(architecture=ARCHITECTURE)
-    metadata.update({"source.revision": SOURCE_REVISION, "moe.activation_scale_bits": activation,
+    metadata.update({"source.revision": FIXTURE_REVISION if fixture else SOURCE_REVISION, "moe.activation_scale_bits": activation,
                      "ple.fp8_scale_bits": ple_scale})
     return Plan(metadata, sorted(tensors.values(), key=lambda tensor: tensor.name), banks)
