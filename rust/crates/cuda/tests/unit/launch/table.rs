@@ -48,6 +48,9 @@ fn linear_entries_map_to_their_named_kernels() {
         (35, "euhedral_q4_linear_split8_bf16"),
         (36, "euhedral_q4_qsa_attention_fp8"),
         (37, "euhedral_q4_qsa_kv_append_fp8"),
+        (38, "euhedral_q4_calibrated_quantize"),
+        (39, "euhedral_q4_calibrated_gate_up_swiglu"),
+        (40, "euhedral_q4_calibrated_down"),
     ] {
         let (result, launches) = plan_qwen4(index);
         assert_eq!(result, Ok(()));
@@ -84,7 +87,7 @@ fn words_are_typed_by_size_and_narrowed() {
 #[test]
 fn the_launcher_refusals() {
     // The argument-count and the index checks.
-    for (table, kernel, last_ok) in [(Table::Linear, 11, 10), (Table::Qwen4, 38, 37)] {
+    for (table, kernel, last_ok) in [(Table::Linear, 11, 10), (Table::Qwen4, 41, 40)] {
         assert_eq!(plan(table, last_ok, GEOMETRY, &[], &[]).0, Ok(()));
         assert_eq!(
             plan(table, kernel, GEOMETRY, &[], &[]),

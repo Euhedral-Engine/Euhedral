@@ -11,3 +11,4 @@
 #include "qwen4/qsa_attention.cuh"
 #include "qwen4/moe.cuh"
 #include "qwen4/experts.cuh"
+#include "qwen4/calibrated_experts.cuh"

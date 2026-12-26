@@ -47,11 +47,14 @@ pub enum Qwen4Kernel {
     LinearSplit8 = 35,
     QsaAttentionFp8 = 36,
     QsaKvAppendFp8 = 37,
+    CalibratedQuantize = 38,
+    CalibratedGateUpSwiglu = 39,
+    CalibratedDown = 40,
 }
 
 impl Qwen4Kernel {
     /// Every kernel the engine launches from the table.
-    pub const ALL: [Qwen4Kernel; 38] = [
+    pub const ALL: [Qwen4Kernel; 41] = [
         Qwen4Kernel::LinearBf16,
         Qwen4Kernel::GroupedRmsNorm,
         Qwen4Kernel::ScaledSilu,
@@ -90,6 +93,9 @@ impl Qwen4Kernel {
         Qwen4Kernel::LinearSplit8,
         Qwen4Kernel::QsaAttentionFp8,
         Qwen4Kernel::QsaKvAppendFp8,
+        Qwen4Kernel::CalibratedQuantize,
+        Qwen4Kernel::CalibratedGateUpSwiglu,
+        Qwen4Kernel::CalibratedDown,
     ];
 
     /// The kernel's index in the table.
@@ -138,6 +144,9 @@ impl Qwen4Kernel {
             Qwen4Kernel::LinearSplit8 => "euhedral_q4_linear_split8_bf16",
             Qwen4Kernel::QsaAttentionFp8 => "euhedral_q4_qsa_attention_fp8",
             Qwen4Kernel::QsaKvAppendFp8 => "euhedral_q4_qsa_kv_append_fp8",
+            Qwen4Kernel::CalibratedQuantize => "euhedral_q4_calibrated_quantize",
+            Qwen4Kernel::CalibratedGateUpSwiglu => "euhedral_q4_calibrated_gate_up_swiglu",
+            Qwen4Kernel::CalibratedDown => "euhedral_q4_calibrated_down",
         }
     }
 

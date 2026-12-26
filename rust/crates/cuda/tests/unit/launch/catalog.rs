@@ -217,6 +217,9 @@ fn the_qwen4_table_entries_are_the_native_table_in_order() {
         "linear_split8_bf16",
         "qsa_attention_fp8",
         "qsa_kv_append_fp8",
+        "calibrated_quantize",
+        "calibrated_gate_up_swiglu",
+        "calibrated_down",
     ];
     let table: Vec<String> = qwen4_table().iter().map(|kernel| kernel.name.to_string()).collect();
     let expected: Vec<String> = names.iter().map(|name| format!("euhedral_q4_{name}")).collect();

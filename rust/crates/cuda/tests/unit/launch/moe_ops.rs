@@ -127,3 +127,46 @@ fn a_plain_nvfp4_tensor_is_its_codes_its_aligned_scales_and_one_global() {
     // 4 rows of 128 values: 256 code bytes, 32 scale bytes aligned to 256, then the four-byte global.
     assert_eq!(nvfp4_bytes(4, 128), 256 + 256 + 4);
 }
+
+#[test]
+fn calibrated_launches_reuse_the_pack_and_pass_separate_scales() {
+    let geometry = ExpertGeometry::new(2048, 512, 0, 256).unwrap();
+    let launches = calibrated_expert(at(A), at(B), at(C), at(D), at(0x9000), 9, geometry, 0.125, 0.25).unwrap();
+    let lines = launches.map(|launch| launch.line());
+    assert_eq!(
+        lines,
+        [
+            "euhedral_q4_calibrated_quantize grid=9,1,1 block=128,1,1 smem=0 args=p1000,p4000,i9,i2048,i1040187392",
+            "euhedral_q4_calibrated_gate_up_swiglu grid=128,9,1 block=128,1,1 smem=0 args=p4000,p2000,p6880,i9,i2048,i512,i1040187392",
+            "euhedral_q4_calibrated_quantize grid=9,1,1 block=128,1,1 smem=0 args=p6880,p4000,i9,i512,i1048576000",
+            "euhedral_q4_calibrated_down grid=512,9,1 block=128,1,1 smem=0 args=p4000,p3000,p9000,i9,i512,i2048,i1048576000",
+        ]
+    );
+    assert_eq!(calibrated_expert_scratch_bytes(9, geometry).unwrap(), 19_584);
+}
+
+#[test]
+fn calibrated_launches_refuse_scales_that_cannot_quantize_and_rows_that_cannot_launch() {
+    let geometry = ExpertGeometry::new(2048, 512, 0, 256).unwrap();
+    let error = |rows, gate_scale, down_scale| {
+        calibrated_expert(
+            at(A),
+            at(B),
+            at(C),
+            at(D),
+            at(E),
+            rows,
+            geometry,
+            gate_scale,
+            down_scale,
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert!(error(0, 1.0, 1.0).contains("got 0"));
+    assert!(error(65536, 1.0, 1.0).contains("got 65536"));
+    assert!(error(1, f32::NAN, 1.0).contains("gate_up input scale NaN"));
+    assert!(error(1, 1.0, -1.0).contains("down input scale -1"));
+    assert!(error(1, 1.0, 0.0).contains("down input scale 0"));
+    assert!(error(1, 1.0, f32::MIN_POSITIVE).contains("keep calibrated reciprocals normal"));
+}
