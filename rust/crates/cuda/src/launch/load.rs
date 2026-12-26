@@ -290,7 +290,7 @@ pub enum LoadError {
 pub enum ModuleSet {
     /// The complete catalog, subject to device architecture support.
     Complete,
-    /// The Flash engine has no Trellis weight route.
+    /// The Flash engine skips Trellis, grouped Q3/Q4/Q5, and drafter modules.
     Flash,
 }
 
@@ -702,7 +702,12 @@ fn lookup_failure(error: GpuError) -> Result<Unavailable, LoadError> {
 
 /// Why this engine cannot use the module on this device.
 fn module_gate(module: Module, modules: ModuleSet, architecture_target: bool) -> Option<Unavailable> {
-    if matches!(modules, ModuleSet::Flash) && matches!(module, Module::Trellis | Module::TrellisFp8) {
+    if matches!(modules, ModuleSet::Flash)
+        && matches!(
+            module,
+            Module::Trellis | Module::TrellisFp8 | Module::Q3 | Module::Q45 | Module::Q3Mx | Module::Dflash
+        )
+    {
         return Some(Unavailable::ExcludedModule);
     }
     (module.architecture_specific() && !architecture_target).then_some(Unavailable::ArchitectureSpecificTarget)

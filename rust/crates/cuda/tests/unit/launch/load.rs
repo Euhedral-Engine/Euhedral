@@ -59,14 +59,17 @@ fn an_architecture_specific_module_is_unavailable_without_the_target_and_no_othe
 }
 
 #[test]
-fn flash_excludes_only_trellis_modules_and_the_complete_catalog_keeps_them() {
+fn flash_excludes_dense_weight_and_drafter_modules_and_the_complete_catalog_keeps_them() {
     let complete = sources();
     let flash = sources().with_modules(ModuleSet::Flash);
     for spec in KERNELS {
-        let trellis = matches!(spec.module, Module::Trellis | Module::TrellisFp8);
+        let dense_only = matches!(
+            spec.module,
+            Module::Trellis | Module::TrellisFp8 | Module::Q3 | Module::Q45 | Module::Q3Mx | Module::Dflash
+        );
         assert_eq!(module_gate(spec.module, complete.modules, true), None);
         for target in [false, true] {
-            let expected = if trellis {
+            let expected = if dense_only {
                 Some(Unavailable::ExcludedModule)
             } else {
                 module_gate(spec.module, complete.modules, target)
@@ -151,7 +154,7 @@ fn the_catalog_iterates_in_order_with_its_slots() {
 }
 
 #[test]
-fn a_prebuilt_catalog_requires_every_supported_trellis_module() {
+fn a_prebuilt_catalog_requires_every_supported_module() {
     use crate::launch::images::ImageManifest;
 
     for (architecture_target, target) in [(false, "sm_90"), (true, "sm_120")] {
@@ -165,7 +168,7 @@ fn a_prebuilt_catalog_requires_every_supported_trellis_module() {
             compiler: (13, 1),
             target: target.to_owned(),
         };
-        for missing in [Module::Trellis, Module::TrellisFp8] {
+        for missing in modules() {
             let manifest = ImageManifest {
                 digests: expected.digests,
                 compiler: expected.compiler,
@@ -178,7 +181,7 @@ fn a_prebuilt_catalog_requires_every_supported_trellis_module() {
             };
             let images = KernelImages::new(PathBuf::from("images"), manifest);
             let selection = verify_image_modules(&images, &expected, architecture_target);
-            if missing == Module::Trellis || architecture_target {
+            if !missing.architecture_specific() || architecture_target {
                 assert!(matches!(
                     selection,
                     Err(ImageError::MissingModule { module }) if module == missing.root()
