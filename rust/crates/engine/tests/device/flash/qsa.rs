@@ -529,24 +529,28 @@ fn attend(
         upload(&rig.library, &bytes)
     };
     let (key_table, value_table) = (table(&key_pages), table(&value_pages));
-    launch(
-        rig,
-        vec![
-            kv_append(
-                format,
-                keys_d.ptr(),
-                values_d.ptr(),
-                key_table.ptr(),
-                value_table.ptr(),
-                end as u32,
-                KEY_HEADS as u32,
-                (KEY_HEADS * HEAD) as u32,
-                (KEY_HEADS * HEAD) as u32,
-                0,
-            )
-            .unwrap(),
-        ],
-    );
+    let append = |start: usize, end: usize| {
+        let row_stride = KEY_HEADS * HEAD;
+        let offset = (start * row_stride * 2) as u64;
+        kv_append(
+            format,
+            keys_d.ptr().offset(offset),
+            values_d.ptr().offset(offset),
+            key_table.ptr(),
+            value_table.ptr(),
+            (end - start) as u32,
+            KEY_HEADS as u32,
+            row_stride as u32,
+            row_stride as u32,
+            start as u32,
+        )
+        .unwrap()
+    };
+    if format == QsaCacheFormat::Fp8 && end > 256 {
+        launch(rig, vec![append(0, 250), append(250, end)]);
+    } else {
+        launch(rig, vec![append(0, end)]);
+    }
     let decode = |pages: &[DeviceBuffer]| {
         let mut decoded = Vec::new();
         let mut bytes = vec![0u8; page_bytes];
@@ -770,6 +774,8 @@ fn fp8_selected_attention_reads_both_pages_and_the_tail() {
     for splits in [1, 3] {
         attend(&rig, QsaCacheFormat::Fp8, &mut random, 261, 1, 9, Some(&ids), splits);
     }
+    // Every query in a prefill chunk reads its causal prefix, including rows appended on either side of the page boundary.
+    attend(&rig, QsaCacheFormat::Fp8, &mut random, 253, 9, 0, None, 1);
 }
 
 #[test]

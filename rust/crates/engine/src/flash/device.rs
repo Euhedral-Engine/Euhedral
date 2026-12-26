@@ -172,6 +172,8 @@ impl DeviceStepper {
             0,
         )
         .map_err(refuse("the cache"))?;
+        #[cfg(test)]
+        super::engine::tests::assert_allocated_cache_format(&kv, model.plan.kv_format);
         let fresh_context = ngram_ids(config)?.fresh_context();
         let state = SequenceState::new(state_buffer, layout, kv, fresh_context.clone())?;
 

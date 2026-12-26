@@ -26,6 +26,7 @@ use crate::generation::{
     CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, QuantumEvent, Speculation,
 };
 use euhedral_inference_model::sampling::SamplingConfig;
+use euhedral_inference_model::state::kv::KvCache;
 use euhedral_inference_runtime::Handoff;
 
 /// The longest the proof run waits for the load.
@@ -79,6 +80,10 @@ fn generate(engine: &FlashEngine, wanted: u32, stops: &[u32]) -> (Vec<u32>, Gene
     };
     engine.generate(request, CancelHandle::default()).expect("admitted");
     done.wait(GENERATION).expect("the generation never finished")
+}
+
+pub(in crate::flash) fn assert_allocated_cache_format(cache: &KvCache, planned: KvFormat) {
+    assert_eq!(cache.format(), planned, "the engine allocated a different cache format");
 }
 
 #[test]
