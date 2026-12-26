@@ -1,4 +1,6 @@
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::frames::FrameBox;
+use euhedral_core::generics::{AbstractExecutor, LatticeSource};
+use euhedral_core::impls::DefaultExecutor;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -110,39 +112,71 @@ fn a_host_frame_or_an_io_step_discarded_unrun_ends_the_run_once_and_offers_nothi
     assert!(part.exists(), "a discard removed the output");
 }
 
-// Mutant caught: a refused length step that drops its continuation instead of calling it with the refusal. The I/O
-// closes after the open was accepted and before it is reaped, so the length is the operation that is refused.
+/// Collects the next completion without executing it, as a worker would before dispatch.
+fn pull_completion(io: &AsyncIo) -> FrameBox {
+    let started = Instant::now();
+    loop {
+        io.reap();
+        let mut frame = None;
+        io.pull(&mut |ready| frame = Some(ready), &mut |_| false, 1);
+        if let Some(frame) = frame {
+            return frame;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the I/O operation never supplied its completion frame"
+        );
+    }
+}
+
+#[test]
+fn reading_a_file_hands_off_from_open_to_length_to_content() {
+    let io = AsyncIo::open().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("present");
+    fs::write(&path, b"content").unwrap();
+    let (sender, receiver) = mpsc::channel();
+    read_all(&io, &path, Box::new(move |result| sender.send(result).unwrap()));
+
+    let executor = DefaultExecutor::new();
+    executor.run(pull_completion(&io));
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    executor.run(pull_completion(&io));
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    executor.run(pull_completion(&io));
+    assert_eq!(receiver.try_recv().unwrap().unwrap(), b"content");
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+}
+
 #[test]
 fn a_length_step_the_io_refuses_calls_its_continuation_once_with_the_error() {
     let io = AsyncIo::open().unwrap();
-    // A file that exists in a sandboxed run too, so the open is accepted and the length is what is refused.
-    let present = tempfile::NamedTempFile::new().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("present");
+    fs::write(&path, b"content").unwrap();
+    let file = OwnedFile::from(fs::File::open(&path).unwrap());
     let (sender, receiver) = mpsc::channel();
-    read_all(
-        &io,
-        present.path(),
-        Box::new(move |result| sender.send(result).unwrap()),
-    );
-    // Graceful: the accepted open still completes, and the length step after it is the one refused.
+    read_all(&io, &path, Box::new(move |result| sender.send(result).unwrap()));
+
+    let opened = pull_completion(&io);
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
     io.complete_gracefully();
-    let begun = Instant::now();
-    let result = loop {
-        match receiver.try_recv() {
-            Ok(result) => break result,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                panic!("the length step's continuation was dropped without being called")
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
-        }
-        assert!(
-            begun.elapsed() < Duration::from_secs(30),
-            "the refused length step never called its continuation"
-        );
-        io.reap();
-        io.pull(&mut |frame| drop(frame), &mut |_| false, u64::MAX);
-    };
-    assert!(result.is_err(), "the length step was accepted");
-    assert!(receiver.try_recv().is_err(), "the continuation ran twice");
+    let expected = io
+        .file_len(
+            raw_file(&file),
+            Box::new(|_| panic!("a refused length query must never complete")),
+        )
+        .expect_err("the closed I/O source still accepted a length query")
+        .into_error();
+
+    DefaultExecutor::new().run(opened);
+    let actual = receiver
+        .try_recv()
+        .expect("the refused length step never reported")
+        .unwrap_err();
+    assert_eq!(actual.kind(), expected.kind());
+    assert_eq!(actual.to_string(), expected.to_string());
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
 }
 
 // Mutant caught: a refused rename that leaves the output, or reports `Lost` instead of the refusal.
