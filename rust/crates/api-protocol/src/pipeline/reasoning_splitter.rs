@@ -58,6 +58,10 @@ impl ReasoningSplitter {
         self.reasoning(&reasoning, out);
     }
 
+    pub(super) fn close_by_id(&mut self) {
+        self.answering = true;
+    }
+
     /// Generation ended: what is held is reasoning that never reached `</think>`, less its trailing whitespace.
     pub fn finish(&mut self, out: &mut Vec<Split>) {
         if !self.answering {

@@ -180,3 +180,15 @@ and generation-derived special IDs. The sibling `<artifact>.tokenizer` directory
 The manifest binds each file's SHA-256 and identifies the Qwen4 tokenizer protocol, control IDs and stop IDs.
 The Qwen4 artifact reader validates the container and its text inventory. Serving requires the Qwen4 tokenizer
 protocol and execution path.
+
+### Qwen4 text protocol
+
+The Qwen4 family uses the embedded base BPE ranks with the checkpoint's isolated split and no Unicode
+normalization. Each ordinary content segment is encoded separately and preserves its bytes. Chat framing,
+including the think block, inserts control IDs directly. Chat Completions and Responses default to high
+reasoning effort, and accept off, low, high, and xhigh. Messages keeps the surface's explicit thinking
+controls. The two generation stop IDs are 248046 and 248044.
+
+Generated ordinary IDs preserve literal marker spellings. The think-end control ID closes the reasoning
+block. Qwen4 text requests can use plain conversation history with replayed reasoning. Tool definitions,
+calls, and results require the Qwen4 tool protocol.

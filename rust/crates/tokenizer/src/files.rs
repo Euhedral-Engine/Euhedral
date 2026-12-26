@@ -116,14 +116,27 @@ pub(crate) fn parse<'a, T: Deserialize<'a>>(file: &'static str, bytes: &'a [u8])
 impl TokenizerJson {
     /// Checks the structure the encoder relies on: byte-level BPE behind NFC normalization and one isolated split.
     pub(crate) fn check_structure(&self) -> Result<(), TokenizerError> {
+        if self.normalizer.as_ref().map(|normalizer| normalizer.kind.as_str()) != Some("NFC") {
+            return Err(TokenizerError::unsupported("the normalizer must be NFC"));
+        }
+        self.check_byte_bpe(None)
+    }
+
+    pub(crate) fn check_qwen4_structure(&self, expression: &str) -> Result<(), TokenizerError> {
+        if self.normalizer.is_some() {
+            return Err(TokenizerError::unsupported(
+                "Qwen4 BPE must preserve unnormalized Unicode",
+            ));
+        }
+        self.check_byte_bpe(Some(expression))
+    }
+
+    fn check_byte_bpe(&self, expression: Option<&str>) -> Result<(), TokenizerError> {
         if self.model.kind != "BPE" {
             return Err(TokenizerError::unsupported(format!(
                 "model type {}, not BPE",
                 self.model.kind
             )));
-        }
-        if self.normalizer.as_ref().map(|normalizer| normalizer.kind.as_str()) != Some("NFC") {
-            return Err(TokenizerError::unsupported("the normalizer must be NFC"));
         }
         let Some(pre_tokenizer) = self.pre_tokenizer.as_ref().filter(|part| part.kind == "Sequence") else {
             return Err(TokenizerError::unsupported("the pre-tokenizer must be a sequence"));
@@ -133,8 +146,8 @@ impl TokenizerJson {
                 "the pre-tokenizer must be a split followed by byte-level encoding",
             ));
         };
-        let has_expression = split.pattern.as_ref().is_some_and(|pattern| pattern.regex.is_some());
-        if split.kind != "Split" || !has_expression {
+        let regex = split.pattern.as_ref().and_then(|pattern| pattern.regex.as_deref());
+        if split.kind != "Split" || regex.is_none() || expression.is_some_and(|expected| regex != Some(expected)) {
             return Err(TokenizerError::unsupported(
                 "the pre-tokenizer must start with a split expression",
             ));
@@ -151,18 +164,20 @@ impl TokenizerJson {
                 "byte-level encoding must not add a prefix space or apply its own expression",
             ));
         }
-        self.check_library_only_settings()
+        self.check_library_only_settings(expression.is_some())
     }
 
     /// Refuses a file that sets what only the `tokenizers` library honours (dropout, affixes, truncation, padding and so
     /// on): it would encode differently from the section's tokenizer.
-    fn check_library_only_settings(&self) -> Result<(), TokenizerError> {
+    fn check_library_only_settings(&self, ignore_merges: bool) -> Result<(), TokenizerError> {
         let model = &self.model;
         if model.dropout.is_some() {
             return Err(TokenizerError::unsupported("the BPE model sets dropout"));
         }
-        if model.ignore_merges {
-            return Err(TokenizerError::unsupported("the BPE model sets ignore_merges"));
+        if model.ignore_merges != ignore_merges {
+            return Err(TokenizerError::unsupported(format!(
+                "the BPE model requires ignore_merges={ignore_merges}"
+            )));
         }
         let is_set = |affix: &Option<String>| affix.as_deref().is_some_and(|affix| !affix.is_empty());
         if is_set(&model.continuing_subword_prefix) || is_set(&model.end_of_word_suffix) {

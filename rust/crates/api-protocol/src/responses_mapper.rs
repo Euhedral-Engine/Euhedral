@@ -5,6 +5,7 @@
 //! items, by their `content` or, with `include: ["reasoning.encrypted_content"]`, their opaque `encrypted_content`.
 
 use std::collections::HashSet;
+use std::mem::take;
 
 use crate::ToolDefinition;
 use crate::error::ApiError;
@@ -16,6 +17,7 @@ use crate::reasoning;
 use crate::response_format::ResponseFormat;
 use crate::responses::ResponsesRequest;
 use crate::served_model::require_served_model;
+use crate::template::Protocol;
 use crate::template::{AssistantMessage, ContentPart, Effort, Message, TemplateOptions, ToolCall};
 use crate::tool_calling::{FunctionTool, ToolCalling, is_parameter_name, parameters};
 use crate::tool_results::ToolResults;
@@ -62,6 +64,15 @@ pub struct MappedResponses {
 
 /// Validates everything the request states and maps it. The first failing check decides the error.
 pub fn map_responses(request: ResponsesRequest, defaults: &Defaults) -> Result<MappedResponses, ApiError> {
+    map_responses_for(request, defaults, Protocol::Legacy)
+}
+
+/// Maps the request using the served model's chat protocol.
+pub fn map_responses_for(
+    request: ResponsesRequest,
+    defaults: &Defaults,
+    protocol: Protocol,
+) -> Result<MappedResponses, ApiError> {
     check_other_fields(&request.other)?;
     let model = require_served_model(
         request.model.as_deref(),
@@ -75,9 +86,13 @@ pub fn map_responses(request: ResponsesRequest, defaults: &Defaults) -> Result<M
         request.parallel_tool_calls,
     )?;
     let effort = reasoning_options(present(request.reasoning.as_ref()))?;
-    let thinking = reasoning::thinking(effort, None)?;
+    let thinking = reasoning::thinking_for(effort, None, protocol)?;
     let format = format(present(request.text.as_ref()))?;
-    let messages = turns(request.instructions.as_deref(), present(request.input.as_ref()))?;
+    let messages = turns(
+        request.instructions.as_deref(),
+        present(request.input.as_ref()),
+        protocol,
+    )?;
     let sampling = sampling(&request, defaults)?;
     let echo = echo(&request, &tools, &thinking);
     let settings = GenerationSettings {
@@ -106,6 +121,7 @@ fn echo(request: &ResponsesRequest, tools: &ToolCalling, thinking: &TemplateOpti
     let effort = match thinking.effort {
         None => "none",
         Some(Effort::Low) => "low",
+        Some(Effort::High) => "high",
         Some(Effort::Medium) => "medium",
         Some(Effort::XHigh) => "xhigh",
     };
@@ -188,7 +204,7 @@ fn check_other_fields(fields: &[(String, JsonValue)]) -> Result<(), ApiError> {
 struct AssistantTurn {
     path: String,
     reasoning: String,
-    text: String,
+    text: Vec<String>,
     calls: Vec<ToolCall>,
     ids: Vec<String>,
 }
@@ -198,17 +214,17 @@ impl AssistantTurn {
         AssistantTurn {
             path: path.to_owned(),
             reasoning: String::new(),
-            text: String::new(),
+            text: Vec::new(),
             calls: Vec::new(),
             ids: Vec::new(),
         }
     }
 
     /// Adds the turn; returns the results its calls are owed, if it has calls.
-    fn close_into(self, turns: &mut Vec<Message>) -> Option<ToolResults> {
+    fn close_into(self, turns: &mut Vec<Message>, protocol: Protocol) -> Option<ToolResults> {
         let owed = (!self.calls.is_empty()).then(|| ToolResults::new(self.ids, self.path, "call_id"));
         turns.push(Message::Assistant(AssistantMessage {
-            content: vec![ContentPart::Text(self.text)],
+            content: message_content(self.text, protocol),
             tool_calls: self.calls,
             reasoning: self.reasoning,
         }));
@@ -216,7 +232,15 @@ impl AssistantTurn {
     }
 }
 
-fn turns(instructions: Option<&str>, input: Option<&JsonValue>) -> Result<Vec<Message>, ApiError> {
+fn message_content(text: Vec<String>, protocol: Protocol) -> Vec<ContentPart> {
+    if protocol == Protocol::Qwen4 {
+        text.into_iter().map(ContentPart::Text).collect()
+    } else {
+        vec![ContentPart::Text(text.concat())]
+    }
+}
+
+fn turns(instructions: Option<&str>, input: Option<&JsonValue>, protocol: Protocol) -> Result<Vec<Message>, ApiError> {
     let Some(input) = input else {
         return Err(ApiError::invalid_request("'input' is required.", Some("input")));
     };
@@ -270,7 +294,7 @@ fn turns(instructions: Option<&str>, input: Option<&JsonValue>) -> Result<Vec<Me
         };
         let assistant_item = kind == "reasoning" || kind == "function_call" || role == Some("assistant");
         if !assistant_item && let Some(turn) = assistant.take() {
-            pending = turn.close_into(&mut turns);
+            pending = turn.close_into(&mut turns, protocol);
         }
         if kind != "function_call_output"
             && !assistant_item
@@ -296,12 +320,19 @@ fn turns(instructions: Option<&str>, input: Option<&JsonValue>) -> Result<Vec<Me
                                 Some(&path),
                             ));
                         }
+                        if protocol == Protocol::Qwen4 {
+                            if !system.is_empty() {
+                                turns.push(Message::system(take(&mut system)));
+                            }
+                            turns.push(Message::System(message_content(text, protocol)));
+                            continue;
+                        }
                         if !system.is_empty() {
                             system.push_str("\n\n");
                         }
-                        system.push_str(&text);
+                        system.push_str(&text.concat());
                     }
-                    "user" => turns.push(Message::user(text)),
+                    "user" => turns.push(Message::User(message_content(text, protocol))),
                     "assistant" => {
                         if let Some(results) = pending.take() {
                             results.close_into(&mut turns)?;
@@ -309,7 +340,7 @@ fn turns(instructions: Option<&str>, input: Option<&JsonValue>) -> Result<Vec<Me
                         assistant
                             .get_or_insert_with(|| AssistantTurn::new(&path))
                             .text
-                            .push_str(&text);
+                            .extend(text);
                     }
                     _ => {
                         return Err(ApiError::invalid_request(
@@ -383,7 +414,7 @@ fn turns(instructions: Option<&str>, input: Option<&JsonValue>) -> Result<Vec<Me
                     Some(JsonValue::String(id)) => Some(id.as_str()),
                     _ => None,
                 };
-                results.answer(id, output, &format!("{path}.call_id"))?;
+                results.answer(id, output.concat(), &format!("{path}.call_id"))?;
             }
             other => {
                 return Err(ApiError::unsupported_parameter(&format!("{path}.type={other}")));
@@ -394,7 +425,7 @@ fn turns(instructions: Option<&str>, input: Option<&JsonValue>) -> Result<Vec<Me
         }
     }
     if let Some(turn) = assistant.take() {
-        pending = turn.close_into(&mut turns);
+        pending = turn.close_into(&mut turns, protocol);
     }
     if let Some(results) = pending.take() {
         results.close_into(&mut turns)?;
@@ -406,10 +437,10 @@ fn turns(instructions: Option<&str>, input: Option<&JsonValue>) -> Result<Vec<Me
 }
 
 /// A message's or output's text: a string, or `input_text`/`output_text` parts concatenated.
-fn content(content: Option<&JsonValue>, path: &str) -> Result<String, ApiError> {
+fn content(content: Option<&JsonValue>, path: &str) -> Result<Vec<String>, ApiError> {
     let parts = match content {
-        None | Some(JsonValue::Null) => return Ok(String::new()),
-        Some(JsonValue::String(text)) => return Ok(text.clone()),
+        None | Some(JsonValue::Null) => return Ok(Vec::new()),
+        Some(JsonValue::String(text)) => return Ok(vec![text.clone()]),
         Some(JsonValue::Array(parts)) => parts,
         Some(_) => {
             return Err(ApiError::invalid_request(
@@ -418,7 +449,7 @@ fn content(content: Option<&JsonValue>, path: &str) -> Result<String, ApiError> 
             ));
         }
     };
-    let mut text = String::new();
+    let mut text = Vec::with_capacity(parts.len());
     for (index, part) in parts.iter().enumerate() {
         let part_path = format!("{path}[{index}]");
         if !matches!(part, JsonValue::Object(_)) {
@@ -444,7 +475,7 @@ fn content(content: Option<&JsonValue>, path: &str) -> Result<String, ApiError> 
                 Some(&format!("{part_path}.text")),
             ));
         };
-        text.push_str(part_text);
+        text.push(part_text.clone());
     }
     Ok(text)
 }

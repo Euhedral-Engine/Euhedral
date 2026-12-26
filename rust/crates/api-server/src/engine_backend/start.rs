@@ -25,7 +25,11 @@ use euhedral_inference_engine::{Composite, KernelImages};
 use euhedral_inference_settings::{Settings, variable_name};
 use euhedral_inference_tokenizer::{TokenStream, Tokenizer, TokenizerSection, chat_template, read_artifact_section};
 
+use euhedral_inference_tokenizer::qwen4::{self, THINK_END_ID};
+use euhedral_inference_tokenizer::template::{Protocol, TemplateInput, TemplateOptions};
+
 use super::{Codec, Engine, EngineBackend, TextStream};
+use crate::backend::{DecodedText, EncodedPrompt};
 use crate::report::{EngineReport, PrefixCacheReport};
 
 /// The settings key that names the artifact.
@@ -208,14 +212,64 @@ impl TextStream for TokenStream {
     }
 }
 
+struct Qwen4Stream(TokenStream);
+
+impl TextStream for Qwen4Stream {
+    fn push(&mut self, id: u32) -> Result<String, String> {
+        self.0.push(id).map_err(|error| error.to_string())
+    }
+
+    fn push_decoded(&mut self, id: u32) -> Result<DecodedText, String> {
+        if id == THINK_END_ID {
+            let mut decoded = self.push(id)?;
+            let end = decoded
+                .strip_suffix("</think>")
+                .ok_or_else(|| "Qwen4 think-end ID has an unexpected spelling".to_owned())?
+                .len();
+            decoded.truncate(end);
+            return Ok(DecodedText::ThinkEnd(decoded));
+        }
+        if qwen4::is_control_id(id) {
+            return Err(format!("unexpected Qwen4 output control ID {id}"));
+        }
+        self.push(id).map(DecodedText::Literal)
+    }
+
+    fn finish_decoded(self: Box<Self>) -> DecodedText {
+        DecodedText::Literal(self.finish())
+    }
+
+    fn finish(self: Box<Self>) -> String {
+        self.0.finish()
+    }
+}
+
 impl Codec for Tokenizer {
+    fn chat_protocol(&self) -> Protocol {
+        if self.is_qwen4() {
+            Protocol::Qwen4
+        } else {
+            Protocol::Legacy
+        }
+    }
+
+    fn encode_qwen4_prompt(&self, input: &TemplateInput, options: &TemplateOptions) -> Result<EncodedPrompt, String> {
+        let token_ids = qwen4::encode_chat(self, input, options).map_err(|error| error.to_string())?;
+        let text = self.decode(&token_ids).map_err(|error| error.to_string())?;
+        Ok(EncodedPrompt { text, token_ids })
+    }
+
     fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
         self.encode_with_model_special_tokens(text)
             .map_err(|error| error.to_string())
     }
 
     fn stream(&self) -> Box<dyn TextStream> {
-        Box::new(self.decode_stream())
+        if self.is_qwen4() {
+            Box::new(Qwen4Stream(self.decode_stream()))
+        } else {
+            Box::new(self.decode_stream())
+        }
     }
 
     fn stop_tokens(&self) -> Vec<u32> {
@@ -398,7 +452,7 @@ pub fn begin_start_with_images(
     }
     let section =
         read_artifact_section(&settings.model.artifact).map_err(|error| StartError::Tokenizer(error.to_string()))?;
-    let tokenizer = checked_tokenizer(&section)?;
+    let tokenizer = tokenizer_for_family(family, &section)?;
     let pending = match family {
         ModelFamily::DenseV2 => {
             let (owner, ready) = EngineRuntime::start_composite_with_images(
@@ -430,7 +484,16 @@ pub fn begin_start_with_images(
 }
 
 fn qwen4_not_supported() -> StartError {
-    StartError::Setup("qwen4_moe artifacts require Qwen4 text execution and tokenizer support".to_owned())
+    StartError::Setup("qwen4_moe artifacts require Qwen4 text execution".to_owned())
+}
+
+fn tokenizer_for_family(family: ModelFamily, section: &TokenizerSection) -> Result<Tokenizer, StartError> {
+    match family {
+        ModelFamily::Qwen4MoeV3 => {
+            Tokenizer::from_qwen4_section(section).map_err(|error| StartError::Tokenizer(error.to_string()))
+        }
+        ModelFamily::DenseV2 | ModelFamily::FlashNextV3 => checked_tokenizer(section),
+    }
 }
 
 /// The tokenizer of `section`, once its chat template passes the fragment check and every control token the

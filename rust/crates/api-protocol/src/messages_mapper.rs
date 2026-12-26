@@ -16,7 +16,7 @@ use crate::json::JsonValue;
 use crate::pipeline::ToolChoice;
 use crate::response_format::ResponseFormat;
 use crate::served_model::require_served_model;
-use crate::template::{AssistantMessage, ContentPart, Effort, Message, TemplateOptions, ToolCall};
+use crate::template::{AssistantMessage, ContentPart, Effort, Message, Protocol, TemplateOptions, ToolCall};
 use crate::tool_calling::{FunctionTool, ToolCalling, is_parameter_name, parameters};
 use crate::tool_results::ToolResults;
 use crate::wire::present;
@@ -26,16 +26,39 @@ const MAX_STOP_SEQUENCES: usize = 32;
 
 /// Validates a `POST /v1/messages` request and maps it. The first failing check decides the error.
 pub fn map_messages(request: MessagesRequest, defaults: &Defaults) -> Result<GenerationRequest, ApiError> {
-    map(request, defaults, true)
+    map_messages_for(request, defaults, Protocol::Legacy)
 }
 
 /// Validates a `POST /v1/messages/count_tokens` request, which states no `max_tokens` and no `stream`, and maps it to
 /// the request whose prompt is counted.
 pub fn map_count_tokens(request: MessagesRequest, defaults: &Defaults) -> Result<GenerationRequest, ApiError> {
-    map(request, defaults, false)
+    map_count_tokens_for(request, defaults, Protocol::Legacy)
 }
 
-fn map(request: MessagesRequest, defaults: &Defaults, generating: bool) -> Result<GenerationRequest, ApiError> {
+/// Maps a Messages request with the served model's protocol.
+pub fn map_messages_for(
+    request: MessagesRequest,
+    defaults: &Defaults,
+    protocol: Protocol,
+) -> Result<GenerationRequest, ApiError> {
+    map(request, defaults, true, protocol)
+}
+
+/// Maps a token count request with the same protocol as generation.
+pub fn map_count_tokens_for(
+    request: MessagesRequest,
+    defaults: &Defaults,
+    protocol: Protocol,
+) -> Result<GenerationRequest, ApiError> {
+    map(request, defaults, false, protocol)
+}
+
+fn map(
+    request: MessagesRequest,
+    defaults: &Defaults,
+    generating: bool,
+    protocol: Protocol,
+) -> Result<GenerationRequest, ApiError> {
     for (name, _) in &request.other {
         match name.as_str() {
             "metadata" | "service_tier" => {}
@@ -77,6 +100,7 @@ fn map(request: MessagesRequest, defaults: &Defaults, generating: bool) -> Resul
         present(request.output_config.as_ref()),
         max_tokens,
         generating,
+        protocol,
     )?;
     let format = format(
         present(request.output_config.as_ref()),
@@ -90,7 +114,7 @@ fn map(request: MessagesRequest, defaults: &Defaults, generating: bool) -> Resul
             Some("stop_sequences"),
         ));
     }
-    let messages = turns(present(request.system.as_ref()), request.messages.as_deref())?;
+    let messages = turns(present(request.system.as_ref()), request.messages.as_deref(), protocol)?;
     let sampling = sampling(&request, defaults)?;
     let settings = GenerationSettings {
         model,
@@ -121,14 +145,26 @@ fn invalid(message: impl Into<String>, param: &str) -> ApiError {
 
 // Messages.
 
-fn turns(system: Option<&JsonValue>, messages: Option<&[JsonValue]>) -> Result<Vec<Message>, ApiError> {
+fn message_content(text: Vec<String>, protocol: Protocol) -> Vec<ContentPart> {
+    if protocol == Protocol::Qwen4 {
+        text.into_iter().map(ContentPart::Text).collect()
+    } else {
+        vec![ContentPart::Text(text.concat())]
+    }
+}
+
+fn turns(
+    system: Option<&JsonValue>,
+    messages: Option<&[JsonValue]>,
+    protocol: Protocol,
+) -> Result<Vec<Message>, ApiError> {
     let mut turns = Vec::new();
     if let Some(system) = system {
         let text = match system {
-            JsonValue::String(plain) => plain.clone(),
-            other => text_blocks(other, "system")?,
+            JsonValue::String(plain) => vec![plain.clone()],
+            other => text_parts(other, "system")?,
         };
-        turns.push(Message::system(text));
+        turns.push(Message::System(message_content(text, protocol)));
     }
     let messages = messages.unwrap_or_default();
     if messages.is_empty() {
@@ -151,13 +187,13 @@ fn turns(system: Option<&JsonValue>, messages: Option<&[JsonValue]>) -> Result<V
         match member(message, "role") {
             Some(JsonValue::String(role)) if role == "user" => {
                 let mut results = Vec::new();
-                let mut text = String::new();
+                let mut text = Vec::new();
                 for (block, item) in blocks.iter().enumerate() {
                     let block_path = format!("{path}.content[{block}]");
                     match block_type(item, &block_path)? {
-                        "text" => text.push_str(block_text(item, &block_path)?),
+                        "text" => text.push(block_text(item, &block_path)?.to_owned()),
                         "tool_result" => {
-                            if !text.is_empty() {
+                            if text.iter().any(|part| !part.is_empty()) {
                                 return Err(invalid(
                                     format!("{block_path}: tool_result blocks must come before text in a user message"),
                                     &block_path,
@@ -188,8 +224,8 @@ fn turns(system: Option<&JsonValue>, messages: Option<&[JsonValue]>) -> Result<V
                     }
                     open.close_into(&mut turns)?;
                 }
-                if !text.is_empty() || !answers {
-                    turns.push(Message::user(text));
+                if text.iter().any(|part| !part.is_empty()) || !answers {
+                    turns.push(Message::User(message_content(text, protocol)));
                 }
             }
             Some(JsonValue::String(role)) if role == "assistant" => {
@@ -202,7 +238,7 @@ fn turns(system: Option<&JsonValue>, messages: Option<&[JsonValue]>) -> Result<V
                     )));
                 }
                 let mut reasoning = String::new();
-                let mut text = String::new();
+                let mut text = Vec::new();
                 let mut calls = Vec::new();
                 let mut ids: Vec<String> = Vec::new();
                 for (block, item) in blocks.iter().enumerate() {
@@ -218,7 +254,7 @@ fn turns(system: Option<&JsonValue>, messages: Option<&[JsonValue]>) -> Result<V
                             };
                             reasoning.push_str(thought);
                         }
-                        "text" => text.push_str(block_text(item, &block_path)?),
+                        "text" => text.push(block_text(item, &block_path)?.to_owned()),
                         "tool_use" => {
                             let call = tool_use(item, &block_path, &ids)?;
                             ids.push(call.0);
@@ -229,7 +265,7 @@ fn turns(system: Option<&JsonValue>, messages: Option<&[JsonValue]>) -> Result<V
                 }
                 pending = (!calls.is_empty()).then(|| ToolResults::new(ids, format!("{path}.content"), "tool_use_id"));
                 turns.push(Message::Assistant(AssistantMessage {
-                    content: vec![ContentPart::Text(text)],
+                    content: message_content(text, protocol),
                     tool_calls: calls,
                     reasoning,
                 }));
@@ -272,7 +308,7 @@ fn tool_result(block: &JsonValue, path: &str) -> Result<PendingResult, ApiError>
     let content = match member(block, "content") {
         None => String::new(),
         Some(JsonValue::String(plain)) => plain.clone(),
-        Some(other) => text_blocks(other, &format!("{path}.content"))?,
+        Some(other) => text_parts(other, &format!("{path}.content"))?.concat(),
     };
     let id = match member(block, "tool_use_id") {
         Some(JsonValue::String(id)) => Some(id.clone()),
@@ -328,15 +364,15 @@ fn tool_use(block: &JsonValue, path: &str, ids: &[String]) -> Result<(String, To
     ))
 }
 
-/// The text of an array of text blocks, concatenated as the template concatenates text parts.
-fn text_blocks(value: &JsonValue, path: &str) -> Result<String, ApiError> {
-    let mut text = String::new();
+/// The text of each text block.
+fn text_parts(value: &JsonValue, path: &str) -> Result<Vec<String>, ApiError> {
+    let mut text = Vec::new();
     for (index, block) in blocks(value, path)?.iter().enumerate() {
         let block_path = format!("{path}[{index}]");
         if block_type(block, &block_path)? != "text" {
             return Err(unsupported_block(block, &block_path));
         }
-        text.push_str(block_text(block, &block_path)?);
+        text.push(block_text(block, &block_path)?.to_owned());
     }
     Ok(text)
 }
@@ -539,8 +575,9 @@ fn thinking(
     output_config: Option<&JsonValue>,
     max_tokens: Option<i32>,
     generating: bool,
+    protocol: Protocol,
 ) -> Result<(TemplateOptions, Option<u32>), ApiError> {
-    let effort = effort(output_config)?;
+    let effort = effort(output_config, protocol)?;
     let needs_thinking = || {
         invalid(
             "output_config.effort: selects how much the model thinks, which needs thinking enabled",
@@ -556,7 +593,11 @@ fn thinking(
     if !matches!(value, JsonValue::Object(_)) {
         return Err(invalid("thinking: must be an object", "thinking"));
     }
-    let level = effort.unwrap_or(Effort::XHigh);
+    let level = effort.unwrap_or(if protocol == Protocol::Qwen4 {
+        Effort::High
+    } else {
+        Effort::XHigh
+    });
     let on = TemplateOptions {
         effort: Some(level),
         preserve_thinking: true,
@@ -604,7 +645,7 @@ fn thinking(
 }
 
 /// `output_config.effort`: `low` and `medium` are the template's; `high` and `max` its highest, `xhigh`.
-fn effort(output_config: Option<&JsonValue>) -> Result<Option<Effort>, ApiError> {
+fn effort(output_config: Option<&JsonValue>, protocol: Protocol) -> Result<Option<Effort>, ApiError> {
     let Some(config @ JsonValue::Object(_)) = output_config else {
         return Ok(None);
     };
@@ -613,6 +654,11 @@ fn effort(output_config: Option<&JsonValue>) -> Result<Option<Effort>, ApiError>
     };
     match effort {
         JsonValue::String(name) if name == "low" => Ok(Some(Effort::Low)),
+        JsonValue::String(name) if name == "medium" && protocol == Protocol::Qwen4 => Err(invalid(
+            "output_config.effort: Qwen4 accepts low, high or max",
+            "output_config.effort",
+        )),
+        JsonValue::String(name) if name == "high" && protocol == Protocol::Qwen4 => Ok(Some(Effort::High)),
         JsonValue::String(name) if name == "medium" => Ok(Some(Effort::Medium)),
         JsonValue::String(name) if name == "high" || name == "max" => Ok(Some(Effort::XHigh)),
         _ => Err(invalid(

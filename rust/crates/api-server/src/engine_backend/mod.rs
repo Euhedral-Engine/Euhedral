@@ -24,8 +24,10 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_model::sampling::SamplingConfig;
 
+use euhedral_inference_api_protocol::template::{Protocol, TemplateInput, TemplateOptions};
+
 use crate::backend::{
-    Backend, BackendError, EncodedPrompt, Generation, GenerationConfig, Next, OutputSpec, TextListener,
+    Backend, BackendError, DecodedText, EncodedPrompt, Generation, GenerationConfig, Next, OutputSpec, TextListener,
 };
 use crate::endpoint::Endpoint;
 use crate::frames::once_or_refused;
@@ -64,12 +66,29 @@ pub trait TextStream: Send {
     /// Appends a token and returns the complete text it finishes, possibly empty.
     fn push(&mut self, id: u32) -> Result<String, String>;
 
+    fn push_decoded(&mut self, id: u32) -> Result<DecodedText, String> {
+        self.push(id).map(DecodedText::Text)
+    }
+
+    fn finish_decoded(self: Box<Self>) -> DecodedText {
+        DecodedText::Text(self.finish())
+    }
+
     /// Ends the stream and returns what is held back.
     fn finish(self: Box<Self>) -> String;
 }
 
 /// What the backend needs of the tokenizer.
 pub trait Codec: Send + Sync + 'static {
+    fn chat_protocol(&self) -> Protocol {
+        Protocol::Legacy
+    }
+
+    fn encode_qwen4_prompt(&self, input: &TemplateInput, options: &TemplateOptions) -> Result<EncodedPrompt, String> {
+        let _ = (input, options);
+        Err("the codec does not encode Qwen4 prompts".to_owned())
+    }
+
     /// The tokens of a rendered prompt, with the model's special tokens.
     fn encode(&self, text: &str) -> Result<Vec<u32>, String>;
 
@@ -132,6 +151,21 @@ impl EngineBackend {
         })
     }
 
+    fn encode_on_worker(
+        &self,
+        encode: impl FnOnce(&dyn Codec) -> Result<EncodedPrompt, String> + Send + 'static,
+        then: Next<Result<EncodedPrompt, BackendError>>,
+    ) {
+        let codec = Arc::clone(&self.codec);
+        let frame = once_or_refused(move |ran| {
+            if !ran {
+                return then(Err(BackendError::Unavailable("the engine is shutting down".to_owned())));
+            }
+            then(encode(codec.as_ref()).map_err(BackendError::Failed));
+        });
+        drop(self.sink.offer(frame));
+    }
+
     /// Stops admitting generations and refuses the frames offered from now on (their continuations are told): the lattice
     /// is about to close.
     pub fn close(&self) {
@@ -165,23 +199,29 @@ impl Backend for EngineBackend {
         sampling_problem(request)
     }
 
+    fn chat_protocol(&self) -> Protocol {
+        self.codec.chat_protocol()
+    }
+
+    fn encode_qwen4_prompt(
+        &self,
+        input: TemplateInput,
+        options: TemplateOptions,
+        then: Next<Result<EncodedPrompt, BackendError>>,
+    ) {
+        self.encode_on_worker(move |codec| codec.encode_qwen4_prompt(&input, &options), then);
+    }
+
     fn encode_prompt(&self, prompt: String, then: Next<Result<EncodedPrompt, BackendError>>) {
-        let codec = Arc::clone(&self.codec);
-        let frame = once_or_refused(move |ran| {
-            if !ran {
-                return then(Err(BackendError::Unavailable("the engine is shutting down".to_owned())));
-            }
-            let encoded = codec
-                .encode(&prompt)
-                .map(|token_ids| EncodedPrompt {
+        self.encode_on_worker(
+            move |codec| {
+                codec.encode(&prompt).map(|token_ids| EncodedPrompt {
                     text: prompt,
                     token_ids,
                 })
-                .map_err(BackendError::Failed);
-            then(encoded);
-        });
-        // A refused frame is dropped, which tells `then`.
-        drop(self.sink.offer(frame));
+            },
+            then,
+        );
     }
 
     fn check_grammar(&self, grammar: &str) -> Result<(), BackendError> {

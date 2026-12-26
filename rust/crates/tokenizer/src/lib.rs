@@ -15,6 +15,7 @@ mod files;
 pub mod json;
 mod lossy;
 pub mod prompt;
+pub mod qwen4;
 mod stream;
 pub mod template;
 mod tokenizer;

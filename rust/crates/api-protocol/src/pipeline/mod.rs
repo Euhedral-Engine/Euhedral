@@ -161,6 +161,27 @@ impl TextPipeline {
         }
     }
 
+    /// Accepts ordinary decoded bytes from a token-ID protocol without recognizing delimiter spellings.
+    pub fn push_literal(&mut self, text: &str) -> Result<Vec<Piece>, PipelineError> {
+        let mut pieces = Vec::new();
+        if text.is_empty() || self.failure.is_some() || self.stop.matched() {
+            return Ok(pieces);
+        }
+        if self.reasoning_open() {
+            pieces.push(Piece::Reasoning(text.to_owned()));
+        } else if let Err(failure) = self.answer(text, &mut pieces) {
+            return Err(self.fail(failure, pieces));
+        }
+        Ok(pieces)
+    }
+
+    /// Closes reasoning on an actual control ID. The next ordinary text starts the answer.
+    pub fn close_reasoning_by_id(&mut self) {
+        if let Some(splitter) = &mut self.splitter {
+            splitter.close_by_id();
+        }
+    }
+
     /// The generation ended at its stop token: releases what is held. Unfinished reasoning is released trimmed;
     /// an unfinished call, or no call under a required choice, is malformed.
     pub fn finish(&mut self) -> Result<Vec<Piece>, PipelineError> {

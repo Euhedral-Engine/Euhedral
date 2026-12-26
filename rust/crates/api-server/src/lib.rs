@@ -32,8 +32,8 @@ pub mod timers;
 pub use admission::{Admission, Counts, Entry, Handle, Interruption, Slot};
 pub use answer::Answerer;
 pub use backend::{
-    Backend, BackendError, EncodedPrompt, Generation, GenerationConfig, GenerationResult, Next, OutputSpec,
-    TextListener,
+    Backend, BackendError, DecodedText, EncodedPrompt, Generation, GenerationConfig, GenerationResult, Next,
+    OutputSpec, TextListener,
 };
 pub use endpoint::Endpoint;
 pub use engine_backend::{Codec, Engine, EngineBackend, EngineHost, EngineStarting, StartError, TextStream};

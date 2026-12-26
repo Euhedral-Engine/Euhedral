@@ -9,7 +9,7 @@
 
 use crate::error::ApiError;
 use crate::json::JsonValue;
-use crate::template::{Effort, TemplateOptions};
+use crate::template::{Effort, Protocol, TemplateOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Level {
@@ -17,10 +17,19 @@ enum Level {
     Low,
     Medium,
     High,
+    XHigh,
 }
 
 /// Resolves the request's `reasoning_effort` and `chat_template_kwargs`; an absent value is `None`.
 pub fn thinking(effort: Option<&JsonValue>, template_kwargs: Option<&JsonValue>) -> Result<TemplateOptions, ApiError> {
+    thinking_for(effort, template_kwargs, Protocol::Legacy)
+}
+
+pub(crate) fn thinking_for(
+    effort: Option<&JsonValue>,
+    template_kwargs: Option<&JsonValue>,
+    protocol: Protocol,
+) -> Result<TemplateOptions, ApiError> {
     let kwargs = match template_kwargs.filter(|value| **value != JsonValue::Null) {
         None => None,
         Some(kwargs @ JsonValue::Object(members)) => {
@@ -50,12 +59,12 @@ pub fn thinking(effort: Option<&JsonValue>, template_kwargs: Option<&JsonValue>)
     let preserve = flag(kwarg("preserve_thinking"), "chat_template_kwargs.preserve_thinking")?;
     let level = effort
         .filter(|value| **value != JsonValue::Null)
-        .map(|value| level_of(value, "reasoning_effort"))
+        .map(|value| level_of(value, "reasoning_effort", protocol))
         .transpose()?;
     let template_level = kwarg("reasoning_effort")
-        .map(|value| level_of(value, "chat_template_kwargs.reasoning_effort"))
+        .map(|value| level_of(value, "chat_template_kwargs.reasoning_effort", protocol))
         .transpose()?;
-    if template_level == Some(Level::None) {
+    if protocol == Protocol::Legacy && template_level == Some(Level::None) {
         return Err(ApiError::invalid_request(
             "'chat_template_kwargs.reasoning_effort' must be low, medium or xhigh; use enable_thinking to turn \
              thinking off.",
@@ -81,7 +90,8 @@ pub fn thinking(effort: Option<&JsonValue>, template_kwargs: Option<&JsonValue>)
     }
     let enabled = enable.unwrap_or(level != Some(Level::None));
     let resolved = match level {
-        None | Some(Level::None) | Some(Level::High) => Effort::XHigh,
+        None | Some(Level::High) if protocol == Protocol::Qwen4 => Effort::High,
+        None | Some(Level::None) | Some(Level::High | Level::XHigh) => Effort::XHigh,
         Some(Level::Low) => Effort::Low,
         Some(Level::Medium) => Effort::Medium,
     };
@@ -91,8 +101,20 @@ pub fn thinking(effort: Option<&JsonValue>, template_kwargs: Option<&JsonValue>)
     })
 }
 
-fn level_of(value: &JsonValue, param: &str) -> Result<Level, ApiError> {
+fn level_of(value: &JsonValue, param: &str, protocol: Protocol) -> Result<Level, ApiError> {
     if let JsonValue::String(name) = value {
+        if protocol == Protocol::Qwen4 {
+            return match name.as_str() {
+                "off" | "none" => Ok(Level::None),
+                "low" => Ok(Level::Low),
+                "high" => Ok(Level::High),
+                "xhigh" => Ok(Level::XHigh),
+                _ => Err(ApiError::invalid_request(
+                    format!("'{param}' must be one of off, low, high or xhigh for Qwen4."),
+                    Some(param),
+                )),
+            };
+        }
         match name.as_str() {
             "none" => return Ok(Level::None),
             "low" => return Ok(Level::Low),

@@ -13,6 +13,7 @@ use euhedral_inference_engine::stages::QuantumKind;
 use euhedral_inference_runtime::Handoff;
 
 use super::{Codec, TextStream};
+use crate::backend::DecodedText;
 use crate::backend::{BackendError, GenerationResult, TextListener};
 
 /// The listener's way back out of an engine that refused the request: the engine drops the relay without telling it,
@@ -146,11 +147,11 @@ impl GenerationListener for Relay {
         let Some(stream) = self.stream.as_mut() else {
             return;
         };
-        match stream.push(id) {
-            Ok(text) if text.is_empty() => {}
-            Ok(text) => {
+        match stream.push_decoded(id) {
+            Ok(event) if !decoded_nonempty(&event) => {}
+            Ok(event) => {
                 if let Some(listener) = self.listener.as_mut() {
-                    listener.text(&text);
+                    listener.decoded(event);
                 }
             }
             Err(reason) => {
@@ -184,12 +185,14 @@ impl GenerationListener for Relay {
             outcome.reason,
             FinishReason::Stop | FinishReason::Length | FinishReason::ContextFull
         );
-        let tail = match self.stream.take() {
-            Some(stream) if ended && self.broken.is_none() => stream.finish(),
-            _ => String::new(),
-        };
-        if !tail.is_empty() {
-            listener.text(&tail);
+        if let Some(stream) = self.stream.take()
+            && ended
+            && self.broken.is_none()
+        {
+            let tail = stream.finish_decoded();
+            if decoded_nonempty(&tail) {
+                listener.decoded(tail);
+            }
         }
         let result = match (&self.broken, outcome.reason) {
             (Some(reason), _) => Err(BackendError::Failed(reason.clone())),
@@ -217,5 +220,12 @@ impl Drop for Relay {
         if self.hand.looked.load(Ordering::SeqCst) {
             self.hand.end_returned();
         }
+    }
+}
+
+fn decoded_nonempty(event: &DecodedText) -> bool {
+    match event {
+        DecodedText::Text(text) | DecodedText::Literal(text) => !text.is_empty(),
+        DecodedText::ThinkEnd(_) => true,
     }
 }

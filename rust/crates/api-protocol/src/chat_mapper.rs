@@ -15,7 +15,7 @@ use crate::openai::{ChatCompletionRequest, ChatMessage};
 use crate::reasoning;
 use crate::response_format::ResponseFormat;
 use crate::served_model::require_served_model;
-use crate::template::{AssistantMessage, ContentPart, Message, Role, ToolCall};
+use crate::template::{AssistantMessage, ContentPart, Message, Protocol, Role, ToolCall};
 use crate::tool_calling::{ToolCalling, is_parameter_name};
 use crate::tool_results::ToolResults;
 
@@ -43,7 +43,16 @@ const IGNORED_METADATA: [&str; 7] = [
 ];
 
 /// Validates everything the request states and maps it. The first failing check decides the error.
-pub fn map_chat(mut request: ChatCompletionRequest, defaults: &Defaults) -> Result<ChatRequest, ApiError> {
+pub fn map_chat(request: ChatCompletionRequest, defaults: &Defaults) -> Result<ChatRequest, ApiError> {
+    map_chat_for(request, defaults, Protocol::Legacy)
+}
+
+/// Maps the request using the served model's chat protocol.
+pub fn map_chat_for(
+    mut request: ChatCompletionRequest,
+    defaults: &Defaults,
+    protocol: Protocol,
+) -> Result<ChatRequest, ApiError> {
     check_other_fields(&request.other, top_level_neutral, "")?;
     let stream = request.stream == Some(true);
     let include_usage = stream_options_include_usage(&request, stream)?;
@@ -64,7 +73,11 @@ pub fn map_chat(mut request: ChatCompletionRequest, defaults: &Defaults) -> Resu
         request.tool_choice.as_ref(),
         request.parallel_tool_calls,
     )?;
-    let thinking = reasoning::thinking(request.reasoning_effort.as_ref(), request.chat_template_kwargs.as_ref())?;
+    let thinking = reasoning::thinking_for(
+        request.reasoning_effort.as_ref(),
+        request.chat_template_kwargs.as_ref(),
+        protocol,
+    )?;
     let format = ResponseFormat::from_request(request.response_format.as_ref())?;
     if format.is_json() && request.stop.is_some() {
         return Err(ApiError::invalid_request(
@@ -72,7 +85,7 @@ pub fn map_chat(mut request: ChatCompletionRequest, defaults: &Defaults) -> Resu
             Some("stop"),
         ));
     }
-    let messages = messages(request.messages.take().unwrap_or_default())?;
+    let messages = messages(request.messages.take().unwrap_or_default(), protocol)?;
     let stops = stops(request.stop.as_ref())?;
     let sampling = sampling(&request, defaults)?;
     let max_tokens = max_tokens(&request)?;
@@ -119,7 +132,7 @@ fn stream_options_include_usage(request: &ChatCompletionRequest, stream: bool) -
     Ok(options.include_usage == Some(true))
 }
 
-fn messages(messages: Vec<Option<ChatMessage>>) -> Result<Vec<Message>, ApiError> {
+fn messages(messages: Vec<Option<ChatMessage>>, protocol: Protocol) -> Result<Vec<Message>, ApiError> {
     if messages.is_empty() {
         return Err(ApiError::invalid_request(
             "'messages' must contain at least one message.",
@@ -163,7 +176,7 @@ fn messages(messages: Vec<Option<ChatMessage>>) -> Result<Vec<Message>, ApiError
                 Some(&format!("{path}.reasoning_content")),
             ));
         }
-        let content = content(message.content.as_ref(), role, &path)?;
+        let content = content(message.content.as_ref(), role, &path, protocol)?;
         if role == Role::Tool {
             let Some(results) = pending.as_mut() else {
                 return Err(ApiError::invalid_request(
@@ -175,7 +188,11 @@ fn messages(messages: Vec<Option<ChatMessage>>) -> Result<Vec<Message>, ApiError
                 Some(JsonValue::String(id)) => Some(id.as_str()),
                 _ => None,
             };
-            results.answer(id, content, &format!("{path}.tool_call_id"))?;
+            results.answer(
+                id,
+                content.into_iter().map(|ContentPart::Text(text)| text).collect(),
+                &format!("{path}.tool_call_id"),
+            )?;
             continue;
         }
         if let Some(results) = &pending {
@@ -185,15 +202,15 @@ fn messages(messages: Vec<Option<ChatMessage>>) -> Result<Vec<Message>, ApiError
         let tool_calls = tool_calls(message.tool_calls.as_ref(), &format!("{path}.tool_calls"), &mut ids)?;
         let has_calls = !tool_calls.is_empty();
         let turn = match role {
-            Role::System => Message::System(vec![ContentPart::Text(content)]),
-            Role::User => Message::User(vec![ContentPart::Text(content)]),
+            Role::System => Message::System(content),
+            Role::User => Message::User(content),
             _ => {
                 let reasoning = match message.reasoning_content {
                     Some(JsonValue::String(text)) => text,
                     _ => String::new(),
                 };
                 Message::Assistant(AssistantMessage {
-                    content: vec![ContentPart::Text(content)],
+                    content,
                     tool_calls,
                     reasoning,
                 })
@@ -331,19 +348,24 @@ fn role(role: Option<&str>, path: &str) -> Result<Role, ApiError> {
 }
 
 /// Mirrors the template's `render_content` for text: strings pass through, text parts concatenate.
-fn content(content: Option<&JsonValue>, role: Role, path: &str) -> Result<String, ApiError> {
+fn content(
+    content: Option<&JsonValue>,
+    role: Role,
+    path: &str,
+    protocol: Protocol,
+) -> Result<Vec<ContentPart>, ApiError> {
     let content_path = format!("{path}.content");
     let content = match content {
         None => {
             if role == Role::Assistant {
-                return Ok(String::new());
+                return Ok(vec![ContentPart::Text(String::new())]);
             }
             return Err(ApiError::invalid_request(
                 "Message content is required.",
                 Some(&content_path),
             ));
         }
-        Some(JsonValue::String(text)) => return Ok(text.clone()),
+        Some(JsonValue::String(text)) => return Ok(vec![ContentPart::Text(text.clone())]),
         Some(JsonValue::Array(parts)) => parts,
         Some(_) => {
             return Err(ApiError::invalid_request(
@@ -352,7 +374,7 @@ fn content(content: Option<&JsonValue>, role: Role, path: &str) -> Result<String
             ));
         }
     };
-    let mut text = String::new();
+    let mut texts = Vec::with_capacity(content.len());
     for (index, part) in content.iter().enumerate() {
         let part_path = format!("{content_path}[{index}]");
         let JsonValue::Object(members) = part else {
@@ -382,9 +404,16 @@ fn content(content: Option<&JsonValue>, role: Role, path: &str) -> Result<String
         if let Some((key, _)) = members.iter().find(|(key, _)| key != "type" && key != "text") {
             return Err(ApiError::unrecognized_argument(&format!("{part_path}.{key}")));
         }
-        text.push_str(part_text);
+        texts.push(part_text.as_str());
     }
-    Ok(text)
+    Ok(if protocol == Protocol::Qwen4 {
+        texts
+            .into_iter()
+            .map(|text| ContentPart::Text(text.to_owned()))
+            .collect()
+    } else {
+        vec![ContentPart::Text(texts.concat())]
+    })
 }
 
 /// The requested completion budget, or `None` for the server's default; the planner checks it against the context.
