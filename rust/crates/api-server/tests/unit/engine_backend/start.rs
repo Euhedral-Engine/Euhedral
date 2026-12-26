@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::io::Write;
 
 use euhedral_inference_runtime::Handoff;
+use euhedral_inference_settings::ModelSettings;
 
 use euhedral_inference_edrl::{FOOTER_BYTES, TOKENIZER_ENTRIES, TokenizerFooter, TokenizerSection, TokenizerTexts};
 use serde_json::{Value, json};
@@ -214,6 +215,21 @@ fn the_start_dispatches_on_the_family_the_artifact_names() {
     let flash = artifact_with(&head(3, 1));
     assert_eq!(family_at(dense.path()).expect("dense"), ModelFamily::DenseV2);
     assert_eq!(family_at(flash.path()).expect("flash"), ModelFamily::FlashNextV3);
+}
+
+#[test]
+fn qwen4_moe_is_refused_before_tokenizer_or_device_start() {
+    let qwen4 = artifact_with(&head(3, 2));
+    let settings = Settings::with_model(ModelSettings {
+        artifact: qwen4.path().to_owned(),
+        name: "qwen4".to_owned(),
+    });
+    let result = begin_start(&settings, Path::new("unused-native-library"), None);
+    let Err(StartError::Setup(message)) = result else {
+        panic!("expected the Qwen4 execution and tokenizer setup refusal");
+    };
+    assert!(message.contains("qwen4_moe"));
+    assert!(message.contains("Qwen4 text execution and tokenizer support"));
 }
 
 #[test]

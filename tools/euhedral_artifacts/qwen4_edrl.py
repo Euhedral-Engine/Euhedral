@@ -13,6 +13,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import shutil
 from pathlib import Path
 import struct
 import time
@@ -28,15 +29,20 @@ from euhedral_artifacts.qwen4_source import (BANK_ALIGNMENT, GROUP_ORDINAL, GROU
                                              BankPlan, Plan, SourceCheckpoint, TensorPlan, assign_offsets, build_plan,
                                              ngram_row_bytes)
 
+from euhedral_artifacts.qwen4_moe_source import (
+    ARCHITECTURE as MOE_ARCHITECTURE, PLE_LAYOUT, SOURCE_REVISION, TOKENIZER_FILES, build_moe_plan, tokenizer_assets, tokenizer_texts,
+)
+
 VERSION = 3
 HEADER_SIZE = 64
 HEADER_FORMAT = ">iiiiqqqqqq"
 ARCHITECTURE_QWEN4_EXP = 1
+ARCHITECTURE_TAGS = {"qwen4_exp": ARCHITECTURE_QWEN4_EXP, MOE_ARCHITECTURE: 2}
 DATA_ALIGNMENT = 4096
 
-DTYPE_ORDINAL = {"BF16": 0}
-FORMAT_ORDINAL = {"BF16": 0, "NVFP4": 7}
-LAYOUT_ORDINAL = {"contiguous-le-v1": 0, "row-split-k128-v1": 1, "row-interleaved-nvfp4-v1": 4}
+DTYPE_ORDINAL = {"BF16": 0, "F8_E4M3": 3}
+FORMAT_ORDINAL = {"BF16": 0, "NVFP4": 7, "FP8_E4M3": 9}
+LAYOUT_ORDINAL = {"contiguous-le-v1": 0, "row-split-k128-v1": 1, "row-interleaved-nvfp4-v1": 4, PLE_LAYOUT: 6}
 
 TYPE_INT, TYPE_FLOAT, TYPE_BOOL, TYPE_STRING, TYPE_INT_ARRAY, TYPE_STRING_ARRAY = range(6)
 
@@ -132,9 +138,10 @@ def encode_tables(plan: Plan) -> bytes:
     return bytes(out)
 
 
-def encode_header(metadata_size: int, tables_size: int, data_offset: int, file_size: int) -> bytes:
+def encode_header(metadata_size: int, tables_size: int, data_offset: int, file_size: int,
+                  architecture: int = ARCHITECTURE_QWEN4_EXP) -> bytes:
     tables_offset = HEADER_SIZE + metadata_size
-    return struct.pack(HEADER_FORMAT, MAGIC, VERSION, ARCHITECTURE_QWEN4_EXP, 0, HEADER_SIZE, metadata_size,
+    return struct.pack(HEADER_FORMAT, MAGIC, VERSION, architecture, 0, HEADER_SIZE, metadata_size,
                        tables_offset, tables_size, data_offset, file_size)
 
 
@@ -172,6 +179,21 @@ def render_tensor(source: SourceCheckpoint, tensor: TensorPlan) -> np.ndarray:
 def render_bank(source: SourceCheckpoint, bank: BankPlan, low: int, high: int) -> np.ndarray:
     """Expert records `low`..`high` of a bank, as a (high - low, record_bytes) uint8 array."""
     out = np.zeros((high - low, bank.record_bytes), dtype=np.uint8)
+    if bank.separate_experts:
+        for record, expert in zip(out, bank.separate_experts[low:high], strict=True):
+            for projection in bank.projections:
+                rows, width = projection.shape
+                scale_offset, global_offset, _ = nvfp4_offsets((rows, width))
+                sources = ("gate", "up") if projection.name == "gate_up" else ("down",)
+                for field, plane_offset in [("packed", 0), ("scale", scale_offset)]:
+                    start = projection.offset + plane_offset
+                    for name in sources:
+                        data = _u8(source, expert[name][field])
+                        record[start:start + data.size] = data
+                        start += data.size
+                start = projection.offset + global_offset
+                record[start:start + 4] = _u8(source, expert[sources[0]]["scale_2"])
+        return out
     for projection in bank.projections:
         parts = bank.parts[projection.name]
         rows, k = projection.shape
@@ -242,7 +264,7 @@ def plan_fingerprint(plan: Plan, metadata_bytes: bytes) -> str:
 
 
 def prepare(source: SourceCheckpoint) -> tuple[Plan, bytes, int, int]:
-    plan = build_plan(source)
+    plan = build_moe_plan(source) if source.config.get("model_type") == MOE_ARCHITECTURE else build_plan(source)
     metadata = encode_metadata(plan.metadata)
     tables_size = len(encode_tables(plan))
     data_offset = align_up(HEADER_SIZE + len(metadata) + tables_size, DATA_ALIGNMENT)
@@ -257,32 +279,55 @@ def convert(checkpoint: Path, output: Path, jobs: int = 4, force: bool = False,
     if output.exists() and not force:
         fail(f"output already exists; pass --force: {output}")
     source = SourceCheckpoint(checkpoint)
-    tokenizer = tokenizer_section.encode(tokenizer_section.from_checkpoint(checkpoint))
     plan, metadata, data_offset, file_size = prepare(source)
+    is_moe = plan.metadata["architecture"] == MOE_ARCHITECTURE
+    assets = tokenizer_assets(checkpoint) if is_moe else None
+    texts = tokenizer_texts(checkpoint) if is_moe else tokenizer_section.from_checkpoint(checkpoint)
+    tokenizer = tokenizer_section.encode(texts)
     fingerprint = plan_fingerprint(plan, metadata)
+    if is_moe:
+        digest = hashlib.sha256(fingerprint.encode())
+        for shard in sorted({tensor.path for tensor in source.tensors.values()}):
+            status = shard.stat()
+            digest.update(repr((shard.name, status.st_size, status.st_mtime_ns, status.st_ctime_ns, status.st_ino)).encode())
+        fingerprint = digest.hexdigest()
     partial = output.with_name(output.name + ".partial")
     progress = output.with_name(output.name + ".progress")
     done: dict[tuple[str, int, int, int], list[int]] = {}
+    items = work_items(plan)
+    item_set = set(items)
     # Bytes past the content are a tokenizer section written by a run stopped before the rename; writing the section
     # again truncates them.
     if partial.exists() and progress.exists() and partial.stat().st_size >= file_size:
-        lines = progress.read_text().splitlines()
-        if lines and json.loads(lines[0]).get("fingerprint") == fingerprint:
-            for line in lines[1:]:
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    break  # a torn last line: that item is rewritten
-                done[(entry["kind"], entry["index"], entry["low"], entry["high"])] = entry["crcs"]
-            log(f"resuming: {len(done)} work items already written")
-        else:
-            done.clear()
+        with progress.open("r+b") as journal:
+            try:
+                marker = json.loads(journal.readline())
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                marker = {}
+            if isinstance(marker, dict) and marker.get("fingerprint") == fingerprint:
+                while True:
+                    start = journal.tell()
+                    line = journal.readline()
+                    if not line:
+                        break
+                    try:
+                        entry = json.loads(line)
+                        item = (entry["kind"], entry["index"], entry["low"], entry["high"])
+                        crcs = entry["crcs"]
+                        expected = 1 if item[0] == "tensor" else item[3] - item[2]
+                        if (not line.endswith(b"\n") or item not in item_set or len(crcs) != expected
+                                or any(type(crc) is not int or not 0 <= crc <= 0xFFFFFFFF for crc in crcs)):
+                            raise ValueError("invalid progress entry")
+                    except (KeyError, TypeError, ValueError, UnicodeDecodeError):
+                        journal.truncate(start)
+                        break
+                    done[item] = crcs
+                log(f"resuming: {len(done)} work items already written")
     if not done:
         output.parent.mkdir(parents=True, exist_ok=True)
         with partial.open("wb") as handle:
             handle.truncate(file_size)
         progress.write_text(json.dumps({"fingerprint": fingerprint}) + "\n")
-    items = work_items(plan)
     todo = [item for item in items if item not in done]
     log(f"{len(plan.tensors)} tensors and {len(plan.banks)} expert banks; {file_size:,} bytes; "
         f"{len(todo)} of {len(items)} work items to write with {jobs} workers")
@@ -323,14 +368,36 @@ def convert(checkpoint: Path, output: Path, jobs: int = 4, force: bool = False,
         handle.flush()
         os.fsync(handle.fileno())
         handle.seek(0)
-        handle.write(encode_header(len(metadata), len(tables), data_offset, file_size))
+        handle.write(encode_header(len(metadata), len(tables), data_offset, file_size,
+                                   ARCHITECTURE_TAGS[plan.metadata["architecture"]]))
         tokenizer_section.write(handle, file_size, tokenizer)
         handle.flush()
         os.fsync(handle.fileno())
+    if assets is not None:
+        directory = output.with_name(output.name + ".tokenizer")
+        directory.mkdir(exist_ok=True)
+        for name, source_name in TOKENIZER_FILES.items():
+            copy = directory / f"{name}.partial"
+            shutil.copyfile(checkpoint / source_name, copy)
+            if sha256(copy) != assets["files"][name]:
+                fail(f"Qwen4 tokenizer asset changed while copying: {source_name}")
+            os.replace(copy, directory / name)
+        assets["directory"] = directory.name
     os.replace(partial, output)
     progress.unlink()
     manifest = describe(output)
     manifest["source_checkpoint"] = str(checkpoint)
+    if is_moe:
+        manifest["source_repository"] = "nvidia/Qwen4-35B-A3B-NVFP4"
+        manifest["source_revision"] = SOURCE_REVISION
+        manifest["converter"] = "qwen4-moe-edrl-v1"
+        manifest["precision"] = {"fixed_text": "bf16", "experts": "nvfp4-w4a4", "ple": "e4m3",
+                                 "kv_cache": "runtime-selected"}
+        manifest["excluded_source_entries"] = {
+            group: sum(name.startswith(prefix) for name in source.tensors)
+            for group, prefix in [("mtp", "mtp."), ("vision", "model.visual.")]
+        }
+        manifest["tokenizer_source"] = assets
     manifest["sha256"] = sha256(output)
     Path(f"{output}.manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     source.close()
@@ -360,7 +427,7 @@ def describe(path: Path) -> dict[str, Any]:
                                                                    "vision"))
     return {
         "version": VERSION,
-        "architecture": "qwen4_exp",
+        "architecture": artifact["metadata"]["architecture"],
         "artifact_bytes": sizes,
         "object_count": len(artifact["tensors"]) + len(artifact["banks"]),
         "tensor_count": len(artifact["tensors"]),
@@ -388,12 +455,14 @@ def read_artifact(path: Path) -> dict[str, Any]:
         header = handle.read(HEADER_SIZE)
         magic, version, architecture, reserved, meta_off, meta_size, table_off, table_size, data_off, file_size = (
             struct.unpack(HEADER_FORMAT, header))
-        if magic != MAGIC or version != VERSION or reserved != 0:
+        if magic != MAGIC or version != VERSION or reserved != 0 or architecture not in ARCHITECTURE_TAGS.values():
             fail("not an EDRL version 3 artifact")
         if file_size != tokenizer_section.content_end(path):
             fail("file size does not match the header")
         handle.seek(meta_off)
         metadata = decode_metadata(handle.read(meta_size))
+        if ARCHITECTURE_TAGS.get(metadata.get("architecture")) != architecture:
+            fail("the EDRL header and metadata name different architectures")
         handle.seek(table_off)
         data = handle.read(table_size)
     cursor = 0
@@ -493,6 +562,12 @@ def verify(path: Path, checkpoint: Path | None = None, jobs: int = 4,
         source = SourceCheckpoint(checkpoint)
         plan, metadata, data_offset, file_size = prepare(source)
         by_name = {tensor.name: tensor for tensor in plan.tensors}
+        if plan.metadata["architecture"] == MOE_ARCHITECTURE:
+            section = tokenizer_section.require(path)
+            if section != tokenizer_section.encode(tokenizer_texts(checkpoint)):
+                fail("the embedded Qwen4 tokenizer differs from the checkpoint")
+        if decode_metadata(metadata) != artifact["metadata"]:
+            fail("the checkpoint's metadata do not match the artifact")
         if data_offset != header["data_offset"] or file_size != header["file_size"]:
             fail("the checkpoint's plan does not match the artifact's geometry")
         _STATE.update(plan=plan, source=source, path=str(path))
@@ -503,13 +578,12 @@ def verify(path: Path, checkpoint: Path | None = None, jobs: int = 4,
                 planned = by_name[tensor["name"]]
                 if planned.offset != tensor["offset"] or planned.size != tensor["bytes"]:
                     fail(f"{tensor['name']} is not where the checkpoint's plan puts it")
-                expected = render_tensor(source, planned)
-                actual = os.pread(fd, planned.size, planned.offset) if planned.size < (1 << 30) else None
-                if actual is None:
-                    actual = b"".join(os.pread(fd, min(1 << 28, planned.size - p), planned.offset + p)
-                                      for p in range(0, planned.size, 1 << 28))
-                if actual != bytes(expected):
-                    fail(f"{tensor['name']} differs from the checkpoint")
+                expected = memoryview(render_tensor(source, planned))
+                chunk_bytes = 16 << 20
+                for position in range(0, planned.size, chunk_bytes):
+                    chunk = expected[position:position + chunk_bytes]
+                    if os.pread(fd, len(chunk), planned.offset + position) != chunk:
+                        fail(f"{tensor['name']} differs from the checkpoint at byte {position}")
                 compared += planned.size
             for index, bank in enumerate(plan.banks):
                 for low in range(0, bank.expert_count, EXPERT_CHUNK):

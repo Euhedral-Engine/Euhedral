@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Convert the Qwen3.8-Flash-Next NVFP4 checkpoint to an Euhedral artifact (EDRL version 3).
+"""Convert a Qwen3.8-Flash-Next or NVIDIA Qwen4-35B MoE checkpoint to an EDRL version 3 artifact.
 
 The checkpoint is already NVFP4 (E2M1 codes, E4M3 block scales, FP32 global scales); nothing is quantized again.
 Every code, scale and global scale is copied into the artifact's runtime objects: fixed tensors in the row-split
 NVFP4 layout, routed experts as one contiguous record each in per-layer expert banks, n-gram embedding rows
-interleaved with their scales. See docs/flash-next/FLASH_NEXT_ARTIFACT.md.
+interleaved with their scales. Qwen4 MoE text imports preserve BF16 fixed tensors, separate FP8 PLE rows from their
+shared scale, and fuse routed gate/up rows only after validating their scale equality. The Qwen4 tokenizer data is
+written beside the artifact in ARTIFACT.edrl.tokenizer. See docs/flash-next/FLASH_NEXT_ARTIFACT.md.
 
     convert_flash_next.py convert CHECKPOINT_DIR ARTIFACT.edrl [--jobs N] [--force]
     convert_flash_next.py verify  ARTIFACT.edrl [--checkpoint CHECKPOINT_DIR] [--jobs N]

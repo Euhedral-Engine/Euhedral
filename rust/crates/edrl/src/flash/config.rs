@@ -3,7 +3,7 @@ use crate::flash::metadata::{FlashMetadata, MetadataReader, MetadataValue};
 
 /// The architecture name the metadata records.
 pub const ARCHITECTURE: &str = "qwen4_exp";
-pub const QWEN4_MOE: &str = "qwen4_moe";
+const QWEN4_MOE: &str = "qwen4_moe";
 
 /// The most text layers the format counts.
 pub(crate) const MAX_LAYERS: u32 = 4096;
