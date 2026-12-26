@@ -34,25 +34,27 @@ pub(crate) struct Held {
 struct Waiting {
     lanes: Arc<LanePool>,
     held: Option<Held>,
+    ready: Option<WaitOutcome>,
 }
 
 impl Frame for Waiting {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some(Held {
-            marker,
-            work,
-            admission,
-        }) = self.held.take()
-        {
-            let outcome = if self.lanes.reached(marker) {
+        self.ready = self.held.as_ref().map(|held| {
+            if self.lanes.reached(held.marker) {
                 WaitOutcome::Reached
             } else {
                 WaitOutcome::Dead
-            };
+            }
+        });
+        Ok(())
+    }
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        if let Some(outcome) = frame.ready.take()
+            && let Some(Held { work, admission, .. }) = frame.held.take()
+        {
             work(outcome);
             drop(admission);
         }
-        Ok(())
     }
 }
 
@@ -109,11 +111,14 @@ impl AfterMarker {
             let lanes = Arc::clone(&held);
             FrameFactory::without_origin(
                 move |id, held| {
+                    let mut header = FrameHeader::new(id);
+                    header.randomize_hash(id);
                     TypedFrame::new(
-                        FrameHeader::new(id),
+                        header,
                         Waiting {
                             lanes: Arc::clone(&lanes),
                             held: Some(held),
+                            ready: None,
                         },
                     )
                 },

@@ -24,7 +24,7 @@ use euhedral_io::{AsyncIo, Create, IoBuf, IoDone, OpenSpec, OwnedFile};
 
 use super::io::{Closing, Next, file_length, open_read, read_exact, submit_error};
 use super::{CheckpointError, Done};
-use crate::step::{Kind, idle, step};
+use crate::step::{Kind, follow, idle, step};
 
 /// The size of the buffer the tensors are copied to the file through: 16 MiB.
 pub const DEFAULT_BUFFER_BYTES: usize = 16 << 20;
@@ -393,29 +393,34 @@ impl Step {
             offset,
             IoBuf { bytes, filled },
             Box::new(move |done: IoDone| {
-                step(Kind::Resolve, move || {
-                    let Some(Step { file, mut writing }) = cell.take() else {
-                        return;
-                    };
-                    writing.offset += filled as u64;
-                    if chunk {
-                        writing.buffer = done.buf.bytes;
-                    }
-                    match done.result {
-                        Ok(moved) if moved == filled => Step { file, writing }.next(),
-                        Ok(moved) => {
-                            drop(file);
-                            writing.fail(CheckpointError::Format(format!(
-                                "a write moved {moved} of {filled} bytes"
-                            )));
+                follow(
+                    Kind::Resolve,
+                    move || {
+                        let Step { file, mut writing } = cell.take()?;
+                        writing.offset += filled as u64;
+                        if chunk {
+                            writing.buffer = done.buf.bytes;
                         }
+                        let result = match done.result {
+                            Ok(moved) if moved == filled => Ok(()),
+                            Ok(moved) => Err(CheckpointError::Format(format!(
+                                "a write moved {moved} of {filled} bytes"
+                            ))),
+                            Err(error) => Err(CheckpointError::io(
+                                format!("cannot write {}", writing.part.display()),
+                                error,
+                            )),
+                        };
+                        Some((Step { file, writing }, result))
+                    },
+                    |(Step { file, writing }, result)| match result {
+                        Ok(()) => Step { file, writing }.next(),
                         Err(error) => {
                             drop(file);
-                            let context = format!("cannot write {}", writing.part.display());
-                            writing.fail(CheckpointError::io(context, error));
+                            writing.fail(error);
                         }
-                    }
-                })
+                    },
+                )
             }),
         );
         if let Err(refused) = submitted
@@ -494,20 +499,21 @@ impl Writing {
         let started = io.sync_data(
             raw,
             Box::new(move |synced| {
-                step(Kind::Resolve, move || {
-                    // The file is closed before it is renamed (a file that is open cannot be renamed on Windows).
-                    drop(file);
-                    let Some(writing) = waiting.take() else {
-                        return;
-                    };
-                    match synced {
+                follow(
+                    Kind::Resolve,
+                    move || {
+                        // A file that is open cannot be renamed on Windows.
+                        drop(file);
+                        Some((waiting.take()?, synced))
+                    },
+                    |(writing, synced)| match synced {
                         Ok(()) => writing.rename(),
                         Err(error) => {
                             let context = format!("cannot sync {}", writing.part.display());
                             writing.fail(CheckpointError::io(context, error));
                         }
-                    }
-                })
+                    },
+                )
             }),
         );
         if let Err(refused) = started

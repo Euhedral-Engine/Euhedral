@@ -26,7 +26,7 @@ use super::view::View;
 use super::{AssembleError, Done};
 use crate::checkpoint::CheckpointError;
 use crate::checkpoint::io::submit_error;
-use crate::step::{Kind, idle, step};
+use crate::step::{Kind, follow, idle, step};
 
 /// One payload to copy.
 struct Job {
@@ -338,20 +338,27 @@ impl Writing {
             offset,
             IoBuf { bytes, filled },
             Box::new(move |written: IoDone| {
-                step(Kind::Resolve, move || {
-                    let Some(mut writing) = cell.take() else {
-                        return;
-                    };
-                    if chunk {
-                        writing.buffer = written.buf.bytes;
-                    }
-                    match written.result {
-                        Ok(moved) if moved == filled => writing.next(),
-                        Ok(moved) => writing
-                            .fail(CheckpointError::Format(format!("a write moved {moved} of {filled} bytes")).into()),
-                        Err(error) => writing.fail(CheckpointError::io("cannot write the artifact file", error).into()),
-                    }
-                })
+                follow(
+                    Kind::Resolve,
+                    move || {
+                        let mut writing = cell.take()?;
+                        if chunk {
+                            writing.buffer = written.buf.bytes;
+                        }
+                        let result = match written.result {
+                            Ok(moved) if moved == filled => Ok(()),
+                            Ok(moved) => Err(CheckpointError::Format(format!(
+                                "a write moved {moved} of {filled} bytes"
+                            ))),
+                            Err(error) => Err(CheckpointError::io("cannot write the artifact file", error)),
+                        };
+                        Some((writing, result))
+                    },
+                    |(writing, result)| match result {
+                        Ok(()) => writing.next(),
+                        Err(error) => writing.fail(error.into()),
+                    },
+                )
             }),
         );
         if let Err(refused) = submitted
@@ -423,20 +430,21 @@ impl Writing {
         let started = io.sync_data(
             raw,
             Box::new(move |synced| {
-                step(Kind::Resolve, move || {
-                    // The file is closed before it is renamed (a file that is open cannot be renamed on Windows).
-                    drop(file);
-                    let Some(writing) = waiting.take() else {
-                        return;
-                    };
-                    match synced {
+                follow(
+                    Kind::Resolve,
+                    move || {
+                        // A file that is open cannot be renamed on Windows.
+                        drop(file);
+                        Some((waiting.take()?, synced))
+                    },
+                    |(writing, synced)| match synced {
                         Ok(()) => writing.rename(),
                         Err(error) => {
                             let context = format!("cannot sync {}", writing.part.display());
                             writing.fail(CheckpointError::io(context, error).into());
                         }
-                    }
-                })
+                    },
+                )
             }),
         );
         if let Err(refused) = started
