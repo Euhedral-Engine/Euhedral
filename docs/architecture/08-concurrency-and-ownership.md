@@ -1,58 +1,38 @@
 # Concurrency and ownership
 
-This diagram distinguishes host frame routing, mutable-state ownership and device completion. It describes the shared runtime machinery and the dense execution that uses it. An owner is an ordering domain enforced by frames, not a dedicated operating-system thread.
+A mailbox claim gives one worker at a time access to an owner's mutable state. Workers can drive the owner on different turns. Routing determines where an eligible frame runs. The mailbox, dependency edges, and ordered completion determine which work can proceed and when its result becomes visible.
 
 ```mermaid
 flowchart TB
-    Request[Request planning and host tasks] --> Lake[lake: hash-selected ingest sinks]
-    Admit[Admit frames ordered by the workspace owner's hash] --> Lake
-    Callback[Driver callbacks and asynchronous completion frames] --> Lake
-    Lake --> Fabric[ControlPlaneLattice workers]
-    Fabric --> Owner[workspace owner binds graphs one at a time]
-    Owner --> Shared[Order shared-buffer first users after prior last users]
-    Owner --> Sequence[sequence owner orders carried state within each sequence]
-    Fabric --> Stage[stage frame: one executing thread per published frame]
-    Stage --> Edge[Atomic predecessor arrivals]
-    Edge --> Ready[Last arrival publishes successor]
-    Ready --> Lake
-    Stage --> GPU[lane pool streams: event waits and kernel submission]
-    GPU --> Callback
-    Callback --> Retire[Quantum retirement and ordered sequence commit]
-    Retire --> Select[Generation Select then Admit or Finish]
-    Select --> Lake
+    Input[Request or device completion] --> Inbox[Post to owner inbox]
+    Inbox --> Claim[Claim state and decide the next work]
+    Claim --> Effects[Release claim and hand off eligible work]
+    Effects --> Frame[Worker executes a frame]
+    Frame -->|Host result| Final[Finalizer offers eligible successor]
+    Final --> Frame
+    Frame -->|Submission| GPU[CUDA stream or cross-stream event]
+    GPU -->|Confirmed completion| Retire[Retire work and settle its ownership]
+    Retire --> Commit[Ordered sequence publication]
+    Commit --> Inbox
 ```
-
-## Ownership contracts
 
 | Resource or state | Owner and ordering rule |
 |---|---|
-| Process lattice lifecycle | `InferenceEngine` claims exclusive process ownership, starts it and stops it during close. |
-| Sessions and persistent sequence state | Engine tracks sessions; a generation's frame chain serializes its decisions. Sequence commit follows admitted work order. |
-| Workspace access records and pass assembly | Frames ordered on the workspace owner's hash; graph binding adds dependencies for buffer reuse. |
-| Carried sequence state | sequence owner records prior users per key, accessed during workspace-owner admission; separate sequences have separate records. |
-| Device draft tokens and host-KV device region | Carried-state keys order draft token writers/readers and all attention layers reusing a sequence's host-page device region. |
-| Host logits and proposals | Each in-flight quantum must have its own host readback buffer; an unordered proposal requires the sequence to have no other work in flight. |
-| Reusable graph and storage | Runtime graph pool; returned after quantum retirement before the outcome is published. |
-| Stage mutable fields | One executing thread after publication; concurrent predecessors update arrival state before publication. |
-| CUDA streams and transfer lane | Runtime lane pool, shared across graphs; CUDA event waits enforce ordering across streams. |
-| Host buffers used by DMA | Retained until GPU completion is proven; Host-side submission completion alone is insufficient. |
+| Request admission and answers | The admission inbox preserves waiting-request order. Each answer owns its commands and terminal response. Effects leave the owner after the claim is released. |
+| Workspace and pass assembly | The workspace owner tracks users of each slot. Each sequence uses a fixed slot. Independent slots can have work in flight together. |
+| Persistent sequence state | The sequence owner controls the reserved, submitted, and committed frontiers. The sequence's ordered completion publishes results in admission order. |
+| Graphs, device buffers, and DMA loans | A frame or retirement parcel holds them through the last use. Device stream ordering governs device access. A confirmed completion governs host reuse and publication. |
+| Disk windows and durable files | A window slot is returned when its uses settle. Durable indexes and reference counts follow data sync. The reference count advances only over completed contiguous chunks. |
 
-A sink routes frames by hash. The default lake uses eight sinks (`host.task-parallelism`) with one producer partition each. Equal hashes keep an ordered chain on one sink; different chains can progress concurrently. Increasing producer partitions removes ordering across producers, so the default ordering assumption matters to owner admissions. Worker placement and CUDA stream choice are separate decisions. `host.cpus` selects workers explicitly; when absent, topology and the process CPU quota determine the worker set, spreading selected cores across sockets. It does not set the CUDA lane count, which is capped at 64 using the available processor count.
+An executed host frame can stage its next action and publish it from its finalizer. A native I/O completion supplies the eligible frame after the operation has finished. Refused and discarded work settle the branch that owns it. When device completion cannot be established, its outstanding loans remain withheld from reuse.
 
-Several quanta of a sequence may be admitted before any concludes when carried-state edges order their shared device data and their host buffers do not overlap. The MTP chained step uses this to pass draft tokens entirely on the device until verification retires. `Sequence` still concludes the ready prefix in admission order; a failed or partially committing predecessor prevents later work from committing across the invalid frontier.
+The engine's teardown is shared by its close callers. The first graceful caller owns the deadline. Graceful close waits for each layer to drain before starting the next, from disk reads and engine layers through task admission, I/O, dead letters, and the lattice. Forced close can take over. It closes the host and lattice, then releases the remaining engine layers in reverse order. Every caller receives the same terminal close result. If disk reads remain unconfirmed, their window storage stays owned.
 
-Stages satisfy submission edges after successful device submission. Deferred stages can instead satisfy their edges when asynchronous work completes. Failures are recorded on the quantum and conclude through its continuation, including rejection handling; they must not strand a generation or leak its admitted lake unit.
-
-Offline tools follow the same rule. The quantization module's search registers a few ingest sinks of its own on the process's lattice (`ControlPlaneLattice.getOrCreate()`), each running one queued host task per poll, beside the lake the engine uses for scoring; it completes them when the search ends. No tool starts threads of its own.
-
-The lake counts admitted units such as generations, quanta and host tasks. Graceful completion closes admission and completes its sources after all units terminate. During normal idle periods it can detach its sinks and watch, then attach a fresh set for later work. Engine shutdown closes tracked sessions, stops the model's execution, closes the lattice, and releases model/GPU resources in the engine's shutdown order.
+The server's forced stop waits for transport cleanup before interrupting admission. Its acknowledgment follows interruption delivery to the entries, which latch the cut and post it to their owners. A generation can still hold its slot while launch finishes and cancellation reaches the backend.
 
 ## Implementation anchors
 
-- [runtime](../../rust/crates/engine/src/runtime.rs): the exclusive lifecycle claim, the lakes and close.
-- [frames](../../rust/crates/engine/src/frames.rs) and [workspace](../../rust/crates/engine/src/workspace.rs): sinks, admitted units and owners.
-- [generation](../../rust/crates/engine/src/generation/mod.rs) and [quantum](../../rust/crates/engine/src/quantum/mod.rs): the request and the quantum.
-- [search](../../rust/crates/quantization/src/mixed/search.rs): the quantization search's ingest sinks.
-- [GPU launch queue](../../rust/crates/cuda/src/launch/queue.rs) and [frame model](FRAME_MODEL.md).
-
-This diagram omits the external Euhedral-Execution library's internal routing implementation and Flash-Next expert-cache ownership details. It documents the contracts used by this repository.
+- [Engine mailbox](../../rust/crates/engine/src/generation/mailbox.rs) and [workspace owner](../../rust/crates/engine/src/generation/order.rs).
+- [Sequence conclusions](../../rust/crates/engine/src/generation/conclusion.rs) and [prefix copy settlement](../../rust/crates/engine/src/prefix/copy.rs).
+- [Engine teardown](../../rust/crates/engine/src/runtime.rs) and [host runtime](../../rust/crates/runtime/src/host.rs).
+- [API shutdown](../../rust/crates/api-server/src/server.rs) and [reference publication](../../rust/crates/eval/src/reference/run.rs).

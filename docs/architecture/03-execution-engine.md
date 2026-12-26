@@ -1,46 +1,33 @@
 # Execution engine
 
-The dense engine separates model instructions, a quantum's invocation data, reusable graph storage and persistent sequence state. A quantum is a prefill, decode, verification or draft unit of device work; several ready sequences can contribute parts to one pass.
+A dense quantum carries the invocation data for one prefill, decode, verification, or draft pass. A pass may include ready parts of several sequences that share a workspace slot. The execution plan describes stages, their buffer slots, and their dependencies. Each quantum binds the plan to its sequence state and the reusable storage for its workspace slot.
 
 ```mermaid
 flowchart TB
-    W[Loaded weights and format metadata] --> P[ExecutionPlan: instructions, dependencies, buffer specs]
-    S[Session ready step] --> A[Execution: PassAssembler on workspace owner]
-    A --> Q[Quantum: sequence parts and row ranges]
-    P --> Shape[Shape / StageTopology]
-    Shape --> R[EuhedralInferenceRuntime admission]
-    Q --> R
-    Shared[SharedWorkspace: buffers sized at load] --> R
-    R --> Owner[workspace owner: order accesses across graphs]
-    Owner --> Graph[Acquire reusable stage graph and bind graph storage]
-    Owner --> Carried[sequence owner: order each sequence's carried-state users]
-    Carried --> Graph
-    Graph --> Roots[Publish root stage frames into lake]
-    Roots --> Workers[Lattice workers]
-    Workers --> Stage[Ready stage submits CUDA operations]
-    Stage --> Lanes[lane pool: compute streams and optional transfer stream]
-    Stage --> Next[Dependency joins publish successors]
-    Next --> Workers
-    Lanes --> Retire[Retirement after device completion]
-    Retire --> Pool[Recycle graph and storage]
-    Retire --> Select[Publish generation Select continuation]
+    Plan[Execution plan] --> Bind[Bind reusable stage graph]
+    Seq[Sequence mailbox] --> Admit[Workspace admission mailbox]
+    Slots[Independent workspace slots] --> Admit
+    Admit --> Bind
+    Bind --> Roots[Publish eligible root stages]
+    Roots --> Submit[Worker submits a stage]
+    Submit -->|Submission edge| Ready[Finalizer publishes eligible successors]
+    Ready --> Submit
+    Submit --> Device[CUDA streams and event waits]
+    Device -->|Completion edge| Ready
+    Device --> Retire[Retire graph and release storage]
+    Retire --> Commit[Commit sequence results in admission order]
+    Commit --> Seq
 ```
 
-`ExecutionPlan.Instruction` names operation kind, weights, input/output buffers and predecessor IDs. The plan borrows weights; it does not own a session's KV/GDN state or the shared workspace. Buffer storage slots allow reuse, with access ordering supplied by the runtime.
+The workspace owner claims its mailbox to assemble passes and bind graphs. Admission uses the order of the workspace slot and the sequence. A quantum can have a dependency on the prior quantum that used its workspace slot and on the prior quantum of its own sequence. Those can be the same predecessor. A job that only uses sequence state takes only that sequence's dependency. Different workspace slots progress independently.
 
-`Execution` assembles ready offers into passes constrained by row and part limits. Admission runs in the ordering domain of the workspace owner's hash. `EuhedralInferenceRuntime` obtains a graph of the requested shape, prepares its quantum on the home lane and connects workspace accesses to earlier graphs. Stages then publish their own successors; there is no central stage dispatch loop.
+A stage submission can make another stage eligible when the latter only needs its device work queued. The stage finalizer releases the submission edge, and CUDA stream order or a cross-stream event wait orders the device accesses. A consumer that needs data on the host, or permission to reuse a buffer, follows a confirmed completion marker. File I/O similarly supplies the continuation with the completed read, write, or sync.
 
-Binding also connects first users of carried sequence state to its prior users through sequence owner: layer KV/GDN state, draft seed rows, device draft tokens, DFlash2 state and any shared device region for host KV pages. This permits several quanta of one sequence in flight when their host readback buffers are distinct and they do not share an unordered proposal. MTP uses this to admit a step's catch-up and drafts ahead of verification. Sequence conclusions still commit in admission order.
-
-CUDA stream ordering, events and graph replay provide device ordering. A stage finishing its submission does not by itself prove the GPU finished. Eligible decode, verification and draft shapes can be captured and replayed as CUDA graphs; prompt work uses its prompt shapes and chunking.
-
-Disk-backed quanta use stage submissions rather than graph replay: a disk transfer is released when its asynchronous read arrives. `DiskReader` registers uses in admission order and tracks readiness and reuse per window slot. The read backend is selected for the operating system; worker polling completes reads without a thread per request.
+The sequence's ordered completion drains the contiguous prefix of admitted work even when its quanta finish out of order. A split prefix-cache copy settles its submission and every copy group before publishing one aggregate result to that completion order. Disk-backed stages wait for the required window slot and asynchronous read before submitting transfers. The window keeps a slot owned until its users settle.
 
 ## Implementation anchors
 
-- [plan](../../rust/crates/engine/src/plan/mod.rs), [pass assembler](../../rust/crates/engine/src/pass_assembler.rs) and [workspace](../../rust/crates/engine/src/workspace.rs): the execution plan, passes and the shared workspace.
-- [runtime](../../rust/crates/engine/src/runtime.rs): admission, graph pooling and lanes.
-- [stages](../../rust/crates/engine/src/stages/mod.rs), [frames](../../rust/crates/engine/src/frames.rs) and [quantum](../../rust/crates/engine/src/quantum/mod.rs): stage bodies, frames and the quantum.
-- [CUDA graph contract](../kernels/CUDA_GRAPHS.md) and [frame model](FRAME_MODEL.md).
-
-This diagram omits individual transformer operators and kernel selection. See [memory](04-memory-architecture.md), [CUDA](07-cuda-execution.md) and [ownership](08-concurrency-and-ownership.md).
+- [Plan](../../rust/crates/engine/src/plan/mod.rs) and [pass assembly](../../rust/crates/engine/src/pass_assembler.rs).
+- [Workspace admission](../../rust/crates/engine/src/generation/order.rs) and [sequence conclusions](../../rust/crates/engine/src/generation/conclusion.rs).
+- [Stage graphs](../../rust/crates/engine/src/quantum/mod.rs), [prefix copy groups](../../rust/crates/engine/src/prefix/copy.rs), and [disk windows](../../rust/crates/engine/src/residency/disk.rs).
+- [Frame model](FRAME_MODEL.md), [memory](04-memory-architecture.md), and [CUDA graphs](../kernels/CUDA_GRAPHS.md).
