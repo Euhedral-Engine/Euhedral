@@ -16,6 +16,7 @@
     ],
     "card-draft": [
       "engine-draft",
+      "engine-cuts",
       "servers"
     ]
   },
@@ -62,7 +63,6 @@
         "bf16",
         "capture",
         "capture_exact",
-        "cut_invariance",
         "flash",
         "formats",
         "formats_oracle",
@@ -133,6 +133,16 @@
       "needs": [
         "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT",
         "EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT"
+      ]
+    },
+    "engine-cuts": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "cut_invariance"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
       ]
     }
   },

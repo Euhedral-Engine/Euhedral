@@ -78,7 +78,7 @@ pub(crate) struct Package {
     /// The tests with tests in their root file or sibling test files, every one of them `#[ignore]`d.
     pub ignored_tests: BTreeSet<String>,
     /// For each test whose files (its root, its sibling files and, for a `main.rs` in a directory, that directory) hold
-    /// both host tests and `#[ignore]`d ones, the first such file: a target is either a host test or a card test.
+    /// both host tests and `#[ignore]`d ones, the file that completes the mix.
     pub mixed_tests: BTreeMap<String, String>,
 }
 
@@ -484,7 +484,7 @@ fn scan_ignored(
     Ok(ignored)
 }
 
-/// The tests whose files hold host tests and `#[ignore]`d ones, with the first such file (from the repository root).
+/// The tests whose source files collectively contain host and `#[ignore]`d cases, with the file that completes the mix.
 fn scan_mixed(
     root: &Path,
     dir: &str,
@@ -507,9 +507,13 @@ fn scan_mixed(
         }
         files.sort();
         files.dedup();
+        let (mut host, mut ignored) = (false, false);
         for file in files {
             let text = fs::read_to_string(&file).map_err(|error| format!("read {}: {error}", file.display()))?;
-            if test_kinds(&text) == (true, true) {
+            let (file_host, file_ignored) = test_kinds(&text);
+            host |= file_host;
+            ignored |= file_ignored;
+            if host && ignored {
                 let relative = file.strip_prefix(root).unwrap_or(&file);
                 mixed.insert(test.name.clone(), slashes(&relative.to_string_lossy()));
                 break;

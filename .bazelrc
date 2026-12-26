@@ -49,12 +49,13 @@ test:ci --test_output=errors
 # server and API tests start worker pools and bound stops and connects in seconds; beside 30 other tests and other jobs a
 # stop took 40 s and failed them. Cargo runs one test binary at a time; this keeps four.
 test:ci --local_test_jobs=4
-# `//native/bazel:products_test` builds both native products with the pinned Zig; `gate` does not use the disk cache, so it
-# would build them a second time beside `card-build`, which runs it by naming the tag.
+# The card build owns GPU targets and the native products test. Apply the build filter to wildcard expansion as well
+# as the test filter, since GPU runfiles would otherwise build the native library and images in the host gate.
+build:ci --build_tag_filters=-gpu,-linux-x64-host
 test:ci --test_tag_filters=-gpu,-exclusive,-linux-x64-host
 common:ci --color=no
 
-# Formatting and lints: every Rust target of a `--config=ci` build is checked by the rustfmt and clippy aspects (what
+# Formatting and lints: every selected Rust target of a `--config=ci` build is checked by the rustfmt and clippy aspects (what
 # `cargo fmt --check` and `cargo clippy -- -D warnings` check), and a finding fails the build.
 build:ci --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
 build:ci --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
@@ -62,5 +63,10 @@ build:ci --output_groups=+rustfmt_checks,+clippy_checks
 build:ci --@rules_rust//rust/settings:clippy_flags=-Dwarnings
 build:ci --@rules_rust//rust/settings:clippy.toml=//rust:lint/clippy.toml
 build:ci --@rules_rust//rust/settings:rustfmt.toml=//rust:rustfmt.toml
+
+# Build and lint the GPU targets with the same compilation flags as the device jobs.
+build:card-ci --config=ci
+build:card-ci --config=gpu
+build:card-ci --build_tag_filters=gpu
 
 try-import %workspace%/user.bazelrc

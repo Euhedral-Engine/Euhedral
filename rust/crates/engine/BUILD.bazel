@@ -1072,7 +1072,6 @@ sh_test(
         "bf16::",
         "capture::",
         "capture_exact::",
-        "cut_invariance::",
         "flash::",
         "formats::",
         "formats_oracle::",
@@ -1215,6 +1214,31 @@ sh_test(
         "$(rlocationpath :device_test)",
         "dflash2::",
         "prefix_dflash2::",
+    ],
+    data = [
+        ":device_test",
+        "//native/bazel:linux-x64",
+        "//native/bazel:kernel_images",
+        "//native/bazel:images/manifest.txt",
+    ],
+    env = {
+        "EUHEDRAL_TEST_CUDA_LIBRARY": "$(rootpath //native/bazel:linux-x64)/lib/libeuhedral_cuda.so",
+        "EUHEDRAL_TEST_KERNEL_IMAGES": "$(rootpath //native/bazel:images/manifest.txt)",
+    },
+    srcs = ["tests/device_group.sh"],
+    tags = [
+        "gpu",
+        "external",
+        "no-cache",
+    ],
+)
+
+# The card group engine-cuts: the device test above on its modules, as one target of one `bazel test` per job.
+sh_test(
+    name = "device_engine_cuts_test",
+    args = [
+        "$(rlocationpath :device_test)",
+        "cut_invariance::",
     ],
     data = [
         ":device_test",

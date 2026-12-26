@@ -275,7 +275,7 @@ jobs:
   # targets; `bazel-gen` writes a test target per group of the engine's device binary from it, and `scripts/ci-device.py`
   # runs a job's targets in one `bazel test`, one test at a time, and fails a run in which a test skipped, a target ran no test
   # or a module of a group ran no test. A job asks the arbiter for the card once, for its largest group.
-  # `card-build` builds every target of the card jobs once, without the card (the native library and the kernel images
+  # `card-build` builds and lints the GPU targets without a card lease (the native library and the kernel images
   # included, which each device test takes through its own runfiles), so a compile error ends the run before a job holds the
   # card. It also runs `//native/bazel:products_test`, which builds both native products with the pinned Zig: here the products
   # are already built, and `gate` and `windows` exclude the tag `linux-x64-host`, so the test runs in this job alone.
@@ -326,8 +326,8 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          # shellcheck disable=SC2046 # the flags and the labels are words
-          bazel build --config=gpu --local_resources=memory=4096 $(python3 scripts/ci-device.py flags) $(python3 scripts/ci-device.py labels)
+          # shellcheck disable=SC2046 # the flags are words
+          bazel build --config=card-ci --local_resources=memory=4096 $(python3 scripts/ci-device.py flags) //...
       - name: Test the native products
         env:
           EVENT: ${{ github.event_name }}
@@ -362,7 +362,8 @@ jobs:
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: scripts/ci-card.sh card-light
 
-  # The engine groups that load the model artifact: small, big, lifecycle and prefix. Card: the 22.0 GB peak of big and 1.5 GB more. Host: the 10.2 GB the processes hold and a quarter. Est: twice the holds of its four groups, about 1350 s.
+  # The RCO artifact groups: small, big, lifecycle and prefix. The lifecycle group runs under the 13 GiB host
+  # cap; the full job has room for all four groups in one serial Bazel invocation.
   card-rco:
     name: card-rco
     needs: [changes, card-build]
@@ -385,7 +386,8 @@ jobs:
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: scripts/ci-card.sh card-rco
 
-  # The DFlash2 and cut groups of the engine, and the server, API server and tokenizer tests, which start their own engine. Card: the 17.56 GB peak of draft and 1.5 GB more. Host: the largest of its groups, 6.6 GB, and a quarter. Est: twice the holds of its three groups, about 750 s. Marked for one more pass once the test branches are merged.
+  # DFlash2, cut invariance and server tests. The revised three-target job ran in 83 s with an 18.19 GiB
+  # attributed device peak; the DFlash2 group also passed under the 9 GiB host cap.
   card-draft:
     name: card-draft
     needs: [changes, card-build]

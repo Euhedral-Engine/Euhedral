@@ -42,7 +42,7 @@ DISK_CACHE_MAX = "30G"
 
 # A test that prints `skipped:` (or `skipped,` after what it skipped) did not run: every such line fails the run. A count
 # (`skipped: 0` in the prefix cache's statistics) is no skip.
-SKIPPED = re.compile(r"skipped[:,] (?!\d).*")
+SKIPPED = re.compile(r"skipped(?:, .*|: (?!\d+, failed: \d+, evictions: \d+, restores: \d+).*)")
 STARTED = re.compile(r"\btest (\w+)::")
 PASSED = re.compile(r"test result: \w+\. (\d+) passed")
 
