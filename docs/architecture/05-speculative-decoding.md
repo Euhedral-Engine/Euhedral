@@ -34,10 +34,10 @@ The dense runtime chooses MTP, DFlash2 or ordinary decoding from the artifact pr
 - [MTP decoder](../../rust/crates/engine/src/generation/mtp.rs): prefill, catch-up, recursion and verification steps.
 - [acceptance](../../rust/crates/engine/src/generation/acceptance.rs): matching, truncation and committed row count.
 - [quantum](../../rust/crates/engine/src/quantum/mod.rs) and [state](../../rust/crates/engine/src/state/mod.rs): retirement and state commit.
-- [model config](../../rust/crates/engine/src/model/config.rs): quantization, speculation and the stored draft depth.
+- [model config](../../rust/crates/model/src/config.rs): quantization, speculation and the stored draft depth.
 - [DFlash2](../../rust/crates/engine/src/generation/dflash2.rs) and [draft length](../../rust/crates/engine/src/generation/draft_length.rs): the DFlash2 drafter and its depth.
 - [MTP contract](../speculation/MTP_CONTRACT.md), [verifier](../speculation/MTP_VERIFIER.md) and [DFlash2](../speculation/DFLASH2.md).
 
-Fresh unconstrained sessions use speculation only when the strategy supports their sampling mode. MTP supports position-aware sampling; constrained sessions use ordinary execution. At an output-token limit, a final feed consumes the last emitted token without selecting another so the final state agrees with ordinary decoding. Cancellation returns the outputs already committed.
+Fresh unconstrained sessions use speculation when the strategy supports their sampling mode. MTP supports position-aware sampling. Constrained sessions use ordinary execution. At the output limit the last emitted token remains the anchor beyond the committed input frontier. The test oracle can feed that token before comparing final state. Cancellation returns the outputs already committed.
 
 The row-exact contract covers logits and state as well as final token agreement. Existing CUDA integration tests exercise it. Kernel variants and checkpoint byte layouts are outside this diagram.

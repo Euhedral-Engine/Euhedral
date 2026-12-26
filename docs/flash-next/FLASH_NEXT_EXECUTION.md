@@ -98,27 +98,19 @@ routed experts (NVFP4 records in the expert cache), BF16 products, summed in asc
 out = routed + gated shared
 ```
 
-`MoeLayer` runs one block. The router and the shared expert are queued on the layer's stream, followed by the copy of the
-routing (ids and weights) to the host. That is the block's one host wait: which experts to bring in is known only on the host.
+The router and the shared expert branch from the layer block. The router copies its selection to the host. After
+that copy completes, the plan groups the token-expert pairs by expert and uploads their work description. Each
+active expert has its own fetch and compute stages. Experts submit independently as their leases become available.
+The combine stage follows the shared expert and all routed branches. It accumulates each row's routed contributions
+in ascending expert order.
 
-**Expert waves.** A chunk of 512 tokens names up to 512 distinct experts, more than a minimal cache (20 slots) holds, and the
-expert records may not all be resident. `Qwen4ExpertWave` groups the (token, expert) pairs by expert, orders the experts by id
-and cuts them into waves of at most `min(cache slots, 32)` experts. For each wave the layer leases its experts from the cache,
-writes a descriptor (slot addresses, work items of up to 16 pairs, the pairs, per-row pair lists) into pinned memory, copies it
-to the device, and runs three kernels over it: gate/up with SwiGLU, the down projection with the routing weights, and a
-combine that adds each row's weighted results to the running routed sum in ascending expert order, one BF16 addition at a time
-as upstream's `index_add_` does. No temporary memory scales with the 512 experts' weights: a wave needs its slots (already in the
-cache) and `6,400 * pairs` bytes of activations.
-
-**Lease lifetime.** The kernels of a wave read the slot addresses from the descriptor. After queueing them the layer records a
-marker on its stream and closes every lease with a `StreamFence` on that marker. The cache's copy stream waits for the marker on
-the device before it refills a slot, so the host never waits for the kernels, a lease is held only while a wave is being
-submitted, and no device pointer into a slot is used after the lease. Experts that are hits cost nothing; misses are loaded by
-the cache's own copy stream and the acquirer waits for that copy, not for any compute.
+A fetch receives a lease when the expert is resident or when its copy has been submitted with a marker. The compute
+stream waits for that marker when present. After successful submission, the expert stage releases the lease with its last-use marker so a refill on the
+copy stream follows those reads on the device. See [Flash-Next on the lattice](FLASH_NEXT_LATTICE.md).
 
 **Exactness.** The expert kernels read NVFP4 weights in place and take BF16 activations at every row count (no FP4 activation
 quantization): the bits of a (token, expert) pair depend only on the token's own activations, never on how many other tokens
-the expert saw, which wave it ran in or what was in the cache. Layer 0 was run with the
+the expert saw, when the expert was scheduled or what was in the cache. Layer 0 was run with the
 20-slot minimum cache (every chunk evicts) and with 520 slots, with identical bits; no automated check repeats that. The expert
 launches are checked against a host reference in `rust/crates/engine/tests/device/flash/moe.rs`.
 
@@ -126,33 +118,18 @@ Kernel contract and measurements of the expert kernels: [FLASH_NEXT_EXPERTS.md](
 
 ## Execution plan, sequence state, prefill and decode
 
-`ExecutionPlan` describes how a loaded `Qwen4Model` runs one chunk of up to 512 tokens: the embedding gather (the table may be in
-device memory or host-mapped), the repetition over four streams, 48 layers, then, when logits are wanted, the final mix of the
-last row and the output head. Prefill chunks and decode steps are the same code over different row counts; the output of a step
-is the logits row of its last token, offered to a `LogitsSink` that queues its copy behind the head. A chunk is a quantum of a
-static stage graph that the lattice's runtime runs ([FLASH_NEXT_LATTICE.md](FLASH_NEXT_LATTICE.md)): the router's choice reaches the
-host across a device-completion edge (the shared expert is a side branch that overlaps the host's planning), each wave's experts are
-loaded by a stage that completes when they are resident, the wave's kernels follow, and the step ends with the single boundary the
-runtime arms after the output head. Each graph owns a workspace (state, mixer, block output, hyper-connection, layer and MoE
-scratch, about 260 MiB at 512 rows), allocated once with the plan.
+A Flash-Next step is a quantum on the stage graph for its row bucket. Prefill chunks and one-row decode use
+the same topology at different capacities. The loaded model owns the shared workspace for the embedding, streams,
+layer blocks, and MoE scratch. The output head supplies the last row when selection is needed. The device can select
+an unconstrained greedy token, or the engine can copy the logits to the host for sampling or constraints.
 
-**Sequence state** (`Sequence`) is what one sequence carries between steps: the FP32 recurrent state and three rows of
-convolution history of each of the 36 GDN layers (114 MiB, independent of length), the NVFP4 key/value pages and pooled indexer
-keys of each of the 12 attention layers (640 bytes per token, pages reserved as the sequence grows), the per-layer embedding's
-convolution history and n-gram context, and the position. Expert residency is not in it: it belongs to the model's cache, so any
-number of sequences share it and none retains a slot. The residency plan's accounting (`SequenceState`) is what a sequence
-actually allocates (`aSequenceHoldsWhatThePlanReserved`). The KV chunk of a step is committed when the step has retired and discarded
-when it failed, so a failed step leaves the sequence where it was; closing releases every buffer.
+**Sequence state** holds the GDN recurrent and convolution history, attention KV and indexer pages, layer embedding
+history, n-gram context, and position. The expert cache belongs to the model. A successful quantum publishes its
+rows at retirement. The sequence owner discards the pending rows of a canceled or failed quantum.
 
-**Prefill** cuts a prompt into chunks of at most 512 tokens. A chunk's rows run through GDN in order (so the state is the one a
-token-by-token run would reach), through attention with per-row selection, and through the MoE block in expert waves. Any
-chunking gives the same result up to BF16 noise, because the engine's NVFP4 linears switch kernels at nine rows (activations are
-quantized from nine rows on): the logits of one prompt differ by about 7% to 10% relative RMS between chunkings, the reference's own
-chunk-to-chunk difference being 9%, with the same greedy token (measured; no automated check covers chunk invariance). The expert cache is another
-matter: the experts' kernels are row-exact and independent of what is resident, so a cold cache, a warm cache and the 20-slot
-minimum cache with 10,019 evictions produce identical bits.
-
-**Decode** is a one-row step from the prefilled state; the sampler is the engine's, outside the model.
+**Prefill** divides the prompt into chunks sized by the residency plan. GDN consumes the chunk's rows in order,
+attention selects keys for each row, and the MoE plan groups routed pairs across the chunk. **Decode** advances the
+same sequence one token at a time.
 
 **Dynamic boundaries.** The step runs uncaptured. For the performance work that follows, the parts that change from step to step
 are: the experts each layer needs (a host decision after the routing readback, and the slot addresses of the leases it obtains),
@@ -164,15 +141,12 @@ written per layer without changing the graph, and fences stay device-ordered eit
 
 ## Engine and API
 
-A Flash-Next artifact is selected by the artifact alone: `InferenceEngine` recognises the `qwen4_exp` architecture, opens the
-storage, planner, expert cache and `ExecutionPlan` (`Qwen4Runtime`), and hands the API a `GenerationSession`. The session
-interface is the part of generation the API needs (prefill chunks, decode steps, cancellation, the sampler's logits); the dense
-model's session and `Session` both implement it, and the API's request handling contains no model-specific
-branches. A generation is a chain of frames on the lattice, not a loop on a thread: each step's quantum throws a `Select` frame that samples, emits
-text and throws the next step's `Admit`; the plan runs one step at a time and a step admitted meanwhile starts when the running one concludes. Cancellation stops the
-running step at its next stage. The runtime owns no executor, pool or thread; prompt tokenization and the host work a request needs
-are frames on the same lattice. The engine therefore needs worker CPUs like the dense model, and a Flash-Next deployment benefits
-from several: the expert reads of one wave run on as many workers as the staging pool allows. No automated check runs chat completions on the real Flash-Next artifact.
+The artifact family selects Flash-Next during backend startup. It shares the server's planning, admission, and
+answer lifecycle with the dense engine. The Flash-Next sequence owner starts one quantum, receives its retirement
+through the mailbox, and uses its result to produce output or advance to the next quantum. It reports the terminal
+outcome after releasing the claim. Cancellation stops new stage work and submitted CUDA work still follows its
+retirement and storage ownership rules. See [request lifecycle](../architecture/02-request-lifecycle.md) and
+[Flash generation](../../rust/crates/engine/src/flash/generate.rs).
 
 ## End-to-end agreement
 
@@ -209,7 +183,11 @@ Component time, 1-row step at 4096 tokens of context (ms per step): embedding 0.
 512-row step: embedding 0.35, per-layer embedding 719.68, gated residual 115.74, GDN 25.51, QSA 20.07, MoE 4298.18, output head 1.62.
 The per-layer embedding figure of a 512-row step is the n-gram record gather from the mapped file.
 
-## Known bottlenecks
+The chunking experiment measured 7% to 10% relative RMS difference in logits between chunk sizes, with the same
+greedy token. The reference's chunk-to-chunk difference was 9%. The measured implementation switched its NVFP4 linear
+route at nine rows.
+
+## Bottlenecks in the measured implementation
 
 - **Expert transfers.** Every number above is bound by the PCIe copy of experts the cache does not hold: decode moves
   about 3.6 GB/s into 2.64 MiB slots (360 MB per 100 ms step) and prefill about 7.8 GB/s, with the lease wait serial per layer.
@@ -223,7 +201,7 @@ The per-layer embedding figure of a 512-row step is the n-gram record gather fro
 - **Planner workspace.** The planner reserves 130 MiB for the plan's workspace; the plan measures about 260 MiB at 512
   rows, so the plan's bound is too small by that much (the runtime reserve absorbs it).
 
-## Next optimisation priorities
+## Optimization directions from the measurements
 
 1. Pipelined expert acquisition: start the next wave's leases while the current wave computes, and prefetch a layer's likely
    experts from the previous layer's routing.

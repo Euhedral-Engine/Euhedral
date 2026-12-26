@@ -38,24 +38,24 @@ Each resource lives as long as its natural owner, so the token boundary neither 
   together. Teardown releases storage only after the device and any disk reads that can access it have settled.
 - A sampling quantum's final logits row is copied to pinned host memory by a copy the logits stage queues on its own lane
   right after the LM head, so the quantum's single retirement boundary proves the row complete; the CPU reads it only after a
-  successful outcome. A greedy request selects on the device instead (see [Measured behaviour](#measured-behaviour)).
+  successful outcome. A greedy request selects on the device when it has no constraint or hidden-row delivery.
 - Pinned staging for uploads (token ids, KV page tables) comes from the engine's pinned pool and stays owned by the quantum
   that queued the copy until it retires.
 - Persistent sequence state (`SequenceState`: attention KV pages, page tables, GDN state, decode scratch) belongs to the
   sequence and is released when the sequence's owner drops it, after its last quantum has retired.
 
 A `Quantum` retires through RustEE's retirement: its outcome (`QuantumOutcome`) is the argument of the engine's `retire`
-callback, which runs once, on a worker, after the quantum's device work completed.
+callback, which runs once, on a worker, once the graph settles. A successful retirement requires confirmed device completion.
 
 ## Admission
 
 A request's sequence has an owner (`generation/source.rs`): one `Owner` holds everything the sequence changes between quanta,
 its caches' frontiers, the graphs it recorded, the quanta in flight and what the request produced. The owner sits in a
 `Mailbox` (`generation/mailbox.rs`) whose claim one thread at a time holds. A frame that has something to tell the owner (a
-quantum concluded, a logits row arrived, a parked quantum's lane work ran) posts a message and then drives the mailbox: it runs
-a turn of the owner on its own thread if the claim is free, and the holder of the claim sees the message if it is not.
-Nothing polls the owner and nothing waits for it. A turn takes in what arrived, concludes the quanta in admission order, admits the
-next ones and ends the request; the outcome is told to the caller after the claim is released.
+quantum concluded, a logits row arrived, a parked quantum's lane work ran) posts a message and offers a frame to drive the
+mailbox. A synchronous post can drive a turn inline if it acquires the claim. A turn processes available messages,
+concludes the quanta in admission order, and admits more work or ends the request. The caller receives the outcome
+after the claim is released.
 
 Admission of a quantum is small:
 
@@ -77,36 +77,56 @@ Within a quantum, ordering edges protect shared expansion scratch and weight sta
 before the weight consumer uses it. A fixed producer-consumer relationship is represented by the graph's edges and
 the CUDA stream or marker between those stages.
 
-## Host handoffs
+## NFA frame lifecycle
 
-A host frame records the result of its step and hands the successor off from its finalizer. A native I/O completion
-supplies a frame for a completed operation. The host runtime holds admission through a staged follow-up so a graceful
-close still admits it. An unrun or refused step settles its owned result without publishing the success path.
+A frame handles one eligible step. Its body performs the work and records the result. The finalizer
+(`do_finally`) uses that result to offer the next frame, release several branches, park for an event, or settle
+the work. A RustEE graph step can advance and re-offer its frame when the successor keeps the same identity
+and kill switch. Otherwise the successor receives its own frame. The graph returns frames to the pool as their
+work ends. The run's outstanding work and device retirement govern the lifetime of its buffers.
+
+```mermaid
+flowchart TB
+    Offered[Frame offered or checked out] --> Live{Live when taken?}
+    Live -->|Yes| Body[Execute and record result]
+    Live -->|No| Final[do_finally]
+    Body -->|Success or cancellation| Final
+    Body -->|Other frame error or unwinding panic| Error[do_finally_with_error]
+    Offered -->|Refused or discarded| Abandon[Settle unrun work]
+    Final -->|Result permits progress| Next[Release edges, advance, or park]
+    Next -->|Successor eligible or wait ends| Offered
+    Final -->|Terminal result or cancellation| Settled[Settle owned work]
+    Error --> Settled
+    Abandon --> Settled
+```
+
+Publication from a finalizer expresses causal order directly. Request planning, model startup, and staged upload work
+use this pattern. These handoffs can use unordered frames because the predecessor determines when the successor
+becomes eligible. Use ordered frames only for independently eligible work with a required execution order.
+When only the results need ordering, an explicit completion order lets the work run independently. Sequence conclusions
+and durable reference publication use that pattern. Owners use mailbox claims for exclusive access to mutable state.
+
+A native I/O completion supplies the frame after its operation completes. The host runtime holds admission through
+a staged follow-up so a graceful close can drain it. Failed or unrun work settles the branch it owns and suppresses
+the success path.
 
 ## Readiness, fan-out, and fan-in
 
-A stage frame runs its operation and returns. Its finalizer (`do_finally`), not its body, releases its successors:
+A successful stage finalizer releases its outgoing submission edges. Each successor counts its outstanding incoming
+edges. The arrival that brings its count to zero offers it once, subject to cancellation, failure, and any resource gate.
 
-```text
-stage A submits its kernels to its lane
-  -> A's finalizer satisfies each outgoing edge
-     -> the arrival that completes B's incoming set publishes B
-        -> a worker with capacity takes B (first come, first served), or the lattice
-           routes it to a worker by B's hash
+```mermaid
+flowchart LR
+    A[Stage A finalizes] --> B[Stage B]
+    A --> C[Stage C]
+    B -->|Edge arrives| Join{All incoming edges satisfied?}
+    C -->|Edge arrives| Join
+    Join -->|Last arrival| D[Offer stage D]
 ```
 
-Fan-in state lives in the successor: an incoming-edge count reset per quantum. Concurrent predecessors
-increment it; exactly one sees the final arrival and publishes the successor, so a join is published
-once. There is no central ready queue per instruction and no scan.
-
-```text
-        -> B ->
-A               D      A publishes B and C; D is published by whichever of B and C arrives last.
-        -> C ->
-```
-
-The graph also counts live work: published frames that have not finished and armed completions. When that count reaches zero,
-no stage of the quantum can run again, whether it succeeded, failed, or was cancelled.
+The graph tracks live work, including armed completions. When the live count reaches zero the graph can proceed to
+retirement. A failed stage records its failure and prevents its dependent success path. An aggregate such as a split
+prefix copy accounts for every branch, including failures and refusals, so its terminal result can still be published.
 
 ## Device lanes
 
@@ -165,14 +185,14 @@ can run on different lanes.
 - `Submission`, the ordinary edge: the consumer needs only the producer's successful submission. Stream order runs the
   consumer's device work after the producer's, so the host never waits for the producer's completion. The plan's stage
   dependencies are submission edges.
-- `Completion`, the device-completion edge: the consumer needs the producer's device work to have completed, found by a poll
-  of the lattice's `Completions` source. It is reserved for host consumption, state publication, storage release, and crossing
-  ordering domains (the Flash-Next plan uses it between a router and the expert fetches that read its selection,
-  `flash/plan.rs`).
+- `Completion`, the device-completion edge: a retirement wait makes the continuation eligible after the producer's
+  device work ends. In Flash-Next this edge connects the router's selection readback to the host stage that plans
+  expert work.
 
 A graph retirement covers the latest marker of each lane the quantum used. The other lanes join the retirement lane
-on the device. The driver callback records the status, and the worker-side retirement settles the quantum and returns
-its storage before the sequence observes the result. An unconfirmed retirement does not make host data ready.
+on the device. The driver callback records the status. Worker-side retirement settles the quantum before the
+sequence observes the result. Confirmed retirement permits storage reuse. A failure can settle while the affected
+storage remains withheld.
 
 A prefix-cache copy may use several submission groups. Each group owns its buffers through its own retirement.
 The aggregate result waits for every group and the admission outcome. A failed or refused group prevents successful
@@ -185,7 +205,7 @@ admission order.
 
 ## Pending and committed persistent state
 
-Persistent sequence state has distinct frontiers. For the attention KV cache (`KvCache`, `state/kv.rs`):
+Persistent sequence state has distinct frontiers. For the attention KV cache (`KvCache` in the `model` crate):
 
 - reserved: rows backed by pages;
 - submitted: rows whose writes are queued on the owning quantum's lanes. Later stages of the same quantum, such as causal
@@ -217,14 +237,13 @@ steps use this.
 
 ## Failure and cancellation
 
-- A failed stage submission records the quantum's first cause (by one compare-and-swap) and publishes no successor; the
-  quantum ends as `QuantumOutcome::Failed`. A join whose predecessor failed is never published.
-- Cancellation (a quantum's kill switch) stops every stage that has not yet submitted and every publication that has not
-  happened. Work already submitted to the stream stays owned by the quantum until its retirement; the quantum ends as
-  `QuantumOutcome::Killed`.
-- Submitted work owns its buffers until confirmed retirement. Uncertain completion withholds the affected loans
-  from reuse.
-- A CUDA driver callback records completion. A worker runs the retirement or I/O continuation and settles the frame.
+- A fatal stage submission records the quantum's first failure and stops the dependent success path. A temporarily
+  unavailable resource can park the stage for retry.
+- Cancellation stops eligible future work. A stage already executing can have enqueued work, so retirement still covers
+  submissions on its lanes.
+- A faulted lane can wake a waiter so failure can settle. Host reads and reuse of outstanding loans require confirmed
+  completion on a healthy lane.
+- A CUDA driver callback records completion. A worker runs the retirement continuation and settles the frame.
 - Refused and discarded work settle their branch once, with no successful dependent publication.
 
 ## Shared shutdown
@@ -232,7 +251,7 @@ steps use this.
 The first graceful close caller owns the deadline, and later callers share its terminal result. A graceful close
 drains disk reads and engine layers through their completion events, followed by task admission, I/O, dead letters,
 and the lattice. Forced close can take over and closes the lattice before dropping work stranded in its layers.
-Storage touched by unconfirmed reads or device work remains withheld. See
+Unconfirmed reads or device copies keep the affected source and destination storage withheld from reuse. See
 [engine teardown](../../rust/crates/engine/src/runtime.rs) and [host shutdown](../../rust/crates/runtime/src/closing.rs).
 
 ## Host work on the workers
@@ -271,7 +290,7 @@ Every piece of host work a request needs runs as frames on the lattice's workers
   229 us when nothing outside the workers was woken (measured on the earlier host implementation). The benchmark therefore
   drives the asynchronous path, as the server does; the blocking call remains for tests and tools.
 
-## Measured behaviour
+## Measured behavior
 
 Nsight Systems, union of kernel intervals (programmatic dependent launch overlaps adjacent kernels): decode keeps the GPU busy 94%
 of the window, with 0.06% idle inside a token, a 0.13 us median positive kernel gap, and one host callback per token. Prefill of
@@ -417,7 +436,7 @@ Rust engine's hops have not been re-measured; the figures show the order of magn
 medians unless said otherwise.
 
 - **A hop is cheap.** A frame published from a worker starts 4-8 us later (p99 16-32 us): the publishing worker, or an
-  awake neighbour, finds it in a sink on its next cycle. An ordered (owner) frame costs 15-20 us, because it takes the
+  awake neighbor, finds it in a sink on its next cycle. An ordered (owner) frame costs 15-20 us, because it takes the
   request, route and cache path instead of the direct pull.
 - **Dense decode (Q3, speculation off, graphs replayed).** From the start of a token's retirement frame to the start of
   the next token's replay frame: 170-180 us, of which the retirement 36, the selection 20, the admission 85, and the hops

@@ -45,7 +45,7 @@ flowchart TD
     Score --> Front[Pareto front over KL, prefill and decode]
 ```
 
-The loop is layerwise: collect statistics, round, substitute decoded weights and propagate the resulting activations. Hidden states live in pinned host storage and support resume checkpoints. Calibration work runs as lattice frames with CUDA streams; cuBLAS/cuSOLVER and quantization CUDA kernels supply the numerical work.
+The loop is layerwise: collect statistics, round, substitute decoded weights and propagate the resulting activations. Hidden states live in pinned host storage and support resume checkpoints. Calibration uses lattice frames and CUDA streams. Host steps publish causal successors from finalizers, and stream retirement supplies the continuation for device work that must finish before the next host step. cuBLAS, cuSOLVER, and quantization kernels supply the numerical work.
 
 The recipe determines tensor roles and storage rules. GPTQ writes codes read by `--codes-from`. Trellis allocation assigns rates to budgeted linears, and the EXL3 writer writes the checkpoint used by `--trellis-from`; output and draft heads have their own rounding path. The converter handles embeddings and packs metadata plus payloads, using importance weights where applicable. Check the [quantization guide](../../rust/crates/quantize/README.md) for format-specific head and MTP handling.
 
@@ -58,6 +58,8 @@ The module also has an MTP training path: `generate` records target answers and 
 `assemble` builds a mixed artifact from calibrated sources without recalibrating: `Sources` opens one artifact per option, checks that the objects taken straight from the checkpoint (norms, GDN state tensors, the small BF16 projections, the draft-head shortlist) are bit for bit the same in every source and that the projections are the same linears, and takes every unlisted object, the heads, the embedding and the MTP drafter from the base. A chosen projection brings its companions (trellis `suh`, `svh`, `segments`) from its own source. The composite view runs in process through the engine's per-object source files; a written artifact copies the payloads exactly.
 
 `reference` runs the BF16 artifact in the engine, its weights spread over device, pinned host memory and disk as the residency planner splits them, forces each chunk of a text as `score` does, and writes the logits at the scored positions in llama.cpp's format (logits clamped 16 below the largest, 16-bit codes), so `score` compares the engine with itself. `Scorer` loads, scores and unloads one artifact at a time on one device and lattice, for callers that score many.
+
+Reference chunks can run independently and write logits at fixed offsets. Once their data is durable, an ordered completion advances the saved chunk count over the contiguous successful prefix. Resume starts at that count.
 
 `cost` times one launch of each option's real payload for every distinct projection shape, at 1 to 6 rows (decode and verification) and a 512-row prefill chunk, built the way the engine builds the linear (kind, scratch and trellis segment ends from the format) and rotated over copies past the L2 cache. The stream waits on a host-mapped flag while the launches queue, so the time is the device's alone, as in the captured decode graphs. Summed over an allocation's projections plus fixed terms measured end to end, the table predicts its prefill and verification times.
 
@@ -72,6 +74,7 @@ Across formats, `allocate` searches for mixed artifacts on the Pareto front of K
 - [quantize binary](../../rust/crates/quantize/src/main.rs), [calibrate](../../rust/crates/quantize/src/calibrate.rs) and [recipe](../../rust/crates/quantization/src/recipe.rs).
 - [GPTQ](../../rust/crates/quantization/src/gptq.rs), [trellis quantizer](../../rust/crates/quantization/src/trellis/quantizer.rs) and [EXL3 writer](../../rust/crates/quantization/src/exl3/writer.rs).
 - [assemble](../../rust/crates/quantization/src/assemble/mod.rs), [search](../../rust/crates/quantization/src/mixed/search.rs), [RCO](../../rust/crates/quantization/src/mixed/rco.rs), [fidelity](../../rust/crates/quantization/src/mixed/fidelity.rs), [cost](../../rust/crates/quantization/src/mixed/cost.rs), [cost table](../../rust/crates/quantization/src/mixed/cost_table.rs), [reference](../../rust/crates/quantize/src/reference.rs) and [score](../../rust/crates/quantization/src/score.rs).
+- [Reference chunk publication](../../rust/crates/eval/src/reference/run.rs) and [calibration continuations](../../rust/crates/quantization/src/chain.rs).
 - [Converter entry point](../../tools/convert_checkpoint.py), [converter package](../../tools/euhedral_artifacts) and [tools guide](../../tools/README.md).
 - [generate](../../rust/crates/quantize/src/generate.rs), [train drafter](../../rust/crates/quantize/src/train_drafter.rs) and [export drafter](../../rust/crates/quantize/src/export_drafter.rs): corpus, MTP fine-tuning and artifact export.
 
