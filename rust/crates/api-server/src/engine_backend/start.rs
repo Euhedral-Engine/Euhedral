@@ -188,7 +188,7 @@ impl Engine for FlashServing {
         let pool = runtime.pinned_pool().gauges();
         EngineReport {
             artifact: self.artifact.clone(),
-            family: family_name(ModelFamily::FlashNextV3).to_owned(),
+            family: family_name(runtime.family()).to_owned(),
             speculation: "none".to_owned(),
             speculative_depth: 0,
             workers: runtime.lattice().active_workers(),
@@ -447,9 +447,6 @@ pub fn begin_start_with_images(
         return Err(StartError::Setup(problem));
     }
     let family = family_at(&settings.model.artifact)?;
-    if family == ModelFamily::Qwen4MoeV3 {
-        return Err(qwen4_not_supported());
-    }
     let section =
         read_artifact_section(&settings.model.artifact).map_err(|error| StartError::Tokenizer(error.to_string()))?;
     let tokenizer = tokenizer_for_family(family, &section)?;
@@ -467,8 +464,7 @@ pub fn begin_start_with_images(
                 ready,
             })
         }
-        ModelFamily::Qwen4MoeV3 => return Err(qwen4_not_supported()),
-        ModelFamily::FlashNextV3 => {
+        ModelFamily::FlashNextV3 | ModelFamily::Qwen4MoeV3 => {
             let (owner, ready) = start_flash(settings, library, close_timeout);
             Pending::Flash(FlashPending {
                 owner: Some(owner),
@@ -481,10 +477,6 @@ pub fn begin_start_with_images(
         tokenizer,
         settings: settings.clone(),
     })
-}
-
-fn qwen4_not_supported() -> StartError {
-    StartError::Setup("qwen4_moe artifacts require Qwen4 text execution".to_owned())
 }
 
 fn tokenizer_for_family(family: ModelFamily, section: &TokenizerSection) -> Result<Tokenizer, StartError> {

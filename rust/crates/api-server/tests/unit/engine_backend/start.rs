@@ -213,23 +213,24 @@ fn head(version: u32, architecture: u32) -> Vec<u8> {
 fn the_start_dispatches_on_the_family_the_artifact_names() {
     let dense = artifact_with(&head(2, 0));
     let flash = artifact_with(&head(3, 1));
+    let qwen4 = artifact_with(&head(3, 2));
     assert_eq!(family_at(dense.path()).expect("dense"), ModelFamily::DenseV2);
     assert_eq!(family_at(flash.path()).expect("flash"), ModelFamily::FlashNextV3);
+    assert_eq!(family_at(qwen4.path()).expect("Qwen4"), ModelFamily::Qwen4MoeV3);
 }
 
 #[test]
-fn qwen4_moe_is_refused_before_tokenizer_or_device_start() {
+fn qwen4_moe_with_a_missing_tokenizer_is_refused_before_device_start() {
     let qwen4 = artifact_with(&head(3, 2));
     let settings = Settings::with_model(ModelSettings {
         artifact: qwen4.path().to_owned(),
         name: "qwen4".to_owned(),
     });
     let result = begin_start(&settings, Path::new("unused-native-library"), None);
-    let Err(StartError::Setup(message)) = result else {
-        panic!("expected the Qwen4 execution and tokenizer setup refusal");
+    let Err(StartError::Tokenizer(message)) = result else {
+        panic!("expected tokenizer setup to fail before loading the CUDA library");
     };
-    assert!(message.contains("qwen4_moe"));
-    assert!(message.contains("Qwen4 text execution"));
+    assert!(!message.is_empty());
 }
 
 #[test]
