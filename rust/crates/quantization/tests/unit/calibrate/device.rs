@@ -1,11 +1,13 @@
 use super::*;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use test_host::host_settings;
 
 use std::time::{Duration, Instant};
 
 use euhedral_gpu::fake::FakeGpu;
 use euhedral_gpu::{StreamOptions, open_shared_lanes};
+use euhedral_graph::LanePool;
 use euhedral_io::AsyncIoOptions;
 
 use crate::recipe::Quantization;
@@ -161,6 +163,7 @@ struct Wait {
     host: Arc<HostRuntime>,
     after: Arc<AfterMarker>,
     marker: Marker,
+    lanes: Arc<LanePool>,
 }
 
 fn wait() -> Wait {
@@ -176,6 +179,7 @@ fn wait() -> Wait {
         host,
         after,
         marker,
+        lanes: lanes.queues,
     }
 }
 
@@ -197,24 +201,32 @@ fn a_wait_the_closing_host_refuses_ends_the_chain_with_the_failure() {
     assert!(wait.host.on_complete(Box::new(move || tell.send(()))).is_ok());
     drained.wait(HANG).expect("the host never drained");
     let (then, ended) = chain();
-    after_or_end(&wait.after, wait.marker, &then, || panic!("the work ran"));
+    let drops = Arc::new(AtomicUsize::new(0));
+    after_or_end(&wait.after, wait.marker, &then, Loan(Arc::clone(&drops)), |_| {
+        panic!("the work ran")
+    });
     assert!(matches!(
         ended.wait(HANG).expect("the chain never ended"),
         Err(CalibrateError::Failed(_))
     ));
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
 }
 
 #[test]
 fn a_wait_dropped_before_the_device_reached_it_ends_the_chain_with_the_failure() {
     let wait = wait();
     let (then, ended) = chain();
-    after_or_end(&wait.after, wait.marker, &then, || panic!("the work ran"));
+    let drops = Arc::new(AtomicUsize::new(0));
+    after_or_end(&wait.after, wait.marker, &then, Loan(Arc::clone(&drops)), |_| {
+        panic!("the work ran")
+    });
     let Wait { after, .. } = wait;
     drop(after);
     assert!(matches!(
         ended.wait(HANG).expect("the chain never ended"),
         Err(CalibrateError::Failed(_))
     ));
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -222,7 +234,37 @@ fn a_wait_the_device_reached_runs_its_work_and_leaves_the_chain_to_it() {
     let wait = wait();
     let (then, ended) = chain();
     let done = Arc::clone(&then);
-    after_or_end(&wait.after, wait.marker, &then, move || end(&done, Ok(())));
+    let drops = Arc::new(AtomicUsize::new(0));
+    after_or_end(&wait.after, wait.marker, &then, Loan(Arc::clone(&drops)), move |loan| {
+        drop(loan);
+        end(&done, Ok(()));
+    });
     wait.gpu.run_until_idle();
     assert!(matches!(ended.wait(HANG).expect("the chain never ended"), Ok(())));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+struct Loan(Arc<AtomicUsize>);
+
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn an_unreached_marker_on_a_dead_lane_ends_the_chain_and_keeps_its_loan() {
+    let wait = wait();
+    let (then, ended) = chain();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let successor = Arc::clone(&then);
+    after_or_end(&wait.after, wait.marker, &then, Loan(Arc::clone(&drops)), move |_| {
+        end(&successor, Ok(()))
+    });
+    wait.lanes.declare_dead();
+    assert!(matches!(
+        ended.wait(HANG).expect("the chain never ended"),
+        Err(CalibrateError::Failed(_))
+    ));
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
 }

@@ -2,16 +2,10 @@
 
 Measurements and rejected variants record the hardware and implementation at the time of each experiment; they do not establish current defaults.
 
-A Qwen execution plan (`Plan`, `rust/crates/engine/src/plan/`) defines a static DAG of execution stages. A reusable
-RustEE `StageGraph` represents those stages as independent frames. A quantum is started on a graph, which publishes only
-its root stages to a lake. Successful stages create successor readiness and publish the ready successors to the lake.
-CUDA stream order carries ordinary device dependencies; actual device completion is reserved for state-publication and
-ownership boundaries.
-
-Euhedral has no central scheduler or authority; scheduling is emergent. Workers take available frames for themselves, or a
-frame is routed through the lattice by its hash, so every assignment is either deterministic (hashing) or first come, first
-served. The engine crate defines the stages and owns model and sequence state. Nothing in the Qwen runtime executes a stage
-body inline, scans for ready work, or walks the graph after the quantum started.
+A Qwen execution plan defines the stages, dependencies, and reusable buffer slots for each view of the model. A
+RustEE stage graph binds that plan to a quantum and publishes its eligible roots. Workers route or take eligible
+frames. A successful stage finalizer publishes successors once their incoming edges are satisfied. Device submission
+and device completion supply different kinds of eligibility.
 
 ## The plan and its stage graphs
 
@@ -39,11 +33,9 @@ successor list, graph or device buffer. The engine knows no model beyond the pla
 
 Each resource lives as long as its natural owner, so the token boundary neither allocates nor frees:
 
-- The `Workspace` belongs to the engine runtime (`EngineRuntime`). It holds one device buffer per slot of the plan, sized at
-  load for the largest quantum any view runs (the prefill chunk's rows), and every graph binds the same buffers. Nothing
-  grows while quanta run: a quantum larger than the workspace is refused at admission. The runtime frees it when it closes,
-  and only when the device proves completion. Graphs share it through edges, not turns: see [The workspace and its
-  owner](#the-workspace-and-its-owner).
+- Each workspace slot belongs to the engine runtime. Its buffers are sized at load for the largest admitted quantum
+  and are reused across stages and quanta. Graph binding orders access within a slot. Independent slots can run
+  together. Teardown releases storage only after the device and any disk reads that can access it have settled.
 - A sampling quantum's final logits row is copied to pinned host memory by a copy the logits stage queues on its own lane
   right after the LM head, so the quantum's single retirement boundary proves the row complete; the CPU reads it only after a
   successful outcome. A greedy request selects on the device instead (see [Measured behaviour](#measured-behaviour)).
@@ -67,49 +59,29 @@ next ones and ends the request; the outcome is told to the caller after the clai
 
 Admission of a quantum is small:
 
-1. the sequence's owner reserves the quantum's cache rows and uploads its input record on the owner's lane, so any
-   initialization it queues precedes every stage;
-2. the workspace's owner (`generation/order.rs`) decides what the quantum starts behind, and the executor starts it on a
-   graph;
-3. the graph publishes the quantum's root stages to the `stages` lake.
+1. The sequence owner reserves cache rows and prepares input on the home lane.
+2. The workspace owner claims its mailbox, assembles a pass when eligible, and binds its dependencies to the stage graph.
+3. The graph publishes its eligible roots.
 
-After that, admission is out of the execution path. A quantum whose start fails reaches its terminal outcome at admission,
-and its slot in the conclusion order is passed so the quanta behind it still conclude. A quantum is started at most once.
+A failed admission settles its place in sequence order without publishing a root. Claims protect the owner's decisions
+and the order of its inbox. Eligible work from unrelated sequences remains independently routable.
 
-## The workspace and its owner
+## Workspace slots and device hazards
 
-The engine has one workspace, and its buffers are reused layer after layer inside a quantum, so the quanta of every sequence
-use it one at a time. The workspace's owner (`generation/order.rs`) is the one place that decides what a quantum starts
-behind. A quantum starts behind two quanta, as two `ExternalEdge`s of its graph:
+Each sequence is assigned one workspace slot. For a job that uses workspace buffers, binding can add a dependency on
+the last job that used the slot and on the last job of the same sequence. When both identify the same job, one edge
+suffices. A prefix-cache job that only accesses carried sequence state follows the sequence dependency. If admission
+has let go of the previous job's graph pin, it waits for the corresponding retirement event before binding a successor.
 
-- the last on the workspace, whatever sequence it belongs to, so that no two quanta use the buffers at once;
-- its own sequence's last, the quantum before it in its chain, whose selection it takes as its token.
+Within a quantum, ordering edges protect shared expansion scratch and weight staging. A transfer fills a staging slot
+before the weight consumer uses it. A fixed producer-consumer relationship is represented by the graph's edges and
+the CUDA stream or marker between those stages.
 
-With one sequence they are the same quantum and the edge set is the chain's: one edge. Work that touches only a sequence's
-state takes only the second edge. An external edge is lock-free: each stage keeps a stack of its external waiters, and a stage
-that was already submitted, or swept when its quantum quiesced, satisfies a late waiter at once. A graph never waits on its
-own previous binding: it is reused only after its quantum retired.
+## Host handoffs
 
-The owner holds the workspace and a sequence's next admission until `Order::retired` tells it that the quantum it waits on
-has retired.
-
-The owner sits in a `Mailbox`, like a sequence's owner: with the claim free (always, with one active sequence) the start runs
-inline in the same turn; otherwise it is a deferred operation which whoever next takes the claim runs, in the order posted.
-Nothing waits. No frame of this path is ordered in the lake: the frames that drive a mailbox are unordered (a random routing
-hash), and the order that matters is carried by the mailbox's operations queue and the owners' inboxes, which keep each
-poster's order. A hash shared by two sequences' frames would let one sequence's stalled head hold the other back.
-
-Expansion scratch (the expansion of P2E2, MX and native NVFP4 activations) is one buffer; the plan chains the stages that
-take it with ordering edges (`plan/hazards.rs`). The staging slots of host-backed weights are buffers too: the transfer
-that fills a slot writes it, and the weight's consumer reads it.
-
-## The lakes
-
-The runtime has three lakes (`EngineRuntime`): `stages`, which carries the GPU submission frames, `host`, which carries CPU
-tasks (a read's checks, parsing, planning), and `control`, which carries the steps of a startup and of a shutdown. A `Lake` is several queue ingest sinks, each an upstream source of the lattice, chosen by a frame's
-routing hash. Publishing only enqueues, so a stage on a worker, a request thread and a CUDA driver callback all publish the
-same way. The lake counts the units it was asked to carry; closing the runtime refuses new work and completes once every
-admitted unit terminated.
+A host frame records the result of its step and hands the successor off from its finalizer. A native I/O completion
+supplies a frame for a completed operation. The host runtime holds admission through a staged follow-up so a graceful
+close still admits it. An unrun or refused step settles its owned result without publishing the success path.
 
 ## Readiness, fan-out, and fan-in
 
@@ -118,7 +90,7 @@ A stage frame runs its operation and returns. Its finalizer (`do_finally`), not 
 ```text
 stage A submits its kernels to its lane
   -> A's finalizer satisfies each outgoing edge
-     -> the arrival that completes B's incoming set publishes B to the lake
+     -> the arrival that completes B's incoming set publishes B
         -> a worker with capacity takes B (first come, first served), or the lattice
            routes it to a worker by B's hash
 ```
@@ -198,24 +170,18 @@ can run on different lanes.
   ordering domains (the Flash-Next plan uses it between a router and the expert fetches that read its selection,
   `flash/plan.rs`).
 
-A quantum's own retirement is its single device-completion boundary. The graph's retirement boundary is the latest marker of
-each lane the quantum used: the other lanes join the retire lane on the device, and one retirement armed there ends the
-quantum. The CUDA driver callback only fills a cell and wakes the lattice's `Completions` source; the retirement frame runs
-on a worker, and:
+A graph retirement covers the latest marker of each lane the quantum used. The other lanes join the retirement lane
+on the device. The driver callback records the status, and the worker-side retirement settles the quantum and returns
+its storage before the sequence observes the result. An unconfirmed retirement does not make host data ready.
 
-1. confirms the boundary (a failed boundary fails the quantum with `QuantumOutcome::DeviceFailed`);
-2. runs each attempted stage's retirement hook;
-3. calls the engine's `retire` with the quantum and its `QuantumOutcome`, which publishes its message to the sequence's owner;
-4. returns the quantum's run to the graph's pool.
+A prefix-cache copy may use several submission groups. Each group owns its buffers through its own retirement.
+The aggregate result waits for every group and the admission outcome. A failed or refused group prevents successful
+publication even if another group retired early. The aggregate occupies one place in the sequence's ordered
+completion.
 
-The graph is reusable before the caller observes the outcome, so the next token finds an idle graph. There is one CUDA host
-callback per quantum, not one per kernel.
-
-The generation is an ouroboros. State and frame generation sit at the top: the sequence's owner admits a quantum into a graph.
-Execution sits at the bottom: the stages and the device. The completion at the bottom throws a message back to the top: the
-retired quantum's conclusion, posted to the owner's mailbox, starts a turn that samples the next token and admits the next
-quantum (or ends the request). Nothing waits on a future between the two. A greedy request keeps two quanta in flight, so the
-device runs the next step behind the one that is retiring.
+Retirement makes a conclusion eligible for the sequence owner. Its turn can prepare sampling or another quantum once
+the data and sequence state that operation needs are available. The sequence publishes its committed prefix in
+admission order.
 
 ## Pending and committed persistent state
 
@@ -256,28 +222,29 @@ steps use this.
 - Cancellation (a quantum's kill switch) stops every stage that has not yet submitted and every publication that has not
   happened. Work already submitted to the stream stays owned by the quantum until its retirement; the quantum ends as
   `QuantumOutcome::Killed`.
-- The quantum still retires through exactly one boundary, so its terminal outcome is published once. A killed quantum holds
-  for the latest marker of each lane it used before it concludes, so nothing it holds is let go under work that may still use
-  it.
-- A CUDA driver callback never calls CUDA, runs a frame, or releases memory.
-- A panic in a frame is contained where the frame ends in place (`StageGraph::contained_panics` counts it); a `retire` that
-  panics has already concluded its quantum, so its run is pooled again.
-- A frame the lattice rejects without running it is finalized through `do_finally_with_error`; a rejected stage fails its
-  quantum, and a rejected completion or retirement frame is finished on the rejecting thread, which is never a driver
-  callback, so the quantum still retires once.
-- A graph is recycled, with its storage, only after its quantum's boundary was confirmed.
+- Submitted work owns its buffers until confirmed retirement. Uncertain completion withholds the affected loans
+  from reuse.
+- A CUDA driver callback records completion. A worker runs the retirement or I/O continuation and settles the frame.
+- Refused and discarded work settle their branch once, with no successful dependent publication.
+
+## Shared shutdown
+
+The first graceful close caller owns the deadline, and later callers share its terminal result. A graceful close
+drains disk reads and engine layers through their completion events, followed by task admission, I/O, dead letters,
+and the lattice. Forced close can take over and closes the lattice before dropping work stranded in its layers.
+Storage touched by unconfirmed reads or device work remains withheld. See
+[engine teardown](../../rust/crates/engine/src/runtime.rs) and [host shutdown](../../rust/crates/runtime/src/closing.rs).
 
 ## Host work on the workers
 
 Every piece of host work a request needs runs as frames on the lattice's workers; no other thread computes for it.
 
 - **The request** (`rust/crates/api-server`): a connection's body becomes a planned generation as a chain of small frames
-  (parse, map, grammar, template, encode and plan, `planning.rs`), each with its own routing hash and published by the step
-  before it, so a large body or a long prompt never holds a worker for the whole chain. The prompt is encoded in one frame
-  (`Backend::encode_prompt`).
+  (parse, map, grammar, template, encode, and plan, `planning.rs`). Host successors are offered by finalizers. The
+  encoding callback supplies the eligible plan frame.
 - **Admission control** (`Admission`): how many generations run and how many wait is one owner in a `ClaimCell`; every
-  operation from outside is a command posted to its inbox, and a frame drives the owner. A turn only decides; what it decides
-  is carried out as frames of their own after the claim is given back.
+  operation from outside is a command posted to its inbox. A drive frame releases the claim after deciding the turn,
+  and its finalizer offers the turn's effects.
 - **Generation** is the sequence's owner (see [Admission](#admission)): a turn admits the next quantum, and a quantum's
   retirement posts the message that starts the next turn. The caller's listener runs on a worker, and a cancellation from it
   stops the generation before another quantum starts. Only tests, tools and the blocking caller of `generate` wait, each on its
@@ -298,8 +265,7 @@ Every piece of host work a request needs runs as frames on the lattice's workers
   waits out such a park. nvfp4-compressed through the API, 32K prompt, 256 tokens, six requests in a row (measured on the
   earlier host implementation): with 4 worker CPUs 83.9-86.6 tok/s against 101.1-101.8 with fixed timing; with 32 worker CPUs
   three requests at 101-103 and then 77.7-77.9, as long prefills had left fewer workers awake, against 101.5-102.9
-  throughout. A lake attaches its sinks to the lattice for a busy period and detaches them when it goes idle; the next unit
-  attaches a fresh set. A frame is published only while a unit it belongs to is admitted, so none is in flight when the sinks go.
+  throughout.
 - **Waking a thread outside the lattice per token is expensive.** When a blocked caller drained each token's text from a
   queue, the wake-up sat between a verify quantum's retirement and the next admission: the median gap after a 4-row verify quantum was 276 us,
   229 us when nothing outside the workers was woken (measured on the earlier host implementation). The benchmark therefore
@@ -497,8 +463,8 @@ Known costs this leaves:
 ## No locks on the hot path
 
 Nothing that runs per quantum or per token takes a lock, waits blocking or starts a thread. State is
-confined by routing every frame that touches it to its owner (the workspace's, the prefix cache's) or by making it a source
-that one poller at a time owns (the expert cache), or behind a mailbox claim that one thread at a time holds. Device
+confined to a source that one poller at a time owns (the expert cache), or behind a mailbox claim that one thread at
+a time holds (the workspace and prefix cache). Device
 completions arrive as frames, and order comes from edges and from a sequence's admission order (`Sequencer`). The hot path
 holds no lock block, blocking wait or thread start: the engine's blocking calls live in named lifecycle and tool functions
 (opening lanes and pools, closing, the blocking caller of `generate`) and in the startup loaders.

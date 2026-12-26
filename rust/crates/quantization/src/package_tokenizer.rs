@@ -33,7 +33,7 @@ use euhedral_inference_runtime::{Handoff, HostRuntime, raw_file};
 use euhedral_io::{AsyncIo, Create, IoBuf, OpenSpec, OwnedFile};
 
 use crate::package_error::PackageError;
-use crate::step::idle;
+use crate::step::{Kind, follow, idle};
 use crate::tokenizer_files::TokenizerFiles;
 
 /// The most the copy of an artifact's content moves in one read and write.
@@ -166,14 +166,13 @@ pub fn package_tokenizer(
     let parked = Handoff::new();
     parked.send(job);
     let taken = Arc::clone(&parked);
-    let started = host.spawn_unordered(move |ran| {
-        // A frame that did not run drops the job, which reports itself lost.
-        if let Some(job) = taken.take()
-            && ran
-        {
-            job.read_checkpoint();
-        }
-    });
+    let started = host.spawn_then(
+        move |ran| {
+            let job = taken.take()?;
+            ran.then_some(job)
+        },
+        Job::read_checkpoint,
+    );
     if let Err(refused) = started {
         if let Some(mut job) = parked.take() {
             job.end.abandon();
@@ -365,16 +364,6 @@ struct Checkpoint {
     generation_config: Vec<u8>,
 }
 
-/// Runs `work` as a frame of `host`; a runtime that refuses or discards it drops `work`, which the run reports as lost
-/// (no output is begun where this is used, so nothing is left).
-fn on_host(host: &Arc<HostRuntime>, work: impl FnOnce() + Send + 'static) {
-    drop(host.spawn_unordered(move |ran| {
-        if ran {
-            work();
-        }
-    }));
-}
-
 type Then<T> = Box<dyn FnOnce(io::Result<T>) + Send>;
 
 /// Starts an I/O step that owns `held`. `start` gets the cell the step takes `held` from. A submission that `AsyncIo`
@@ -408,10 +397,11 @@ fn open(io: &AsyncIo, path: &Path, spec: OpenSpec, then: Then<SharedFile>) {
                 path,
                 spec,
                 Box::new(move |result| {
-                    if let Some(then) = parked.take() {
-                        then(result.map(Arc::new));
-                    }
-                    idle()
+                    follow(
+                        Kind::Resolve,
+                        move || Some((parked.take()?, result.map(Arc::new))),
+                        |(then, result)| then(result),
+                    )
                 }),
             )
         },
@@ -439,22 +429,19 @@ fn read_exact(io: &Arc<AsyncIo>, file: SharedFile, offset: u64, len: usize, mut 
                     filled: 0,
                 },
                 Box::new(move |done| {
-                    let Some(then) = parked.take() else {
-                        return idle();
-                    };
-                    match done.result {
-                        Ok(0) => then(Err(io::ErrorKind::UnexpectedEof.into())),
-                        Ok(moved) if got.is_empty() && moved == want => {
-                            // The first read filled the request: the buffer is the result, no copy.
-                            then(Ok(done.buf.bytes));
-                        }
-                        Ok(moved) => {
-                            got.extend_from_slice(&done.buf.bytes[..moved]);
-                            read_exact(&next.0, next.1, offset, len, got, then);
-                        }
-                        Err(error) => then(Err(error)),
-                    }
-                    idle()
+                    follow(
+                        Kind::Resolve,
+                        move || Some((parked.take()?, done)),
+                        move |(then, done)| match done.result {
+                            Ok(0) => then(Err(io::ErrorKind::UnexpectedEof.into())),
+                            Ok(moved) if got.is_empty() && moved == want => then(Ok(done.buf.bytes)),
+                            Ok(moved) => {
+                                got.extend_from_slice(&done.buf.bytes[..moved]);
+                                read_exact(&next.0, next.1, offset, len, got, then);
+                            }
+                            Err(error) => then(Err(error)),
+                        },
+                    )
                 }),
             )
         },
@@ -480,18 +467,22 @@ fn write_all(io: &Arc<AsyncIo>, file: SharedFile, offset: u64, bytes: Vec<u8>, t
                     bytes,
                 },
                 Box::new(move |mut done| {
-                    let Some(then) = parked.take() else {
-                        return idle();
-                    };
-                    match done.result {
-                        Ok(0) => then(Err(io::ErrorKind::WriteZero.into())),
-                        Ok(moved) => {
-                            let rest = done.buf.bytes.split_off(moved);
-                            write_all(&next.0, next.1, offset + moved as u64, rest, then);
-                        }
-                        Err(error) => then(Err(error)),
-                    }
-                    idle()
+                    follow(
+                        Kind::Resolve,
+                        move || {
+                            let then = parked.take()?;
+                            let result = match done.result {
+                                Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+                                Ok(moved) => Ok((moved, done.buf.bytes.split_off(moved))),
+                                Err(error) => Err(error),
+                            };
+                            Some((then, result))
+                        },
+                        move |(then, result)| match result {
+                            Ok((moved, rest)) => write_all(&next.0, next.1, offset + moved as u64, rest, then),
+                            Err(error) => then(Err(error)),
+                        },
+                    )
                 }),
             )
         },
@@ -517,16 +508,21 @@ fn read_all(io: &Arc<AsyncIo>, path: &Path, then: Then<Vec<u8>>) {
                         again.file_len(
                             raw_file(&file),
                             Box::new(move |length| {
-                                let Some(then) = parked.take() else {
-                                    return idle();
-                                };
-                                match length.and_then(|length| usize::try_from(length).map_err(io::Error::other)) {
-                                    Ok(length) => {
-                                        read_exact(&reader, held, 0, length, Vec::with_capacity(length), then);
-                                    }
-                                    Err(error) => then(Err(error)),
-                                }
-                                idle()
+                                follow(
+                                    Kind::Resolve,
+                                    move || {
+                                        Some((
+                                            parked.take()?,
+                                            length.and_then(|length| usize::try_from(length).map_err(io::Error::other)),
+                                        ))
+                                    },
+                                    move |(then, length)| match length {
+                                        Ok(length) => {
+                                            read_exact(&reader, held, 0, length, Vec::with_capacity(length), then)
+                                        }
+                                        Err(error) => then(Err(error)),
+                                    },
+                                )
                             }),
                         )
                     },
@@ -617,19 +613,25 @@ impl Job {
     /// Builds and checks the section on the host runtime: loading the tokenizer is CPU work.
     fn check(self, checkpoint: Checkpoint) {
         let host = Arc::clone(&self.host);
-        on_host(&host, move || {
-            let section = TokenizerFiles::from_checkpoint(
-                checkpoint.tokenizer,
-                checkpoint.tokenizer_config,
-                checkpoint.chat_template,
-                &checkpoint.generation_config,
-            )
-            .and_then(|files| files.encode_checked());
-            match section {
-                Ok(section) => self.read_artifact(section),
-                Err(error) => self.fail(error),
-            }
-        });
+        drop(host.spawn_then(
+            move |ran| {
+                if !ran {
+                    return None;
+                }
+                let section = TokenizerFiles::from_checkpoint(
+                    checkpoint.tokenizer,
+                    checkpoint.tokenizer_config,
+                    checkpoint.chat_template,
+                    &checkpoint.generation_config,
+                )
+                .and_then(|files| files.encode_checked());
+                Some((self, section))
+            },
+            |(job, section)| match section {
+                Ok(section) => job.read_artifact(section),
+                Err(error) => job.fail(error),
+            },
+        ));
     }
 
     /// Finds where the artifact's content ends, from its header and table.
@@ -664,34 +666,34 @@ impl Job {
                 io.file_len(
                     raw_file(&file),
                     Box::new(move |length| {
-                        let Some(job) = parked.take() else {
-                            return idle();
-                        };
-                        match length {
-                            Err(error) => job.fail(size_failure(error)),
-                            Ok(length) if length < HEADER_BYTES as u64 => {
-                                job.fail(PackageError::Format("artifact is truncated before the header"));
-                            }
-                            Ok(length) => {
-                                let io = Arc::clone(&job.io);
-                                let held_again = Arc::clone(&held);
-                                read_exact(
-                                    &io,
-                                    held,
-                                    0,
-                                    HEADER_BYTES,
-                                    Vec::new(),
-                                    Box::new(move |header| match header {
-                                        Err(error) => job.fail(PackageError::Io {
-                                            what: "cannot read the artifact's header",
-                                            source: error,
+                        follow(
+                            Kind::Resolve,
+                            move || Some((parked.take()?, length)),
+                            move |(job, length)| match length {
+                                Err(error) => job.fail(size_failure(error)),
+                                Ok(length) if length < HEADER_BYTES as u64 => {
+                                    job.fail(PackageError::Format("artifact is truncated before the header"));
+                                }
+                                Ok(length) => {
+                                    let io = Arc::clone(&job.io);
+                                    let held_again = Arc::clone(&held);
+                                    read_exact(
+                                        &io,
+                                        held,
+                                        0,
+                                        HEADER_BYTES,
+                                        Vec::new(),
+                                        Box::new(move |header| match header {
+                                            Err(error) => job.fail(PackageError::Io {
+                                                what: "cannot read the artifact's header",
+                                                source: error,
+                                            }),
+                                            Ok(header) => job.read_table(held_again, header, length, section),
                                         }),
-                                        Ok(header) => job.read_table(held_again, header, length, section),
-                                    }),
-                                );
-                            }
-                        }
-                        idle()
+                                    );
+                                }
+                            },
+                        )
                     }),
                 )
             },
@@ -814,14 +816,14 @@ impl Job {
                     raw,
                     0,
                     Box::new(move |cut| {
-                        let Some((job, source, target, part, out, section)) = parked.take() else {
-                            return idle();
-                        };
-                        match cut {
-                            Ok(()) => job.copy_content(source, target, part, out, content_end, section),
-                            Err(error) => job.fail_written(&written, failure(error)),
-                        }
-                        idle()
+                        follow(
+                            Kind::Resolve,
+                            move || Some((parked.take()?, cut)),
+                            move |((job, source, target, part, out, section), cut)| match cut {
+                                Ok(()) => job.copy_content(source, target, part, out, content_end, section),
+                                Err(error) => job.fail_written(&written, failure(error)),
+                            },
+                        )
                     }),
                 )
             },
@@ -860,17 +862,22 @@ impl Job {
                                 raw,
                                 content_end,
                                 Box::new(move |cut| {
-                                    let Some((mut job, target, artifact, section)) = parked.take() else {
-                                        return idle();
-                                    };
-                                    match cut {
-                                        Ok(()) => {
-                                            job.end.cut = true;
-                                            job.write_section(target, Written::InPlace(artifact), content_end, section);
-                                        }
-                                        Err(error) => job.fail(failure(error)),
-                                    }
-                                    idle()
+                                    follow(
+                                        Kind::Resolve,
+                                        move || Some((parked.take()?, cut)),
+                                        move |((mut job, target, artifact, section), cut)| match cut {
+                                            Ok(()) => {
+                                                job.end.cut = true;
+                                                job.write_section(
+                                                    target,
+                                                    Written::InPlace(artifact),
+                                                    content_end,
+                                                    section,
+                                                );
+                                            }
+                                            Err(error) => job.fail(failure(error)),
+                                        },
+                                    )
                                 }),
                             )
                         },
@@ -966,15 +973,17 @@ impl Job {
                 io.sync_data(
                     raw_file(file),
                     Box::new(move |synced| {
-                        let Some(job) = parked.take() else {
-                            return idle();
-                        };
-                        drop(held);
-                        match synced {
-                            Ok(()) => next(job, written),
-                            Err(error) => job.fail_written(&written, failure(error)),
-                        }
-                        idle()
+                        follow(
+                            Kind::Resolve,
+                            move || {
+                                drop(held);
+                                Some((parked.take()?, synced))
+                            },
+                            move |(job, synced)| match synced {
+                                Ok(()) => next(job, written),
+                                Err(error) => job.fail_written(&written, failure(error)),
+                            },
+                        )
                     }),
                 )
             },

@@ -28,6 +28,7 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
     Started(usize),
+    Interrupting(usize),
     Refused(usize, ApiError),
     Interrupted(usize, Interruption),
     /// The stop's own report: `true` when it ran, `false` when it was dropped unrun.
@@ -39,6 +40,7 @@ struct Probe {
     name: usize,
     events: Sender<Event>,
     slot: Mutex<Option<Slot>>,
+    interrupt_gate: Option<Mutex<Receiver<()>>>,
 }
 
 impl Entry for Probe {
@@ -52,8 +54,17 @@ impl Entry for Probe {
     }
 
     fn interrupt(&self, why: Interruption) {
+        if let Some(gate) = &self.interrupt_gate {
+            self.events.send(Event::Interrupting(self.name)).ok();
+            gate.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(HANG_GUARD)
+                .expect("the test never released interrupt delivery");
+        }
         self.events.send(Event::Interrupted(self.name, why)).ok();
-        drop(self.slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+        if self.interrupt_gate.is_none() {
+            drop(self.slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+        }
     }
 }
 
@@ -148,6 +159,7 @@ impl Rig {
             name,
             events: self.sender.clone(),
             slot: Mutex::new(None),
+            interrupt_gate: None,
         }));
     }
 
@@ -201,13 +213,13 @@ fn a_forced_stop_interrupts_nothing_until_the_transport_reports_its_connections_
     );
     rig.transport.report();
     assert_eq!(
-        rig.next_set(3),
+        rig.next_set(2),
         vec![
             Event::Interrupted(0, Interruption::Shutdown),
             Event::Interrupted(1, Interruption::Shutdown),
-            Event::Stopped(true),
         ]
     );
+    assert_eq!(rig.next(), Event::Stopped(true));
     rig.finish();
 }
 
@@ -232,5 +244,28 @@ fn a_kill_report_the_transport_drops_still_forces_admission_and_drops_the_stops_
             Event::Stopped(false),
         ]
     );
+    rig.finish();
+}
+
+#[test]
+fn a_forced_stop_reports_after_interrupt_delivery_while_the_generation_still_holds_its_slot() {
+    let rig = Rig::new();
+    let (release, gate) = channel();
+    let entry = Arc::new(Probe {
+        name: 0,
+        events: rig.sender.clone(),
+        slot: Mutex::new(None),
+        interrupt_gate: Some(Mutex::new(gate)),
+    });
+    rig.admission.offer(entry.clone());
+    assert_eq!(rig.next(), Event::Started(0));
+    rig.kill();
+    rig.transport.report();
+    assert_eq!(rig.next(), Event::Interrupting(0));
+    release.send(()).unwrap();
+    assert_eq!(rig.next(), Event::Interrupted(0, Interruption::Shutdown));
+    assert_eq!(rig.next(), Event::Stopped(true));
+    assert!(entry.slot.lock().unwrap().is_some());
+    drop(entry.slot.lock().unwrap().take());
     rig.finish();
 }

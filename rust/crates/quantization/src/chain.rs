@@ -9,16 +9,19 @@
 //! A chain that cannot arm its retirement ends at once, but the copies and launches it enqueued are still on the
 //! stream and write into its pinned staging. That staging must not go back to the shared pool where another lane could
 //! take it: the state is parked in the lane's [`Unsettled`], and the lane's next confirmed retirement (which the
-//! stream's order puts behind that work) releases it. At shutdown the lane waits for the stream first.
+//! stream's order puts behind that work) releases it. Shutdown quiesces the stream and quarantines unconfirmed state.
 
 use std::any::Any;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::mem::forget;
 #[cfg(feature = "test-hooks")]
 use std::mem::take;
 use std::sync::Arc;
 
 use euhedral_gpu::cuda::CudaStream;
-use euhedral_gpu::{Gpu, GpuError, RetireError, RetirePool, RetirePoolSpec, RetireTicket, Stream, retire_into_with};
+use euhedral_gpu::{
+    Gpu, GpuError, POISONED_STATUS, RetireError, RetirePool, RetirePoolSpec, RetireTicket, Stream, retire_into_with,
+};
 use euhedral_graph::{LaneId, LanePool};
 use euhedral_inference_runtime::{Admission, HostRuntime};
 
@@ -139,21 +142,22 @@ impl Unsettled {
         self.held.len()
     }
 
-    /// For a shutdown: calls `before_wait` if anything is parked, waits for the stream, then releases it. A frame never
-    /// calls this.
-    pub(crate) fn settle<Q: Stream>(&mut self, stream: &mut Q, before_wait: impl FnOnce()) {
-        self.settle_after(before_wait, || Stream::quiesce(stream));
-    }
-
-    /// [`settle`](Self::settle) with the wait given as a call: `before_wait`, then `wait`, then the release, in that
-    /// order and none of them when nothing is parked.
-    pub(crate) fn settle_after(&mut self, before_wait: impl FnOnce(), wait: impl FnOnce()) {
+    /// At shutdown, call `before_wait` and quiesce the stream if anything is parked. Quiescence supplies no
+    /// completion status, so parked state remains quarantined on drop.
+    pub(crate) fn settle<Q: Stream>(&self, stream: &mut Q, before_wait: impl FnOnce()) {
         if self.held.is_empty() {
             return;
         }
         before_wait();
-        wait();
-        self.release();
+        stream.quiesce();
+    }
+}
+
+impl Drop for Unsettled {
+    fn drop(&mut self) {
+        for state in self.held.drain(..) {
+            forget(state);
+        }
     }
 }
 
@@ -280,8 +284,17 @@ where
 
 /// A chain waiting for its retirement: what the pool's continuation carries.
 struct Armed<L, P, S, T, E, Q: Stream> {
-    link: Link<L, P, S, T, E, Q>,
+    link: Option<Link<L, P, S, T, E, Q>>,
     next: Option<Stage<P, S, T, E, Q>>,
+}
+
+impl<L, P, S, T, E, Q: Stream> Drop for Armed<L, P, S, T, E, Q> {
+    fn drop(&mut self) {
+        if let Some(Link { state, .. }) = self.link.take() {
+            // The parcel was discarded without a retirement ticket.
+            forget(state);
+        }
+    }
 }
 
 impl<L, P, S, T, E, Q: Stream> sealed::Sealed for Armed<L, P, S, T, E, Q> {}
@@ -295,29 +308,42 @@ where
     T: Send + 'static,
     E: ChainError,
 {
-    fn resume(self: Box<Self>, stream: Q, ticket: RetireTicket) {
-        let Armed { link, next } = *self;
-        resume(stream, link, next, ticket);
+    fn resume(mut self: Box<Self>, stream: Q, ticket: RetireTicket) {
+        if let Some(link) = self.link.take() {
+            resume(stream, link, self.next.take(), ticket);
+        }
     }
 
-    fn refused(self: Box<Self>, stream: Q, error: GpuError) {
-        let Armed { mut link, .. } = *self;
-        // Work may still be queued behind this failure: the state stays with the lane until a retirement is confirmed.
-        let cause = link.failure.take().unwrap_or_else(|| E::from(error));
-        let Link {
-            mut parts,
-            state,
-            done,
-            rebuild,
-            ..
-        } = link;
-        parts.unsettled().park(Box::new(state));
-        done(Finished {
-            lane: rebuild(stream, parts),
-            scratch: Scratch::new(()),
-            result: Err(cause),
-        });
+    fn refused(mut self: Box<Self>, stream: Q, error: GpuError) {
+        if let Some(link) = self.link.take() {
+            finish_unsettled(stream, link, error);
+        }
     }
+}
+
+fn finish_unsettled<L, P, S, T, E, Q>(stream: Q, mut link: Link<L, P, S, T, E, Q>, error: GpuError)
+where
+    L: Send + 'static,
+    Q: Stream,
+    P: Parts<Q>,
+    S: Send + 'static,
+    T: Send + 'static,
+    E: ChainError,
+{
+    let cause = link.failure.take().unwrap_or_else(|| E::from(error));
+    let Link {
+        mut parts,
+        state,
+        done,
+        rebuild,
+        ..
+    } = link;
+    parts.unsettled().park(Box::new(state));
+    done(Finished {
+        lane: rebuild(stream, parts),
+        scratch: Scratch::new(()),
+        result: Err(cause),
+    });
 }
 
 fn arm<L, P, S, T, E, Q>(stream: Q, link: Link<L, P, S, T, E, Q>, next: Option<Stage<P, S, T, E, Q>>)
@@ -334,7 +360,7 @@ where
     let mut link = link;
     #[cfg(feature = "test-hooks")]
     let refused = link.parts.unsettled().take_refusal();
-    let armed = Armed { link, next };
+    let armed = Armed { link: Some(link), next };
     #[cfg(feature = "test-hooks")]
     if refused {
         let error = GpuError::Invalid("the retirement was refused by a test hook".into());
@@ -366,7 +392,12 @@ fn resume<L, P, S, T, E, Q>(
     T: Send + 'static,
     E: ChainError,
 {
+    let poisoned = ticket.status() == POISONED_STATUS;
     let confirmed = stream.confirm_retired(ticket);
+    if poisoned {
+        let error = confirmed.unwrap_or_else(|| GpuError::Invalid("the retirement has no completion proof".into()));
+        return finish_unsettled(stream, link, error);
+    }
     // The stream has run everything enqueued before this retirement, what an earlier failed arm left included.
     link.parts.unsettled().release();
     if let Some(failure) = link.failure.take() {

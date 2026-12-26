@@ -403,7 +403,7 @@ impl Lane for TrainLane {
     }
 
     fn close(self) -> Result<(), RunError> {
-        let TrainLane { mut stream, mut parts } = self;
+        let TrainLane { mut stream, parts } = self;
         parts.unsettled.settle(&mut stream, || {});
         Stream::quiesce(&mut stream);
         let LaneParts {

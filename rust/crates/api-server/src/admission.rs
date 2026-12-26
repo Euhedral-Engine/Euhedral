@@ -43,14 +43,13 @@ use euhedral_data_structures::sync::ClaimCell;
 use euhedral_inference_api_protocol::ApiError;
 
 use crate::backend::Backend;
-use crate::frames::once_or_refused;
+use crate::frames::{delivery, once_or_refused, transition};
 use crate::limits::Limits;
 #[cfg(any(test, feature = "test-support"))]
 use crate::signal::Signal;
 use crate::timers::Timers;
 
-/// Turns one drive runs before it hands the rest to a new frame, so that a producer that never stops cannot hold a
-/// worker.
+/// Turns run in place before a refused drive offers another frame.
 const TURNS_PER_DRIVE: usize = 4;
 
 /// Slots in a chunk of the inbox.
@@ -149,6 +148,8 @@ enum Command {
     Cancel(u64),
     Drain(Continuation),
     Force(Continuation),
+    ForceDelivered(Continuation),
+    DeliveryDone,
     /// A timer fired.
     Sweep,
 }
@@ -160,6 +161,7 @@ enum Effect {
     Interrupt(Arc<dyn Entry>, Interruption),
     Arm(Instant),
     Stopped(Vec<Continuation>),
+    StopRefusal(Arc<dyn Entry>),
 }
 
 struct Queued {
@@ -191,6 +193,8 @@ struct Stopping {
     mode: Mode,
     /// Kept until every request in flight has ended, then sent.
     continuations: Vec<Continuation>,
+    deliveries: usize,
+    delivered: Vec<Continuation>,
 }
 
 /// The state the claim guards.
@@ -222,11 +226,23 @@ impl Owner {
                 Command::Cancel(id) => self.cancel(id, effects),
                 Command::Drain(continuation) => self.stop(Mode::Draining, continuation, effects),
                 Command::Force(continuation) => self.stop(Mode::Forced, continuation, effects),
+                Command::ForceDelivered(continuation) => {
+                    self.stopping.delivered.push(continuation);
+                    self.force_stop(effects);
+                }
+                Command::DeliveryDone => self.stopping.deliveries -= 1,
                 Command::Sweep => self.armed = None,
             }
         }
         self.expire(rules, now, effects);
         self.promote(now, max_active, effects);
+        self.stopping.deliveries += effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Interrupt(..) | Effect::StopRefusal(_)))
+            .count();
+        if self.stopping.deliveries == 0 && !self.stopping.delivered.is_empty() {
+            effects.push(Effect::Stopped(take(&mut self.stopping.delivered)));
+        }
         self.finish_stop(effects);
         self.arm(rules, effects);
     }
@@ -288,16 +304,23 @@ impl Owner {
         if self.stopping.mode == Mode::Open {
             self.stopping.mode = Mode::Draining;
         }
-        if mode == Mode::Forced && self.stopping.mode != Mode::Forced {
-            self.stopping.mode = Mode::Forced;
-            for queued in self.waiting.drain(..) {
-                effects.push(Effect::Refuse(queued.entry, ApiError::shutting_down()));
-            }
-            for running in &mut self.running {
-                if !running.interrupted {
-                    running.interrupted = true;
-                    effects.push(Effect::Interrupt(running.entry.clone(), Interruption::Shutdown));
-                }
+        if mode == Mode::Forced {
+            self.force_stop(effects);
+        }
+    }
+
+    fn force_stop(&mut self, effects: &mut Vec<Effect>) {
+        if self.stopping.mode == Mode::Forced {
+            return;
+        }
+        self.stopping.mode = Mode::Forced;
+        for queued in self.waiting.drain(..) {
+            effects.push(Effect::StopRefusal(queued.entry));
+        }
+        for running in &mut self.running {
+            if !running.interrupted {
+                running.interrupted = true;
+                effects.push(Effect::Interrupt(running.entry.clone(), Interruption::Shutdown));
             }
         }
     }
@@ -411,7 +434,23 @@ impl Shared {
         let Some(shared) = self.me.upgrade() else {
             return;
         };
-        self.publish(move || shared.drive());
+        self.offer_frame(transition(
+            move |ran| {
+                if ran {
+                    let turn = shared.take_turn()?;
+                    Some((shared, turn))
+                } else {
+                    shared.drive_refused();
+                    None
+                }
+            },
+            |(next, effects)| {
+                next.deliver_effects(effects);
+                if next.pending.load(Ordering::SeqCst) {
+                    next.schedule();
+                }
+            },
+        ));
     }
 
     /// Publishes a frame of work that runs exactly once, on a worker or, if the lattice refuses it, on the thread that
@@ -427,43 +466,55 @@ impl Shared {
         }
     }
 
-    fn drive(self: &Arc<Self>) {
+    fn take_turn(&self) -> Option<Vec<Effect>> {
+        let mut claim = self.owner.try_claim()?;
+        self.pending.swap(false, Ordering::SeqCst);
+        let mut effects = Vec::new();
+        claim.turn(
+            self.rules,
+            self.timers.now(),
+            self.backend.max_active_generations().max(1),
+            &mut effects,
+        );
+        self.active.store(claim.running.len(), Ordering::Release);
+        self.waiting.store(claim.waiting.len(), Ordering::Release);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(signal) = self.signal.get() {
+            signal.record_queue(claim.running.len(), claim.waiting.len());
+        }
+        claim.release_seq_cst();
+        Some(effects)
+    }
+
+    fn deliver_effects(self: &Arc<Self>, effects: Vec<Effect>) {
+        let mut panic = None;
+        for effect in effects {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.carry_out(effect))) {
+                panic.get_or_insert(payload);
+            }
+        }
+        if let Some(payload) = panic {
+            self.schedule();
+            resume_unwind(payload);
+        }
+    }
+
+    fn drive_refused(self: &Arc<Self>) {
         for _ in 0..TURNS_PER_DRIVE {
-            let Some(mut claim) = self.owner.try_claim() else {
+            let Some(effects) = self.take_turn() else {
                 return;
             };
-            self.pending.swap(false, Ordering::SeqCst);
-            let mut effects = Vec::new();
-            claim.turn(
-                self.rules,
-                self.timers.now(),
-                self.backend.max_active_generations().max(1),
-                &mut effects,
-            );
-            self.active.store(claim.running.len(), Ordering::Release);
-            self.waiting.store(claim.waiting.len(), Ordering::Release);
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(signal) = self.signal.get() {
-                signal.record_queue(claim.running.len(), claim.waiting.len());
-            }
-            // The claim goes back before `pending` is loaded and before anyone is told.
-            claim.release_seq_cst();
-            // An effect that panics (a refused frame runs an entry's work in place) must not lose the others.
-            let mut panic = None;
-            for effect in effects {
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.carry_out(effect))) {
-                    panic.get_or_insert(payload);
-                }
-            }
-            if let Some(payload) = panic {
-                self.schedule();
-                resume_unwind(payload);
-            }
+            self.deliver_effects(effects);
             if !self.pending.load(Ordering::SeqCst) {
                 return;
             }
         }
         self.schedule();
+    }
+
+    fn deliver(self: &Arc<Self>, work: impl FnOnce() + Send + 'static) {
+        let shared = Arc::clone(self);
+        self.offer_frame(delivery(work, move || shared.post(Command::DeliveryDone)));
     }
 
     fn carry_out(self: &Arc<Self>, effect: Effect) {
@@ -483,7 +534,8 @@ impl Shared {
                 }));
             }
             Effect::Refuse(entry, error) => self.publish(move || entry.refuse(error)),
-            Effect::Interrupt(entry, why) => self.publish(move || entry.interrupt(why)),
+            Effect::Interrupt(entry, why) => self.deliver(move || entry.interrupt(why)),
+            Effect::StopRefusal(entry) => self.deliver(move || entry.refuse(ApiError::shutting_down())),
             Effect::Stopped(continuations) => self.publish(move || {
                 for continuation in continuations {
                     continuation();
@@ -556,6 +608,8 @@ impl Admission {
             stopping: Stopping {
                 mode: Mode::Open,
                 continuations: Vec::new(),
+                deliveries: 0,
+                delivered: Vec::new(),
             },
             armed: None,
         };
@@ -621,6 +675,12 @@ impl Admission {
     /// since is interrupted.
     pub fn force(&self, then: impl FnOnce() + Send + 'static) {
         self.shared.post(Command::Force(Box::new(then)));
+    }
+
+    /// Forces admission and reports once the interruption and waiting refusals have been delivered.
+    /// Running entries may still hold their slots.
+    pub(crate) fn force_delivered(&self, then: impl FnOnce() + Send + 'static) {
+        self.shared.post(Command::ForceDelivered(Box::new(then)));
     }
 
     /// Records the counts in `signal` and notifies it each time a turn left new [`counts`](Admission::counts); the first signal given is kept.

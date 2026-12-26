@@ -26,7 +26,7 @@ use std::sync::Arc;
 use euhedral_inference_runtime::{Handoff, raw_file};
 use euhedral_io::{AsyncIo, IoBuf, IoDone, OwnedFile};
 
-use crate::step::{Kind, step};
+use crate::step::{Kind, follow};
 
 pub use startup::entries;
 
@@ -245,17 +245,22 @@ impl Append {
                     offset,
                     IoBuf { bytes, filled },
                     Box::new(move |written: IoDone| {
-                        step(Kind::Corpus, move || {
-                            let Some(append) = cell.take() else { return };
-                            match written.result {
-                                Ok(moved) if moved == filled => append.advance(),
-                                Ok(moved) => append.finish(Err(IoError::new(
-                                    io::ErrorKind::WriteZero,
-                                    format!("a write moved {moved} of {filled} bytes"),
-                                ))),
-                                Err(error) => append.finish(Err(error)),
-                            }
-                        })
+                        follow(
+                            Kind::Corpus,
+                            move || {
+                                let append = cell.take()?;
+                                let result = match written.result {
+                                    Ok(moved) if moved == filled => Ok(()),
+                                    Ok(moved) => Err(IoError::new(
+                                        io::ErrorKind::WriteZero,
+                                        format!("a write moved {moved} of {filled} bytes"),
+                                    )),
+                                    Err(error) => Err(error),
+                                };
+                                Some((append, result))
+                            },
+                            |(append, result)| append.completed(result),
+                        )
                     }),
                 );
                 if let Err(refused) = submitted
@@ -271,13 +276,11 @@ impl Append {
                 let submitted = io.sync_data(
                     raw,
                     Box::new(move |result| {
-                        step(Kind::Corpus, move || {
-                            let Some(append) = cell.take() else { return };
-                            match result {
-                                Ok(()) => append.advance(),
-                                Err(error) => append.finish(Err(error)),
-                            }
-                        })
+                        follow(
+                            Kind::Corpus,
+                            move || Some((cell.take()?, result)),
+                            |(append, result)| append.completed(result),
+                        )
                     }),
                 );
                 if let Err(refused) = submitted
@@ -286,6 +289,13 @@ impl Append {
                     append.finish(Err(refused.into_error()));
                 }
             }
+        }
+    }
+
+    fn completed(self: Box<Self>, result: io::Result<()>) {
+        match result {
+            Ok(()) => self.advance(),
+            Err(error) => self.finish(Err(error)),
         }
     }
 

@@ -31,8 +31,8 @@ use super::state::Placed;
 use super::wait::Reply;
 use super::window::Mode;
 use crate::checkpoint::io::{Next as ReadNext, read_exact};
-use crate::resume::{HEADER, Header, ResumeFile, Then};
-use crate::step::idle;
+use crate::resume::{HEADER, Header, ResumeError, ResumeFile, Then};
+use crate::step::{Kind, follow, idle};
 
 /// What a run hands back to the thread that started it.
 pub struct Ended<L> {
@@ -180,10 +180,34 @@ impl<L: Lane> Claim<L> {
     /// The continuation of a resume file's call.
     fn then<T: Send + 'static>(&self, then: impl FnOnce(Step<L>, L, T) + Send + 'static) -> Then<T> {
         let claim = self.clone();
-        Box::new(move |result| {
-            claim.resume(result, then);
-            idle()
+        Box::new(move |result| match result {
+            Ok(value) => {
+                let held = FileClaim(Some(claim));
+                follow(
+                    Kind::Resolve,
+                    move || Some((held, value)),
+                    move |(mut held, value)| {
+                        if let Some(claim) = held.0.take() {
+                            claim.resume(Ok::<T, ResumeError>(value), then);
+                        }
+                    },
+                )
+            }
+            Err(error) => {
+                claim.resume(Err(error), then);
+                idle()
+            }
         })
+    }
+}
+
+struct FileClaim<L: Lane>(Option<Claim<L>>);
+
+impl<L: Lane> Drop for FileClaim<L> {
+    fn drop(&mut self) {
+        if let Some(claim) = self.0.take() {
+            claim.started(Err(ResumeError::Closed));
+        }
     }
 }
 

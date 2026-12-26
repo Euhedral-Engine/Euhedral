@@ -12,9 +12,15 @@ use euhedral_inference_runtime::{Admission, HostRuntime};
 
 use crate::chain::health_check;
 
-/// What a held frame runs: called with `true` when the marker was reached (or the device was declared dead) and the
-/// frame ran, with `false` when the pool let the frame go unrun. Called exactly once.
-type Work = Box<dyn FnOnce(bool) + Send>;
+/// Why a marker wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    Reached,
+    Dead,
+    Unrun,
+}
+
+type Work = Box<dyn FnOnce(WaitOutcome) + Send>;
 
 /// The marker a piece of work waits behind, and the work.
 pub(crate) struct Held {
@@ -28,15 +34,30 @@ pub(crate) struct Held {
 struct Waiting {
     lanes: Arc<LanePool>,
     held: Option<Held>,
+    ready: Option<WaitOutcome>,
+    poisoned: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Frame for Waiting {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some(Held { work, admission, .. }) = self.held.take() {
-            work(true);
+        self.ready = self.held.as_ref().map(|held| {
+            // The timeline query can discover a fault and return the issued frontier.
+            let reached = self.lanes.reached(held.marker);
+            if (self.poisoned)() || self.lanes.is_dead() || !reached {
+                WaitOutcome::Dead
+            } else {
+                WaitOutcome::Reached
+            }
+        });
+        Ok(())
+    }
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        if let Some(outcome) = frame.ready.take()
+            && let Some(Held { work, admission, .. }) = frame.held.take()
+        {
+            work(outcome);
             drop(admission);
         }
-        Ok(())
     }
 }
 
@@ -58,7 +79,7 @@ impl Deferrable for Waiting {
 impl Drop for Waiting {
     fn drop(&mut self) {
         if let Some(Held { work, admission, .. }) = self.held.take() {
-            work(false);
+            work(WaitOutcome::Unrun);
             drop(admission);
         }
     }
@@ -68,6 +89,7 @@ impl Drop for Waiting {
 pub struct AfterMarker {
     pool: WorkPool<Held, Waiting>,
     host: Arc<HostRuntime>,
+    lanes: Arc<LanePool>,
 }
 
 impl Debug for AfterMarker {
@@ -86,40 +108,29 @@ impl AfterMarker {
         lanes: &Arc<LanePool>,
         partitions: usize,
     ) -> Result<Arc<AfterMarker>, WorkPoolError> {
-        let held = Arc::clone(lanes);
-        let check = health_check(gpu, lanes);
-        let spec = WorkPoolSpec::<Held, Waiting>::new(partitions, lanes.len(), Clock::wall(), move |_recycler| {
-            let lanes = Arc::clone(&held);
-            FrameFactory::without_origin(
-                move |id, held| {
-                    TypedFrame::new(
-                        FrameHeader::new(id),
-                        Waiting {
-                            lanes: Arc::clone(&lanes),
-                            held: Some(held),
-                        },
-                    )
-                },
-                |held, frame| frame.parts_mut().1.held = Some(held),
-            )
-        })
-        .with_frame_capacity(0)
-        .with_readiness(move |_partition, _limit, _emit| check());
+        let spec = waiting_spec(gpu, lanes, partitions);
         WorkPool::attached(host.lattice(), spec).map(|pool| {
             Arc::new(AfterMarker {
                 pool,
                 host: Arc::clone(host),
+                lanes: Arc::clone(lanes),
             })
         })
     }
 
-    /// Runs `work` on a lattice worker once `marker` is reached: with `true` then, and with `false` when it never
-    /// ran: the pool was completed first or does not know the marker's lane, the host takes no more work, or the pool
-    /// refused it at once. Called exactly once either way. Returns false when it was refused at once, after `work`
-    /// was called with `false`.
+    /// Calls `work` once with whether the marker was reached. Returns false for an immediate refusal, which
+    /// calls `work(false)` before returning.
     pub fn after(&self, marker: Marker, work: impl FnOnce(bool) + Send + 'static) -> bool {
+        self.after_outcome(marker, move |outcome| work(outcome == WaitOutcome::Reached))
+    }
+
+    pub(crate) fn after_outcome(&self, marker: Marker, work: impl FnOnce(WaitOutcome) + Send + 'static) -> bool {
+        if !self.lanes.contains_marker(marker) {
+            work(WaitOutcome::Unrun);
+            return false;
+        }
         let Some(admission) = self.host.admit() else {
-            work(false);
+            work(WaitOutcome::Unrun);
             return false;
         };
         let partition = usize::from(marker.lane.0) % self.pool.sources().len();
@@ -130,6 +141,35 @@ impl AfterMarker {
         });
         self.pool.offer(partition, frame).is_ok()
     }
+}
+
+fn waiting_spec<G: Gpu>(gpu: &Arc<G>, lanes: &Arc<LanePool>, partitions: usize) -> WorkPoolSpec<Held, Waiting> {
+    let held = Arc::clone(lanes);
+    let check = health_check(gpu, lanes);
+    let gpu = Arc::clone(gpu);
+    let poisoned: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || gpu.poisoned().is_some());
+    WorkPoolSpec::<Held, Waiting>::new(partitions, lanes.len(), Clock::wall(), move |_recycler| {
+        let lanes = Arc::clone(&held);
+        let poisoned = Arc::clone(&poisoned);
+        FrameFactory::without_origin(
+            move |id, held| {
+                let mut header = FrameHeader::new(id);
+                header.randomize_hash(id);
+                TypedFrame::new(
+                    header,
+                    Waiting {
+                        lanes: Arc::clone(&lanes),
+                        held: Some(held),
+                        ready: None,
+                        poisoned: Arc::clone(&poisoned),
+                    },
+                )
+            },
+            |held, frame| frame.parts_mut().1.held = Some(held),
+        )
+    })
+    .with_frame_capacity(0)
+    .with_readiness(move |_partition, _limit, _emit| check())
 }
 
 #[cfg(test)]

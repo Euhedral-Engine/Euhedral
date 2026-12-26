@@ -6,13 +6,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use test_host::host_settings;
 
-use euhedral_gpu::fake::FakeGpu;
-use euhedral_gpu::{Lane, StreamOptions, open_shared_lanes};
-use euhedral_graph::{LaneId, Marker};
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeModule};
+use euhedral_gpu::{
+    Args, CompileOptions, Gpu, Lane, LaneEnqueue, Launch, Module, Stream, StreamOptions, open_shared_lanes,
+};
+use euhedral_graph::{LaneId, Marker, WorkPool};
 use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_io::AsyncIoOptions;
 
-use super::AfterMarker;
+use super::{AfterMarker, WaitOutcome, waiting_spec};
 
 const HANG: Duration = Duration::from_secs(60);
 
@@ -115,4 +120,91 @@ fn work_still_parked_when_the_pool_is_dropped_is_told_it_never_ran_and_frees_the
     drop(after);
     assert!(!reply.wait(HANG).expect("the work was never told"));
     drained(&host);
+}
+
+#[test]
+fn a_marker_from_another_queue_is_refused_even_when_its_lane_matches() {
+    let local = rig();
+    let foreign = rig();
+    assert_eq!(foreign.marker.lane, local.marker.lane);
+    let result = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&result);
+    let accepted = local.after.after(foreign.marker, move |reached| {
+        assert!(!reached);
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(!accepted);
+    assert_eq!(result.load(Ordering::SeqCst), 1);
+}
+
+struct Runner;
+
+impl LatticeTerminal for Runner {
+    fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Runner {
+    fn push(&self, frame: FrameBox) {
+        DefaultExecutor::new().run(frame);
+    }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _: Failure) {}
+}
+
+fn check_faulted_marker(drain: impl Fn(&dyn LatticeSource)) {
+    let gpu = FakeGpu::new();
+    gpu.define("illegal", |_, _, _| Err(FakeFault::IllegalAddress));
+    let module = FakeModule::from_source(&gpu, "// fake", &CompileOptions::default()).unwrap();
+    let bad = module.kernel("illegal").unwrap();
+    let (lanes, mut streams) = gpu.open_lanes(&["fault"], StreamOptions::default()).unwrap();
+    let stream = &mut streams[0];
+    stream
+        .submit(|queue| {
+            // SAFETY: the fake kernel touches no memory.
+            unsafe { queue.launch(&bad, Launch::linear(1, 1), &Args::new()) }
+        })
+        .unwrap();
+    let marker = stream.mark().unwrap();
+    let host =
+        Arc::new(HostRuntime::start(&host_settings(), AsyncIoOptions::default(), |frame, _| drop(frame)).unwrap());
+    let pool = WorkPool::unattached(waiting_spec(&gpu, &lanes, 1)).unwrap();
+    let source = Arc::clone(&pool.sources()[0]);
+    source.clone().add_downstream(Arc::new(Runner));
+    let after = AfterMarker {
+        pool,
+        host,
+        lanes: Arc::clone(&lanes),
+    };
+    let reply = Handoff::new();
+    let tell = Arc::clone(&reply);
+
+    assert!(after.after_outcome(marker, move |outcome| tell.send(outcome)));
+    drain(source.as_ref());
+    assert!(!reply.is_set(), "the work must wait for the outstanding marker");
+    assert!(gpu.step(), "the faulting launch never ran");
+    assert!(gpu.poisoned().is_none(), "the timeline has yet to observe the fault");
+    assert!(!lanes.is_dead());
+
+    drain(source.as_ref());
+    assert_eq!(reply.take(), Some(WaitOutcome::Dead));
+    assert!(gpu.poisoned().is_some());
+    assert!(
+        lanes.reached(marker),
+        "the faulted timeline exposes the issued frontier"
+    );
+}
+
+#[test]
+fn a_pushed_wait_observes_a_device_fault_and_never_reports_success() {
+    check_faulted_marker(|source| source.request(1));
+}
+
+#[test]
+fn a_pulled_wait_observes_a_device_fault_without_a_health_check_and_never_reports_success() {
+    check_faulted_marker(|source| {
+        let executor = DefaultExecutor::new();
+        source.pull(&mut |frame| executor.run(frame), &mut |_| false, 1);
+    });
 }

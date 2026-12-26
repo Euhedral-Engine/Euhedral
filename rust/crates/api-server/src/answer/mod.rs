@@ -19,6 +19,7 @@ mod owner;
 mod reply;
 mod stream;
 
+use std::any::Any;
 use std::fmt::{self, Debug, Formatter};
 use std::mem::take;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -46,16 +47,19 @@ use self::stream::{Encoder, Streamer, head};
 use crate::admission::{Admission, Counts, Entry, Interruption, Slot};
 use crate::backend::{Backend, BackendError, Generation, GenerationResult, TextListener};
 use crate::endpoint::Endpoint;
-use crate::frames::{once, once_or_refused};
+use crate::frames::{once, once_or_refused, transition};
 use crate::http_reply::{error_reply, json};
 use crate::metrics::{Api, ConstraintFailure, FinishReason, Generation as Finished, Metrics, Outcome, RequestTimer};
 use crate::planning::Planned;
 
-/// Turns one drive runs before it hands the rest to a new frame.
+/// Turns run in place before a refused drive offers another frame.
 const TURNS_PER_DRIVE: usize = 4;
 
 /// Slots in a chunk of the inbox.
 const COMMANDS_PER_CHUNK: usize = 64;
+
+type TurnPanic = Box<dyn Any + Send>;
+type Turn = (Vec<Effect>, Option<TurnPanic>);
 
 /// The responder of a request until it is used: the start takes it to open a stream, the owner takes it to answer.
 pub(crate) type Parked = Arc<Handoff<DetachedResponder>>;
@@ -151,9 +155,26 @@ impl Shared {
     }
 
     fn schedule(&self) {
-        if let Some(shared) = self.me.upgrade() {
-            self.publish(once_or_refused(move |_| shared.drive()));
-        }
+        let Some(shared) = self.me.upgrade() else {
+            return;
+        };
+        self.publish(transition(
+            move |ran| {
+                if ran {
+                    let turn = shared.take_turn()?;
+                    Some((shared, turn))
+                } else {
+                    shared.drive_refused();
+                    None
+                }
+            },
+            |(next, (effects, panic))| {
+                next.deliver_effects(effects, panic);
+                if next.pending.load(Ordering::SeqCst) {
+                    next.schedule();
+                }
+            },
+        ));
     }
 
     /// Offers a frame to the sink; with the sink gone the frame is dropped, which runs its work in place.
@@ -163,45 +184,50 @@ impl Shared {
         }
     }
 
-    fn drive(self: &Arc<Self>) {
+    fn take_turn(self: &Arc<Self>) -> Option<Turn> {
+        let mut claim = self.owner.try_claim()?;
+        self.pending.swap(false, Ordering::SeqCst);
+        let mut effects = Vec::new();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| claim.turn(&mut effects))) {
+            error!(target: "euhedral.requests", "{} {}: the request's turn panicked", self.api.label(), self.planned.id);
+            drop(payload);
+            if catch_unwind(AssertUnwindSafe(|| claim.salvage(&mut effects))).is_err() {
+                error!(target: "euhedral.requests", "{} {}: salvaging the request failed", self.api.label(), self.planned.id);
+            }
+            self.pending.store(true, Ordering::SeqCst);
+        }
+        // A cancellation under the claim precedes any conclusion that closes the generation.
+        let (cancels, effects): (Vec<Effect>, Vec<Effect>) = effects
+            .into_iter()
+            .partition(|effect| matches!(effect, Effect::CancelGeneration(_)));
+        let mut panic = None;
+        for effect in cancels {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.carry_out(effect))) {
+                panic.get_or_insert(payload);
+            }
+        }
+        claim.release_seq_cst();
+        Some((effects, panic))
+    }
+
+    fn deliver_effects(self: &Arc<Self>, effects: Vec<Effect>, mut panic: Option<TurnPanic>) {
+        for effect in effects {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.carry_out(effect))) {
+                panic.get_or_insert(payload);
+            }
+        }
+        if let Some(payload) = panic {
+            self.schedule();
+            resume_unwind(payload);
+        }
+    }
+
+    fn drive_refused(self: &Arc<Self>) {
         for _ in 0..TURNS_PER_DRIVE {
-            let Some(mut claim) = self.owner.try_claim() else {
+            let Some((effects, panic)) = self.take_turn() else {
                 return;
             };
-            self.pending.swap(false, Ordering::SeqCst);
-            let mut effects = Vec::new();
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| claim.turn(&mut effects))) {
-                error!(target: "euhedral.requests", "{} {}: the request's turn panicked", self.api.label(), self.planned.id);
-                drop(payload);
-                // What the turn decided before the panic still stands; the rest is salvaged.
-                if catch_unwind(AssertUnwindSafe(|| claim.salvage(&mut effects))).is_err() {
-                    error!(target: "euhedral.requests", "{} {}: salvaging the request failed", self.api.label(), self.planned.id);
-                }
-                // Commands the turn did not reach are still queued, and the post that announced them may have been
-                // taken as seen: another turn must drain them, or the generation and the slot are never freed.
-                self.pending.store(true, Ordering::SeqCst);
-            }
-            // A cancel never waits and is made while the claim is held, so it comes before any close of the
-            // generation, which only a conclusion (carried out after the claim) does.
-            let (cancels, effects): (Vec<Effect>, Vec<Effect>) = effects
-                .into_iter()
-                .partition(|effect| matches!(effect, Effect::CancelGeneration(_)));
-            let mut panic = None;
-            for effect in cancels {
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.carry_out(effect))) {
-                    panic.get_or_insert(payload);
-                }
-            }
-            claim.release_seq_cst();
-            for effect in effects {
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.carry_out(effect))) {
-                    panic.get_or_insert(payload);
-                }
-            }
-            if let Some(payload) = panic {
-                self.schedule();
-                resume_unwind(payload);
-            }
+            self.deliver_effects(effects, panic);
             if !self.pending.load(Ordering::SeqCst) {
                 return;
             }

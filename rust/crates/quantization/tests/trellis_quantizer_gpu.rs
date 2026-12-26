@@ -364,11 +364,9 @@ fn a_weight_or_hessian_range_smaller_than_the_matrix_is_refused() {
     assert_eq!(rig.free(), (capacity, capacity));
 }
 
-/// A shutdown settles a failed chain's staging: the lane's own parked state is still held when its hook runs and is
-/// released by the end. That the wait comes between is the host test of `Unsettled::settle_after`.
 #[test]
 #[ignore = "needs the graphics card"]
-fn shutdown_settles_a_failed_chains_staging_and_holds_it_until_its_hook_has_run() {
+fn shutdown_quarantines_a_failed_chains_staging_without_a_confirmed_retirement() {
     let mut rig = rig(TrellisSettings::default());
     let w = rig.upload_halves(&weights(13));
     let h = rig.upload_floats(&hessian(K, 512, 14));
@@ -393,8 +391,9 @@ fn shutdown_settles_a_failed_chains_staging_and_holds_it_until_its_hook_has_run(
         1,
         "shutdown did not call the hook of a settle"
     );
-    assert!(
-        rig.pinned.held_bytes() > 0,
-        "the staging came back to the pool when shutdown released it"
+    assert_eq!(
+        rig.pinned.held_bytes(),
+        0,
+        "shutdown returned unconfirmed staging to the pool"
     );
 }
