@@ -1,0 +1,155 @@
+{
+  "binaries": {
+    "//rust/crates/engine:device_test": "rust/crates/engine/tests/device/main.rs"
+  },
+  "jobs": {
+    "card-light": [
+      "kernels",
+      "quantization",
+      "engine-rig"
+    ],
+    "card-rco": [
+      "engine-small",
+      "engine-big",
+      "engine-lifecycle",
+      "engine-prefix"
+    ],
+    "card-draft": [
+      "engine-draft",
+      "engine-cuts",
+      "servers"
+    ]
+  },
+  "groups": {
+    "kernels": {
+      "targets": [
+        "//rust/crates/cuda:gpu_test",
+        "//rust/crates/cuda:kernels_gpu_test",
+        "//rust/crates/cuda:math_gpu_test",
+        "//rust/crates/quantization:kernels_gpu_test"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES"
+      ]
+    },
+    "quantization": {
+      "targets": [
+        "//rust/crates/quantization:gptq_gpu_test",
+        "//rust/crates/quantization:trellis_gpu_test",
+        "//rust/crates/quantization:trellis_quantizer_gpu_test",
+        "//rust/crates/quantization:training_gpu_test",
+        "//rust/crates/quantization:drafter_gpu_test",
+        "//rust/crates/quantization:train_lane_gpu_test",
+        "//rust/crates/quantization:score_gpu_test",
+        "//rust/crates/quantization:calibrate_gpu_test"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES"
+      ]
+    },
+    "servers": {
+      "targets": [
+        "//rust/crates/server:engine_device_test"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
+      ]
+    },
+    "engine-rig": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "batched",
+        "bf16",
+        "capture",
+        "capture_exact",
+        "flash",
+        "formats",
+        "formats_oracle",
+        "prefix_copy",
+        "retire",
+        "stages",
+        "state"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
+      ]
+    },
+    "engine-small": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "cancel",
+        "constraint",
+        "hidden",
+        "sampled_mtp"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
+      ]
+    },
+    "engine-big": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "generation"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
+      ]
+    },
+    "engine-lifecycle": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "capture_fault",
+        "composite",
+        "loader",
+        "reserve"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
+      ]
+    },
+    "engine-prefix": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "mtp",
+        "prefix_mtp",
+        "prefix_restore"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
+      ]
+    },
+    "engine-draft": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "dflash2",
+        "prefix_dflash2"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT",
+        "EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT"
+      ]
+    },
+    "engine-cuts": {
+      "targets": [],
+      "binary": "//rust/crates/engine:device_test",
+      "modules": [
+        "cut_invariance"
+      ],
+      "needs": [
+        "EUHEDRAL_TEST_QWEN_RCO_ARTIFACT"
+      ]
+    }
+  },
+  "left_out": {
+    "//rust/crates/quantization:trellis_range_gpu_test": "checks that a real artifact's activations fit FP16: it needs the BF16 checkpoint and calibration tokens, and runs when an artifact is calibrated",
+    "//rust/crates/quantization:forward_gpu_test": "its rig compiles all 16 engine modules for each test (about 89 s), and four of its six tests need a checkpoint CI does not hold",
+    "//rust/crates/eval:generate_gpu_test": "loads the 27B model for two assertions that an engine device test can make",
+    "//rust/crates/eval:reference_gpu_test": "loads the 27B model; the file and resume behavior is a host test"
+  }
+}

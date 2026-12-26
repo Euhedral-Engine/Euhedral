@@ -23,7 +23,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use model::{Workspace, load};
+use model::{Workspace, device_groups, load};
 
 fn main() -> ExitCode {
     let diff = env::args().skip(1).any(|arg| arg == "-mode=diff");
@@ -46,7 +46,8 @@ fn report(line: &str) {
 fn run(diff: bool) -> Result<bool, String> {
     let root = repository_root()?;
     let metadata = cargo_metadata(&root.join("rust"))?;
-    let workspace = load(&metadata, &root)?;
+    let mut workspace = load(&metadata, &root)?;
+    workspace.device_groups = device_groups(&root)?;
     let files = render::files(&workspace)?;
     let mut stale = Vec::new();
     for (path, text) in &files {

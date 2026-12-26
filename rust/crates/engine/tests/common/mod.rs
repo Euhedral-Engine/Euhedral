@@ -24,6 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use euhedral_inference_cuda::CudaLibrary;
+use euhedral_inference_cuda::launch::images::KernelImages;
 use euhedral_inference_model::error::PlanError;
 use euhedral_inference_model::residency::offload::{EMBEDDING, mapped};
 use euhedral_inference_model::residency::planner::{PlanInputs, plan_with};
@@ -34,7 +35,7 @@ use euhedral_inference_edrl::{
     TokenizerFooter, content_end,
 };
 use euhedral_inference_engine::error::EngineError;
-use euhedral_inference_engine::{EngineRuntime, RuntimeOwner};
+use euhedral_inference_engine::{Composite, EngineRuntime, ReadyHandoff, RuntimeOwner};
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::dflash2::Dflash2Config;
 use euhedral_inference_settings::{ModelSettings, Settings};
@@ -598,7 +599,7 @@ pub fn start_engine(settings: &Settings, library: &Path) -> (Closer, Arc<EngineR
     let _starting = doing("starting an engine");
     let began = EPOCH.elapsed();
     println!("ENGINE START at {:.1} s", began.as_secs_f64());
-    let (owner, ready) = EngineRuntime::start(&with_stated_host_limit(settings), library);
+    let (owner, ready) = start_runtime(settings, library);
     let runtime = ready
         .wait(START_WAIT)
         .unwrap_or_else(|_| {
@@ -621,6 +622,15 @@ pub struct Card {
     held: Option<(String, Closer)>,
     /// The test that held the engine before.
     before: String,
+}
+
+impl Card {
+    /// The engine this test runs on, to close it itself: a test that changes the engine for good (turns its captured
+    /// graphs off) or that tests the close takes it out of the card, so that no later test runs on what it left. The
+    /// next test that wants these settings starts a new one.
+    pub fn take_engine(&mut self) -> Closer {
+        self.held.take().expect("the test holds an engine").1
+    }
 }
 
 /// Waits for the card, alone. When the card is free the next test is the oldest one that wants the engine already
@@ -680,6 +690,24 @@ pub fn card() -> Card {
         retire(held, &card.before);
     }
     card
+}
+
+/// The prebuilt kernel images the build names (`euhedral.kernel.images`), when it names some: a test starts its engine
+/// with them instead of compiling the catalog.
+pub fn kernel_images() -> Option<KernelImages> {
+    let manifest = test_support::test_setting("euhedral.kernel.images").filter(|path| !path.is_empty())?;
+    Some(KernelImages::read(Path::new(&manifest)).expect("the kernel images the build names"))
+}
+
+/// Starts an engine for a test, with the prebuilt kernel images when the build names some.
+pub fn start_runtime(settings: &Settings, library: &Path) -> (RuntimeOwner, ReadyHandoff) {
+    EngineRuntime::start_composite_with_images(
+        &with_stated_host_limit(settings),
+        library,
+        None,
+        Composite::default(),
+        kernel_images(),
+    )
 }
 
 /// Takes the card for a test that runs on an engine started with `settings`: the one the tests before it left running
@@ -843,7 +871,8 @@ pub fn embedding_alone_is_on_the_host(runtime: &EngineRuntime, limit: u64) {
 
 /// The `memory.gpu-limit` that leaves `staged` bytes under the device need of the resident plan for `settings` (its
 /// context size and its sequences), so the plan must stage projections through a ring. Made as [`limit_below_need`]:
-/// from the header and the table, with no limit on the device or the host.
+/// from the header and the table, with no limit on the device or the host. The card's free memory is not asserted:
+/// an engine kept from an earlier test still holds it, and the engine's own start refuses a limit the card cannot hold.
 pub fn limit_to_stage(library: &Path, settings: &Settings, staged: u64) -> u64 {
     let loaded = CudaLibrary::load(library).unwrap();
     let inputs = PlanInputs {
@@ -859,13 +888,7 @@ pub fn limit_to_stage(library: &Path, settings: &Settings, staged: u64) -> u64 {
         resident.offload.is_empty(),
         "the unlimited plan keeps everything on the device"
     );
-    let limit = resident.device_bytes - staged;
-    let free = loaded.free_bytes().unwrap();
-    assert!(
-        free >= limit,
-        "the card has {free} bytes free, the forced limit needs {limit}: run on an idle card"
-    );
-    limit
+    resident.device_bytes - staged
 }
 
 /// Whether the plan of a started engine is the staged one a test forced: the device budget is the limit, projections

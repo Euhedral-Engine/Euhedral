@@ -216,8 +216,8 @@ pub(super) fn open(opening: Opening<'_>, run: &TrellisRun) -> Result<Trellis, Ca
     let (pool, streams) = gpu
         .open_lanes(&named, StreamOptions::default())
         .map_err(|error| CalibrateError::failed("the trellis lanes", error))?;
-    let chains = chain_pool(host, gpu, &pool, count)
-        .map_err(|error| CalibrateError::failed("the trellis retirements", error))?;
+    let chains =
+        chain_pool(host, gpu, &pool).map_err(|error| CalibrateError::failed("the trellis retirements", error))?;
     let trellis_settings = TrellisSettings {
         viterbi_scratch_bytes: run.viterbi_scratch_bytes,
     };

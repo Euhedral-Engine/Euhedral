@@ -3,6 +3,7 @@ use std::str;
 
 use crate::error::EdrlError;
 use crate::reader::Reader;
+use crate::writer::{TokenizerTexts, encode_tokenizer_section};
 
 /// The size of the footer.
 pub const FOOTER_BYTES: usize = 24;
@@ -133,6 +134,17 @@ impl TokenizerSection {
             body: body.to_vec(),
             data,
         })
+    }
+
+    /// The section holding `texts`, built in memory: [`encode_tokenizer_section`], read back as a loader reads it.
+    pub fn from_texts(texts: &TokenizerTexts<'_>) -> Result<TokenizerSection, EdrlError> {
+        let mut body = encode_tokenizer_section(texts)?;
+        let footer = body.split_off(body.len().saturating_sub(FOOTER_BYTES));
+        let footer = TokenizerFooter::parse(footer.as_slice().try_into().map_err(|_| EdrlError::Truncated {
+            what: "tokenizer footer",
+        })?)?
+        .ok_or_else(|| EdrlError::invalid("the encoded tokenizer section has no footer"))?;
+        TokenizerSection::parse(body, &footer)
     }
 
     /// The UTF-8 bytes of the entry `name` (one of [`TOKENIZER_ENTRIES`]).

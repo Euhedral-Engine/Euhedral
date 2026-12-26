@@ -6,6 +6,7 @@ load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_lint_c
 exports_files([
     "BUILD.bazel",
     "Cargo.toml",
+    "clippy.toml",
 ])
 
 # The workspace's [lints] tables, which Cargo applies to this package, and the cfg names Cargo declares.
@@ -30,6 +31,18 @@ rust_lint_config(
         "feature": [],
         "test": [],
     },
+)
+
+# The sources, which the `sources` test of bazel-gen reads.
+filegroup(
+    name = "rust_sources",
+    srcs = glob(
+        [
+            "src/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
 )
 
 # The library.
@@ -72,13 +85,22 @@ rust_test(
         allow_empty = True,
     ),
     crate = ":euhedral_inference_api_protocol",
+    data = [
+        "@qwen_tokenizer_json//file",
+        "@qwen_tokenizer_config_json//file",
+        "@qwen_chat_template_jinja//file",
+    ],
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/test-support:test_support",
-        "@e//:crc32fast",
         "@e//:serde_json",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_JSON": "$(rlocationpath @qwen_tokenizer_json//file)",
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_CONFIG": "$(rlocationpath @qwen_tokenizer_config_json//file)",
+        "EUHEDRAL_TEST_QWEN_CHAT_TEMPLATE": "$(rlocationpath @qwen_chat_template_jinja//file)",
+    },
     lint_config = ":lints",
     version = "0.1.0",
 )
@@ -90,7 +112,6 @@ rust_doc_test(
     deps = [
         "//rust/crates/edrl:euhedral_inference_edrl",
         "//rust/crates/test-support:test_support",
-        "@e//:crc32fast",
         "@e//:serde_json",
     ],
 )

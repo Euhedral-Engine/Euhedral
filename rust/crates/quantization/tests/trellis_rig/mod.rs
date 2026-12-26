@@ -72,7 +72,7 @@ pub fn rig(settings: TrellisSettings) -> Rig {
         HostRuntime::start(&host_settings(), AsyncIoOptions::default(), |frame, _| drop(frame))
             .expect("the host runtime starts"),
     );
-    let chains = chain_pool(&host, &gpu, &pool, 1).expect("the chain pool attaches");
+    let chains = chain_pool(&host, &gpu, &pool).expect("the chain pool attaches");
     let mut handles = None;
     Stream::submit(&mut stream, |_| {
         handles = Some(math.lane_handles());

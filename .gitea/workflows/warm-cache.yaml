@@ -1,0 +1,46 @@
+# Fills the CI Bazel cache server with what a merged integration branch builds, so a pull request reads it and compiles only
+# what it changed. A push to an integration branch (rust/next*) starts it, and nothing else: a pull request, a dispatch and a
+# call from another workflow cannot, because only a job of a protected ref holds the cache server's write credential, and a
+# pull request's job must never write the server (scripts/lint-warm-cache.py pins the trigger, and `ci.yaml` never calls this
+# file). It builds the workspace in the two configurations the CI runs use: `--config=ci`, the one of the gate (with the same
+# targets as its build step), and `--config=card-ci`, the card build's configuration for GPU tests and their native build inputs.
+# The commands are the gate's and the card build's own, so their action keys are the ones those jobs look up.
+name: warm-cache
+
+on:
+  push:
+    branches: ["rust/next*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-cache-${{ github.sha }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  warm-cache:
+    name: warm-cache
+    runs-on: arbiter-docker-bazel
+    container:
+      image: local/ci-bazel:latest
+    env:
+      ARBITER_ARGS: "--threads 8 --mem 8G"
+      ARBITER_EST: "900"
+    steps:
+      - name: Copy the runner's checkout
+        run: cp -a /checkout/. .
+      - name: Build the workspace for the gate
+        run: bazel build //... --config=ci --local_resources=memory=6144
+      - name: Build the device tests
+        run: |
+          set -euo pipefail
+          bazel build --config=card-ci --local_resources=memory=4096 //...
+          bazel build --compilation_mode=opt --local_resources=memory=4096 //native/bazel:products_test
+      - name: Shut down Bazel
+        if: always()
+        run: bazel shutdown

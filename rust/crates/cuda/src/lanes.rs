@@ -324,9 +324,10 @@ impl LaneTable {
         }
     }
 
-    /// Runs `call`, which uses the C library's synchronous calls (a host copy, an allocation), as one marked submission
-    /// of `lane`: the library's stream is the lane's for the call, so the call is ordered with the lane's work before
-    /// and after it. For code that has no kernel to queue, such as a test reading a buffer back.
+    /// Runs `call` as one marked submission with the C library's stream set to `lane` for the call. The lane stays
+    /// exclusive through the enclosing submission and its marker record. Do not re-enter the lane before this method
+    /// returns. Follow [`euhedral_gpu::LaneStream`]: enqueue only self-completing work, restore the device context if
+    /// changed, and keep every pointer valid through retirement. Wait for host completion after the submission.
     pub fn submit_host<R>(&self, lane: &CudaQueue, call: impl FnOnce() -> R) -> Result<(R, Marker), SubmitError> {
         let home = Marker::new(Timeline::id(lane), Lane::lane(lane), 0);
         let modes = self.modes(false, false);

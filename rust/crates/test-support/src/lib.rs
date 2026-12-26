@@ -17,6 +17,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod qwen;
+
+pub use qwen::{QWEN_SPECIAL_TOKENS, QwenTokenizerFiles, qwen_tokenizer_files};
+
 const KEY_PREFIX: &str = "euhedral.";
 const ENV_PREFIX: &str = "EUHEDRAL_TEST_";
 const CONFIG_VARIABLE: &str = "EUHEDRAL_TEST_CONFIG";

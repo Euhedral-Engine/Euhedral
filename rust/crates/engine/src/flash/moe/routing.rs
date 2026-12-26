@@ -313,10 +313,10 @@ impl Routing {
             self.row_cursor[self.sorted_row[p] as usize] += 1;
         }
         let mut running = 0;
-        for r in 0..rows {
+        for (r, cursor) in self.row_cursor[..rows].iter_mut().enumerate() {
             put(word(layout.row_offsets, 4 * r, 0), running);
-            let count = self.row_cursor[r];
-            self.row_cursor[r] = running;
+            let count = *cursor;
+            *cursor = running;
             running += count;
         }
         for r in rows..=layout.max_rows as usize {

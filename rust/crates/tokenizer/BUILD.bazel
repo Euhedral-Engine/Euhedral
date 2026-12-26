@@ -6,6 +6,7 @@ load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_lint_c
 exports_files([
     "BUILD.bazel",
     "Cargo.toml",
+    "clippy.toml",
     "tests/data/qwen-chat-template.jinja",
 ])
 
@@ -31,6 +32,18 @@ rust_lint_config(
         "feature": [],
         "test": [],
     },
+)
+
+# The sources, which the `sources` test of bazel-gen reads.
+filegroup(
+    name = "rust_sources",
+    srcs = glob(
+        [
+            "src/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
 )
 
 # The library.
@@ -122,7 +135,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "@qwen_tokenizer_json//file",
+        "@qwen_tokenizer_config_json//file",
+        "@qwen_chat_template_jinja//file",
+    ],
     deps = [
         ":euhedral_inference_tokenizer",
         "//rust/crates/edrl:euhedral_inference_edrl",
@@ -136,6 +153,11 @@ rust_test(
         "@e//:tokenizers",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_JSON": "$(rlocationpath @qwen_tokenizer_json//file)",
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_CONFIG": "$(rlocationpath @qwen_tokenizer_config_json//file)",
+        "EUHEDRAL_TEST_QWEN_CHAT_TEMPLATE": "$(rlocationpath @qwen_chat_template_jinja//file)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/tokenizer",
@@ -230,7 +252,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "@qwen_tokenizer_json//file",
+        "@qwen_tokenizer_config_json//file",
+        "@qwen_chat_template_jinja//file",
+    ],
     deps = [
         ":euhedral_inference_tokenizer",
         "//rust/crates/edrl:euhedral_inference_edrl",
@@ -244,6 +270,11 @@ rust_test(
         "@e//:tokenizers",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_JSON": "$(rlocationpath @qwen_tokenizer_json//file)",
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_CONFIG": "$(rlocationpath @qwen_tokenizer_config_json//file)",
+        "EUHEDRAL_TEST_QWEN_CHAT_TEMPLATE": "$(rlocationpath @qwen_chat_template_jinja//file)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/tokenizer",
@@ -256,10 +287,6 @@ rust_test(
         ],
         allow_empty = True,
     ),
-    tags = [
-        "gpu",
-        "external",
-    ],
     version = "0.1.0",
 )
 
@@ -288,7 +315,11 @@ rust_test(
         ],
         exclude = ["tests/**/*.rs", "src/**/*.rs"],
         allow_empty = True,
-    ),
+    ) + [
+        "@qwen_tokenizer_json//file",
+        "@qwen_tokenizer_config_json//file",
+        "@qwen_chat_template_jinja//file",
+    ],
     deps = [
         ":euhedral_inference_tokenizer",
         "//rust/crates/edrl:euhedral_inference_edrl",
@@ -302,6 +333,11 @@ rust_test(
         "@e//:tokenizers",
     ],
     edition = "2024",
+    env = {
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_JSON": "$(rlocationpath @qwen_tokenizer_json//file)",
+        "EUHEDRAL_TEST_QWEN_TOKENIZER_CONFIG": "$(rlocationpath @qwen_tokenizer_config_json//file)",
+        "EUHEDRAL_TEST_QWEN_CHAT_TEMPLATE": "$(rlocationpath @qwen_chat_template_jinja//file)",
+    },
     lint_config = ":lints",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "rust/crates/tokenizer",
@@ -314,10 +350,6 @@ rust_test(
         ],
         allow_empty = True,
     ),
-    tags = [
-        "gpu",
-        "external",
-    ],
     version = "0.1.0",
 )
 

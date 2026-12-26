@@ -187,7 +187,8 @@ impl DeviceBuffer {
     /// Copies `host` into the buffer at `offset` and returns once the bytes are on the card, so lane work submitted
     /// afterwards reads them. For startup, shutdown and tests: it blocks, and it waits for all work on the device, not
     /// only for this copy. A pageable-source copy on the legacy stream can return before its transfer finishes, and
-    /// lane streams do not order against that stream, so the call ends with a device synchronize.
+    /// lane streams do not order against that stream, so the call ends with a device synchronize. Run it outside lane
+    /// submissions.
     #[allow(
         clippy::disallowed_methods,
         reason = "no-wait, synchronous copy: documented as startup, shutdown and tests only"
@@ -208,8 +209,7 @@ impl DeviceBuffer {
 
     /// Copies `host.len()` bytes from the buffer at `offset` and returns when the bytes are in `host`. A
     /// device-to-host copy into pageable memory returns only after the transfer, so it needs no further wait. For
-    /// startup, shutdown and tests; unless it runs inside a lane's lent stream (`LaneTable::submit_host`) it runs on
-    /// the legacy stream, which does not order against lane work.
+    /// startup, shutdown and tests. Run it outside lane submissions and wait for prior lane work before calling it.
     #[allow(
         clippy::disallowed_methods,
         reason = "no-wait, synchronous copy: documented as startup, shutdown and tests only"

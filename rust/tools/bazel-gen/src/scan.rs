@@ -37,6 +37,33 @@ pub(crate) fn modules(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether `text` has tests that run on the host and tests marked `#[ignore]`: `(host, ignored)`. A `#[test]` is ignored
+/// when an attribute between it and its `fn` starts with `#[ignore`.
+pub(crate) fn test_kinds(text: &str) -> (bool, bool) {
+    let (mut host, mut ignored) = (false, false);
+    let mut lines = text.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        if line != "#[test]" {
+            continue;
+        }
+        let mut is_ignored = false;
+        for attribute in lines.by_ref() {
+            if attribute.starts_with("#[ignore") {
+                is_ignored = true;
+            }
+            if !attribute.starts_with('#') && !attribute.starts_with("//") {
+                break;
+            }
+        }
+        if is_ignored {
+            ignored = true;
+        } else {
+            host = true;
+        }
+    }
+    (host, ignored)
+}
+
 /// A lexical token of Rust source that matters to the `cfg` search: comments and the contents of strings outside a `cfg`
 /// are not tokens of code.
 #[derive(Debug, PartialEq)]

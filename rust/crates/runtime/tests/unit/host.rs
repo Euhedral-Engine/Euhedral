@@ -579,6 +579,7 @@ fn a_continuation_an_io_completion_spawns_after_the_pool_ended_reaches_the_dead_
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
+    use euhedral_core::generics::LatticeSource;
     use euhedral_io::IoBuf;
 
     let lettered = Handoff::new();

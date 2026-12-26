@@ -78,7 +78,7 @@ fn settings(artifact: &Path, max_tokens: u32) -> Settings {
 /// Starts the engine and waits for the hand-off, as `main` does.
 fn start(settings: &Settings, library: &Path) -> (Result<Arc<EngineRuntime>, EngineError>, RuntimeOwner) {
     common::note_load();
-    let (guard, ready) = EngineRuntime::start(&common::with_stated_host_limit(settings), library);
+    let (guard, ready) = common::start_runtime(settings, library);
     (ready.wait(WAIT).expect("the engine reports"), guard)
 }
 
@@ -570,7 +570,9 @@ fn check_ledger(runtime: &EngineRuntime, teardown: &Teardown) {
 fn a_started_engine_reports_its_plan_holds_the_files_bytes_and_leaks_nothing() {
     let Some(machine) = machine() else { return };
     let _card = common::card();
-    let settings = settings(&machine.artifact, 8192);
+    let mut settings = settings(&machine.artifact, 8192);
+    // Keep the upload ring and up to 1 MiB of prefix-cache staging through the ready report.
+    settings.memory.pinned_buffer_pool = Auto::Value(ByteSize::mib(65));
     let (runtime, owner) = start(&settings, &machine.library);
     let runtime = runtime.expect("the engine starts");
     let closer = common::Closer::new(owner, &runtime);

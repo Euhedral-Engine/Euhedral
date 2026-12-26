@@ -25,8 +25,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::common;
+use crate::cut_invariance::{assert_cut_invariant_on_engine, differ};
 use crate::generation::CHAT_PROMPT;
-use euhedral_inference_settings::{Auto, ByteSize, KvFormat, ModelSettings, Settings};
+use euhedral_inference_settings::{
+    Auto, ByteSize, GdnPromptRecurrence, KvFormat, ModelSettings, Settings, SingleTermMask,
+};
 
 use common::Card;
 use euhedral_inference_engine::EngineRuntime;
@@ -46,8 +49,9 @@ const CAPTURES: u32 = 8;
 /// Tokens each generation asks for.
 const GENERATED: u32 = 128;
 
-/// Copies of the chat prompt that make a prompt of several prefill chunks.
-const LONG_COPIES: usize = 40;
+/// Copies of the chat prompt that make a prompt of two prefill chunks at the engine's automatic chunk, which is the
+/// drafter's window of 2048 rows at most.
+const LONG_COPIES: usize = 100;
 
 struct Machine {
     artifact: PathBuf,
@@ -76,17 +80,24 @@ fn start_in(
     max_tokens: u32,
     format: Auto<KvFormat>,
 ) -> (Card, Arc<EngineRuntime>) {
+    common::engine(
+        &settings_in(machine, captures_per_view, max_tokens, format),
+        &machine.library,
+    )
+}
+
+fn settings_in(machine: &Machine, captures_per_view: u32, max_tokens: u32, format: Auto<KvFormat>) -> Settings {
     let mut settings = Settings::with_model(ModelSettings {
         artifact: machine.artifact.clone(),
         name: "test".to_string(),
     });
     settings.context.max_tokens = max_tokens;
     settings.context.kv_cache_format = format;
-    settings.batching.prefill_chunk_tokens = Auto::Value(common::PREFILL_CHUNK);
+    // The prefill chunk is left at `auto`, as a user's engine runs it: the largest the drafter's window and the plan allow.
     // A prefix cache hit would restore the prompt of the first run into the second.
     settings.prefix_cache.size = ByteSize(0);
     settings.kernels.graphs.captures_per_view = captures_per_view;
-    common::engine(&settings, &machine.library)
+    settings
 }
 
 struct Recording {
@@ -192,13 +203,17 @@ fn mean_accepted(counts: &[u64]) -> f64 {
 }
 
 /// Plain greedy decode repeats on a second request, and the drafted decode equals plain greedy, on the chat prompt (one
-/// prefill chunk) and on a prompt of several chunks (the drafter's context follows the intermediate chunks).
+/// prefill chunk) and on a prompt of several chunks (the drafter's context follows the intermediate chunks). Then, on the
+/// same engine with its graphs on, the prompt leaves the state of the engine's own cuts under every cut of the grid, on
+/// the full model with the drafter's rings (the rig has no layer that feeds them); the replayed drafter equals the eager
+/// one, which comes last as it switches the graphs off; and a second engine whose NVFP4 linears of the decoder layers run
+/// single-term under a mask leaves a different state than two terms, and stays bit-equal under every cut.
 #[test]
 #[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
 fn dflash2_output_equals_greedy() {
     let Some(machine) = machine() else { return };
     let prompt = CHAT_PROMPT.to_vec();
-    let (_card, runtime) = start(&machine, CAPTURES);
+    let (card, runtime) = start(&machine, CAPTURES);
     let depth = runtime.plan().draft_depth;
     assert!(depth > 0, "the artifact drafts");
 
@@ -225,6 +240,7 @@ fn dflash2_output_equals_greedy() {
         .cycle()
         .take(prompt.len() * LONG_COPIES)
         .collect();
+    let mut graphed = None;
     for (name, prompt) in [("chat prompt", &prompt), ("long prompt", &long_prompt)] {
         let reference = if name == "chat prompt" {
             plain.tokens.clone()
@@ -254,7 +270,61 @@ fn dflash2_output_equals_greedy() {
             drafted.verifications.len(),
             drafted.tokens.len()
         );
+        if name == "chat prompt" {
+            graphed = Some(drafted);
+        }
     }
+
+    // The drafted decode of an engine that records and replays the drafter's graphs equals that of one that runs every
+    // quantum stage by stage, and the context and block quanta replay their graphs more than once. The eager run is the
+    // same engine with its graphs switched off, so it comes last: the tests that share the engine after this one run
+    // stage by stage.
+    let graphed = graphed.expect("the chat prompt was drafted");
+    for kind in [QuantumKind::Context, QuantumKind::Block] {
+        let of_kind: Vec<&QuantumEvent> = graphed.events.iter().filter(|event| event.kind == kind).collect();
+        let replayed = of_kind.iter().filter(|event| event.replayed).count();
+        println!(
+            "{kind:?}: {} quanta, {} recorded, {replayed} replayed",
+            of_kind.len(),
+            of_kind.iter().filter(|event| event.recorded).count()
+        );
+        assert!(
+            replayed > 1,
+            "{kind:?} quanta replay a graph more than once, saw {replayed}"
+        );
+    }
+    let two_terms = assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, &[1, 65]);
+    assert!(runtime.disable_graphs_for_tests());
+    let eager = generate(&runtime, &prompt, Speculation::Artifact);
+    assert_eq!(eager.tokens.len(), GENERATED as usize);
+    assert_eq!(
+        graphed
+            .verifications
+            .iter()
+            .map(|v| (v.accepted, v.drafted))
+            .collect::<Vec<_>>(),
+        eager
+            .verifications
+            .iter()
+            .map(|v| (v.accepted, v.drafted))
+            .collect::<Vec<_>>(),
+        "the acceptance of every verification is the eager run's"
+    );
+    assert_eq!(
+        graphed.tokens, eager.tokens,
+        "the replayed drafter drafts as the eager one"
+    );
+    drop(runtime);
+    drop(card);
+
+    let mut settings = settings_in(&machine, CAPTURES, 4096, Auto::Auto);
+    settings.kernels.nvfp4_single_term = SingleTermMask::parse("mlp@22-63").unwrap();
+    let (_card, runtime) = common::engine(&settings, &machine.library);
+    let one_term = assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, &[1, 65]);
+    assert!(
+        differ(&two_terms, &one_term),
+        "the mask left the prompt's state bit-equal to two terms: no linear ran single-term"
+    );
 }
 
 /// Over an FP8 cache the drafted decode equals plain greedy decode on prompts of 2K and 32K tokens: the verification
@@ -286,50 +356,7 @@ fn dflash2_output_equals_greedy_over_an_fp8_cache() {
             drafted.outcome.reason
         );
     }
-}
-
-/// The drafted decode of an engine that records and replays the drafter's graphs equals that of an engine that runs
-/// every quantum stage by stage, and the context and block quanta replay their graphs more than once.
-#[test]
-#[ignore = "needs a GPU, the native library and the DFlash2 artifact"]
-fn dflash2_replayed_drafter_graphs_equal_the_eager_run() {
-    let Some(machine) = machine() else { return };
-    let prompt = CHAT_PROMPT.to_vec();
-    let eager = {
-        let (_card, runtime) = start(&machine, 0);
-        generate(&runtime, &prompt, Speculation::Artifact)
-    };
-    assert_eq!(eager.tokens.len(), GENERATED as usize);
-    let (_card, runtime) = start(&machine, CAPTURES);
-    let graphed = generate(&runtime, &prompt, Speculation::Artifact);
-    for kind in [QuantumKind::Context, QuantumKind::Block] {
-        let of_kind: Vec<&QuantumEvent> = graphed.events.iter().filter(|event| event.kind == kind).collect();
-        let replayed = of_kind.iter().filter(|event| event.replayed).count();
-        println!(
-            "{kind:?}: {} quanta, {} recorded, {replayed} replayed",
-            of_kind.len(),
-            of_kind.iter().filter(|event| event.recorded).count()
-        );
-        assert!(
-            replayed > 1,
-            "{kind:?} quanta replay a graph more than once, saw {replayed}"
-        );
-    }
-    assert_eq!(
-        graphed
-            .verifications
-            .iter()
-            .map(|v| (v.accepted, v.drafted))
-            .collect::<Vec<_>>(),
-        eager
-            .verifications
-            .iter()
-            .map(|v| (v.accepted, v.drafted))
-            .collect::<Vec<_>>(),
-        "the acceptance of every verification is the eager run's"
-    );
-    assert_eq!(
-        graphed.tokens, eager.tokens,
-        "the replayed drafter drafts as the eager one"
-    );
+    // Under every cut the prompt leaves the state of the engine's own cuts: an FP8 cache stores each token's codes and
+    // scales from that token's values alone, and a chunk's keys are read from the cache.
+    assert_cut_invariant_on_engine(&runtime, GdnPromptRecurrence::Chunked, &[65]);
 }

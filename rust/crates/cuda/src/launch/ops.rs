@@ -1558,9 +1558,11 @@ impl<Q> RusteeOps<'_, Q>
 where
     Q: LaneEnqueue<Kernel = CudaKernel> + LaneStream<Raw = *mut c_void>,
 {
-    /// Runs `call` with the C library's stream selected for the calling thread to the stream the lane lends, and clears
-    /// the selection after. The lent stream is private to the submission and the operations enqueued after the lend go
-    /// to it too, so the call is ordered with everything enqueued before it and after it.
+    /// Runs `call` with the C library's stream selected to the lane's stream for this thread. The selection ends when
+    /// `call` returns. The lane remains exclusive through the enclosing submission and its marker record, so do not
+    /// re-enter it before that submission returns. Follow [`LaneStream`]: enqueue only self-completing work, restore the
+    /// device context if changed, and keep every pointer valid through retirement. Wait for host completion outside
+    /// the submission.
     pub fn on_lent_stream<R>(&self, call: impl FnOnce(&Arc<CudaLibrary>) -> R) -> Result<R, CudaError> {
         with_lent_stream(self.lane_library()?, &*self.queue, call)
     }

@@ -21,6 +21,7 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::prefix::PrefixCacheStats;
 use euhedral_inference_engine::runtime::{EngineRuntime, ReadyHandoff, RuntimeOwner};
+use euhedral_inference_engine::{Composite, KernelImages};
 use euhedral_inference_settings::{Settings, variable_name};
 use euhedral_inference_tokenizer::{TokenStream, Tokenizer, TokenizerSection, chat_template, read_artifact_section};
 
@@ -376,6 +377,18 @@ pub fn begin_start(
     library: &Path,
     close_timeout: Option<Duration>,
 ) -> Result<EngineStarting, StartError> {
+    begin_start_with_images(settings, library, close_timeout, None)
+}
+
+/// [`begin_start`] with prebuilt kernel `images` for a dense engine, which then loads them instead of compiling its
+/// kernels: for a test that starts the server's engine path without paying the compile. The shipped server passes
+/// `None`. The flash-next family compiles its own kernels and ignores them.
+pub fn begin_start_with_images(
+    settings: &Settings,
+    library: &Path,
+    close_timeout: Option<Duration>,
+    images: Option<KernelImages>,
+) -> Result<EngineStarting, StartError> {
     if let Some(problem) = artifact_problem(&settings.model.artifact) {
         return Err(StartError::Setup(problem));
     }
@@ -385,7 +398,13 @@ pub fn begin_start(
     let tokenizer = checked_tokenizer(&section)?;
     let pending = match family {
         ModelFamily::DenseV2 => {
-            let (owner, ready) = EngineRuntime::start_with(settings, library, close_timeout);
+            let (owner, ready) = EngineRuntime::start_composite_with_images(
+                settings,
+                library,
+                close_timeout,
+                Composite::default(),
+                images,
+            );
             Pending::Dense(DensePending {
                 owner: Some(owner),
                 ready,
@@ -636,6 +655,17 @@ pub fn start(
     close_timeout: Option<Duration>,
 ) -> Result<EngineHost, StartError> {
     begin_start(settings, library, close_timeout)?.wait(limit)
+}
+
+/// [`start`] with prebuilt kernel images ([`begin_start_with_images`]).
+pub fn start_with_images(
+    settings: &Settings,
+    library: &Path,
+    limit: Duration,
+    close_timeout: Option<Duration>,
+    images: Option<KernelImages>,
+) -> Result<EngineHost, StartError> {
+    begin_start_with_images(settings, library, close_timeout, images)?.wait(limit)
 }
 
 /// The engine's counters as the metrics page reports them.

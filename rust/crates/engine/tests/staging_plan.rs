@@ -9,16 +9,14 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 
 use euhedral_graph::LaneId;
-use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, HostWeightsArena};
+use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_engine::plan::{
     DECODE_MAX_ROWS, Formats, Plan, PlanBuildError, StageKind, StagingRing, View, WeightLookup,
 };
 use euhedral_inference_engine::residency::disk::{DiskReader, ReadDone, ReadPort, ReadSpec};
-use euhedral_inference_engine::residency::weights::Weights;
 use euhedral_inference_engine::stages::transfer::DiskTier;
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::formats::{Nvfp4Linear, TrellisLinear};
@@ -724,25 +722,6 @@ fn held_weights_with_no_ring_are_refused_but_objects_read_in_place_are_not() {
     let mapped = set(["text/token_embedding".to_string(), "text/output_head".to_string()]);
     let held = fixture.lookup(&mapped);
     Plan::build(&fixture.config, &held, &fixture.resident, &fixture.formats, None, None).unwrap();
-}
-
-#[test]
-#[ignore = "needs a GPU and the native library"]
-fn the_weights_hand_the_plan_their_host_arena_through_the_lookup_trait() {
-    let Some(library) = test_support::require_property("euhedral.cuda.library") else {
-        return;
-    };
-    let library = CudaLibrary::load(Path::new(&library)).unwrap();
-    let device = DeviceBuffer::alloc(&library, 4096).unwrap();
-    let arena = Arc::new(HostWeightsArena::alloc(&library, 1 << 20).unwrap());
-    let held = Weights::new(device, Some(arena.clone()), HashMap::new());
-    let lookup: &dyn WeightLookup = &held;
-    let seen = lookup.host_arena().expect("the arena of the weights");
-    assert!(Arc::ptr_eq(&seen, &arena));
-    let device = DeviceBuffer::alloc(&library, 4096).unwrap();
-    let none = Weights::new(device, None, HashMap::new());
-    let lookup: &dyn WeightLookup = &none;
-    assert!(lookup.host_arena().is_none());
 }
 
 /// A port that reads nothing: the plan only names the reads.

@@ -701,7 +701,7 @@ fn a_failed_submission_on_another_lane_retires_only_after_its_kernel_ended() {
     let Some(world) = World::open(3) else { return };
     let retirements = Retirements::new();
     let settings = Settings::with_model(ModelSettings::default());
-    let sources = kernel_sources(&world.library, &settings).unwrap();
+    let sources = kernel_sources(&world.library, &settings, common::kernel_images()).unwrap();
     let options = CompileOptions {
         compiler: sources.compiler().map(Path::to_path_buf),
         ..CompileOptions::default()

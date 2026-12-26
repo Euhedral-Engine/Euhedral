@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Runs the device tests of one card job: prints the job's memory limits, points the tests at the model artifacts, and runs `scripts/ci-device.py run JOB`. Shuts Bazel down at the end, whatever the result.
+# Argument: the job name of scripts/ci-device-groups.json. Environment: EVENT (the workflow's event), BAZEL_MEMORY_MB (what Bazel plans its actions within), and the Actions variables the tests read
+# (EUHEDRAL_TEST_QWEN_RCO_ARTIFACT, EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES).
+# Exit: the run's.
+set -euo pipefail
+
+job="$1"
+
+finish() {
+  status=$?
+  bazel shutdown || true
+  exit "$status"
+}
+trap finish EXIT
+
+# What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
+grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
+group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
+while [ "${#group}" -ge 14 ]; do
+  echo "== $group"
+  for file in memory.max memory.current; do
+    echo "$file: $(cat "$group/$file" 2>&1)"
+  done
+  grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
+  group="${group%/*}"
+done
+
+# The dflash2 artifact is beside the RCO one.
+if [ -n "${EUHEDRAL_TEST_QWEN_RCO_ARTIFACT:-}" ]; then
+  EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
+  export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT
+fi
+for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
+  [ -n "${!name:-}" ] || unset "$name"
+done
+
+export BAZEL_FLAGS="--local_resources=memory=$BAZEL_MEMORY_MB"
+python3 scripts/ci-device.py run "$job"

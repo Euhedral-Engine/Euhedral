@@ -609,30 +609,6 @@ fn a_factor_from_another_lane_is_refused() {
 
 #[test]
 #[ignore = "needs a GPU, the native library, the math libraries and the bundled NVRTC"]
-fn a_chain_that_cannot_arm_keeps_its_staging_until_a_retirement_is_confirmed() {
-    let p = problem();
-    let mut rig = rig(GptqSettings::default());
-    let hessian = rig.upload(&floats(&p.h));
-    assert_eq!(rig.pinned.allocated_bytes(), 0);
-    // The chain's retirement is refused after it enqueued its copies.
-    rig.block_arming();
-    let failed = rig.factor(&hessian, p.k, p.damp, false);
-    assert!(matches!(failed, Err(GptqError::Gpu(_))), "{failed:?}");
-    assert_eq!(rig.unsettled(), 1);
-    assert!(rig.pinned.allocated_bytes() > 0, "the chain took staging");
-    assert_eq!(
-        rig.pinned.held_bytes(),
-        0,
-        "the staging went back to the pool while its download was still queued"
-    );
-    // The next chain's confirmed retirement is behind the queued work: the staging is released then.
-    rig.factor(&hessian, p.k, p.damp, false).unwrap();
-    assert_eq!(rig.unsettled(), 0);
-    assert!(rig.pinned.held_bytes() > 0, "the staging came back to the pool");
-}
-
-#[test]
-#[ignore = "needs a GPU, the native library, the math libraries and the bundled NVRTC"]
 fn a_step_refused_for_a_short_pinned_claim_allocates_no_pinned_memory() {
     let p = problem();
     let mut rig = rig(GptqSettings::default());
@@ -650,7 +626,7 @@ fn a_step_refused_for_a_short_pinned_claim_allocates_no_pinned_memory() {
 
 #[test]
 #[ignore = "needs a GPU, the native library, the math libraries and the bundled NVRTC"]
-fn shutdown_waits_for_the_stream_before_it_releases_a_failed_chains_staging() {
+fn shutdown_settles_a_failed_chains_staging_and_holds_it_until_its_hook_has_run() {
     let p = problem();
     let mut rig = rig(GptqSettings::default());
     let hessian = rig.upload(&floats(&p.h));
@@ -658,7 +634,8 @@ fn shutdown_waits_for_the_stream_before_it_releases_a_failed_chains_staging() {
     let failed = rig.factor(&hessian, p.k, p.damp, false);
     assert!(matches!(failed, Err(GptqError::Gpu(_))), "{failed:?}");
     assert_eq!(rig.unsettled(), 1);
-    // The probe runs just before the lane waits for its stream: the staging must still be parked then.
+    // The probe is the shutdown's hook, called before the wait: the staging must still be parked then. That the wait comes
+    // before the release is the host test of `Unsettled::settle_after`.
     let pool = Arc::clone(&rig.pinned);
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&calls);
@@ -666,7 +643,7 @@ fn shutdown_waits_for_the_stream_before_it_releases_a_failed_chains_staging() {
         assert_eq!(
             pool.held_bytes(),
             0,
-            "the staging went back to the pool before the stream was quiesced"
+            "the staging went back to the pool before the shutdown's hook ran"
         );
         seen.fetch_add(1, Ordering::SeqCst);
     });
@@ -674,10 +651,10 @@ fn shutdown_waits_for_the_stream_before_it_releases_a_failed_chains_staging() {
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
-        "shutdown did not wait for the stream before releasing"
+        "shutdown did not call the hook of a settle"
     );
     assert!(
         rig.pinned.held_bytes() > 0,
-        "the staging came back to the pool after the wait"
+        "the staging came back to the pool when shutdown released it"
     );
 }

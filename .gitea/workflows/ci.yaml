@@ -14,7 +14,7 @@
 # when its tree is a tested one (it or a parent with its tree had a green push run: the promoted integration head). A merge
 # commit that `rollover promote` made on main because main had commits the integration branch lacked has a tree no run saw, so
 # `landed` fails there until a pull request is landed; that land run runs every group because main's head is untested (the
-# `changes` step asks `ci-landed.py --tested-tree`), so it tests the tree. The push run is what `rollover promote` needs
+# `changes` step finds no tested base on main), so it tests the tree. The push run is what `rollover promote` needs
 # (require_run = ["ci.yaml"] in .gitea/rollover.toml: the latest run with event push, on the integration branch, for
 # the promoted commit, must be a success; a dispatched run does not count). A push to main starts nothing: promotion
 # moves main to the integration head that already passed, or to a merge commit that `landed` refuses until a land run tests it.
@@ -25,14 +25,14 @@
 # Sentinels for `pr-land --require-success`: `changes` and `land-guard`. The rules of the triggers are pinned by
 # scripts/lint-ci-triggers.py.
 #
-# It fails fast: the first job that fails cancels the whole run (the last step of each job, `.gitea/actions/fail-fast`).
-# The jobs that cannot run that step have a companion job that does: the reusable Bazel gate has no steps of ours
-# (`gate-failed`), and the jobs on the Bazel labels get no token (`<job>-failed`).
+# It fails fast: the runner cancels the run when a job fails (runner patch 0010, which the task ends with: the runner's own
+# bot token, or else the job's token with `actions: write`), a job of a reusable workflow too, so no job of ours only reports
+# another job's failure.
 # A cancelled run is never green: the checks to require are `changes`, `land-guard`, `rust`, `native-package`, `device`,
 # `gate-ok` and `windows`, and the others are cancelled with it.
 # Every Rust check and every device test runs through Bazel (`bazel test //... --config=ci` in `gate`: tests, rustfmt and
 # clippy; `bazel test --config=gpu` in the device jobs; `windows`: build and clippy of the workspace on the Windows platform, and the tests tagged `windows`);
-# Cargo is left what Bazel cannot do today: the CUDA bindings, the layer check, the server crates built alone, the native
+# Cargo is left what Bazel cannot do today: the CUDA bindings, the server crates built alone, the native
 # library and the bundles.
 #
 # The runner labels are listed below with the jobs that use them.
@@ -45,8 +45,7 @@
 #
 # The Bazel labels give a job no token and no secret, so it has no `actions/checkout` and no artifact upload: it copies the
 # runner's read-only checkout, and what a job hands to another goes through the actions cache. A pull-request job reads the
-# CI Bazel cache server and never writes it, so a job's own build is not seen by another job of the run: every group job
-# builds the targets it runs, within its own sizing.
+# CI Bazel cache server and never writes it, so a job's own build is not seen by another job of the run, except through the shared disk cache of a pull request (the card jobs, below).
 name: ci
 
 on:
@@ -56,7 +55,8 @@ on:
     branches: ["rust/next*"]
   workflow_dispatch:
 
-# `actions: write` is for the cancel call of the fail-fast step, and nothing else.
+# `actions: write` is for the runner's cancel call of a failed job when it has no bot token (the Windows runner has none), and
+# nothing else.
 permissions:
   contents: read
   actions: write
@@ -85,6 +85,9 @@ jobs:
       rust: ${{ steps.diff.outputs.rust }}
       native: ${{ steps.diff.outputs.native }}
       bazel: ${{ steps.diff.outputs.bazel }}
+      base: ${{ steps.diff.outputs.base }}
+      paths: ${{ steps.diff.outputs.paths }}
+      count: ${{ steps.diff.outputs.count }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,17 +96,20 @@ jobs:
         run: python3 -m unittest scripts/test_lint_workflows.py
       - name: Lint the memory asks
         run: python3 scripts/lint-workflows.py .gitea/workflows
-      - name: Test the trigger lint
-        run: python3 -m unittest scripts/test_lint_ci_triggers.py scripts/test_ci_landed.py scripts/test_ci_device.py
+      - name: Test the CI scripts and their lints
+        run: python3 -m unittest scripts/test_lint_ci_triggers.py scripts/test_lint_warm_cache.py scripts/test_ci_landed.py scripts/test_ci_device.py scripts/test_ci_pick.py
       - name: Check the device groups
         run: python3 scripts/ci-device.py check
       - name: Lint the triggers
         run: python3 scripts/lint-ci-triggers.py .gitea/workflows/ci.yaml
+      - name: Lint the cache-filling workflow
+        run: python3 scripts/lint-warm-cache.py .gitea/workflows
       - name: Find the changed groups
         id: diff
         env:
           EVENT: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          BASE_REF: ${{ github.base_ref }}
           INTEGRATION_BRANCH: ${{ vars.INTEGRATION_BRANCH }}
           GITEA_TOKEN: ${{ github.token }}
           API_URL: ${{ github.api_url }}
@@ -111,23 +117,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          # The path groups of each job. mise.toml and rust/** are in every group.
-          rust_paths=(
-            ':(glob)rust/**' ':(glob)native/include/**' ':(glob)mise.toml' ':(glob).gitea/workflows/ci.yaml'
-          )
-          # The device jobs also depend on the Bazel files, the test settings of .bazelrc and the script that runs the groups.
-          native_paths=(
-            ':(glob)native/**' ':(glob)mise.toml' ':(glob)rust/**' ':(glob).gitea/workflows/ci.yaml'
-            ':(glob)MODULE.bazel' ':(glob)MODULE.bazel.lock' ':(glob).bazelrc' ':(glob).bazelversion' ':(glob).bazelignore'
-            ':(glob)BUILD.bazel' ':(glob)bazel/**' ':(glob)scripts/ci-device.py'
-          )
-
-          # The Bazel gate: the workspace and the Bazel files.
-          bazel_paths=(
-            ':(glob)rust/**' ':(glob)MODULE.bazel' ':(glob)MODULE.bazel.lock' ':(glob).bazelrc' ':(glob).bazelversion'
-            ':(glob).bazelignore' ':(glob)BUILD.bazel' ':(glob)bazel/**' ':(glob).gitattributes' ':(glob)mise.toml'
-            ':(glob).gitea/workflows/ci.yaml'
-          )
+          # What is no input of any job: the documents and what runs on GitHub. A change of anything else runs every job that
+          # tests the source (the workspace, the Bazel files, the native library, the settings, the scripts and the model
+          # files), so an input that nobody listed cannot be skipped. scripts/test_ci_pick.py pins this list.
+          non_inputs=(':(exclude,glob)docs/**' ':(exclude,glob).github/**')
 
           # Guard: an integration branch other than the current one runs nothing heavy.
           if [ "$EVENT" = push ]; then
@@ -146,21 +139,28 @@ jobs:
           fi
 
           # Base: what the groups are compared with.
-          #   pull request  the merge base with main, whatever the target: a commit that reached the integration branch
-          #                 untested cannot be hidden by a later pull request that touches no group
+          #   pull request  the newest commit of the target branch, from the merge base back along first parents, whose tree is
+          #                 tested (the merge base itself when it is one): a commit that reached the integration branch untested cannot be hidden by a later pull
+          #                 request that touches no group. None tested, or no answer: every group runs
           #   push          nothing: an integration branch push runs no tests, `landed` checks it
           #   dispatch      everything
           all=false
-          range=
+          base=
+          paths=
+          count=0
           case "$EVENT" in
             pull_request)
-              range="origin/main...HEAD"
-              # The commit the groups are diffed from (the merge base) is asked about. If no run tested it (a merge made on
-              # main by a promotion), an empty diff would hide it: run every group. An answer that cannot be had (exit 2)
-              # runs every group too.
-              tested=0
-              python3 scripts/ci-landed.py --tested-tree "$(git merge-base origin/main HEAD)" || tested=$?
-              if [ "$tested" -ne 0 ]; then all=true; fi
+              base=$(python3 scripts/ci-pick.py base) || base=
+              if [ -z "$base" ]; then
+                all=true
+              else
+                count=$(git diff --name-only --no-renames "$base" HEAD | wc -l) || { all=true; base=; }
+                # One environment variable holds the list, and the limit of a variable is about 128 KB: above the limit no list
+                # is passed, and ci-pick.py runs every group for a list that does not match its count.
+                if [ "$count" -le 500 ]; then
+                  paths=$(git diff --name-only --no-renames "$base" HEAD | tr '\n' ' ') || { all=true; base=; }
+                fi
+              fi
               ;;
             push)
               ;;
@@ -173,25 +173,25 @@ jobs:
           changed() {
             local rc=0
             if [ "$all" = true ]; then echo true; return; fi
-            if [ -z "$range" ]; then echo false; return; fi
-            git diff --quiet "$range" -- "$@" || rc=$?
+            if [ -z "$base" ]; then echo false; return; fi
+            git diff --quiet "$base" HEAD -- "$@" || rc=$?
             case "$rc" in
               0) echo false ;;
               1) echo true ;;
-              *) echo "::error::git diff $range failed ($rc)" >&2; return 1 ;;
+              *) echo "::error::git diff $base failed ($rc)" >&2; return 1 ;;
             esac
           }
-          rust=$(changed "${rust_paths[@]}")
-          native=$(changed "${native_paths[@]}")
-          bazel=$(changed "${bazel_paths[@]}")
-          echo "event=$EVENT ref=$REF_NAME all=$all range=${range:-none} rust=$rust native=$native bazel=$bazel"
+          inputs=$(changed . "${non_inputs[@]}")
+          rust=$inputs
+          native=$inputs
+          bazel=$inputs
+          echo "event=$EVENT ref=$REF_NAME all=$all base=${base:-none} rust=$rust native=$native bazel=$bazel"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "native=$native" >> "$GITHUB_OUTPUT"
           echo "bazel=$bazel" >> "$GITHUB_OUTPUT"
-      # Last step: the first failed job cancels the run (see the action).
-      - name: Cancel the run
-        if: failure()
-        uses: ./.gitea/actions/fail-fast
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "paths=$paths" >> "$GITHUB_OUTPUT"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
 
   # A push to an integration branch: the commit must be the merge of a pull request head that had a green land run, with
   # that head's tree, or a commit on main whose tree is a tested one. This is the push run that `rollover promote` requires.
@@ -213,14 +213,8 @@ jobs:
           API_URL: ${{ github.api_url }}
           REPOSITORY: ${{ github.repository }}
         run: python3 scripts/ci-landed.py "$GITHUB_SHA"
-      # Last step: the first failed job cancels the run (see the action).
-      - name: Cancel the run
-        if: failure()
-        uses: ./.gitea/actions/fail-fast
 
-  # What Bazel cannot do today: the CUDA bindings are current (no Bazel target runs bindgen), the layering holds (Bazel's
-  # `layering_test` checks only the layer table; the script also checks the confined external crates, the no-wait clippy files
-  # and the test modules), and the server crates build with their own features. Formatting, lints, the unit tests and the
+  # What Bazel cannot do today: the CUDA bindings are current (no Bazel target runs bindgen), and the server crates build with their own features. Formatting, lints, the unit tests and the
   # aarch64 build are Bazel's (`gate`, `arm-linux`).
   rust:
     name: rust
@@ -247,11 +241,6 @@ jobs:
         run: |
           eval "$(mise env -s bash)"
           cargo xtask bindings --check
-      - name: Check the crate layers
-        working-directory: rust
-        run: |
-          eval "$(mise env -s bash)"
-          scripts/check-layers.sh --self-test
       # A build of the server alone, which does not turn on the engine's test-only features that the workspace build does.
       # No Bazel target can check that: Bazel builds each crate with the features the whole workspace resolves to (the
       # engine library with `test-oracles`, which the dev-dependencies of the API server turn on).
@@ -260,10 +249,6 @@ jobs:
         run: |
           eval "$(mise env -s bash)"
           cargo check -p euhedral-inference-server -p euhedral-inference-api-server -p euhedral-inference-bench
-      # Last step: the first failed job cancels the run (see the action).
-      - name: Cancel the run
-        if: failure()
-        uses: ./.gitea/actions/fail-fast
 
   # The kernels of the ARM Linux build, as a Bazel platform build (the toolchain's extra target triple is in MODULE.bazel).
   arm-linux:
@@ -285,841 +270,189 @@ jobs:
       - name: Shut down Bazel
         if: always()
         run: bazel shutdown
-  arm-linux-failed:
-    name: arm-linux-failed
-    needs: arm-linux
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.arm-linux.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
   # The ignored device tests of the workspace, on the card, through Bazel: the targets tagged `gpu`, run with
-  # `bazel test --config=gpu` in groups that each ask the arbiter for what their own tests need.
-  # `device-native` builds the native library without the card and hands it over through the actions cache;
-  # `device-build` builds the test targets of the groups without the card, so a compile error ends the run before a group
-  # holds the card. Each `device-*` job runs one group of
-  # `scripts/ci-device.py`: a failing group is red when it ends and cancels the run through its `-failed` job.
-  # `device` is the one check to require: it fails unless every group passed, a skipped group included.
+  # `bazel test --config=gpu`. `scripts/ci-device-groups.json` is the one table of the card jobs, their groups and each group's
+  # targets; `bazel-gen` writes a test target per group of the engine's device binary from it, and `scripts/ci-device.py`
+  # runs a job's targets in one `bazel test`, one test at a time, and fails a run in which a test skipped, a target ran no test
+  # or a module of a group ran no test. A job asks the arbiter for the card once, for its largest group.
+  # `card-build` builds and lints the GPU targets without a card lease (the native library and the kernel images
+  # included, which each device test takes through its own runfiles), so a compile error ends the run before a job holds the
+  # card. It also runs `//native/bazel:products_test`, which builds both native products with the pinned Zig: here the products
+  # are already built, and `gate` and `windows` exclude the tag `linux-x64-host`, so the test runs in this job alone.
+  # A pull request's Bazel commands of these jobs share the repository's disk cache in /cache (`ci-device.py flags`: only for a
+  # pull request, only where /cache is writable, bounded at 30G), so the card jobs take the build job's outputs and compile
+  # nothing, and the next run finds them too. The card tests are `external` and `no-cache`: no test result enters it.
+  # The three card jobs: `card-light` (the kernels, and the rig, which holds the card without a model), `card-rco` (the groups
+  # that load the model artifact) and `card-draft` (the DFlash2 groups, the cuts and the servers, which load it with the draft).
+  # Their asks are the largest card peak of their groups plus 1.5 GB and the largest memory their processes held plus a
+  # quarter: the model file's page cache is not counted, the kernel takes it back.
+  # `device` is the one check to require: it fails unless every job passed, a skipped job included.
   # The kernel compiler (NVRTC) is in the job image, where the loader finds it. Every other location comes from the Actions
   # variables below; the jobs write none. Each is passed to the tests only when set; a test whose artifact is missing fails
-  # the job, except the ones `ALLOWED_SKIPS` of the script names:
+  # the job, and so does any test that skips:
   #   EUHEDRAL_TEST_QWEN_RCO_ARTIFACT              the model artifact (the dflash2 artifact is looked for beside it)
   #   EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES    the directory with the CUDA math libraries
-  # The card holds one engine of the model at a time per process; the arbiter runs groups side by side when their asks fit.
-  device-native:
-    name: device-native
-    needs: changes
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
-    runs-on: arbiter-docker-unconfined
-    env:
-      # Measured over the last 29 runs: 0.48 GB of host memory at most; the ask is 1.3 times that, rounded up.
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "900"
-      APT_OPTS: "-o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::ForceIPv4=true"
-      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
-      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/native/.zig-global-cache
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install system packages
-        run: |
-          # shellcheck disable=SC2086 # APT_OPTS is a list of options
-          apt-get $APT_OPTS update -qq && apt-get $APT_OPTS install -y -qq llvm xz-utils curl ca-certificates python3-pip gcc libc6-dev >/dev/null
-      - name: Install the toolchains
-        run: mise install >/dev/null
-      - name: Build the native library
-        working-directory: rust
-        run: mise exec -- cargo xtask native --product linux-x64
-      # The native library finds the CUDA runtime, the grammar library and the kernel sources beside it: the whole directory.
-      - name: Check the native library
-        run: |
-          test -f build/native/linux-x64/lib/libeuhedral_cuda.so
-      - name: Save the native library
-        uses: actions/cache/save@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-      # Last step: the first failed job cancels the run (see the action).
-      - name: Cancel the run
-        if: failure()
-        uses: ./.gitea/actions/fail-fast
-
-  # The test targets of every group, built at the device profile (optimised, with debug assertions and overflow checks on:
-  # `build:gpu` of .bazelrc), the profile the groups run.
-  device-build:
-    name: device-build
+  card-build:
+    name: card-build
     needs: changes
     if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
     runs-on: arbiter-docker-bazel
     container:
       image: local/ci-bazel:latest
     env:
-      # Measured over the last 30 runs: 2.82 GB of host memory at most; the ask is 1.3 times that, rounded up.
-      ARBITER_ARGS: "--threads 8 --mem 4G"
-      ARBITER_EST: "900"
+      # Measured on this build in two clean output bases: 4.78 GB of host memory and 83 s cold, 1.42 GB and 14 s warm; the ask is
+      # the cold peak and a quarter, with a pick query before it.
+      ARBITER_ARGS: "--threads 8 --mem 6G"
+      ARBITER_EST: "300"
+    outputs:
+      card-light: ${{ steps.pick.outputs.card-light }}
+      card-rco: ${{ steps.pick.outputs.card-rco }}
+      card-draft: ${{ steps.pick.outputs.card-draft }}
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
+      - name: Pick the card groups
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ needs.changes.outputs.base }}
+          CHANGED_PATHS: ${{ needs.changes.outputs.paths }}
+          CHANGED_COUNT: ${{ needs.changes.outputs.count }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-pick.py pick | tee -a "$GITHUB_OUTPUT"
       - name: Build the device tests
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          # shellcheck disable=SC2046 # the labels are words
-          bazel build --config=gpu --local_resources=memory=3072 $(python3 scripts/ci-device.py labels)
+          # shellcheck disable=SC2046 # the flags are words
+          bazel build --config=card-ci --local_resources=memory=4096 $(python3 scripts/ci-device.py flags) //...
+      - name: Test the native products
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2046 # the flags are words
+          bazel test --compilation_mode=opt --local_resources=memory=4096 $(python3 scripts/ci-device.py flags) --test_tag_filters=linux-x64-host //native/bazel:products_test
       - name: Shut down Bazel
         if: always()
         run: bazel shutdown
-  device-build-failed:
-    name: device-build-failed
-    needs: device-build
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-build.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
 
-  # The CUDA crate kernels and the quantization kernels.
-  device-kernels:
-    name: device-kernels
-    needs: [changes, device-native, device-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
+  # The CUDA crate kernels, the quantization kernels and the rig. Card: the 3.85 GB peak of the rig and 1.5 GB more. Host: the rig's 9.24 GB held by its processes and a quarter (page cache not counted, as above). Est: twice the holds of its groups, about 300 s.
+  card-light:
+    name: card-light
+    needs: [changes, card-build]
+    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true' && needs.card-build.outputs.card-light != 'none'
     runs-on: arbiter-gpu-bazel
     container:
       image: local/ci-bazel:latest
     env:
-      # Measured over the last 29 runs: 1.12 GB on the card and 2.3 GB of host memory at most (the Bazel server and the
-      # compiler of the kernel tests; no engine starts). The ask is 1.3 times the host figure, rounded up, and the card's
-      # figure with 30% above. About 260 s with the quantization crate rebuilt, and slower when other jobs share the card.
-      ARBITER_ARGS: "--gpu shared:1.5 --mem 3G --no-learned-cap"
+      ARBITER_ARGS: "--gpu shared:5.5 --mem 12G --no-learned-cap"
       ARBITER_EST: "600"
-      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
-      # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=2560"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
-      # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Print the memory limits
-        run: |
-          grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
-          group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
-          while [ "${#group}" -ge 14 ]; do
-            echo "== $group"
-            for file in memory.max memory.current; do
-              echo "$file: $(cat "$group/$file" 2>&1)"
-            done
-            grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
-            group="${group%/*}"
-          done
-      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
-      # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
+          EVENT: ${{ github.event_name }}
+          CARD_GROUPS: ${{ needs.card-build.outputs.card-light }}
+          BAZEL_MEMORY_MB: "6144"
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
-        run: |
-          set -euo pipefail
-          export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          # The dflash2 artifact is beside the RCO one.
-          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
-            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
-          fi
-          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
-          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name:-}" ] || unset "$name"
-          done
-          python3 scripts/ci-device.py run kernels
-      # The server is shut down last, so the caches are collected and the lease released.
-      - name: Shut down Bazel
-        if: always()
-        run: bazel shutdown
+        run: scripts/ci-card.sh card-light
 
-  device-kernels-failed:
-    name: device-kernels-failed
-    needs: device-kernels
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-kernels.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
-  # The server, API server and tokenizer tests: each starts its own engine.
-  device-servers:
-    name: device-servers
-    needs: [changes, device-native, device-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
+  # The RCO artifact groups: small, big, lifecycle and prefix. The full job's charged host memory peaked at
+  # 11.27 GiB. Adding a quarter of headroom gives 14.09 GiB, rounded up to 15 GiB.
+  card-rco:
+    name: card-rco
+    needs: [changes, card-build]
+    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true' && needs.card-build.outputs.card-rco != 'none'
     runs-on: arbiter-gpu-bazel
     container:
       image: local/ci-bazel:latest
     env:
-      # Host memory: 6.02 GB at most over 20 runs, page cache included (the gate's sizing figure); the ask is 1.25 times
-      # that, rounded up to a whole GB: 8 GB. 14.15 GB on the card over the last 12 runs; the card ask is about 1.06 times
-      # that. The tests state 2 GB of host memory for the engine's plan: the model fits on the card, and a stated limit
-      # above the memory the job has left is refused at the start.
-      ARBITER_ARGS: "--gpu shared:15 --mem 8G --no-learned-cap"
-      ARBITER_EST: "900"
-      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
-      # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=4608"
+      ARBITER_ARGS: "--gpu shared:22 --mem 15G --no-learned-cap"
+      ARBITER_EST: "2700"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
-      # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Print the memory limits
-        run: |
-          grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
-          group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
-          while [ "${#group}" -ge 14 ]; do
-            echo "== $group"
-            for file in memory.max memory.current; do
-              echo "$file: $(cat "$group/$file" 2>&1)"
-            done
-            grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
-            group="${group%/*}"
-          done
-      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
-      # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
+          EVENT: ${{ github.event_name }}
+          CARD_GROUPS: ${{ needs.card-build.outputs.card-rco }}
+          BAZEL_MEMORY_MB: "4096"
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
-        run: |
-          set -euo pipefail
-          export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          # The dflash2 artifact is beside the RCO one.
-          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
-            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
-          fi
-          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
-          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name:-}" ] || unset "$name"
-          done
-          python3 scripts/ci-device.py run servers
-      # The server is shut down last, so the caches are collected and the lease released.
-      - name: Shut down Bazel
-        if: always()
-        run: bazel shutdown
+        run: scripts/ci-card.sh card-rco
 
-  device-servers-failed:
-    name: device-servers-failed
-    needs: device-servers
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-servers.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
-  # The engine binary, the tests that run on a reduced model: no engine of the model.
-  device-engine-rig:
-    name: device-engine-rig
-    needs: [changes, device-native, device-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
+  # DFlash2, cut invariance and server tests. Charged host memory peaked at 7.77 GiB on the full run and
+  # at 8.8 GiB across recorded runs. Adding a quarter of headroom to the recorded peak gives 11 GiB.
+  card-draft:
+    name: card-draft
+    needs: [changes, card-build]
+    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true' && needs.card-build.outputs.card-draft != 'none'
     runs-on: arbiter-gpu-bazel
     container:
       image: local/ci-bazel:latest
     env:
-      # Host memory: 12.7 GB at most over 20 runs, page cache included (the gate's sizing figure); the ask is 1.25 times
-      # that, rounded up to a whole GB: 16 GB. 3.85 GB on the card. The reduced-model tests start no engine, so no host
-      # limit is stated.
-      ARBITER_ARGS: "--gpu shared:10 --mem 16G --no-learned-cap"
-      ARBITER_EST: "600"
-      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
-      # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=10240"
+      ARBITER_ARGS: "--gpu shared:19.5 --mem 11G --no-learned-cap"
+      ARBITER_EST: "1500"
     steps:
       - name: Copy the runner's checkout
         run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
-      # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Print the memory limits
-        run: |
-          grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
-          group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
-          while [ "${#group}" -ge 14 ]; do
-            echo "== $group"
-            for file in memory.max memory.current; do
-              echo "$file: $(cat "$group/$file" 2>&1)"
-            done
-            grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
-            group="${group%/*}"
-          done
-      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
-      # ALLOWED_SKIPS) or a module of the group ran no test.
       - name: Run the device tests
         env:
+          EVENT: ${{ github.event_name }}
+          CARD_GROUPS: ${{ needs.card-build.outputs.card-draft }}
+          BAZEL_MEMORY_MB: "4096"
           EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
-        run: |
-          set -euo pipefail
-          export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          # The dflash2 artifact is beside the RCO one.
-          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
-            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
-          fi
-          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
-          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name:-}" ] || unset "$name"
-          done
-          python3 scripts/ci-device.py run engine-rig
-      # The server is shut down last, so the caches are collected and the lease released.
-      - name: Shut down Bazel
-        if: always()
-        run: bazel shutdown
+        run: scripts/ci-card.sh card-draft
 
-  device-engine-rig-failed:
-    name: device-engine-rig-failed
-    needs: device-engine-rig
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-engine-rig.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
-  # The engine binary, the modules whose engines have a short context.
-  device-engine-small:
-    name: device-engine-small
-    needs: [changes, device-native, device-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
-    runs-on: arbiter-gpu-bazel
-    container:
-      image: local/ci-bazel:latest
-    env:
-      # Measured over the last 12 runs: 13.16 GB on the card (the ask holds), 3.05 GB of host memory at most before the tests
-      # stated their host memory and 6.91 GB after (an engine of the group and the next one start side by side). The engine
-      # tests state `memory.host-limit` (the prefix cache they ask for, 1 GB, and 1.25 GB when they limit the card: at most
-      # 5 GB in this group), and a stated limit above what the job has left is refused at the start of an engine. The ask is
-      # that figure and the use of the engine still running, 12 GB; at 8 GB a start was refused with 5.5 GB left.
-      ARBITER_ARGS: "--gpu shared:14 --mem 12G --no-learned-cap"
-      ARBITER_EST: "600"
-      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
-      # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=9216"
-    steps:
-      - name: Copy the runner's checkout
-        run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
-      # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Print the memory limits
-        run: |
-          grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
-          group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
-          while [ "${#group}" -ge 14 ]; do
-            echo "== $group"
-            for file in memory.max memory.current; do
-              echo "$file: $(cat "$group/$file" 2>&1)"
-            done
-            grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
-            group="${group%/*}"
-          done
-      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
-      # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Run the device tests
-        env:
-          EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
-          EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
-        run: |
-          set -euo pipefail
-          export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          # The dflash2 artifact is beside the RCO one.
-          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
-            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
-          fi
-          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
-          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name:-}" ] || unset "$name"
-          done
-          python3 scripts/ci-device.py run engine-small
-      # The server is shut down last, so the caches are collected and the lease released.
-      - name: Shut down Bazel
-        if: always()
-        run: bazel shutdown
-
-  device-engine-small-failed:
-    name: device-engine-small-failed
-    needs: device-engine-small
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-engine-small.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
-  # The engine binary, the generation tests: the model with a long context.
-  device-engine-big:
-    name: device-engine-big
-    needs: [changes, device-native, device-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
-    runs-on: arbiter-gpu-bazel
-    container:
-      image: local/ci-bazel:latest
-    env:
-      # Measured since the group was split (2
-      # runs): 10.0 and 10.17 GB of host memory (12.3 to 13.1 GB before, with the older test set),
-      # 22.0 GB on the card (the ask holds), 335 s of tests. The ask is 1.3 times the host figure, rounded up, with room for
-      # the 6.25 GB the tests state for the plan (a 4 GB prefix cache, 1 GB, 1.25 GB when the card is limited). The engine tests
-      # state `memory.host-limit` (the prefix cache they ask for, 1 GB, and 1.25 GB when they limit the card), so the ask does
-      # not change what they test; the ask covers that figure and the job's own use, because a stated limit above the memory
-      # the job has left is refused at the start. The tests load the model more than once, and the job's page cache (13.0 GB
-      # at most) holds the model file between the loads: a smaller ask made the loads read it from the disk again and the job
-      # slower, so the ask is the host figure plus that page cache, rounded up.
-      ARBITER_ARGS: "--gpu shared:22.5 --mem 24G --no-learned-cap"
-      ARBITER_EST: "480"
-      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
-      # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=11264"
-    steps:
-      - name: Copy the runner's checkout
-        run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
-      # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Print the memory limits
-        run: |
-          grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
-          group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
-          while [ "${#group}" -ge 14 ]; do
-            echo "== $group"
-            for file in memory.max memory.current; do
-              echo "$file: $(cat "$group/$file" 2>&1)"
-            done
-            grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
-            group="${group%/*}"
-          done
-      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
-      # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Run the device tests
-        env:
-          EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
-          EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
-        run: |
-          set -euo pipefail
-          export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          # The dflash2 artifact is beside the RCO one.
-          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
-            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
-          fi
-          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
-          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name:-}" ] || unset "$name"
-          done
-          python3 scripts/ci-device.py run engine-big
-      # The server is shut down last, so the caches are collected and the lease released.
-      - name: Shut down Bazel
-        if: always()
-        run: bazel shutdown
-
-  device-engine-big-failed:
-    name: device-engine-big-failed
-    needs: device-engine-big
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-engine-big.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
-  # The engine binary, the tests of a start, a fault and a close of the engine.
-  device-engine-lifecycle:
-    name: device-engine-lifecycle
-    needs: [changes, device-native, device-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
-    runs-on: arbiter-gpu-bazel
-    container:
-      image: local/ci-bazel:latest
-    env:
-      # Measured over the last 2 runs: 8.91 GB of host memory at most, 14.16 GB on the card (the ask holds), 305 s of tests.
-      # The tests load the model more than once and the job's page cache (23 GB at most) holds the model file between the
-      # loads: a smaller ask made the loads read it from the disk again and the job slower, so the ask stays at the old 28 GB.
-      # The engine tests state `memory.host-limit` (the prefix cache they ask for, 1 GB, and 5 GB when they
-      # limit the card), so the ask does not change what they test; the ask covers that figure and the job's own use, because
-      # a stated limit above the memory the job has left is refused at the start.
-      ARBITER_ARGS: "--gpu shared:15 --mem 28G --no-learned-cap"
-      ARBITER_EST: "440"
-      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
-      # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=9728"
-    steps:
-      - name: Copy the runner's checkout
-        run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
-      # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Print the memory limits
-        run: |
-          grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
-          group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
-          while [ "${#group}" -ge 14 ]; do
-            echo "== $group"
-            for file in memory.max memory.current; do
-              echo "$file: $(cat "$group/$file" 2>&1)"
-            done
-            grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
-            group="${group%/*}"
-          done
-      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
-      # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Run the device tests
-        env:
-          EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
-          EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
-        run: |
-          set -euo pipefail
-          export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          # The dflash2 artifact is beside the RCO one.
-          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
-            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
-          fi
-          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
-          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name:-}" ] || unset "$name"
-          done
-          python3 scripts/ci-device.py run engine-lifecycle
-      # The server is shut down last, so the caches are collected and the lease released.
-      - name: Shut down Bazel
-        if: always()
-        run: bazel shutdown
-
-  device-engine-lifecycle-failed:
-    name: device-engine-lifecycle-failed
-    needs: device-engine-lifecycle
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-engine-lifecycle.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
-  # The engine binary, the tests of the speculative layer and the prefix cache.
-  device-engine-prefix:
-    name: device-engine-prefix
-    needs: [changes, device-native, device-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
-    runs-on: arbiter-gpu-bazel
-    container:
-      image: local/ci-bazel:latest
-    env:
-      # Measured over 2
-      # runs: 6.78 and 6.62 GB of host memory, 12.2 GB of page cache at most, 14.75 GB on the card (the ask holds), 369 s of
-      # tests. The tests load the model more than once and the page cache holds the model file between the loads: a smaller
-      # ask made the loads read it from the disk again and the job slower, so the ask is the host figure plus that page cache,
-      # rounded up (the old one was 28 GB).
-      # The engine tests state `memory.host-limit` (the prefix cache they ask for, 1 GB, and 1.25 GB when they limit the card),
-      # so the ask does not change what they test; the ask covers that figure and the job's own use, because a stated limit
-      # above the memory the job has left is refused at the start.
-      ARBITER_ARGS: "--gpu shared:16 --mem 20G --no-learned-cap"
-      ARBITER_EST: "520"
-      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
-      # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=7168"
-    steps:
-      - name: Copy the runner's checkout
-        run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
-      # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Print the memory limits
-        run: |
-          grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
-          group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
-          while [ "${#group}" -ge 14 ]; do
-            echo "== $group"
-            for file in memory.max memory.current; do
-              echo "$file: $(cat "$group/$file" 2>&1)"
-            done
-            grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
-            group="${group%/*}"
-          done
-      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
-      # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Run the device tests
-        env:
-          EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
-          EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
-        run: |
-          set -euo pipefail
-          export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          # The dflash2 artifact is beside the RCO one.
-          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
-            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
-          fi
-          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
-          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name:-}" ] || unset "$name"
-          done
-          python3 scripts/ci-device.py run engine-prefix
-      # The server is shut down last, so the caches are collected and the lease released.
-      - name: Shut down Bazel
-        if: always()
-        run: bazel shutdown
-
-  device-engine-prefix-failed:
-    name: device-engine-prefix-failed
-    needs: device-engine-prefix
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-engine-prefix.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
-  # The engine binary, the tests that load the dflash2 artifact.
-  device-engine-draft:
-    name: device-engine-draft
-    needs: [changes, device-native, device-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
-    runs-on: arbiter-gpu-bazel
-    container:
-      image: local/ci-bazel:latest
-    env:
-      # Measured over the last 4 runs with the current tests: 4.33 to 4.48 GB of host memory (6.5 GB before, with the older
-      # set), 14.3 GB of page cache at most, 17.56 GB on the card (the ask holds), 130 s of tests. The tests load the model
-      # file of 15.8 GB more than once and the page cache holds it between the loads: at 6 GB the job did not finish in 300 s
-      # (the loads read the file from the disk again; 2.13 GB of host memory and 4.38 GB of page cache at the stop), so the ask
-      # stays at the old 16 GB, which ran in 179 to 192 s. The
-      # engine tests state `memory.host-limit` (the prefix cache they ask for, 1 GB, and 1.25 GB when they limit the card), so
-      # the ask does not change what they test; the ask covers that figure and the job's own use, because a stated limit above
-      # the memory the job has left is refused at the start.
-      ARBITER_ARGS: "--gpu shared:18 --mem 16G --no-learned-cap"
-      ARBITER_EST: "240"
-      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
-      # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=4608"
-    steps:
-      - name: Copy the runner's checkout
-        run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
-      # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Print the memory limits
-        run: |
-          grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
-          group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
-          while [ "${#group}" -ge 14 ]; do
-            echo "== $group"
-            for file in memory.max memory.current; do
-              echo "$file: $(cat "$group/$file" 2>&1)"
-            done
-            grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
-            group="${group%/*}"
-          done
-      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
-      # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Run the device tests
-        env:
-          EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
-          EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
-        run: |
-          set -euo pipefail
-          export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          # The dflash2 artifact is beside the RCO one.
-          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
-            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
-          fi
-          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
-          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name:-}" ] || unset "$name"
-          done
-          python3 scripts/ci-device.py run engine-draft
-      # The server is shut down last, so the caches are collected and the lease released.
-      - name: Shut down Bazel
-        if: always()
-        run: bazel shutdown
-
-  device-engine-draft-failed:
-    name: device-engine-draft-failed
-    needs: device-engine-draft
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-engine-draft.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
-  # The engine binary, the cut-invariance tests (the dflash2 artifact and the RCO one).
-  device-engine-cuts:
-    name: device-engine-cuts
-    needs: [changes, device-native, device-build]
-    if: (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.changes.outputs.native == 'true'
-    runs-on: arbiter-gpu-bazel
-    container:
-      image: local/ci-bazel:latest
-    env:
-      # Measured over the last 2 runs: 5.08 GB of host memory at most, 17.12 GB on the card (the ask holds), 414 s of tests.
-      # The tests load the model more than once and the page cache (14.5 GB at most) holds the model file between the loads:
-      # a smaller ask made the loads read it from the disk again and the job slower, so the ask stays at the old 16 GB. The
-      # engine tests state `memory.host-limit` (the prefix cache they
-      # ask for, 1 GB, and 1.25 GB when they limit the card), so the ask does not change what they test; the ask covers that
-      # figure and the job's own use, because a stated limit above the memory the job has left is refused at the start.
-      ARBITER_ARGS: "--gpu shared:18 --mem 16G --no-learned-cap"
-      ARBITER_EST: "580"
-      # Bazel plans its actions within the ask: the job builds the targets of its group first (the engine's tests build cold in
-      # about 40 s with 2.4 GB at most).
-      BAZEL_FLAGS: "--local_resources=memory=5632"
-    steps:
-      - name: Copy the runner's checkout
-        run: cp -a /checkout/. .
-      - name: Restore the native library
-        uses: actions/cache/restore@v4
-        with:
-          path: build/native/linux-x64
-          key: device-native-${{ github.sha }}
-          fail-on-cache-miss: true
-      # What an engine start reads to size its host budget: the memory limits of this job's cgroup and its parents.
-      - name: Print the memory limits
-        run: |
-          grep -E "^(MemTotal|MemAvailable)" /proc/meminfo || true
-          group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
-          while [ "${#group}" -ge 14 ]; do
-            echo "== $group"
-            for file in memory.max memory.current; do
-              echo "$file: $(cat "$group/$file" 2>&1)"
-            done
-            grep -E "^(anon|file|active_file|inactive_file|file_dirty|file_writeback|shmem) " "$group/memory.stat" 2>&1 || true
-            group="${group%/*}"
-          done
-      # `scripts/ci-device.py` stops at the first failing target, and fails a run in which a test skipped (but for its
-      # ALLOWED_SKIPS) or a module of the group ran no test.
-      - name: Run the device tests
-        env:
-          EUHEDRAL_TEST_QWEN_RCO_ARTIFACT: ${{ vars.EUHEDRAL_TEST_QWEN_RCO_ARTIFACT }}
-          EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
-        run: |
-          set -euo pipefail
-          export EUHEDRAL_TEST_CUDA_LIBRARY="$PWD/build/native/linux-x64/lib/libeuhedral_cuda.so"
-          # The dflash2 artifact is beside the RCO one.
-          if [ -n "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT" ]; then
-            export EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT="$(dirname "$EUHEDRAL_TEST_QWEN_RCO_ARTIFACT")/qwen3_8_27b_nvfp4_dflash2.edrl"
-          fi
-          # The compiled kernel modules of the kernel tests are cached in a directory of the job.
-          export EUHEDRAL_TEST_KERNEL_CACHE="$PWD/build/kernel-cache"
-          mkdir -p "$EUHEDRAL_TEST_KERNEL_CACHE"
-          for name in EUHEDRAL_TEST_QWEN_RCO_ARTIFACT EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES; do
-            [ -n "${!name:-}" ] || unset "$name"
-          done
-          python3 scripts/ci-device.py run engine-cuts
-      # The server is shut down last, so the caches are collected and the lease released.
-      - name: Shut down Bazel
-        if: always()
-        run: bazel shutdown
-
-  device-engine-cuts-failed:
-    name: device-engine-cuts-failed
-    needs: device-engine-cuts
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.device-engine-cuts.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
-
-  # The one check to require: the groups above all passed. A group that did not run (an earlier job failed, or it was
+  # The one check to require: the card jobs above all passed. A job that did not run (an earlier job failed, or it was
   # cancelled) is a failure here, not a pass; only a run that touched no native path skips everything.
   device:
     name: device
-    needs: [changes, device-native, device-build, device-kernels, device-servers, device-engine-rig, device-engine-small, device-engine-big, device-engine-lifecycle, device-engine-prefix, device-engine-draft, device-engine-cuts]
+    needs: [changes, card-build, card-light, card-rco, card-draft]
     if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land'))
     runs-on: arbiter-docker
     env:
       # Measured: 0.01 GB of host memory over the last 12 runs, a shell test of the results; the ask is the smallest.
       ARBITER_ARGS: "--mem 1G"
     steps:
-      - name: Check that every device group passed
+      - name: Check that every device job passed
         shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
         env:
           PATH: /usr/bin:/bin
           CHANGES: ${{ needs.changes.result }}
           NATIVE: ${{ needs.changes.outputs.native }}
-          RESULTS: >-
-            ${{ needs.device-native.result }} ${{ needs.device-build.result }} ${{ needs.device-kernels.result }} ${{ needs.device-servers.result }}
-            ${{ needs.device-engine-rig.result }} ${{ needs.device-engine-small.result }} ${{ needs.device-engine-big.result }} ${{ needs.device-engine-lifecycle.result }} ${{ needs.device-engine-prefix.result }} ${{ needs.device-engine-draft.result }} ${{ needs.device-engine-cuts.result }}
+          BUILD: ${{ needs.card-build.result }}
+          LIGHT: ${{ needs.card-light.result }}
+          RCO: ${{ needs.card-rco.result }}
+          DRAFT: ${{ needs.card-draft.result }}
+          LIGHT_GROUPS: ${{ needs.card-build.outputs.card-light }}
+          RCO_GROUPS: ${{ needs.card-build.outputs.card-rco }}
+          DRAFT_GROUPS: ${{ needs.card-build.outputs.card-draft }}
         run: |
           test "$CHANGES" = success
           if test "$NATIVE" != true; then
             exit 0
           fi
-          for result in $RESULTS; do
+          for result in $BUILD; do
             test "$result" = success || { echo "::error::a device job ended $result"; exit 1; }
           done
+          # A card job is skipped only when the build job picked no group for it.
+          check() {
+            if test "$3" = none; then
+              test "$2" = skipped || { echo "::error::$1 had no group and ended $2"; exit 1; }
+            else
+              test "$2" = success || { echo "::error::$1 ended $2"; exit 1; }
+            fi
+          }
+          check card-light "$LIGHT" "$LIGHT_GROUPS"
+          check card-rco "$RCO" "$RCO_GROUPS"
+          check card-draft "$DRAFT" "$DRAFT_GROUPS"
 
   native-package:
     name: native-package
@@ -1141,18 +474,14 @@ jobs:
           apt-get $APT_OPTS update -qq && apt-get $APT_OPTS install -y -qq llvm xz-utils python3-pip gcc libc6-dev >/dev/null
       - name: Install the toolchains
         run: mise install >/dev/null
-      # Both CUDA products (linux-x64 and windows-x64), then the check of each built tree: the kernel sources, the binary
+      # Both CUDA products (linux-x64 and windows-x64), built here by `cargo xtask native` because `cargo xtask bundle` reads
+      # `build/native/<id>` (the Bazel targets of `//native/bazel` build the same products for the tests), then the check of each built tree: the kernel sources, the binary
       # format and imports, the bundled runtime and headers, and files.sha256.
       - name: Build the CUDA products
         working-directory: rust
         run: |
           mise exec -- cargo xtask native
           mise exec -- cargo xtask native-verify
-      # Host-only native tests (no card): the programmatic-launch wait rule over the kernel sources, and the product tests
-      # (layout, hashes, ELF and PE targets and imports of both built products, so they run after the build above).
-      - name: Run the native host tests
-        working-directory: native/tests
-        run: python3 -m unittest -v test_pdl_wait test_products
       # The Rust server bundle for linux-x64, from the native product just built.
       - name: Bundle the Rust server (linux-x64)
         working-directory: rust
@@ -1180,10 +509,6 @@ jobs:
           path: build/bundle/euhedral-server-windows-x64.zip
           if-no-files-found: error
           retention-days: 2
-      # Last step: the first failed job cancels the run (see the action).
-      - name: Cancel the run
-        if: failure()
-        uses: ./.gitea/actions/fail-fast
 
   # The Bazel gate of the Rust workspace, beside the Cargo jobs: `bazel test //... --config=ci` on Linux, the BUILD files'
   # staleness check, and forge's repo check. The reusable workflows are pinned by the protected tag, by its full ref.
@@ -1233,40 +558,12 @@ jobs:
       - name: Build the workspace for Windows
         shell: bash
         run: |
-          bazel build --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde //...
+          bazel build --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-card-build,-exclusive,-sde,-linux-x64-host //...
       - name: Test the Windows-specific code
         shell: bash
         run: |
-          bazel test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-exclusive,-sde \
-            --test_tag_filters=windows,-gpu,-exclusive,-sde //...
-      # Last step: the first failed job cancels the run. The fail-fast action runs `/usr/bin/bash`, which the Windows host
-      # has not, so this is its call in Git Bash (the token goes to curl as a config on stdin).
-      - name: Cancel the run
-        if: failure()
-        shell: bash
-        env:
-          GITEA_TOKEN: ${{ github.token }}
-          API_URL: ${{ github.api_url }}
-          REPOSITORY: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          printf 'header = "Authorization: token %s"\n' "$GITEA_TOKEN" |
-            curl -q -fsS --max-time 30 -o /dev/null -w 'cancel run %{http_code}\n' -K - -X POST \
-              "$API_URL/repos/$REPOSITORY/actions/runs/$RUN_ID/cancel" \
-            || echo "::error::the run could not be cancelled (the token needs actions: write)"
-
-  # A reusable-workflow job has no step of ours to end with, so this one cancels the run when the job it follows fails.
-  gate-failed:
-    name: gate-failed
-    needs: gate
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.changes.added_labels.*.name, 'land')) && needs.gate.result == 'failure'
-    runs-on: arbiter-docker
-    env:
-      ARBITER_ARGS: "--mem 1G"
-      ARBITER_EST: "60"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.gitea/actions/fail-fast
+          bazel test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --build_tag_filters=-gpu,-card-build,-exclusive,-sde,-linux-x64-host \
+            --test_tag_filters=windows,-gpu,-exclusive,-sde,-linux-x64-host //...
 
   # The one check to require for Bazel: a skipped gate, aarch64 build or Windows job (an `if:`) is a failure here, not a pass, unless no
   # Bazel path changed.
@@ -1314,33 +611,14 @@ jobs:
       - landed
       - rust
       - arm-linux
-      - arm-linux-failed
-      - device-native
-      - device-build
-      - device-build-failed
-      - device-kernels
-      - device-kernels-failed
-      - device-servers
-      - device-servers-failed
-      - device-engine-rig
-      - device-engine-rig-failed
-      - device-engine-small
-      - device-engine-small-failed
-      - device-engine-big
-      - device-engine-big-failed
-      - device-engine-lifecycle
-      - device-engine-lifecycle-failed
-      - device-engine-prefix
-      - device-engine-prefix-failed
-      - device-engine-draft
-      - device-engine-draft-failed
-      - device-engine-cuts
-      - device-engine-cuts-failed
+      - card-build
+      - card-light
+      - card-rco
+      - card-draft
       - device
       - native-package
       - gate
       - windows
-      - gate-failed
       - gate-ok
     if: always()
     runs-on: arbiter-docker

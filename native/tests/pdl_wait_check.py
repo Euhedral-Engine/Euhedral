@@ -35,11 +35,12 @@ pointers reaching a kernel through __constant__ globals or struct parameters are
 euhedral_pdl_begin() is checked only if the catalog registers it.
 
 Usage: pdl_wait_check.py [native/src directory] [rust catalog.rs]. Prints one line per violation; exit 1 on any."""
+import os
 import pathlib
 import re
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
+ROOT = pathlib.Path(os.environ.get("EUHEDRAL_NATIVE_ROOT") or pathlib.Path(__file__).resolve().parents[2])
 SOURCES = ROOT / "native" / "src"
 CATALOG = ROOT / "rust" / "crates" / "cuda" / "src" / "launch" / "catalog.rs"
 WAIT = "euhedral_pdl_begin"
@@ -150,7 +151,7 @@ class Tree:
     """The sources under a root: per-file functions, and the translation units (a .cu with its quoted includes)."""
 
     def __init__(self, root):
-        self.root = pathlib.Path(root).resolve()
+        self.root = pathlib.Path(os.path.abspath(root))
         self.paths = sorted(p for p in self.root.rglob("*") if p.suffix in (".cu", ".cuh"))
         self.texts = {p: strip_comments(read(p)) for p in self.paths}
         self.functions = {p: parse(p, t) for p, t in self.texts.items()}
@@ -171,8 +172,8 @@ class Tree:
         seen.add(path)
         for include in re.findall(r'#include\s+"([^"]+)"', self.texts[path]):
             for base in (path.parent, self.root):
-                if (base / include).resolve() in self.texts:
-                    self.closure((base / include).resolve(), seen)
+                if pathlib.Path(os.path.normpath(base / include)) in self.texts:
+                    self.closure(pathlib.Path(os.path.normpath(base / include)), seen)
                     break
         return seen
 

@@ -116,14 +116,12 @@ thread_local! {
     static LANE: RefCell<Option<(LaneTable, Arc<CudaQueue>)>> = const { RefCell::new(None) };
 }
 
-/// Runs `copy` (a blocking host copy) on the rig's lane. Outside a submission such a copy runs on the legacy stream,
-/// which does not order against the lane's work: a kernel could start before the copy's DMA completed, or a read
-/// could see a kernel's results half written. In a submission the copy is queued on the lane and waits for it.
-fn on_lane<T>(copy: impl FnOnce() -> T) -> T {
+/// Uses the rig lane selected by this test thread for a host-to-device or device-to-host copy.
+fn with_copy_lane<T>(copy: impl FnOnce(&LaneTable, &CudaQueue) -> T) -> T {
     let (table, lane) = LANE
         .with(|lane| lane.borrow().clone())
         .expect("a rig was made on this thread");
-    table.submit_host(&lane, copy).unwrap().0
+    copy(&table, &lane)
 }
 
 struct Rig {
@@ -390,26 +388,26 @@ fn bf16_values(bytes: &[u8]) -> Vec<f32> {
 
 /// Writes `bytes` at `offset` of the workspace slot `slot`.
 fn put(workspace: &Workspace, slot: BufferSlot, offset: usize, bytes: &[u8]) {
-    on_lane(|| workspace.buffer(slot).copy_from_host(offset, bytes)).unwrap();
+    write_buffer(workspace.buffer(slot), offset, bytes);
 }
 
 /// Reads `bytes` bytes at `offset` of the workspace slot `slot`.
 fn get(workspace: &Workspace, slot: BufferSlot, offset: usize, bytes: usize) -> Vec<u8> {
-    let mut out = vec![0u8; bytes];
-    on_lane(|| workspace.buffer(slot).copy_to_host(offset, &mut out)).unwrap();
-    out
+    with_copy_lane(|table, lane| typed::download_from(table, lane, workspace.buffer(slot), offset, bytes))
+}
+
+fn write_buffer(buffer: &DeviceBuffer, offset: usize, bytes: &[u8]) {
+    with_copy_lane(|table, lane| typed::upload_to(table, lane, buffer, offset, bytes));
 }
 
 fn upload(library: &Arc<CudaLibrary>, bytes: &[u8]) -> DeviceBuffer {
     let buffer = DeviceBuffer::alloc(library, bytes.len()).unwrap();
-    on_lane(|| buffer.copy_from_host(0, bytes)).unwrap();
+    write_buffer(&buffer, 0, bytes);
     buffer
 }
 
 fn download(buffer: &DeviceBuffer) -> Vec<u8> {
-    let mut out = vec![0u8; buffer.bytes()];
-    on_lane(|| buffer.copy_to_host(0, &mut out)).unwrap();
-    out
+    with_copy_lane(|table, lane| typed::download_from(table, lane, buffer, 0, buffer.bytes()))
 }
 
 /// Whether `actual` is within `relative` of `expected` (and `absolute` near zero), element by element.
@@ -1039,14 +1037,13 @@ const OVERLAP_REPEATS: usize = 20;
 
 /// Checks that the multi-row attention of `m` rows at `start`, on the verification's row-exact route and on the
 /// draft route (the same twins without the row-exact mode), equals `m` one-row attentions bit for bit.
-fn check_row_twins(format: KvFormat, start: u64, m: usize) {
-    let Some(rig) = rig() else { return };
+fn check_row_twins(rig: &Rig, format: KvFormat, start: u64, m: usize) {
     let config = config(vec![LayerType::GatedDeltaNet, LayerType::FullAttention]);
     let (sequence, _retained) = rig.sequence(&config, 1, format, start + m as u64);
     let sequence = Arc::new(sequence);
     let workspace = rig.workspace(&config, 512, 8, &[]);
     let mut rng = Rng(0xdead_beef_cafe_f00d ^ start);
-    fill_cache(&rig, &config, &workspace, &sequence, &mut rng, 0, start);
+    fill_cache(rig, &config, &workspace, &sequence, &mut rng, 0, start);
 
     // The rows of the step: appended once, then attended to by the twins and by the singles.
     let qk = bf16_values(&bf16_bytes(&rng.values(m * ATTENTION_ROW, 1.0)));
@@ -1126,12 +1123,13 @@ fn check_row_twins(format: KvFormat, start: u64, m: usize) {
 #[ignore = "needs a GPU and the native library"]
 fn attention_row_twins_equal_single_rows() {
     let _light = common::light();
+    let Some(rig) = rig() else { return };
     for format in [KvFormat::Nvfp4, KvFormat::Bf16] {
         // Below 2048 keys, the per-head kernel; above, the three-warp one; and a step that crosses 2048.
-        check_row_twins(format, 1000, 5);
-        check_row_twins(format, 2100, 8);
-        check_row_twins(format, 2044, 8);
-        check_row_twins(format, 300, 2);
+        check_row_twins(&rig, format, 1000, 5);
+        check_row_twins(&rig, format, 2100, 8);
+        check_row_twins(&rig, format, 2044, 8);
+        check_row_twins(&rig, format, 300, 2);
     }
 }
 
@@ -1420,7 +1418,7 @@ fn argmax_lowest_id_tie_break() {
     // The drafted token passes to the step's tokens: the row itself, or through the draft head's ids.
     let draft = sequence.device.scratch.draft().unwrap();
     let ids = upload(&rig.library, &vec![0u8; VOCABULARY * 4]);
-    on_lane(|| ids.copy_from_host(12_345 * 4, &31_337i32.to_ne_bytes())).unwrap();
+    write_buffer(&ids, 12_345 * 4, &31_337i32.to_ne_bytes());
     let pass = SelectedToken;
     for (slot, ids_ptr, expected) in [(2usize, DevicePtr::NULL, 12_345i32), (3, ids.ptr(), 31_337)] {
         let drafting = rig
@@ -1574,6 +1572,7 @@ impl Stage<DenseQuantum> for ReadSelection {
 #[test]
 #[ignore = "needs a GPU and the native library"]
 fn a_completion_edge_after_the_argmax_finds_its_keys_on_the_host() {
+    let _light = common::light();
     let Some(rig) = rig() else { return };
     let config = config(vec![LayerType::GatedDeltaNet, LayerType::FullAttention]);
     let (sequence, _retained) = rig.sequence(&config, 0, KvFormat::Nvfp4, 0);
@@ -1662,7 +1661,7 @@ fn gdn_convolution_matches_the_host_reference_and_carries_the_tail() {
     put(&workspace, BufferSlot::ValueZProjected, 0, &bf16_bytes(&value_z));
     let weight_buffer = upload(&rig.library, &bf16_bytes(&weights));
     let state = sequence.device.gdn.layer(0).unwrap().convolution();
-    on_lane(|| state.copy_from_host(0, &bf16_bytes(&initial))).unwrap();
+    write_buffer(state, 0, &bf16_bytes(&initial));
     let stage = GdnConvolution::new(
         0,
         BufferSlot::QkProjected,
@@ -1788,7 +1787,7 @@ fn recurrence_against_the_host(rig: &Rig, rows: usize) -> (Vec<f32>, Vec<f32>, V
     put(&workspace, BufferSlot::GdnAlpha, 0, &f32_bytes(&alpha));
     put(&workspace, BufferSlot::GdnBeta, 0, &f32_bytes(&beta));
     let state = sequence.device.gdn.layer(0).unwrap().recurrent();
-    on_lane(|| state.copy_from_host(0, &f32_bytes(&initial))).unwrap();
+    write_buffer(state, 0, &f32_bytes(&initial));
     let stage = GdnRecurrence::new(
         0,
         BufferSlot::GdnConvolved,
@@ -1997,7 +1996,7 @@ fn embed_looks_up_the_ids_of_the_input_record_and_passes_step_tokens() {
 
     // Rows that read their ids from slots 2.. of the step's tokens, and the last of them the step's current token.
     let step = [10, 101, 202, 303, 404, 505, 606];
-    on_lane(|| tokens.copy_from_host(0, &id_bytes(&step))).unwrap();
+    write_buffer(tokens, 0, &id_bytes(&step));
     let rows = 3;
     let quantum = rig
         .quantum(QuantumKind::Draft, rows, 0, &workspace, &sequence, &config)

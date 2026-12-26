@@ -118,7 +118,8 @@ impl<'a> DeviceBench<'a> {
         io: &Arc<AsyncIo>,
     ) -> Result<DeviceBench<'a>, MixedError> {
         let gpu: Arc<CudaGpu> = open_device(library).map_err(|error| failed("the device", error))?;
-        let kernel_sources = kernel_sources(library, settings).map_err(|error| failed("the kernel sources", error))?;
+        let kernel_sources =
+            kernel_sources(library, settings, None).map_err(|error| failed("the kernel sources", error))?;
         let table = Arc::new(load(&gpu, &kernel_sources).map_err(|error| failed("the kernels", error))?);
         let options = StreamOptions::default();
         let (_pool, mut streams) = gpu

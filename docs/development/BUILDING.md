@@ -9,7 +9,7 @@ Run the commands below from the repository root. For running a server, start wit
 
 | Tool | Version |
 |---|---|
-| Rust | 1.99.1 |
+| Rust | 1.100.1 |
 | Zig | 0.16.0 |
 | cargo-zigbuild | 0.23.4 |
 
@@ -26,6 +26,8 @@ cargo xtask bundle --product linux-x64     # the server bundle, into build/bundl
 cargo xtask native --product windows-x64   # the Windows product
 cargo xtask bundle --product windows-x64   # the Windows bundle (on Windows, or cross-built with cargo zigbuild)
 ```
+
+`bazel build //native/bazel:linux-x64` builds the same product tree with Bazel (see `native/README.md`).
 
 A bundle holds `bin/euhedral-server` and the native libraries it loads, so serving requires only the NVIDIA driver.
 See the [native module guide](../../native/README.md) for native build details and

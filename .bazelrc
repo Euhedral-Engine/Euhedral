@@ -18,21 +18,20 @@ test --test_tag_filters=-gpu,-exclusive
 test --test_output=errors
 test:gpu --test_tag_filters=gpu
 test:gpu --test_env=CUDA_VISIBLE_DEVICES
-# The device tests: every `#[ignore]`d test of a gpu target runs, and its output (the `skipped:` lines of a test that did
-# not run) is kept; scripts/ci-device.py fails a run that skipped. They read the native library and the artifacts from the
-# environment of the command (`EUHEDRAL_TEST_<KEY>` is the setting `euhedral.<key>`), which the CI job and a local run set.
+# GPU targets run ordinary and `#[ignore]`d cases, and their output (the `skipped:` lines of a test that did
+# not run) is kept; scripts/ci-device.py fails a run that skipped. They take the native library and the prebuilt kernel images
+# from the build (the rule's environment); the artifacts come from the environment of the command (`EUHEDRAL_TEST_<KEY>` is
+# the setting `euhedral.<key>`), which the CI job and a local run set.
 # A machine whose loader does not find NVRTC also sets `EUHEDRAL_NVRTC` and `LD_LIBRARY_PATH`.
-test:gpu --test_arg=--ignored
+test:gpu --test_arg=--include-ignored
 test:gpu --test_arg=--nocapture
 test:gpu --test_output=all
 test:gpu --cache_test_results=no
 test:gpu --test_timeout=3000
-test:gpu --test_env=EUHEDRAL_TEST_CUDA_LIBRARY
 test:gpu --test_env=EUHEDRAL_NVRTC
 test:gpu --test_env=LD_LIBRARY_PATH
 test:gpu --test_env=EUHEDRAL_TEST_QWEN_RCO_ARTIFACT
 test:gpu --test_env=EUHEDRAL_TEST_QWEN_DFLASH2_ARTIFACT
-test:gpu --test_env=EUHEDRAL_TEST_KERNEL_CACHE
 test:gpu --test_env=EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES
 # The device profile: optimised, because the host side of a generation is slow otherwise, with the assertions and the
 # overflow checks of a debug build.
@@ -50,9 +49,13 @@ test:ci --test_output=errors
 # server and API tests start worker pools and bound stops and connects in seconds; beside 30 other tests and other jobs a
 # stop took 40 s and failed them. Cargo runs one test binary at a time; this keeps four.
 test:ci --local_test_jobs=4
+# The card build owns GPU tests, their native build inputs and the native products test. The build filter keeps the
+# native library and images out of the host gate's wildcard expansion and excludes the GPU tests that depend on them.
+build:ci --build_tag_filters=-gpu,-card-build,-linux-x64-host
+test:ci --test_tag_filters=-gpu,-exclusive,-linux-x64-host
 common:ci --color=no
 
-# Formatting and lints: every Rust target of a `--config=ci` build is checked by the rustfmt and clippy aspects (what
+# Formatting and lints: every selected Rust target of a `--config=ci` build is checked by the rustfmt and clippy aspects (what
 # `cargo fmt --check` and `cargo clippy -- -D warnings` check), and a finding fails the build.
 build:ci --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
 build:ci --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
@@ -60,5 +63,10 @@ build:ci --output_groups=+rustfmt_checks,+clippy_checks
 build:ci --@rules_rust//rust/settings:clippy_flags=-Dwarnings
 build:ci --@rules_rust//rust/settings:clippy.toml=//rust:lint/clippy.toml
 build:ci --@rules_rust//rust/settings:rustfmt.toml=//rust:rustfmt.toml
+
+# Build and lint GPU test targets and build their native inputs with the device jobs' compilation flags.
+build:card-ci --config=ci
+build:card-ci --config=gpu
+build:card-ci --build_tag_filters=gpu,card-build
 
 try-import %workspace%/user.bazelrc

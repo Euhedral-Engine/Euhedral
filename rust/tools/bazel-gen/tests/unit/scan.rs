@@ -39,3 +39,15 @@ fn other_platforms_comments_strings_and_negated_windows_are_not_windows() {
         assert!(!mentions_windows(text), "{text}");
     }
 }
+
+#[test]
+fn host_and_ignored_tests_are_told_apart_by_the_attributes_between_the_test_and_its_fn() {
+    let host = "#[test]\nfn a() {}\n";
+    let ignored = "#[test]\n#[ignore = \"needs a GPU\"]\nfn b() {}\n";
+    let reversed = "#[test]\n// the card\n#[ignore]\nasync fn c() {}\n";
+    assert_eq!(test_kinds(host), (true, false));
+    assert_eq!(test_kinds(ignored), (false, true));
+    assert_eq!(test_kinds(reversed), (false, true));
+    assert_eq!(test_kinds(&format!("{host}{ignored}")), (true, true));
+    assert_eq!(test_kinds("fn helper() {}\n"), (false, false));
+}

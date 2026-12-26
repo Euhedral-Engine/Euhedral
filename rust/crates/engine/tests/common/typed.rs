@@ -9,6 +9,8 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+
+use crate::common::kernel_images;
 use test_host::host_settings;
 
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
@@ -16,7 +18,7 @@ use euhedral_gpu::{StreamOptions, open_shared_lanes};
 use euhedral_graph::{Clock, DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, LanePool, RetryCounts};
 use euhedral_inference_cuda::lanes::{open_device, open_lane_set};
 use euhedral_inference_cuda::launch::load::load;
-use euhedral_inference_cuda::{CudaLibrary, DevicePtr, PinnedBuffer};
+use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, PinnedBuffer};
 use euhedral_inference_engine::runtime::GraphSeat;
 use euhedral_inference_engine::stages::LaneTable;
 use euhedral_inference_model::kernels::kernel_sources;
@@ -52,7 +54,7 @@ impl Typed {
     /// As `open`, with the kernels loaded under `settings`.
     pub fn open_in(library: &Arc<CudaLibrary>, compute: usize, ring: usize, settings: &Settings) -> Typed {
         let gpu = open_device(library).expect("the device opens through RustEE");
-        let sources = kernel_sources(library, settings).expect("kernel sources");
+        let sources = kernel_sources(library, settings, kernel_images()).expect("kernel sources");
         let kernels = Arc::new(load(&gpu, &sources).expect("the kernels load"));
         let set = open_lane_set(&gpu, compute, ring, 1, 4).expect("the lanes open").lanes;
         Typed {
@@ -65,9 +67,13 @@ impl Typed {
 
     /// Opens `total` lanes of `ring` markers each, none reserved, with ids from 0: for a test that picks each lane's use.
     pub fn plain(library: &Arc<CudaLibrary>, total: usize, ring: usize) -> Typed {
+        Typed::plain_in(library, total, ring, &Settings::with_model(ModelSettings::default()))
+    }
+
+    /// As `plain`, with the kernels loaded under `settings`.
+    pub fn plain_in(library: &Arc<CudaLibrary>, total: usize, ring: usize, settings: &Settings) -> Typed {
         let gpu = open_device(library).expect("the device opens through RustEE");
-        let settings = Settings::with_model(ModelSettings::default());
-        let sources = kernel_sources(library, &settings).expect("kernel sources");
+        let sources = kernel_sources(library, settings, kernel_images()).expect("kernel sources");
         let kernels = Arc::new(load(&gpu, &sources).expect("the kernels load"));
         let options = StreamOptions {
             markers: ring as u32,
@@ -113,14 +119,46 @@ impl Typed {
 impl Typed {
     /// `bytes` bytes at `ptr`, read back on lane 0 and waited for.
     pub fn download(&self, ptr: DevicePtr, bytes: usize) -> Vec<u8> {
-        let mut pinned = PinnedBuffer::alloc(&self.library, bytes.max(1)).unwrap();
-        self.table
-            .submit_ops(self.lane(0), false, |ops| {
-                // SAFETY: `pinned` outlives the copy (the device is waited for below) and is not read before.
-                unsafe { ops.copy_device_to_readback(&mut pinned, 0, ptr, bytes) }
-            })
-            .unwrap();
-        self.sync();
-        pinned.as_slice()[..bytes].to_vec()
+        readback(&self.table, self.lane(0), ptr, bytes)
     }
+}
+
+/// Writes a buffer range on the test lane and keeps the pinned bytes alive through the host wait.
+pub fn upload_to(table: &LaneTable, lane: &CudaQueue, buffer: &DeviceBuffer, offset: usize, bytes: &[u8]) {
+    let destination = buffer_range(buffer, offset, bytes.len());
+    let mut pinned = PinnedBuffer::alloc(table.library(), bytes.len().max(1)).unwrap();
+    pinned.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+    let submitted = table.submit_ops(lane, false, |ops| {
+        // SAFETY: the buffer range is valid and the upload source stays live and immutable through the host wait.
+        unsafe { ops.copy_upload_to_device(destination, &pinned, 0, bytes.len()) }
+    });
+    table.library().synchronize().unwrap();
+    submitted.unwrap();
+}
+
+/// Reads a buffer range on the test lane after its previous submissions.
+pub fn download_from(
+    table: &LaneTable,
+    lane: &CudaQueue,
+    buffer: &DeviceBuffer,
+    offset: usize,
+    bytes: usize,
+) -> Vec<u8> {
+    readback(table, lane, buffer_range(buffer, offset, bytes), bytes)
+}
+
+fn buffer_range(buffer: &DeviceBuffer, offset: usize, bytes: usize) -> DevicePtr {
+    assert!(offset.checked_add(bytes).is_some_and(|end| end <= buffer.bytes()));
+    buffer.ptr().offset(offset as u64)
+}
+
+fn readback(table: &LaneTable, lane: &CudaQueue, source: DevicePtr, bytes: usize) -> Vec<u8> {
+    let mut pinned = PinnedBuffer::alloc(table.library(), bytes.max(1)).unwrap();
+    let submitted = table.submit_ops(lane, false, |ops| {
+        // SAFETY: the caller keeps the device allocation live, and the host waits before reading or dropping pinned.
+        unsafe { ops.copy_device_to_readback(&mut pinned, 0, source, bytes) }
+    });
+    table.library().synchronize().unwrap();
+    submitted.unwrap();
+    pinned.as_slice()[..bytes].to_vec()
 }
