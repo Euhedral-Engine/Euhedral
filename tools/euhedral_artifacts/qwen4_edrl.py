@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import shutil
@@ -30,7 +31,7 @@ from euhedral_artifacts.qwen4_source import (BANK_ALIGNMENT, GROUP_ORDINAL, GROU
                                              ngram_row_bytes)
 
 from euhedral_artifacts.qwen4_moe_source import (
-    ARCHITECTURE as MOE_ARCHITECTURE, PLE_LAYOUT, SOURCE_SHA256, TOKENIZER_FILES, build_moe_plan, source_identity, tokenizer_assets, tokenizer_texts,
+    ARCHITECTURE as MOE_ARCHITECTURE, DRAFT_STORAGE, PLE_LAYOUT, SOURCE_SHA256, TOKENIZER_FILES, build_moe_plan, draft_shapes_from_metadata, source_identity, tokenizer_assets, tokenizer_texts,
 )
 
 VERSION = 3
@@ -265,10 +266,12 @@ def plan_fingerprint(plan: Plan, metadata_bytes: bytes) -> str:
     return digest.hexdigest()
 
 
-def prepare(source: SourceCheckpoint, *, fixture: bool = False) -> tuple[Plan, bytes, int, int]:
+def prepare(source: SourceCheckpoint, *, fixture: bool = False, include_draft: bool = False) -> tuple[Plan, bytes, int, int]:
     if source.config.get("model_type") == MOE_ARCHITECTURE:
-        plan = build_moe_plan(source, fixture=fixture)
+        plan = build_moe_plan(source, fixture=fixture, include_draft=include_draft)
     else:
+        if include_draft:
+            fail("the optional BF16 draft is only supported for Qwen4 MoE")
         if fixture:
             fail("synthetic fixture mode is only for miniature Qwen4 MoE checkpoints")
         plan = build_plan(source)
@@ -281,7 +284,7 @@ def prepare(source: SourceCheckpoint, *, fixture: bool = False) -> tuple[Plan, b
 
 def convert(checkpoint: Path, output: Path, jobs: int = 4, force: bool = False,
             log: Callable[[str], None] = lambda message: print(message, flush=True),
-            *, fixture: bool = False) -> dict[str, Any]:
+            *, fixture: bool = False, include_draft: bool = False) -> dict[str, Any]:
     """Writes the artifact for the NVFP4 checkpoint directory, with its tokenizer. Restartable: an interrupted conversion leaves
     `<output>.partial` and `<output>.progress`, and running it again writes only what is missing."""
     if output.exists() and not force:
@@ -291,7 +294,7 @@ def convert(checkpoint: Path, output: Path, jobs: int = 4, force: bool = False,
     files = list(SOURCE_SHA256) if is_moe and not fixture else []
     identity = source_identity(checkpoint, files)
     source = SourceCheckpoint(checkpoint)
-    plan, metadata, data_offset, file_size = prepare(source, fixture=fixture)
+    plan, metadata, data_offset, file_size = prepare(source, fixture=fixture, include_draft=include_draft)
     assets = tokenizer_assets(checkpoint, fixture=fixture) if is_moe else None
     texts = tokenizer_texts(checkpoint, fixture=fixture) if is_moe else tokenizer_section.from_checkpoint(checkpoint)
     tokenizer = tokenizer_section.encode(texts)
@@ -409,6 +412,9 @@ def convert(checkpoint: Path, output: Path, jobs: int = 4, force: bool = False,
             group: sum(name.startswith(prefix) for name in source.tensors)
             for group, prefix in [("mtp", "mtp."), ("vision", "model.visual.")]
         }
+        if include_draft:
+            manifest["excluded_source_entries"]["mtp"] = 0
+            manifest["precision"]["mtp"] = "bf16"
         manifest["tokenizer_source"] = assets
     manifest["sha256"] = sha256(output)
     Path(f"{output}.manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -459,6 +465,33 @@ def describe(path: Path) -> dict[str, Any]:
 
 
 # --- reading (verification, tests) ------------------------------------------------------------------------------
+
+
+def _check_draft_inventory(metadata: dict, tensors: list[dict], banks: list[dict]) -> None:
+    storage = metadata.get("mtp.storage")
+    if metadata["architecture"] != MOE_ARCHITECTURE:
+        if "mtp.storage" in metadata:
+            fail("the BF16 draft storage marker is only supported for Qwen4 MoE")
+        return
+    if "mtp.storage" in metadata and storage != DRAFT_STORAGE:
+        fail(f"unsupported Qwen4 draft storage {storage!r}")
+    group = GROUP_ORDINAL["mtp"]
+    if any(bank["name"].startswith("mtp/") or bank["group"] == group for bank in banks):
+        fail("Qwen4 BF16 draft experts must be fixed tensors")
+    expected = draft_shapes_from_metadata(metadata) if storage == DRAFT_STORAGE else {}
+    for tensor in tensors:
+        name = tensor["name"]
+        if not name.startswith("mtp/") and tensor["group"] != group:
+            continue
+        shape = expected.pop(name, None)
+        if shape is None:
+            fail(f"unexpected or duplicate Qwen4 draft tensor {name}")
+        if (tensor["shape"], tensor["dtype"], tensor["format"], tensor["layout"], tensor["group"], tensor["bytes"]) != (
+                shape, DTYPE_ORDINAL["BF16"], FORMAT_ORDINAL["BF16"], LAYOUT_ORDINAL["contiguous-le-v1"],
+                group, 2 * math.prod(shape)):
+            fail(f"invalid Qwen4 BF16 draft tensor {name}")
+    if expected:
+        fail(f"incomplete Qwen4 BF16 draft inventory: missing {min(expected)}")
 
 
 def read_artifact(path: Path) -> dict[str, Any]:
@@ -516,6 +549,7 @@ def read_artifact(path: Path) -> dict[str, Any]:
                       "projections": projections, "index": index})
     if cursor != len(data):
         fail("tables have trailing bytes")
+    _check_draft_inventory(metadata, tensors, banks)
     return {"header": {"architecture": architecture, "metadata_offset": meta_off, "tables_offset": table_off,
                        "tables_size": table_size, "data_offset": data_off, "file_size": file_size},
             "metadata": metadata, "tensors": tensors, "banks": banks}
@@ -563,6 +597,7 @@ def verify(path: Path, checkpoint: Path | None = None, jobs: int = 4,
     overlap, inside the data section), and with `checkpoint` every byte of every object against the checkpoint."""
     artifact = read_artifact(path)
     header = artifact["header"]
+    include_draft = artifact["metadata"].get("mtp.storage") == DRAFT_STORAGE
     source, plan = None, None
     input_files = []
     input_identity = ()
@@ -571,7 +606,7 @@ def verify(path: Path, checkpoint: Path | None = None, jobs: int = 4,
             input_files = list(SOURCE_SHA256)
             input_identity = source_identity(checkpoint, input_files)
         source = SourceCheckpoint(checkpoint)
-        plan, metadata, data_offset, file_size = prepare(source, fixture=fixture)
+        plan, metadata, data_offset, file_size = prepare(source, fixture=fixture, include_draft=include_draft)
         if plan.metadata["architecture"] == MOE_ARCHITECTURE:
             section = tokenizer_section.require(path)
             if section != tokenizer_section.encode(tokenizer_texts(checkpoint, fixture=fixture)):

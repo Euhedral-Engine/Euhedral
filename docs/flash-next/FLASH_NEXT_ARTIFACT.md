@@ -173,14 +173,25 @@ and down input scales. Metadata stores those two F32 bit patterns per layer in `
 
 Fixed text tensors are contiguous BF16. PLE shards use weight format 9 (FP8 E4M3) and layout 6
 (`fp8-shared-scale-v1`), with consecutive rows and no per-shard trailer. The shared FP32 scale is stored by bit
-pattern as `ple.fp8_scale_bits`, and shard rows are ordered by their source shard number. MTP and vision payloads
-are excluded, and the conversion manifest records the source entry counts for those groups.
+pattern as `ple.fp8_scale_bits`, and shard rows are ordered by their source shard number. The default conversion
+includes text only, and the manifest records the excluded draft and vision source entries.
+
+`convert --include-draft` adds an optional BF16 draft component, declared by `mtp.storage = bf16-fixed-v1`.
+A declared component contains all 31 fixed tensors of the checkpoint's one hybrid indexed-attention draft
+layer, including its rank-three routed-expert gate/up and down tensors. Together they occupy 1,717,249,536
+bytes in the pinned source. Source MTP architecture metadata also appears in legacy text-only artifacts.
+The storage declaration identifies an imported payload.
+
+The draft shares the target token embedding and output head. Ordinary serving leaves the draft tensors
+deferred and plans the target expert slots from the target NVFP4 records. A future draft runtime needs
+separate admission for the BF16 tensors, its checkpoint and causal cache, and explicit short-context
+indexed-attention handling before extending beyond the verified 2,048-key budget.
 
 The tokenizer section includes the official compatibility BPE and Jinja, the source tokenizer configuration,
 and generation-derived special IDs. The sibling `<artifact>.tokenizer` directory also carries the original
 `tiktoken.model` ranks and the generation JSON for independent parity checks.
 The manifest binds each file's SHA-256 and identifies the Qwen4 tokenizer protocol, control IDs and stop IDs.
-The Qwen4 artifact reader validates the container and its text inventory. Serving requires the Qwen4 tokenizer
+The Qwen4 artifact reader validates the container, text inventory and any declared draft payload. Serving requires the Qwen4 tokenizer
 protocol and execution path.
 
 ### Qwen4 text protocol

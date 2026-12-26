@@ -35,6 +35,7 @@ fn the_default_step_groups_only_eligible_one_row_calibrated_experts() {
     let legacy = tiny_config();
     let mut calibrated = legacy.clone();
     calibrated.qwen4_moe = Some(Qwen4MoeStorage {
+        draft_bf16: false,
         source_revision: "synthetic-fixture".to_owned(),
         activation_scale_bits: vec![[1.0f32.to_bits(); 2]; calibrated.text.num_layers as usize],
         ple_scale_bits: 1.0f32.to_bits(),
@@ -79,6 +80,7 @@ fn verifier_plan_reuses_middle_storage_and_limits_the_fallback_chain_to_two_rows
     let buckets = Buckets::new(512, 256, 8).unwrap();
     assert!(buckets.verification_plan(&config).is_err());
     config.qwen4_moe = Some(Qwen4MoeStorage {
+        draft_bf16: false,
         source_revision: "synthetic-fixture".to_owned(),
         activation_scale_bits: vec![[1.0f32.to_bits(); 2]; config.text.num_layers as usize],
         ple_scale_bits: 1.0f32.to_bits(),

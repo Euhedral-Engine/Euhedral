@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import struct
 import sys
@@ -356,7 +357,7 @@ class FlashNextConverterTest(unittest.TestCase):
 
 
 
-def make_moe_checkpoint(directory: Path) -> None:
+def make_moe_checkpoint(directory: Path, *, draft_bf16: bool = False) -> None:
     from euhedral_artifacts.qwen4_moe_source import _PREFIX
 
     make_checkpoint(directory)
@@ -364,7 +365,13 @@ def make_moe_checkpoint(directory: Path) -> None:
     fixture = {}
     ple_prefix = f"{_PREFIX}1.ple.ple_embedding.ngram_embedding"
     for name, tensor in source.tensors.items():
-        if name.startswith(("mtp.", "model.visual.")):
+        if name.startswith("mtp.") and draft_bf16 and tensor.dtype != "BF16":
+            if name.endswith(("_packed", ".weight_packed")):
+                is_expert = ".mlp.experts." in name
+                target = name.removesuffix("_packed") if not is_expert else name.removesuffix("_packed").removesuffix(".weight")
+                shape = (*tensor.shape[:-1], 2 * tensor.shape[-1])
+                fixture[target] = ("BF16", shape, bytes([0x5A, 0x3F]) * math.prod(shape))
+        elif name.startswith(("mtp.", "model.visual.")):
             fixture[name] = (tensor.dtype, tensor.shape, bytes(source.view(name)))
         elif ".mlp.experts." in name or name.startswith(ple_prefix):
             continue
@@ -518,6 +525,84 @@ class Qwen4MoeConverterTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"experts\.1: gate/up or down input_scale"):
                 edrl.convert(checkpoint, Path(root) / "model.edrl", jobs=1, log=lambda message: None, fixture=True)
 
+
+    def test_explicit_bf16_draft_preserves_every_target_range(self) -> None:
+        from euhedral_artifacts.qwen4_moe_source import DRAFT_STORAGE
+
+        with tempfile.TemporaryDirectory() as root:
+            case = Path(root)
+            checkpoint = case / "source"
+            make_moe_checkpoint(checkpoint, draft_bf16=True)
+            old, new = case / "text.edrl", case / "draft.edrl"
+            arguments = {"jobs": 1, "log": lambda message: None, "fixture": True}
+            edrl.convert(checkpoint, old, **arguments)
+            manifest = edrl.convert(checkpoint, new, include_draft=True, **arguments)
+            self.assertEqual(manifest["excluded_source_entries"]["mtp"], 0)
+            self.assertGreater(manifest["mtp_bytes"], 0)
+            self.assertEqual(edrl.verify(new, checkpoint, **arguments)["crc_bytes"],
+                             sum(manifest["bytes_by_group"].values()))
+
+            legacy, expanded = edrl.read_artifact(old), edrl.read_artifact(new)
+            self.assertNotIn("mtp.storage", legacy["metadata"])
+            self.assertEqual(expanded["metadata"].pop("mtp.storage"), DRAFT_STORAGE)
+            self.assertEqual(legacy["metadata"], expanded["metadata"])
+            added = [tensor for tensor in expanded["tensors"] if tensor["name"].startswith("mtp/")]
+            self.assertEqual(len(added), 31)
+            self.assertTrue(all(tensor["dtype"] == 0 and tensor["format"] == 0 and tensor["layout"] == 0
+                                for tensor in added))
+
+            def payload(handle, offset, size):
+                handle.seek(offset)
+                return handle.read(size)
+
+            with old.open("rb") as plain, new.open("rb") as draft:
+                by_name = {tensor["name"]: tensor for tensor in expanded["tensors"]}
+                for left in legacy["tensors"]:
+                    right = by_name[left["name"]]
+                    self.assertEqual({k: v for k, v in left.items() if k != "offset"},
+                                     {k: v for k, v in right.items() if k != "offset"})
+                    self.assertEqual(payload(plain, left["offset"], left["bytes"]),
+                                     payload(draft, right["offset"], right["bytes"]))
+                self.assertEqual(len(legacy["banks"]), len(expanded["banks"]))
+                for left, right in zip(legacy["banks"], expanded["banks"], strict=True):
+                    self.assertEqual({k: v for k, v in left.items() if k != "index"},
+                                     {k: v for k, v in right.items() if k != "index"})
+                    for (lo, ln, lc), (ro, rn, rc) in zip(left["index"], right["index"], strict=True):
+                        self.assertEqual((ln, lc), (rn, rc))
+                        self.assertEqual(payload(plain, lo, ln), payload(draft, ro, rn))
+
+    def test_verifier_refuses_the_wrong_draft_extent_without_the_source_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "source"
+            make_moe_checkpoint(checkpoint, draft_bf16=True)
+            output = Path(root) / "draft.edrl"
+            edrl.convert(checkpoint, output, jobs=1, log=lambda _: None, fixture=True, include_draft=True)
+            header = edrl.read_artifact(output)["header"]
+            key = b"mtp/fc_hidden"
+            with output.open("r+b") as artifact:
+                artifact.seek(header["tables_offset"])
+                name_at = artifact.read(header["tables_size"]).index(key)
+                # The extent follows rank, two dimensions, four storage fields, and the data offset.
+                extent_at = header["tables_offset"] + name_at + len(key) + struct.calcsize(">i2q4iq")
+                artifact.seek(extent_at)
+                extent, = struct.unpack(">q", artifact.read(8))
+                artifact.seek(extent_at)
+                artifact.write(struct.pack(">q", extent - 2))
+            with self.assertRaisesRegex(ValueError, "invalid Qwen4 BF16 draft tensor mtp/fc_hidden"):
+                edrl.verify(output, jobs=1, log=lambda _: None)
+
+    def test_incomplete_bf16_draft_source_is_refused_only_when_requested(self) -> None:
+        from euhedral_artifacts.qwen4_moe_source import build_moe_plan
+
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "source"
+            make_moe_checkpoint(checkpoint, draft_bf16=True)
+            source = SourceCheckpoint(checkpoint)
+            source.tensors.pop("mtp.fc_hidden.weight")
+            self.assertNotIn("mtp.storage", build_moe_plan(source, fixture=True).metadata)
+            with self.assertRaisesRegex(ValueError, "missing mtp/fc_hidden"):
+                build_moe_plan(source, fixture=True, include_draft=True)
+            source.close()
 
     def test_refuses_a_tokenizer_rank_swap_against_pinned_digests(self) -> None:
         from euhedral_artifacts.edrl import sha256

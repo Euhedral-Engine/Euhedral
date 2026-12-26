@@ -4,6 +4,7 @@ use crate::flash::metadata::{FlashMetadata, MetadataReader, MetadataValue};
 /// The architecture name the metadata records.
 pub const ARCHITECTURE: &str = "qwen4_exp";
 const QWEN4_MOE: &str = "qwen4_moe";
+const BF16_DRAFT: &str = "bf16-fixed-v1";
 
 /// The most text layers the format counts.
 pub(crate) const MAX_LAYERS: u32 = 4096;
@@ -199,6 +200,8 @@ pub struct FlashConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qwen4MoeStorage {
     pub source_revision: String,
+    /// The artifact carries the complete BF16 draft component.
+    pub draft_bf16: bool,
     /// FP32 activation scale bits by text layer: [gate/up, down].
     pub activation_scale_bits: Vec<[u32; 2]>,
     /// The shared FP32 multiplier for every FP8 PLE shard.
@@ -357,8 +360,14 @@ impl FlashConfig {
                 .iter()
                 .map(|&[gate_up, down]| Ok([scale_bits(gate_up)?, scale_bits(down)?]))
                 .collect::<Result<Vec<_>, EdrlError>>()?;
+            let draft_bf16 = match input.optional_string("mtp.storage")?.as_deref() {
+                None => false,
+                Some(BF16_DRAFT) => true,
+                Some(other) => return Err(EdrlError::invalid(format!("unsupported Qwen4 draft storage {other}"))),
+            };
             Some(Qwen4MoeStorage {
                 source_revision,
+                draft_bf16,
                 activation_scale_bits,
                 ple_scale_bits: scale_bits(input.integer("ple.fp8_scale_bits")?)?,
             })
@@ -414,6 +423,9 @@ impl FlashConfig {
         m.insert("source.model_type", text(architecture));
         if let Some(storage) = &self.qwen4_moe {
             m.insert("source.revision", text(&storage.source_revision));
+            if storage.draft_bf16 {
+                m.insert("mtp.storage", text(BF16_DRAFT));
+            }
             m.insert(
                 "moe.activation_scale_bits",
                 MetadataValue::Ints(
@@ -525,6 +537,17 @@ impl FlashConfig {
     /// checked positive first: a zero would otherwise be a division by zero, not a refusal.
     pub(crate) fn validate(&self) -> Result<(), EdrlError> {
         if let Some(storage) = &self.qwen4_moe {
+            if storage.draft_bf16
+                && (self.mtp.num_layers != 1
+                    || !self.mtp.hybrid
+                    || self.mtp.layer_types != [FlashLayerType::SparseAttention]
+                    || self.mtp.use_dedicated_embeddings
+                    || self.mtp.use_hidden_state_from_layer != -1)
+            {
+                return Err(EdrlError::invalid(
+                    "Qwen4 BF16 draft requires one hybrid indexed-attention layer with shared embeddings and the final hidden state",
+                ));
+            }
             let synthetic = storage.source_revision == "synthetic-fixture"
                 && self.text.num_layers <= 4
                 && self.moe.num_experts <= 8
