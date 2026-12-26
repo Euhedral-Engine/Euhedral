@@ -328,18 +328,9 @@ impl World {
         made
     }
 
-    /// Runs `call`, which uses the library's synchronous calls, as a submission of the owner's lane.
-    pub fn on_owner_host<T>(&self, call: impl FnOnce() -> T) -> T {
-        let (made, _) = self.table.submit_host(self.owner(), call).unwrap();
-        self.typed.sync();
-        made
-    }
-
     /// `bytes` bytes of `buffer` from `offset`.
     pub fn download(&self, buffer: &DeviceBuffer, offset: usize, bytes: usize) -> Vec<u8> {
-        let mut host = vec![0u8; bytes];
-        self.on_owner_host(|| buffer.copy_to_host(offset, &mut host)).unwrap();
-        host
+        typed::download_from(&self.table, self.owner(), buffer, offset, bytes)
     }
 
     pub fn sequence(&self) -> SequenceState {

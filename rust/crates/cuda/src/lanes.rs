@@ -324,9 +324,9 @@ impl LaneTable {
         }
     }
 
-    /// Runs `call`, which uses the C library's synchronous calls (a host copy, an allocation), as one marked submission
-    /// of `lane`: the library's stream is the lane's for the call, so the call is ordered with the lane's work before
-    /// and after it. For code that has no kernel to queue, such as a test reading a buffer back.
+    /// Runs `call` as one marked submission with the C library's stream set to `lane` for the call. The call may enqueue
+    /// work on that stream without waiting for it. It must not synchronize the stream or device, use a synchronous
+    /// copy or allocation, or submit again to the same lane. Wait for host completion after this method returns.
     pub fn submit_host<R>(&self, lane: &CudaQueue, call: impl FnOnce() -> R) -> Result<(R, Marker), SubmitError> {
         let home = Marker::new(Timeline::id(lane), Lane::lane(lane), 0);
         let modes = self.modes(false, false);

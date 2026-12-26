@@ -116,14 +116,12 @@ thread_local! {
     static LANE: RefCell<Option<(LaneTable, Arc<CudaQueue>)>> = const { RefCell::new(None) };
 }
 
-/// Runs `copy` (a blocking host copy) on the rig's lane. Outside a submission such a copy runs on the legacy stream,
-/// which does not order against the lane's work: a kernel could start before the copy's DMA completed, or a read
-/// could see a kernel's results half written. In a submission the copy is queued on the lane and waits for it.
-fn on_lane<T>(copy: impl FnOnce() -> T) -> T {
+/// Uses the rig lane selected by this test thread for a host-to-device or device-to-host copy.
+fn with_copy_lane<T>(copy: impl FnOnce(&LaneTable, &CudaQueue) -> T) -> T {
     let (table, lane) = LANE
         .with(|lane| lane.borrow().clone())
         .expect("a rig was made on this thread");
-    table.submit_host(&lane, copy).unwrap().0
+    copy(&table, &lane)
 }
 
 struct Rig {
@@ -390,26 +388,26 @@ fn bf16_values(bytes: &[u8]) -> Vec<f32> {
 
 /// Writes `bytes` at `offset` of the workspace slot `slot`.
 fn put(workspace: &Workspace, slot: BufferSlot, offset: usize, bytes: &[u8]) {
-    on_lane(|| workspace.buffer(slot).copy_from_host(offset, bytes)).unwrap();
+    write_buffer(workspace.buffer(slot), offset, bytes);
 }
 
 /// Reads `bytes` bytes at `offset` of the workspace slot `slot`.
 fn get(workspace: &Workspace, slot: BufferSlot, offset: usize, bytes: usize) -> Vec<u8> {
-    let mut out = vec![0u8; bytes];
-    on_lane(|| workspace.buffer(slot).copy_to_host(offset, &mut out)).unwrap();
-    out
+    with_copy_lane(|table, lane| typed::download_from(table, lane, workspace.buffer(slot), offset, bytes))
+}
+
+fn write_buffer(buffer: &DeviceBuffer, offset: usize, bytes: &[u8]) {
+    with_copy_lane(|table, lane| typed::upload_to(table, lane, buffer, offset, bytes));
 }
 
 fn upload(library: &Arc<CudaLibrary>, bytes: &[u8]) -> DeviceBuffer {
     let buffer = DeviceBuffer::alloc(library, bytes.len()).unwrap();
-    on_lane(|| buffer.copy_from_host(0, bytes)).unwrap();
+    write_buffer(&buffer, 0, bytes);
     buffer
 }
 
 fn download(buffer: &DeviceBuffer) -> Vec<u8> {
-    let mut out = vec![0u8; buffer.bytes()];
-    on_lane(|| buffer.copy_to_host(0, &mut out)).unwrap();
-    out
+    with_copy_lane(|table, lane| typed::download_from(table, lane, buffer, 0, buffer.bytes()))
 }
 
 /// Whether `actual` is within `relative` of `expected` (and `absolute` near zero), element by element.
@@ -1420,7 +1418,7 @@ fn argmax_lowest_id_tie_break() {
     // The drafted token passes to the step's tokens: the row itself, or through the draft head's ids.
     let draft = sequence.device.scratch.draft().unwrap();
     let ids = upload(&rig.library, &vec![0u8; VOCABULARY * 4]);
-    on_lane(|| ids.copy_from_host(12_345 * 4, &31_337i32.to_ne_bytes())).unwrap();
+    write_buffer(&ids, 12_345 * 4, &31_337i32.to_ne_bytes());
     let pass = SelectedToken;
     for (slot, ids_ptr, expected) in [(2usize, DevicePtr::NULL, 12_345i32), (3, ids.ptr(), 31_337)] {
         let drafting = rig
@@ -1663,7 +1661,7 @@ fn gdn_convolution_matches_the_host_reference_and_carries_the_tail() {
     put(&workspace, BufferSlot::ValueZProjected, 0, &bf16_bytes(&value_z));
     let weight_buffer = upload(&rig.library, &bf16_bytes(&weights));
     let state = sequence.device.gdn.layer(0).unwrap().convolution();
-    on_lane(|| state.copy_from_host(0, &bf16_bytes(&initial))).unwrap();
+    write_buffer(state, 0, &bf16_bytes(&initial));
     let stage = GdnConvolution::new(
         0,
         BufferSlot::QkProjected,
@@ -1789,7 +1787,7 @@ fn recurrence_against_the_host(rig: &Rig, rows: usize) -> (Vec<f32>, Vec<f32>, V
     put(&workspace, BufferSlot::GdnAlpha, 0, &f32_bytes(&alpha));
     put(&workspace, BufferSlot::GdnBeta, 0, &f32_bytes(&beta));
     let state = sequence.device.gdn.layer(0).unwrap().recurrent();
-    on_lane(|| state.copy_from_host(0, &f32_bytes(&initial))).unwrap();
+    write_buffer(state, 0, &f32_bytes(&initial));
     let stage = GdnRecurrence::new(
         0,
         BufferSlot::GdnConvolved,
@@ -1998,7 +1996,7 @@ fn embed_looks_up_the_ids_of_the_input_record_and_passes_step_tokens() {
 
     // Rows that read their ids from slots 2.. of the step's tokens, and the last of them the step's current token.
     let step = [10, 101, 202, 303, 404, 505, 606];
-    on_lane(|| tokens.copy_from_host(0, &id_bytes(&step))).unwrap();
+    write_buffer(tokens, 0, &id_bytes(&step));
     let rows = 3;
     let quantum = rig
         .quantum(QuantumKind::Draft, rows, 0, &workspace, &sequence, &config)

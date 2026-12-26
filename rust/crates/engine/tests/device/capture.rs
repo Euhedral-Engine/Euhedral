@@ -166,7 +166,7 @@ impl Run {
         let ids_bytes: Vec<u8> = (0..131_072u32).flat_map(|row| (row * 2).to_ne_bytes()).collect();
         let ids = {
             let buffer = DeviceBuffer::alloc(&world.library, ids_bytes.len()).unwrap();
-            world.on_owner_host(|| buffer.copy_from_host(0, &ids_bytes)).unwrap();
+            typed::upload_to(&world.table, world.owner(), &buffer, 0, &ids_bytes);
             buffer
         };
         Run {
