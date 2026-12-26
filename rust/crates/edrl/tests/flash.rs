@@ -345,11 +345,16 @@ fn metadata_keys_out_of_order_are_refused() {
 fn an_unknown_version_is_refused_with_a_message_naming_both_readers() {
     let mut image = tiny().image();
     image.bytes[7] = 4;
-    let message = image.open().unwrap_err().to_string();
-    assert!(
-        message.contains("version 4") && message.contains("version 3"),
-        "{message}"
-    );
+    let error = image.open().unwrap_err();
+    assert_eq!(error, EdrlError::UnsupportedVersion { found: 4 });
+    let message = error.to_string();
+    for detail in [
+        "unsupported artifact version 4",
+        "2 for dense",
+        "3 for qwen4_exp or qwen4_moe",
+    ] {
+        assert!(message.contains(detail), "{message}");
+    }
 }
 
 #[test]
