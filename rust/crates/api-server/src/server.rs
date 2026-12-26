@@ -273,9 +273,10 @@ fn kill_on(transport: &impl Transport, admission: &Admission, sink: &Arc<QueueIn
     let admission = admission.clone();
     let sink = sink.clone();
     transport.stop_now(once_or_refused(move |reported| {
-        admission.force(|| {});
         if reported {
-            drop(sink.offer(stopped));
+            admission.force_delivered(move || drop(sink.offer(stopped)));
+        } else {
+            admission.force_delivered(|| {});
         }
     }));
 }

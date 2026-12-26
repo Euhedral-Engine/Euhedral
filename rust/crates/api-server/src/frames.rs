@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use euhedral_core::frames::FrameBox;
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_inference_runtime::OnceFrame;
 
 /// The seed of the next frame's routing hash.
@@ -22,4 +22,50 @@ pub(crate) fn once(work: impl FnOnce() + Send + 'static) -> FrameBox {
             work();
         }
     })
+}
+
+/// Delivers work on a worker or on refusal, and acknowledges delivery from finalization or drop.
+pub(crate) fn delivery(work: impl FnOnce() + Send + 'static, done: impl FnOnce() + Send + 'static) -> FrameBox {
+    let mut header = FrameHeader::new(0);
+    header.randomize_hash(SEEDS.fetch_add(1, Ordering::Relaxed));
+    TypedFrame::new(
+        header,
+        Delivery {
+            work: Some(Box::new(work)),
+            _done: Acknowledge(Some(Box::new(done))),
+        },
+    )
+    .into_box()
+}
+
+struct Delivery {
+    work: Option<Box<dyn FnOnce() + Send>>,
+    _done: Acknowledge,
+}
+
+impl Frame for Delivery {
+    fn execute(&mut self, _: &mut FrameHeader) -> Result<(), FrameError> {
+        if let Some(work) = self.work.take() {
+            work();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if let Some(work) = self.work.take() {
+            work();
+        }
+    }
+}
+
+struct Acknowledge(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for Acknowledge {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done();
+        }
+    }
 }

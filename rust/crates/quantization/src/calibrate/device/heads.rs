@@ -23,7 +23,7 @@ use euhedral_inference_runtime::Handoff;
 
 use super::staging::{HeadMemory, PartReader, read_parts};
 use super::trellis::mtp_tensors;
-use super::{BF16_BYTES, EMBEDDING, FP32_BYTES, Inner, after, gpu_error, run_target, save_manifest};
+use super::{BF16_BYTES, EMBEDDING, FP32_BYTES, Inner, after_or_end, gpu_error, run_target, save_manifest};
 use crate::calibrate::CalibrateError;
 use crate::calibrate::driver::{Then, end, single};
 use crate::calibrate::head_state::{HeadState, MtpBuffers, at_pass_length, drop_resume_file, release_failed};
@@ -130,7 +130,9 @@ pub(super) fn on_main<K, T>(
         Ok((value, marker)) => {
             let cell = single(Box::new(then));
             let done = Arc::clone(&cell);
-            after(inner, marker, &cell, move || end(&done, Ok((value, keep))));
+            after_or_end(&inner.after, marker, &cell, (value, keep), move |ready| {
+                end(&done, Ok(ready))
+            });
         }
     }
 }

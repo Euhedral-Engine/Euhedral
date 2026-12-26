@@ -12,9 +12,15 @@ use euhedral_inference_runtime::{Admission, HostRuntime};
 
 use crate::chain::health_check;
 
-/// What a held frame runs: called with `true` when the marker was reached (or the device was declared dead) and the
-/// frame ran, with `false` when the pool let the frame go unrun. Called exactly once.
-type Work = Box<dyn FnOnce(bool) + Send>;
+/// Why a marker wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    Reached,
+    Dead,
+    Unrun,
+}
+
+type Work = Box<dyn FnOnce(WaitOutcome) + Send>;
 
 /// The marker a piece of work waits behind, and the work.
 pub(crate) struct Held {
@@ -32,8 +38,18 @@ struct Waiting {
 
 impl Frame for Waiting {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some(Held { work, admission, .. }) = self.held.take() {
-            work(true);
+        if let Some(Held {
+            marker,
+            work,
+            admission,
+        }) = self.held.take()
+        {
+            let outcome = if self.lanes.reached(marker) {
+                WaitOutcome::Reached
+            } else {
+                WaitOutcome::Dead
+            };
+            work(outcome);
             drop(admission);
         }
         Ok(())
@@ -58,7 +74,7 @@ impl Deferrable for Waiting {
 impl Drop for Waiting {
     fn drop(&mut self) {
         if let Some(Held { work, admission, .. }) = self.held.take() {
-            work(false);
+            work(WaitOutcome::Unrun);
             drop(admission);
         }
     }
@@ -68,6 +84,7 @@ impl Drop for Waiting {
 pub struct AfterMarker {
     pool: WorkPool<Held, Waiting>,
     host: Arc<HostRuntime>,
+    lanes: Arc<LanePool>,
 }
 
 impl Debug for AfterMarker {
@@ -109,17 +126,24 @@ impl AfterMarker {
             Arc::new(AfterMarker {
                 pool,
                 host: Arc::clone(host),
+                lanes: Arc::clone(lanes),
             })
         })
     }
 
-    /// Runs `work` on a lattice worker once `marker` is reached: with `true` then, and with `false` when it never
-    /// ran: the pool was completed first or does not know the marker's lane, the host takes no more work, or the pool
-    /// refused it at once. Called exactly once either way. Returns false when it was refused at once, after `work`
-    /// was called with `false`.
+    /// Calls `work` once with whether the marker was reached. Returns false for an immediate refusal, which
+    /// calls `work(false)` before returning.
     pub fn after(&self, marker: Marker, work: impl FnOnce(bool) + Send + 'static) -> bool {
+        self.after_outcome(marker, move |outcome| work(outcome == WaitOutcome::Reached))
+    }
+
+    pub(crate) fn after_outcome(&self, marker: Marker, work: impl FnOnce(WaitOutcome) + Send + 'static) -> bool {
+        if !self.lanes.contains_marker(marker) {
+            work(WaitOutcome::Unrun);
+            return false;
+        }
         let Some(admission) = self.host.admit() else {
-            work(false);
+            work(WaitOutcome::Unrun);
             return false;
         };
         let partition = usize::from(marker.lane.0) % self.pool.sources().len();

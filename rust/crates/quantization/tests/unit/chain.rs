@@ -294,7 +294,10 @@ fn a_settle_calls_its_hook_then_waits_then_releases_the_state() {
         move || at.store(clock.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst)
     };
 
-    unsettled.settle_after(stamp(&hook_at), stamp(&wait_at));
+    unsettled.settle_after(stamp(&hook_at), || {
+        stamp(&wait_at)();
+        true
+    });
 
     let (hook, wait, released) = (
         hook_at.load(Ordering::SeqCst),
@@ -338,4 +341,26 @@ fn a_settle_with_nothing_parked_does_not_wait() {
     });
 
     assert_eq!(calls.load(Ordering::SeqCst), 0, "no wait, so no hook");
+}
+
+#[test]
+fn a_missing_retirement_parks_both_chains_until_a_confirmed_settlement() {
+    let mut rig = rig();
+    let drops = Arc::new(AtomicUsize::new(0));
+    rig.parts.as_mut().unwrap().unsettled().refuse_next_arming();
+    let refused = rig.begin(Probe(Arc::clone(&drops)));
+    assert!(matches!(rig.home(&refused), Err(Failure::Device)));
+
+    let missing = rig.begin(Probe(Arc::clone(&drops)));
+    rig.lanes.upgrade().unwrap().declare_dead();
+    assert!(matches!(rig.home(&missing), Err(Failure::Device)));
+    assert_eq!(rig.stages.load(Ordering::SeqCst), 2);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    let unsettled = rig.parts.as_mut().unwrap().unsettled();
+    unsettled.settle_after(|| {}, || false);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    rig.gpu.run_until_idle();
+    unsettled.settle_after(|| {}, || true);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
 }

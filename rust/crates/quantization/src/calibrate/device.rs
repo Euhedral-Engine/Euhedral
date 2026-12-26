@@ -46,6 +46,7 @@ use super::manifest::{HEADS_DIRECTORY, Ledger, MANIFEST_FILE, Manifest, RESUME_F
 use super::plan::{Plan, round_order};
 use super::rounding::{Ended, HEAD_ROWS, Linear, RoundSettings, Services, prewarm, round_all, rounded};
 use super::{CalibrateError, Stages};
+use crate::after::WaitOutcome;
 use crate::checkpoint::CheckpointError;
 use crate::checkpoint::objects::{MTP_OBJECTS, Qwen38Objects};
 use crate::forward::pipeline::device::{ForwardPipeline, HostStates, Parts, PipelineObserver, Request};
@@ -883,27 +884,29 @@ fn save_manifest(inner: &Arc<Inner>) -> impl FnOnce(Vec<u8>, Then<()>) + use<> {
 /// Registers `work` to run on a lattice worker once `marker` is reached on the pipeline's lanes. When the host runtime
 /// refuses the work, or lets it go unrun, the chain ends with the failure through `then`.
 fn after<T: Send + 'static>(inner: &Arc<Inner>, marker: Marker, then: &Once<T>, work: impl FnOnce() + Send + 'static) {
-    after_or_end(&inner.after, marker, then, work);
+    after_or_end(&inner.after, marker, then, (), |()| work());
 }
 
-fn after_or_end<T: Send + 'static>(
+fn after_or_end<T: Send + 'static, K: Send + 'static>(
     after: &AfterMarker,
     marker: Marker,
     then: &Once<T>,
-    work: impl FnOnce() + Send + 'static,
+    keep: K,
+    work: impl FnOnce(K) + Send + 'static,
 ) {
-    let given_up = Arc::clone(then);
-    let refused = Arc::clone(then);
-    let parked = after.after(marker, move |ran| {
-        if ran {
-            work();
-        } else {
-            end(&given_up, Err(unrun()));
+    let failed = Arc::clone(then);
+    after.after_outcome(marker, move |outcome| match outcome {
+        WaitOutcome::Reached => work(keep),
+        WaitOutcome::Dead | WaitOutcome::Unrun => {
+            // The device may still access these values. Never return them to their pools without a fence.
+            forget(keep);
+            let error = match outcome {
+                WaitOutcome::Dead => CalibrateError::Failed("the main lane died before reaching its marker".into()),
+                _ => unrun(),
+            };
+            end(&failed, Err(error));
         }
     });
-    if !parked {
-        end(&refused, Err(unrun()));
-    }
 }
 
 fn unrun() -> CalibrateError {
@@ -949,10 +952,16 @@ fn upload(inner: Arc<Inner>, target: Target, staged: StagedLayer, then: Once<()>
         Ok((weights, marker)) => {
             let next = Arc::clone(&inner);
             let cell = Arc::clone(&then);
-            after(&inner, marker, &cell, move || {
-                drop(staged);
-                observe(next, target, weights, then);
-            });
+            after_or_end(
+                &inner.after,
+                marker,
+                &cell,
+                (staged, weights),
+                move |(staged, weights)| {
+                    drop(staged);
+                    observe(next, target, weights, then);
+                },
+            );
         }
     }
 }
@@ -1028,9 +1037,13 @@ fn complete(inner: Arc<Inner>, target: Target, weights: LayerWeights, set: Hessi
     };
     let next = Arc::clone(&inner);
     let cell = Arc::clone(&then);
-    after(&inner, marker, &cell, move || {
-        round(next, weights, set, decoded, order, then)
-    });
+    after_or_end(
+        &inner.after,
+        marker,
+        &cell,
+        (weights, set, decoded),
+        move |(weights, set, decoded)| round(next, weights, set, decoded, order, then),
+    );
 }
 
 fn round(
@@ -1127,7 +1140,9 @@ fn swap(inner: Arc<Inner>, mut weights: LayerWeights, set: HessianSet<DeviceBuff
         Ok(((), marker)) => {
             let next = Arc::clone(&inner);
             let cell = Arc::clone(&then);
-            after(&inner, marker, &cell, move || write_pass(next, weights, then));
+            after_or_end(&inner.after, marker, &cell, weights, move |weights| {
+                write_pass(next, weights, then)
+            });
         }
     }
 }

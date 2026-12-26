@@ -116,3 +116,18 @@ fn work_still_parked_when_the_pool_is_dropped_is_told_it_never_ran_and_frees_the
     assert!(!reply.wait(HANG).expect("the work was never told"));
     drained(&host);
 }
+
+#[test]
+fn a_marker_from_another_queue_is_refused_even_when_its_lane_matches() {
+    let local = rig();
+    let foreign = rig();
+    assert_eq!(foreign.marker.lane, local.marker.lane);
+    let result = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&result);
+    let accepted = local.after.after(foreign.marker, move |reached| {
+        assert!(!reached);
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(!accepted);
+    assert_eq!(result.load(Ordering::SeqCst), 1);
+}
