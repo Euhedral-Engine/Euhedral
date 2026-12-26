@@ -48,13 +48,31 @@ fn the_architecture_specific_modules_compile_for_the_architecture_specific_targe
 fn an_architecture_specific_module_is_unavailable_without_the_target_and_no_other_is() {
     for module in [Module::Nvfp4Native, Module::TrellisFp8] {
         assert_eq!(
-            module_gate(module, false),
+            module_gate(module, ModuleSet::Complete, false),
             Some(Unavailable::ArchitectureSpecificTarget)
         );
-        assert_eq!(module_gate(module, true), None);
+        assert_eq!(module_gate(module, ModuleSet::Complete, true), None);
     }
     for module in [Module::Gdn, Module::Attention, Module::Trellis] {
-        assert_eq!(module_gate(module, false), None);
+        assert_eq!(module_gate(module, ModuleSet::Complete, false), None);
+    }
+}
+
+#[test]
+fn flash_excludes_only_trellis_modules_and_the_complete_catalog_keeps_them() {
+    let complete = sources();
+    let flash = sources().with_modules(ModuleSet::Flash);
+    for spec in KERNELS {
+        let trellis = matches!(spec.module, Module::Trellis | Module::TrellisFp8);
+        assert_eq!(module_gate(spec.module, complete.modules, true), None);
+        for target in [false, true] {
+            let expected = if trellis {
+                Some(Unavailable::ExcludedModule)
+            } else {
+                module_gate(spec.module, complete.modules, target)
+            };
+            assert_eq!(module_gate(spec.module, flash.modules, target), expected);
+        }
     }
 }
 

@@ -45,7 +45,7 @@ use crate::residency::experts::{
     ExpertError, ExpertLayout, ExpertStore, FilePartPort, FileRecordSource, HostArena, PartPort, RamTier,
 };
 use crate::residency::loader::{self, LoadOutcome, Ring};
-use crate::runtime::{Closing, Core, RuntimeOwner, build};
+use crate::runtime::{Closing, Core, RuntimeOwner, build_flash};
 use crate::startup::{self, read_region};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::sequence::Op;
@@ -308,7 +308,7 @@ pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration
             return (RuntimeOwner::idle(), ready);
         }
     };
-    match build(settings, library, close_timeout) {
+    match build_flash(settings, library, close_timeout) {
         Ok(core) => {
             let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
             begin(core, Arc::clone(&ready), kv_format);
