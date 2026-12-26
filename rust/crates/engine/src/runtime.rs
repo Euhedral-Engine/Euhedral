@@ -6,6 +6,7 @@
 //! model is ready, or with the error that stopped it. The calling thread waits for the latch and for nothing else.
 
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::fmt;
 use std::iter;
 use std::mem::{self, ManuallyDrop};
@@ -414,6 +415,31 @@ impl Core {
         self.device_lanes
             .set(opened)
             .map_err(|_| EngineError::Runtime("the lanes were opened twice".into()))
+    }
+
+    pub(crate) fn static_route_supported(&self) -> bool {
+        use euhedral_inference_cuda::launch::catalog::lookup;
+        use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
+
+        self.library.device().compute_capability == (12, 0)
+            && [
+                Qwen4Kernel::CheckedRoute,
+                Qwen4Kernel::IndirectGateUp,
+                Qwen4Kernel::IndirectDown,
+                Qwen4Kernel::GroupedCalibratedQuantize,
+            ]
+            .into_iter()
+            .all(|kernel| lookup(kernel.symbol()).is_some_and(|id| self.kernels.resolved(id).is_some()))
+    }
+
+    pub(crate) fn fence_static_route(&self) -> Option<euhedral_graph::Marker> {
+        if self.gpu.poisoned().is_some() {
+            return None;
+        }
+        self.lane_table()
+            .submit_ops(self.lane(LaneId(0)), false, |_| Ok::<_, Infallible>(()))
+            .ok()
+            .map(|(_, marker)| marker)
     }
 
     /// The owner's lane: the sequence's reservations and its quanta's input records.

@@ -178,7 +178,7 @@ pub(crate) enum Message {
     /// Some request was cancelled: those waiting here end.
     Sweep,
     /// The cache is closing: `done` is sent when nothing is in flight.
-    Close(Arc<Handoff<()>>),
+    Close(CloseNotice),
 }
 
 /// Why a copy was not submitted, and whether the device may still read its staging slot.
@@ -201,10 +201,15 @@ impl Unsubmitted {
     }
 }
 
+pub(crate) enum CloseNotice {
+    Handoff(Arc<Handoff<()>>),
+    Callback(Box<dyn FnOnce() + Send>),
+}
+
 /// An outcome to tell, or the end of a shutdown.
 pub(crate) enum Finished {
     Told(Reply, Outcome),
-    Idle(Arc<Handoff<()>>),
+    Idle(CloseNotice),
 }
 
 impl Finished {
@@ -212,7 +217,8 @@ impl Finished {
     pub(super) fn deliver(self) {
         match self {
             Finished::Told(reply, outcome) => reply.tell(outcome),
-            Finished::Idle(closed) => closed.send(()),
+            Finished::Idle(CloseNotice::Handoff(closed)) => closed.send(()),
+            Finished::Idle(CloseNotice::Callback(closed)) => closed(),
         }
     }
 }
@@ -293,7 +299,7 @@ pub(crate) struct Owner {
     closed: bool,
     /// Why the owner can no longer serve, once a record panicked.
     poisoned: Option<String>,
-    closing: Vec<Arc<Handoff<()>>>,
+    closing: Vec<CloseNotice>,
 }
 
 impl Owner {
@@ -973,7 +979,7 @@ impl Owner {
 
     /// Closes: requests waiting and loads in flight are ended with [`CacheError::Closed`]; `done` is sent when nothing
     /// is in flight.
-    fn shut(&mut self, done: Arc<Handoff<()>>) {
+    fn shut(&mut self, done: CloseNotice) {
         self.closed = true;
         self.closing.push(done);
         for load in self.loads.values_mut() {

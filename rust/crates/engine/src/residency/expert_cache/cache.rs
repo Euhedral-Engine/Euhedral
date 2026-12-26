@@ -13,7 +13,7 @@ use euhedral_memory::SlotArena;
 
 use super::CacheError;
 use super::host::{CopyLane, DeviceSlots, Frames};
-use super::owner::{Listener, Message, Outcome, Owner, Parts, Reply, Request};
+use super::owner::{CloseNotice, Listener, Message, Outcome, Owner, Parts, Reply, Request};
 use super::source::{Inbox, OwnerSource, TurnPool, TurnSpec};
 use super::stats::{CacheSnapshot, CacheStats};
 use crate::residency::experts::{ExpertError, ExpertId, ExpertStore, RamTierShard};
@@ -218,8 +218,18 @@ impl ExpertCache {
             done.send(());
             return done;
         }
-        self.source.post(Message::Close(Arc::clone(&done)));
+        self.source
+            .post(Message::Close(CloseNotice::Handoff(Arc::clone(&done))));
         done
+    }
+
+    /// Runs cleanup outside the cache owner after closing and settling its loads.
+    pub(crate) fn close_then(&self, done: impl FnOnce() + Send + 'static) {
+        if self.source.is_complete() {
+            done();
+        } else {
+            self.source.post(Message::Close(CloseNotice::Callback(Box::new(done))));
+        }
     }
 
     /// Whether every offered copy has settled with proof that its destination may be freed.

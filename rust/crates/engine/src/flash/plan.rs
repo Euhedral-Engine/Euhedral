@@ -40,6 +40,7 @@ pub enum NodeKind {
     Head,
     /// The router of layer `n`'s MoE block, and the copy of its choice to the host.
     MoeRoute(usize),
+    MoeDeviceRoute(usize),
     /// The shared expert of layer `n`.
     MoeShared(usize),
     /// The grouping of layer `n`'s pairs by expert and the copy of the description to the device (host work, then a copy).
@@ -75,6 +76,7 @@ impl NodeKind {
             NodeKind::FinalMix => "flash final mix",
             NodeKind::Head => "flash head",
             NodeKind::MoeRoute(_) => "flash moe route",
+            NodeKind::MoeDeviceRoute(_) => "flash moe device route",
             NodeKind::MoeShared(_) => "flash moe shared",
             NodeKind::MoePlan(_) => "flash moe plan",
             NodeKind::MoeFetchAll(_) => "flash moe fetch ready",
@@ -112,10 +114,16 @@ pub struct DensePlan {
     nodes: Vec<Node>,
 }
 
+enum MoePlan {
+    Dense,
+    Host { width: u32, grouped: bool },
+    Device,
+}
+
 impl DensePlan {
     /// The plan of `config`'s layers. The embedding of n-grams runs at the one layer `config.ple.layers` names; a configuration that names more is refused with the layers.
     pub fn from_config(config: &FlashConfig) -> Result<Self, FlashError> {
-        Self::build(config, None, false)
+        Self::build(config, MoePlan::Dense)
     }
 
     /// The plan of `config`'s layers with the MoE nodes of each layer, whose blocks name at most `width` experts.
@@ -123,7 +131,7 @@ impl DensePlan {
         if width == 0 {
             return Err(FlashError::refused("dense plan", "a MoE block of 0 experts".to_owned()));
         }
-        Self::build(config, Some(width), false)
+        Self::build(config, MoePlan::Host { width, grouped: false })
     }
 
     pub(super) fn with_grouped_moe(config: &FlashConfig, width: u32) -> Result<Self, FlashError> {
@@ -133,7 +141,7 @@ impl DensePlan {
                 format!("invalid grouped MoE width {width}"),
             ));
         }
-        Self::build(config, Some(width), true)
+        Self::build(config, MoePlan::Host { width, grouped: true })
     }
 
     pub(super) fn with_verification_moe(config: &FlashConfig, width: u32) -> Result<Self, FlashError> {
@@ -143,10 +151,14 @@ impl DensePlan {
                 format!("invalid verifier expert width {width}"),
             ));
         }
-        Self::build(config, Some(width), true)
+        Self::build(config, MoePlan::Host { width, grouped: true })
     }
 
-    fn build(config: &FlashConfig, moe_width: Option<u32>, grouped: bool) -> Result<Self, FlashError> {
+    pub(super) fn with_device_routing(config: &FlashConfig) -> Result<Self, FlashError> {
+        Self::build(config, MoePlan::Device)
+    }
+
+    fn build(config: &FlashConfig, routing: MoePlan) -> Result<Self, FlashError> {
         let layers = config.text.num_layers as usize;
         if layers == 0 {
             return Err(FlashError::refused("dense plan", "a model of 0 layers".to_owned()));
@@ -169,7 +181,11 @@ impl DensePlan {
             }
         };
         // The embedding, the final mix and the head; per layer a block and an end injection, and the MoE nodes.
-        let moe = moe_width.map_or(0, |width| 4 + 2 * u64::from(width) + 2 * u64::from(grouped));
+        let moe = match routing {
+            MoePlan::Dense => 0,
+            MoePlan::Host { width, grouped } => 4 + 2 * u64::from(width) + 2 * u64::from(grouped),
+            MoePlan::Device => 3,
+        };
         let ple = if ple_layer.is_some() { PARTS as u64 + 2 } else { 0 };
         let count = (layers as u64).saturating_mul(2 + moe).saturating_add(3 + ple);
         if count > MAX_NODES as u64 {
@@ -197,9 +213,18 @@ impl DensePlan {
             }
             nodes.push(Node::new(NodeKind::Block(layer), vec![last]));
             last = nodes.len() - 1;
-            if let Some(width) = moe_width {
-                last = Self::push_moe(&mut nodes, layer, last, width, grouped);
-            }
+            last = match routing {
+                MoePlan::Dense => last,
+                MoePlan::Host { width, grouped } => Self::push_moe(&mut nodes, layer, last, width, grouped),
+                MoePlan::Device => {
+                    nodes.push(Node::new(NodeKind::MoeDeviceRoute(layer), vec![last]));
+                    let route = nodes.len() - 1;
+                    nodes.push(Node::new(NodeKind::MoeShared(layer), vec![last]));
+                    let shared = nodes.len() - 1;
+                    nodes.push(Node::new(NodeKind::MoeFinish(layer), vec![shared, route]));
+                    nodes.len() - 1
+                }
+            };
             nodes.push(Node::new(NodeKind::End(layer), vec![last]));
             last = nodes.len() - 1;
         }

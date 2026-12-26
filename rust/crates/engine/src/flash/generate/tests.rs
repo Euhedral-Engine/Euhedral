@@ -245,6 +245,7 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
         vec![Step {
             tokens: vec![1, 2],
             score: Score::None,
+            prefill: true,
             fresh: true,
         }]
     );
@@ -258,6 +259,7 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
         Step {
             tokens: vec![3, 4],
             score: Score::None,
+            prefill: true,
             fresh: false,
         }
     );
@@ -266,6 +268,7 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
         Step {
             tokens: vec![5],
             score: Score::Device,
+            prefill: true,
             fresh: false,
         }
     );
@@ -299,6 +302,7 @@ fn decode_feeds_the_previous_token_and_the_budget_ends_it() {
         Step {
             tokens: vec![3],
             score: Score::Device,
+            prefill: false,
             fresh: false,
         }
     );
@@ -307,6 +311,7 @@ fn decode_feeds_the_previous_token_and_the_budget_ends_it() {
         Step {
             tokens: vec![4],
             score: Score::Device,
+            prefill: false,
             fresh: false,
         }
     );

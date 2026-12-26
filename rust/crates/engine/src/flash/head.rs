@@ -226,6 +226,14 @@ impl Launch<FlashQuantum> for HeadStage {
             source,
             bytes,
         });
+        if let Some(bank) = quantum.static_route {
+            list.push(Op::Readback {
+                destination: quantum.moe_block().staging().descriptor(),
+                offset: 0,
+                source: bank.table.offset(super::static_bank::UPLOAD_BYTES as u64),
+                bytes: super::static_bank::STATUS_BYTES,
+            });
+        }
         queue_all(&list, kernels).map_err(fatal)
     }
 }

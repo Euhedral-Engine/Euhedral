@@ -43,6 +43,7 @@ pub mod quantum;
 pub mod serve;
 pub mod start;
 pub mod startup;
+pub mod static_bank;
 pub mod step;
 
 pub use euhedral_inference_cuda::flash_error::FlashError;

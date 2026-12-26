@@ -81,6 +81,29 @@ impl Launch<FlashQuantum> for MoeRoute {
     }
 }
 
+/// Routes and applies the immutable calibrated bank without publishing a host route.
+#[derive(Debug)]
+pub(crate) struct MoeDeviceRoute(pub Arc<MoeLayer>);
+
+impl Launch<FlashQuantum> for MoeDeviceRoute {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
+        quantum.rows == 0
+    }
+
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        if rows_of(quantum, &self.0)? != 1 {
+            return Err(fatal("device expert routing requires one row"));
+        }
+        let bank = quantum
+            .static_route
+            .ok_or_else(|| fatal("missing device expert bank"))?;
+        let [logits, router] = self.0.route_launches(1, kernels.exact_numerics()).map_err(fatal)?;
+        let route = self.0.static_ops(bank).map_err(fatal)?;
+        queue_all(&[Op::Launch(logits), Op::Launch(router)], kernels).map_err(fatal)?;
+        queue_all(&route, kernels).map_err(fatal)
+    }
+}
+
 /// The shared expert, beside the routed ones.
 #[derive(Debug)]
 pub struct MoeShared {
@@ -163,13 +186,17 @@ impl Launch<FlashQuantum> for MoeFinish {
 
     fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
-        let pairs = quantum.moe_block().plan().pairs();
+        let pairs = if quantum.static_route.is_some() {
+            8
+        } else {
+            quantum.moe_block().plan().pairs()
+        };
         let ops = self.layer.finish_ops(rows, pairs).map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
     }
 }
 
-eager!(MoeRoute, MoeShared, MoeFinish);
+eager!(MoeRoute, MoeDeviceRoute, MoeShared, MoeFinish);
 
 #[cfg(test)]
 mod tests;

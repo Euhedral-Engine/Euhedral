@@ -66,6 +66,7 @@ rust_library(
         "//rust/crates/model:euhedral_inference_model",
         "//rust/crates/runtime:euhedral_inference_runtime",
         "//rust/crates/settings:euhedral_inference_settings",
+        "@e//:crc32fast",
         "@e//:log",
         "@e//:smallvec",
         "@e//:thiserror",

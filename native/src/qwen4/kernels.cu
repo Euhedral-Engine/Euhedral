@@ -12,3 +12,4 @@
 #include "qwen4/moe.cuh"
 #include "qwen4/experts.cuh"
 #include "qwen4/calibrated_experts.cuh"
+#include "qwen4/static_route.cuh"

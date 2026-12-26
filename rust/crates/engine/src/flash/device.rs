@@ -18,6 +18,7 @@ use std::convert::Infallible;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::mem::{forget, size_of};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use euhedral_gpu::Gpu;
@@ -185,6 +186,7 @@ impl Debug for VerificationSeat {
 pub struct DeviceStepper {
     core: Arc<Core>,
     step: FlashStep,
+    static_route: Option<super::static_bank::BankView>,
     state: SequenceState,
     workspace: Arc<Workspace>,
     config: Arc<ModelConfig>,
@@ -315,6 +317,14 @@ impl DeviceStepper {
             retiring.post_from_frame(Message::Retired(retired(&quantum, &outcome)));
         })
         .map_err(refuse("the step"))?;
+        let static_route = model.static_bank_view();
+        if static_route.is_some() {
+            let retiring = Arc::clone(address);
+            step.install_static_route(config, &seat, LaneId(0), &stages, move |quantum, outcome| {
+                retiring.post_from_frame(Message::Retired(retired(&quantum, &outcome)));
+            })
+            .map_err(refuse("the device routing graph"))?;
+        }
         let verifier = if let Some(verification) = verification {
             let heads = config.gdn.num_value_heads;
             let required = Checkpoint::bytes(&spec, heads) + 2 * size_of::<u64>() as u64;
@@ -351,6 +361,7 @@ impl DeviceStepper {
         let stepper = Self {
             core,
             step,
+            static_route,
             state,
             workspace,
             config: carrier,
@@ -386,6 +397,11 @@ impl DeviceStepper {
         verification: Option<(Arc<Selection>, Arc<Checkpoint>)>,
     ) -> Result<u64, String> {
         let rows = u32::try_from(step.tokens.len()).map_err(|_| "a chunk of too many rows".to_owned())?;
+        let static_route = if device_route_eligible(step, verification.is_some()) {
+            self.static_route
+        } else {
+            None
+        };
         let bucket = self.buckets.bucket_for(rows).map_err(|error| error.to_string())?;
         let layout = self
             .layouts
@@ -438,6 +454,17 @@ impl DeviceStepper {
                 .map_err(|error| error.to_string())?;
                 prepared = Some(quantum);
                 let quantum = prepared.as_mut().ok_or("missing prepared Flash quantum")?;
+                quantum.static_route = static_route;
+                if static_route.is_some() {
+                    for word in 0..super::static_bank::LAYERS {
+                        quantum
+                            .moe_block()
+                            .staging()
+                            .descriptor()
+                            .word(word)
+                            .store(u32::MAX, Ordering::Relaxed);
+                    }
+                }
                 quantum.prepare(&core.pool, lane).map_err(|error| error.to_string())?;
                 let mut freed = Ok(());
                 core.released.drain(|buffer| {
@@ -584,6 +611,7 @@ impl DeviceStepper {
         let step = Step {
             tokens: vec![anchor, proposed],
             score: Score::Device,
+            prefill: false,
             fresh: false,
         };
         let id = self.launch(&step, cancel, Some(staging))?;
@@ -747,14 +775,36 @@ impl DeviceStepper {
     }
 }
 
+fn device_route_eligible(step: &Step, verification: bool) -> bool {
+    !verification && !step.prefill && !step.fresh && step.tokens.len() == 1 && step.score != Score::None
+}
+
+fn route_failure(read: impl Fn(usize) -> u32) -> Result<(), String> {
+    for layer in 0..super::static_bank::LAYERS {
+        let status = read(layer);
+        if status != 0 {
+            return Err(format!(
+                "device expert routing refused layer {layer} with status {status}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What a quantum's retirement tells the owner: the context after its rows, or why it did not complete.
 fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Retired {
     let result = match conclude(outcome, false) {
-        Outcome::Completed => quantum
-            .ple_rows()
-            .next_context()
-            .map(Box::from)
-            .ok_or_else(|| "the quantum retired without the context after its rows".to_owned()),
+        Outcome::Completed => (|| {
+            if quantum.static_route.is_some() {
+                let status = quantum.moe_block().staging().descriptor();
+                route_failure(|layer| status.word(layer).load(Ordering::Acquire))?;
+            }
+            quantum
+                .ple_rows()
+                .next_context()
+                .map(Box::from)
+                .ok_or_else(|| "the quantum retired without the context after its rows".to_owned())
+        })(),
         Outcome::Cancelled => Err("the quantum was cancelled".to_owned()),
         Outcome::Failed(why) => Err(why),
     };
@@ -869,3 +919,7 @@ impl Stepper for DeviceStepper {
 #[cfg(test)]
 #[path = "../../tests/unit/flash/device_retirement.rs"]
 mod retirement_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/static_graph.rs"]
+mod static_graph_tests;

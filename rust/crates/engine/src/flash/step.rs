@@ -160,6 +160,7 @@ impl Buckets {
 enum GraphIndex {
     Ordinary(usize),
     Verification,
+    Static,
 }
 
 fn graph_index(buckets: &Buckets, rows: usize, verification: bool) -> Result<GraphIndex, FlashError> {
@@ -231,6 +232,7 @@ pub struct FlashStep {
     buckets: Buckets,
     graphs: Vec<BucketGraph>,
     verifier: Option<BucketGraph>,
+    static_route: Option<BucketGraph>,
 }
 
 impl fmt::Debug for BucketGraph {
@@ -271,6 +273,7 @@ impl FlashStep {
             buckets,
             graphs,
             verifier: None,
+            static_route: None,
         })
     }
 
@@ -288,6 +291,19 @@ impl FlashStep {
         }
         let (bucket, plan) = self.buckets.verification_plan(config)?;
         self.verifier = Some(Self::build_graph(&plan, bucket, seat, home, source, Arc::new(retire))?);
+        Ok(())
+    }
+
+    pub(super) fn install_static_route(
+        &mut self,
+        config: &FlashConfig,
+        seat: &GraphSeat,
+        home: LaneId,
+        source: &dyn NodeStages,
+        retire: impl Fn(FlashQuantum, QuantumOutcome) + Send + Sync + 'static,
+    ) -> Result<(), StepError> {
+        let plan = DensePlan::with_device_routing(config)?;
+        self.static_route = Some(Self::build_graph(&plan, 1, seat, home, source, Arc::new(retire))?);
         Ok(())
     }
 
@@ -321,6 +337,7 @@ impl FlashStep {
         self.graphs
             .iter()
             .chain(self.verifier.iter())
+            .chain(self.static_route.iter())
             .map(|entry| Arc::clone(&entry.graph) as Arc<dyn Drains>)
             .collect()
     }
@@ -328,10 +345,16 @@ impl FlashStep {
     /// Starts `quantum`, whose input record the owner has prepared, on the graph of its bucket, behind `after` (the
     /// quantum before it on the workspace, until it retires).
     pub fn start(&self, quantum: FlashQuantum, after: &[&Started]) -> Result<Started, (StepError, Box<FlashQuantum>)> {
-        let entry = graph_index(&self.buckets, quantum.rows(), quantum.verifies()).and_then(|index| {
+        let index = if quantum.static_route.is_some() && quantum.rows() == 1 && !quantum.verifies() {
+            Ok(GraphIndex::Static)
+        } else {
+            graph_index(&self.buckets, quantum.rows(), quantum.verifies())
+        };
+        let entry = index.and_then(|index| {
             match index {
                 GraphIndex::Ordinary(index) => self.graphs.get(index),
                 GraphIndex::Verification => self.verifier.as_ref(),
+                GraphIndex::Static => self.static_route.as_ref(),
             }
             .ok_or_else(|| {
                 FlashError::refused(

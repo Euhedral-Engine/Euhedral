@@ -15,6 +15,7 @@ use super::source::ExpertSource;
 use crate::flash::FlashError;
 use crate::flash::load::FixedLinear;
 use crate::flash::ops::linear_bf16;
+use crate::flash::static_bank::BankView;
 use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes};
@@ -588,3 +589,86 @@ impl MoeLayer {
 
 #[cfg(test)]
 mod tests;
+
+impl MoeLayer {
+    pub(super) fn static_ops(&self, route: BankView) -> Result<OpList<'static>, FlashError> {
+        use crate::flash::static_bank::{ADDRESS_BYTES, EXPERTS, LAYERS, RECORD_BYTES, RECORDS, UPLOAD_BYTES};
+        use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel as K;
+        use euhedral_inference_cuda::shapes::KernelArguments as Args;
+        let Some(c) = self.shape.calibrated else {
+            return Err(FlashError::refused(LAYER, "static calibration unavailable"));
+        };
+        let g = self.shape.geometry;
+        let l = self.shape.layout;
+        if g.hidden() != 2048
+            || g.inter() != 512
+            || g.gate_up_offset() != 0
+            || g.down_offset() != 1179904
+            || l.bytes() != 304
+            || l.max_pairs() != 8
+            || l.top_k() != 8
+            || l.experts() != 256
+            || c.scratch_per_pair != 2176
+            || self.index() as usize >= LAYERS
+        {
+            return Err(FlashError::refused(LAYER, "unsupported static geometry"));
+        }
+        let s = &self.scratch;
+        let (ids, weights) = self.router_outputs();
+        let slot = s.descriptor;
+        let pairs = slot.offset(l.pairs_offset() as u64);
+        let status = route.table.offset(UPLOAD_BYTES as u64 + 4 * u64::from(self.index()));
+        let [gate, down] = c.scale_bits.map(f32::from_bits);
+        let build = K::CheckedRoute.launch(
+            [1, 1, 1],
+            [32, 1, 1],
+            Args::new()
+                .pointer(ids)
+                .pointer(weights)
+                .pointer(route.table.offset(u64::from(self.index()) * EXPERTS as u64 * 8))
+                .pointer(route.table.offset(ADDRESS_BYTES as u64))
+                .int64(route.arena)
+                .int64(RECORDS as u64 * RECORD_BYTES)
+                .int32(self.index())
+                .int32(u32::from(self.index() == 0))
+                .pointer(slot)
+                .pointer(status),
+        );
+        let scratch = s.calibrated;
+        let act = scratch.offset(1152);
+        let pack = |src, stride, k, scale| {
+            K::GroupedCalibratedQuantize.launch(
+                [8, 1, 1],
+                [128, 1, 1],
+                Args::new()
+                    .pointer(src)
+                    .pointer(scratch)
+                    .int32(stride)
+                    .int32(2176)
+                    .int32(k)
+                    .float32(scale),
+            )
+        };
+        let project = |op: K, dest, columns, scale| {
+            op.launch(
+                [columns, 8, 1],
+                [128, 1, 1],
+                Args::new()
+                    .pointer(scratch)
+                    .pointer(dest)
+                    .float32(scale)
+                    .pointer(slot)
+                    .pointer(status),
+            )
+        };
+        Ok(smallvec![
+            Op::Launch(build),
+            Op::Launch(ops::expert_gather(pairs, self.regions.mixed, s.gathered, 8, g)?),
+            Op::Launch(pack(s.gathered, 2048, 2048, gate)),
+            Op::Launch(project(K::IndirectGateUp, act, 128, gate)),
+            Op::Launch(pack(act, 1088, 512, down)),
+            Op::Launch(project(K::IndirectDown, s.experts, 512, down)),
+            Op::Launch(ops::expert_weight(pairs, s.experts, 8, g)?),
+        ])
+    }
+}

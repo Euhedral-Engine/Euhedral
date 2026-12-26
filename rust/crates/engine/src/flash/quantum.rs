@@ -104,6 +104,7 @@ pub(crate) fn check_upload(uploaded: bool, recorded: bool) -> Result<(), StageEr
 /// One chunk of a Flash-Next sequence, as its stages see it.
 #[derive(Debug)]
 pub struct FlashQuantum {
+    pub(super) static_route: Option<super::static_bank::BankView>,
     id: u64,
     pub(crate) rows: usize,
     workspace: Arc<Workspace>,
@@ -173,6 +174,7 @@ impl FlashQuantum {
             Scoring::Host(readback) => (None, Some(readback), None),
         };
         Ok(Self {
+            static_route: None,
             id: next_quantum_id(),
             rows,
             workspace,
