@@ -41,6 +41,8 @@ pub const DEFAULT_COMPILE_STACK_BYTES: usize = 256 << 20;
 /// Why a kernel cannot be launched at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unavailable {
+    /// The selected catalog excludes the module.
+    ExcludedModule,
     /// The module compiles only for the architecture-specific target, which this device or the bundled compiler does not have.
     ArchitectureSpecificTarget,
     /// The device refused the dynamic shared memory the kernel's launches need; the reason.
@@ -54,6 +56,7 @@ pub enum Unavailable {
 impl fmt::Display for Unavailable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Unavailable::ExcludedModule => "excluded by the selected kernel catalog",
             Unavailable::ArchitectureSpecificTarget => "needs the architecture-specific compile target (sm_XYa)",
             Unavailable::Compile { module, log } => {
                 return write!(formatter, "module {module} does not compile: {log}");
@@ -282,6 +285,15 @@ pub enum LoadError {
     Gpu(#[from] GpuError),
 }
 
+/// CUDA modules required by a startup path.
+#[derive(Clone, Copy, Debug)]
+pub enum ModuleSet {
+    /// The complete catalog, subject to device architecture support.
+    Complete,
+    /// The Flash engine skips Trellis, grouped Q3/Q4/Q5, and drafter modules.
+    Flash,
+}
+
 /// Where the kernel sources and the compiler are.
 #[derive(Clone, Debug)]
 pub struct KernelSources {
@@ -291,6 +303,7 @@ pub struct KernelSources {
     cache_dir: Option<PathBuf>,
     compile_stack: usize,
     dispatch: Dispatch,
+    modules: ModuleSet,
     /// The digest of the installed tree's manifest (every source and header), which names the cache directory.
     manifest: Option<u64>,
     /// Prebuilt images that [`load`] uses in place of compiling, once it has checked them.
@@ -315,6 +328,7 @@ impl KernelSources {
             cache_dir: None,
             compile_stack: DEFAULT_COMPILE_STACK_BYTES,
             dispatch,
+            modules: ModuleSet::Complete,
             manifest: manifest_digest(product),
             images: None,
         }
@@ -330,9 +344,17 @@ impl KernelSources {
             cache_dir: None,
             compile_stack: DEFAULT_COMPILE_STACK_BYTES,
             dispatch,
+            modules: ModuleSet::Complete,
             manifest,
             images: None,
         }
+    }
+
+    /// Selects the source modules required by the calling engine. Prebuilt images use the complete catalog.
+    #[must_use]
+    pub fn with_modules(mut self, modules: ModuleSet) -> Self {
+        self.modules = modules;
+        self
     }
 
     /// Loads `images` in place of compiling the sources: [`load`] refuses them unless they were compiled from these
@@ -586,7 +608,7 @@ pub fn load(gpu: &Arc<CudaGpu>, sources: &KernelSources) -> Result<KernelTable, 
     // The architecture-specific modules need a compute capability 12.x device (block-scaled FP4 `mma.sync`) and a compiler
     // that lists its `sm_XYa` target; without either only those modules are unavailable, as in the native loader.
     let architecture_target = gpu.arch().0 == 12 && nvrtc.arch_specific_target_for(gpu.arch()).is_ok();
-    let (modules, timings) = compile_all(gpu, sources, architecture_target, None)?;
+    let (modules, timings) = compile_all(gpu, sources, architecture_target, sources.modules, None)?;
     resolve(gpu, sources, modules, timings, architecture_target)
 }
 
@@ -604,12 +626,22 @@ fn load_images(
         compiler: bundled_version(bundled).ok_or(ImageError::CompilerUnknown)?,
         target: target_name(gpu.arch()),
     };
+    let selection = verify_image_modules(images, &expected, architecture_target)?;
+    let (modules, timings) = compile_all(gpu, sources, architecture_target, selection, Some(images))?;
+    resolve(gpu, sources, modules, timings, architecture_target)
+}
+
+fn verify_image_modules(
+    images: &KernelImages,
+    expected: &Expected,
+    architecture_target: bool,
+) -> Result<ModuleSet, ImageError> {
+    let selection = ModuleSet::Complete;
     let needed = modules()
         .into_iter()
-        .filter(|module| module_gate(*module, architecture_target).is_none());
-    images.verify(&expected, needed.map(Module::root))?;
-    let (modules, timings) = compile_all(gpu, sources, architecture_target, Some(images))?;
-    resolve(gpu, sources, modules, timings, architecture_target)
+        .filter(|module| module_gate(*module, selection, architecture_target).is_none());
+    images.verify(expected, needed.map(Module::root))?;
+    Ok(selection)
 }
 
 /// The table of the catalog's kernels in `modules`.
@@ -668,8 +700,16 @@ fn lookup_failure(error: GpuError) -> Result<Unavailable, LoadError> {
     }
 }
 
-/// Why `module` cannot be built on this device, when it cannot.
-fn module_gate(module: Module, architecture_target: bool) -> Option<Unavailable> {
+/// Why this engine cannot use the module on this device.
+fn module_gate(module: Module, modules: ModuleSet, architecture_target: bool) -> Option<Unavailable> {
+    if matches!(modules, ModuleSet::Flash)
+        && matches!(
+            module,
+            Module::Trellis | Module::TrellisFp8 | Module::Q3 | Module::Q45 | Module::Q3Mx | Module::Dflash
+        )
+    {
+        return Some(Unavailable::ExcludedModule);
+    }
     (module.architecture_specific() && !architecture_target).then_some(Unavailable::ArchitectureSpecificTarget)
 }
 
@@ -680,6 +720,7 @@ fn compile_all(
     gpu: &Arc<CudaGpu>,
     sources: &KernelSources,
     architecture_target: bool,
+    selection: ModuleSet,
     images: Option<&KernelImages>,
 ) -> Result<Compilations, LoadError> {
     on_compile_stack(sources.compile_stack, || -> Result<Compilations, LoadError> {
@@ -690,7 +731,7 @@ fn compile_all(
                 continue;
             }
             let started = Instant::now();
-            let compiled = compile(gpu, sources, spec.module, architecture_target, images)?;
+            let compiled = compile(gpu, sources, spec.module, selection, architecture_target, images)?;
             if matches!(compiled, Compiled::Module(_)) {
                 timings.push(ModuleTiming {
                     module: spec.module,
@@ -738,10 +779,11 @@ fn compile(
     gpu: &Arc<CudaGpu>,
     sources: &KernelSources,
     module: Module,
+    selection: ModuleSet,
     architecture_target: bool,
     images: Option<&KernelImages>,
 ) -> Result<Compiled, LoadError> {
-    if let Some(reason) = module_gate(module, architecture_target) {
+    if let Some(reason) = module_gate(module, selection, architecture_target) {
         return Ok(Compiled::Unavailable(reason));
     }
     if let Some(images) = images {
