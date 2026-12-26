@@ -30,11 +30,11 @@ workspace. The n-gram ID stage uses quantum-private state. Its parallel gathers 
 
 A mailbox claim gives the cache owner exclusive access to its device-slot and host-tier bookkeeping. Requests, lease releases, read completions, submissions, and retirements post messages to that owner. A request waits there when its required slot, staging buffer, or read allowance is unavailable. A change to that resource makes the waiting work eligible for another attempt.
 
-On a miss the cache reserves the resources for the load. File reads can fan out into parts and join when every part settles. A host-tier hit copies the record from RAM into staging. After the load's source data is ready, the cache offers the copy frame. The lease can be delivered once the copy is submitted, with its marker attached. Expert compute waits on that marker on the device. A confirmed copy retirement returns the pinned staging buffer. Each expert stage releases its lease with a marker that a subsequent refill must follow.
+On a miss the cache reserves the resources for the load. File reads can fan out into parts and join when every part settles. A host-tier hit copies the record from RAM into staging. After the load's source data is ready, the cache offers the copy frame. The lease can be delivered once the copy is submitted, with its marker attached. Expert compute waits on that marker on the device. A confirmed copy retirement returns the pinned staging buffer. After successful submission, the expert stage releases its lease with a marker that a subsequent refill must follow. A stopped stage can release an unused lease immediately. A retry retains the lease for its next attempt. If submission fails or unwinds after it may have queued device reads, the quantum holds the lease for retirement.
 
 ## Cancellation and shutdown
 
-Cancellation stops further work for the request and lets submitted device work retire. The sequence owner discards the cancelled quantum's rows and releases its request at settlement. An expert copy already submitted can still hold both source and destination after a failed or cancelled request.
+Cancellation stops further work for the request and lets submitted device work retire. The sequence owner discards the canceled quantum's rows and releases its request at settlement. An expert copy already submitted can still hold both source and destination after a failed or canceled request.
 
 Graceful shutdown waits for the generation and expert cache before closing the host runtime. Forced shutdown can end host progress first. The model stays allocated when its generation or cache still has work in flight or an expert copy cannot be confirmed. See [shared shutdown](../architecture/08-concurrency-and-ownership.md#shutdown).
 

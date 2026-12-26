@@ -103,8 +103,8 @@ the slot and its readers for each requested expert. Replacement is shard-local S
 stays protected.
 
 A resident hit grants a lease. A miss reserves a slot and starts a load. The cache can grant the lease after copy
-submission with a marker that the compute stream waits on. A lease release carries the expert stage's last-use
-marker so the next refill follows those reads on the device. A request without resources waits for the owner to
+submission with a marker that the compute stream waits on. After a successful expert submission, the lease's
+release carries its last-use marker so the next refill follows those reads on the device. A request without resources waits for the owner to
 observe their release.
 
 The cache stops accepting new requests on close and settles its outstanding loads. Engine shutdown also needs proof

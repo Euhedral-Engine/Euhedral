@@ -105,8 +105,8 @@ The combine stage follows the shared expert and all routed branches. It accumula
 in ascending expert order.
 
 A fetch receives a lease when the expert is resident or when its copy has been submitted with a marker. The compute
-stream waits for that marker when present. The expert stage releases the lease with its own last-use marker so a
-refill on the copy stream follows those reads on the device. See [Flash-Next on the lattice](FLASH_NEXT_LATTICE.md).
+stream waits for that marker when present. After successful submission, the expert stage releases the lease with its last-use marker so a refill on the
+copy stream follows those reads on the device. See [Flash-Next on the lattice](FLASH_NEXT_LATTICE.md).
 
 **Exactness.** The expert kernels read NVFP4 weights in place and take BF16 activations at every row count (no FP4 activation
 quantization): the bits of a (token, expert) pair depend only on the token's own activations, never on how many other tokens
@@ -125,7 +125,7 @@ an unconstrained greedy token, or the engine can copy the logits to the host for
 
 **Sequence state** holds the GDN recurrent and convolution history, attention KV and indexer pages, layer embedding
 history, n-gram context, and position. The expert cache belongs to the model. A successful quantum publishes its
-rows at retirement. The sequence owner discards the pending rows of a cancelled or failed quantum.
+rows at retirement. The sequence owner discards the pending rows of a canceled or failed quantum.
 
 **Prefill** divides the prompt into chunks sized by the residency plan. GDN consumes the chunk's rows in order,
 attention selects keys for each row, and the MoE plan groups routed pairs across the chunk. **Decode** advances the

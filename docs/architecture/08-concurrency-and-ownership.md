@@ -34,7 +34,7 @@ The first graceful engine teardown caller owns the deadline. Later callers wait 
 
 Shutdown keeps storage that can still be accessed by an unconfirmed operation. A pending disk read can still write into the host window. A submitted disk or expert copy needs confirmed retirement before the engine can release the affected storage. A device fault can wake a waiter to settle failure without proving that those buffers are safe to free.
 
-The server's forced stop waits for transport cleanup before interrupting admission. Its acknowledgment follows delivery of interruptions to entries, which latch the cut and post it to their owners. A generation can still hold its slot while launch finishes and cancellation reaches the backend.
+The server's forced stop interrupts admission when the transport reports cleanup. If the transport drops its report unrun, admission is still interrupted and the stop acknowledgment is withheld. A delivered acknowledgment confirms transport cleanup and delivery of interruptions to the entries. A generation can still hold its slot while launch finishes and cancellation reaches the backend.
 
 ## Implementation anchors
 

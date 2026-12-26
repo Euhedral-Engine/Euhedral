@@ -38,7 +38,7 @@ Each resource lives as long as its natural owner, so the token boundary neither 
   together. Teardown releases storage only after the device and any disk reads that can access it have settled.
 - A sampling quantum's final logits row is copied to pinned host memory by a copy the logits stage queues on its own lane
   right after the LM head, so the quantum's single retirement boundary proves the row complete; the CPU reads it only after a
-  successful outcome. A greedy request selects on the device instead (see [Measured behavior](#measured-behavior)).
+  successful outcome. A greedy request selects on the device when it has no constraint or hidden-row delivery.
 - Pinned staging for uploads (token ids, KV page tables) comes from the engine's pinned pool and stays owned by the quantum
   that queued the copy until it retires.
 - Persistent sequence state (`SequenceState`: attention KV pages, page tables, GDN state, decode scratch) belongs to the
@@ -90,8 +90,8 @@ flowchart TB
     Offered[Frame offered or checked out] --> Live{Live when taken?}
     Live -->|Yes| Body[Execute and record result]
     Live -->|No| Final[do_finally]
-    Body -->|Returned| Final
-    Body -->|Frame error or unwinding panic| Error[do_finally_with_error]
+    Body -->|Success or cancellation| Final
+    Body -->|Other frame error or unwinding panic| Error[do_finally_with_error]
     Offered -->|Refused or discarded| Abandon[Settle unrun work]
     Final -->|Result permits progress| Next[Release edges, advance, or park]
     Next -->|Successor eligible or wait ends| Offered
