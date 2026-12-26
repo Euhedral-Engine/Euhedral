@@ -232,9 +232,8 @@ enum NgramCodec {
     Fp8 { scale: f32 },
 }
 
-/// The n-gram table: shards of `shard_rows` rows each (the last may hold fewer), every shard laid out as
-/// [`NgramLayout`] describes and carrying its own global scale. Reads are shared; a read of a file shard waits for the
-/// page cache as a read of a mapped page does.
+/// The n-gram table consists of contiguous shards of `shard_rows` rows each. The last shard may hold fewer.
+/// NVFP4 shards use [`NgramLayout`] and carry independent globals. FP8 shards are raw rows with one table scale.
 #[derive(Debug)]
 pub struct NgramRows {
     shards: Box<[Arc<dyn ShardBytes>]>,

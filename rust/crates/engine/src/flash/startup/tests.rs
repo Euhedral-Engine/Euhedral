@@ -342,3 +342,7 @@ fn a_kept_model_counts_its_bytes_again_and_a_freed_one_stays_at_zero() {
 
 #[path = "../../../tests/unit/flash/expert_retention.rs"]
 mod expert_retention;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/flash/startup_qwen4.rs"]
+mod startup_qwen4;

@@ -307,3 +307,7 @@ fn a_quantum_the_apply_cannot_serve_is_refused_before_any_upload() {
     // Ids of three rows, none of whose parts were gathered.
     assert!(message(3, &ids_for(3)).contains("part 0 of the n-gram gather never arrived"));
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/flash/ple/fp8_apply.rs"]
+mod fp8_apply;

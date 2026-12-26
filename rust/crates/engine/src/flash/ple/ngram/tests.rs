@@ -336,3 +336,7 @@ fn a_part_published_twice_keeps_the_first_and_hands_back_the_second() {
     let (error, _) = slots.publish(2, "late").unwrap_err();
     assert_eq!(error, PublishError::OutOfRange { part: 2, parts: 2 });
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/flash/ple/fp8_ngram.rs"]
+mod fp8_ngram;

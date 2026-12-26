@@ -524,7 +524,14 @@ impl FlashConfig {
     /// checked positive first: a zero would otherwise be a division by zero, not a refusal.
     pub(crate) fn validate(&self) -> Result<(), EdrlError> {
         if let Some(storage) = &self.qwen4_moe {
-            if storage.source_revision.len() != 40 || !storage.source_revision.bytes().all(|c| c.is_ascii_hexdigit()) {
+            let synthetic = storage.source_revision == "synthetic-fixture"
+                && self.text.num_layers <= 4
+                && self.moe.num_experts <= 8
+                && self.text.hidden_size <= 256;
+            if !synthetic
+                && (storage.source_revision.len() != 40
+                    || !storage.source_revision.bytes().all(|c| c.is_ascii_hexdigit()))
+            {
                 return Err(EdrlError::invalid(format!(
                     "invalid Qwen4 source revision {}",
                     storage.source_revision
@@ -535,14 +542,21 @@ impl FlashConfig {
                     "Qwen4 needs one activation scale pair per text layer",
                 ));
             }
-            for bits in storage
-                .activation_scale_bits
-                .iter()
-                .flatten()
-                .chain([&storage.ple_scale_bits])
-            {
-                scale_bits(i64::from(*bits))?;
+            if self.text.hidden_activation != "silu" {
+                return Err(EdrlError::invalid(format!(
+                    "Qwen4 hidden activation is {}, expected silu",
+                    self.text.hidden_activation
+                )));
             }
+            for bits in storage.activation_scale_bits.iter().flatten() {
+                let scale = f32::from_bits(*bits);
+                if scale < 1024.0 * f32::MIN_POSITIVE || !scale.recip().is_normal() {
+                    return Err(EdrlError::invalid(format!(
+                        "Qwen4 input scale {scale} must keep calibrated reciprocals normal"
+                    )));
+                }
+            }
+            scale_bits(i64::from(storage.ple_scale_bits))?;
             if self.ple.layers.len() != 1 {
                 return Err(EdrlError::invalid(
                     "Qwen4 shared FP8 PLE scale requires exactly one PLE layer",

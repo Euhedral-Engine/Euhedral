@@ -482,6 +482,13 @@ pub fn ngram_expand_fp8(
 ) -> Result<Launch, FlashError> {
     const OP: &str = "ngram_expand_fp8";
     positive(OP, &[("count", count), ("width", width)])?;
+    let limit = i32::MAX as u32;
+    if count > limit || width > limit {
+        return Err(FlashError::refused(
+            OP,
+            format!("{count} rows of width {width}: count and width must each be at most {limit}"),
+        ));
+    }
     aligned(OP, 1, &[("records", records)])?;
     aligned(OP, 2, &[("output", output)])?;
     if !scale.is_finite() || scale <= 0.0 {

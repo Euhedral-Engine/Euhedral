@@ -151,3 +151,7 @@ fn a_shape_the_router_cannot_serve_is_refused_naming_the_values_and_the_limits()
     let limit = DescriptorLayout::new(ROUTER_MAX_EXPERTS, ROUTER_MAX_TOP_K, 4).unwrap();
     assert!(MoeShape::new(limit, geometry, 192).is_ok());
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/flash/moe/bf16_shared.rs"]
+mod bf16_shared;

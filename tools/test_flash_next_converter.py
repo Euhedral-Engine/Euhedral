@@ -8,6 +8,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -402,11 +403,20 @@ def make_moe_checkpoint(directory: Path) -> None:
     model["architectures"] = ["Qwen4MoeForConditionalGeneration"]
     model["model_type"] = "qwen4_moe"
     model["text_config"]["model_type"] = "qwen4_moe_text"
-    model["quantization_config"] = {"quant_method": "modelopt"}
-    (directory / "config.json").write_text(json.dumps(model))
     quantized = {f"{_PREFIX}{layer}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
                  for layer in range(LAYERS)}
     quantized[ple_prefix] = {"quant_algo": "FP8"}
+    expert_recipe = {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16}
+    ple_recipe = {"dynamic": False, "num_bits": 8, "type": "float"}
+    model["quantization_config"] = {
+        "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION", "quantized_layers": quantized,
+        "config_groups": {
+            "group_0": {"targets": [f"{_PREFIX}{layer}.mlp.experts" for layer in range(LAYERS)],
+                        "weights": expert_recipe, "input_activations": expert_recipe},
+            "group_1": {"targets": [ple_prefix], "weights": ple_recipe, "input_activations": ple_recipe},
+        },
+    }
+    (directory / "config.json").write_text(json.dumps(model))
     (directory / "hf_quant_config.json").write_text(json.dumps({
         "quantization": {"quant_algo": "MIXED_PRECISION", "quantized_layers": quantized}
     }))
@@ -431,8 +441,9 @@ class Qwen4MoeConverterTest(unittest.TestCase):
             make_moe_checkpoint(checkpoint)
             output = Path(root) / "model.edrl"
             quiet = lambda message: None
-            manifest = edrl.convert(checkpoint, output, jobs=1, log=quiet)
+            manifest = edrl.convert(checkpoint, output, jobs=1, log=quiet, fixture=True)
             self.assertEqual(manifest["architecture"], "qwen4_moe")
+            self.assertEqual(manifest["source_revision"], "synthetic-fixture")
             tokenizer = manifest["tokenizer_source"]
             self.assertEqual(tokenizer["stop_ids"], [248046, 248044])
             sidecar = Path(root) / tokenizer["directory"]
@@ -471,7 +482,7 @@ class Qwen4MoeConverterTest(unittest.TestCase):
                     file.seek(tensor["offset"])
                     self.assertEqual(file.read(tensor["bytes"]), bytes(source.view(source_name)))
             source.close()
-            self.assertEqual(edrl.verify(output, checkpoint, jobs=1, log=quiet)["compared_bytes"],
+            self.assertEqual(edrl.verify(output, checkpoint, jobs=1, log=quiet, fixture=True)["compared_bytes"],
                              edrl.verify(output, jobs=1, log=quiet)["crc_bytes"])
 
     def test_refuses_an_expert_scale_mismatch_before_creating_the_artifact(self) -> None:
@@ -487,7 +498,7 @@ class Qwen4MoeConverterTest(unittest.TestCase):
                 handle.write(struct.pack("<I", 0x3F800001))
             output = Path(root) / "model.edrl"
             with self.assertRaisesRegex(ValueError, r"experts\.0: gate/up weight_scale_2"):
-                edrl.convert(checkpoint, output, jobs=1, log=lambda message: None)
+                edrl.convert(checkpoint, output, jobs=1, log=lambda message: None, fixture=True)
             self.assertFalse(output.with_suffix(".edrl.partial").exists())
 
 
@@ -505,7 +516,88 @@ class Qwen4MoeConverterTest(unittest.TestCase):
                     handle.seek(field.offset)
                     handle.write(struct.pack("<f", 6))
             with self.assertRaisesRegex(ValueError, r"experts\.1: gate/up or down input_scale"):
-                edrl.convert(checkpoint, Path(root) / "model.edrl", jobs=1, log=lambda message: None)
+                edrl.convert(checkpoint, Path(root) / "model.edrl", jobs=1, log=lambda message: None, fixture=True)
+
+
+    def test_refuses_a_tokenizer_rank_swap_against_pinned_digests(self) -> None:
+        from euhedral_artifacts.edrl import sha256
+        from euhedral_artifacts.qwen4_moe_source import SOURCE_SHA256, TOKENIZER_FILES, tokenizer_assets
+
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "source"
+            make_moe_checkpoint(checkpoint)
+            ranks = checkpoint / "tiktoken.model"
+            ranks.write_bytes(b"YQ== 0\nYg== 1\n")
+            pinned = {name: sha256(checkpoint / name) for name in TOKENIZER_FILES.values()}
+            with patch.dict(SOURCE_SHA256, pinned):
+                tokenizer_assets(checkpoint)
+                ranks.write_bytes(b"YQ== 1\nYg== 0\n")
+                with self.assertRaisesRegex(ValueError, "tiktoken.model has SHA-256"):
+                    tokenizer_assets(checkpoint)
+
+    def test_refuses_a_typed_bank_layer_change_with_unchanged_crcs(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "source"
+            make_moe_checkpoint(checkpoint)
+            output = Path(root) / "model.edrl"
+            edrl.convert(checkpoint, output, jobs=1, log=lambda message: None, fixture=True)
+            header = edrl.read_artifact(output)["header"]
+            name = b"text/layers/0/moe/experts"
+            with output.open("r+b") as handle:
+                handle.seek(header["tables_offset"])
+                offset = handle.read(header["tables_size"]).index(name)
+                handle.seek(header["tables_offset"] + offset + len(name) + 4)
+                handle.write(struct.pack(">i", 1))
+            with self.assertRaisesRegex(ValueError, "typed tensor and bank tables"):
+                edrl.verify(output, checkpoint, jobs=1, log=lambda message: None, fixture=True)
+
+    def test_refuses_a_noncanonical_numeric_expert_name(self) -> None:
+        from euhedral_artifacts.qwen4_moe_source import build_moe_plan
+
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "source"
+            make_moe_checkpoint(checkpoint)
+            source = SourceCheckpoint(checkpoint)
+            name = "model.language_model.layers.0.mlp.experts.0.up_proj.weight"
+            source.tensors[name.replace(".experts.0.", ".experts.00.")] = source.tensors[name]
+            with self.assertRaisesRegex(ValueError, "noncanonical numeric index 00"):
+                build_moe_plan(source, fixture=True)
+            source.close()
+
+    def test_refuses_nonfinite_nvfp4_block_scales(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "source"
+            make_moe_checkpoint(checkpoint)
+            source = SourceCheckpoint(checkpoint)
+            tensor = source.tensors["model.language_model.layers.0.mlp.experts.0.up_proj.weight_scale"]
+            source.close()
+            with tensor.path.open("r+b") as handle:
+                handle.seek(tensor.offset)
+                handle.write(b"\x7f")
+            with self.assertRaisesRegex(ValueError, "negative or nonfinite E4M3 block scale"):
+                edrl.convert(checkpoint, Path(root) / "model.edrl", jobs=1, log=lambda message: None, fixture=True)
+
+
+    def test_refuses_an_unrecognized_activation_recipe_or_routing_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "source"
+            make_moe_checkpoint(checkpoint)
+            config_path = checkpoint / "config.json"
+            original = json.loads(config_path.read_bytes())
+            for key, value, message in [
+                ("input_activations", {"num_bits": 8}, "unsupported weights, input_activations"),
+                ("norm_topk_prob", False, "normalized top-k expert weights"),
+                ("hidden_act", "gelu", "requires SiLU"),
+            ]:
+                with self.subTest(key=key):
+                    config = json.loads(json.dumps(original))
+                    if key == "input_activations":
+                        config["quantization_config"]["config_groups"]["group_0"][key] = value
+                    else:
+                        config["text_config"][key] = value
+                    config_path.write_text(json.dumps(config))
+                    with self.assertRaisesRegex(ValueError, message):
+                        edrl.convert(checkpoint, Path(root) / "model.edrl", jobs=1, fixture=True)
 
 
 if __name__ == "__main__":

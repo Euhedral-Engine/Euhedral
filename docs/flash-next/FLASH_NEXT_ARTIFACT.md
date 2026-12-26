@@ -164,7 +164,9 @@ in the Rust reader.
 
 The NVIDIA Qwen4-35B-A3B-NVFP4 text export uses architecture tag 2 (`qwen4_moe`) in the same EDRL v3 container.
 `tools/convert_flash_next.py convert` reads the ModelOpt configuration and the safetensors index and headers,
-checks the complete text inventory, and writes the existing aligned per-layer expert banks. Each record holds gate
+checks the complete text inventory, and writes the existing aligned per-layer expert banks. It verifies the source
+configurations, index, four shards and all tokenizer assets against the digests for the pinned NVIDIA revision.
+The import requires W4A4 ModelOpt experts, FP8 PLE, SiLU and normalized top-k routing. Each record holds gate
 rows followed by up rows in its first projection, then the down projection. Gate and up weight scales must match
 bit for bit. Gate and up input scales must also match, and every expert in a layer must share the same gate/up
 and down input scales. Metadata stores those two F32 bit patterns per layer in `moe.activation_scale_bits`, in layer order.
