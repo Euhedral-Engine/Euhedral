@@ -2159,7 +2159,16 @@ impl Owner {
         };
         let address = Arc::clone(&self.shared.address);
         let frame = delivery_frame(self.id.0, address, sink, rows);
-        self.shared.core.tasks.offer(frame);
+        let core = &self.shared.core;
+        #[cfg(feature = "test-oracles")]
+        if let Some(held) = core.first_hidden_delivery.get().and_then(Handoff::take) {
+            let tasks = Arc::clone(&core.tasks);
+            held.send(Box::new(move || {
+                tasks.offer(frame);
+            }));
+            return;
+        }
+        core.tasks.offer(frame);
     }
 
     /// Admits quanta while the request has steps and room for them.

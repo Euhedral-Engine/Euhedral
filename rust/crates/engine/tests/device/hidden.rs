@@ -23,6 +23,7 @@ use std::time::Instant;
 
 use crate::rig::{self, Gate, Opening, WAIT, machine};
 
+use euhedral_data_structures::sync::Callback;
 use euhedral_inference_engine::EngineRuntime;
 use euhedral_inference_engine::generation::{
     AdmissionError, CancelHandle, FinishReason, GenerationListener, GenerationOutcome, GenerationRequest, HiddenSink,
@@ -47,8 +48,8 @@ struct Recorder {
     cancel_after_prefill: Option<CancelHandle>,
     /// Cancels the generation once this many quanta have retired, when set.
     cancel_after_quanta: Option<(usize, CancelHandle)>,
-    /// Opens the gate once this many quanta have retired, when set.
-    open_after_quanta: Option<(usize, Arc<Gate>)>,
+    /// Publishes the held delivery after this many quantum retirements.
+    release_after_quanta: Option<(usize, Arc<Handoff<Callback>>)>,
     quanta: usize,
     /// Waits at this gate when the first token is reported: the request keeps its sequence until the test opens it.
     hold: Option<Arc<Gate>>,
@@ -79,10 +80,11 @@ impl GenerationListener for Recorder {
         {
             cancel.cancel();
         }
-        if let Some((count, gate)) = &self.open_after_quanta
+        if let Some((count, held)) = &self.release_after_quanta
             && self.quanta == *count
         {
-            gate.open();
+            held.take()
+                .expect("the first delivery is held before the third quantum retires")();
         }
     }
 
@@ -105,17 +107,12 @@ struct Delivered {
 
 /// Keeps what it hears, and hands it over when the engine lets go of it at the generation's end.
 struct Collector {
-    /// The first call waits at this gate: a sink that holds the first rows it was given while the engine goes on.
-    hold: Option<Arc<Gate>>,
     heard: Vec<Delivered>,
     done: Option<Arc<Handoff<Vec<Delivered>>>>,
 }
 
 impl HiddenSink for Collector {
     fn rows(&mut self, first_position: u64, rows: usize, hidden: &[u8], logits: Option<&[u8]>) {
-        if let Some(gate) = self.hold.take() {
-            gate.pass();
-        }
         self.heard.push(Delivered {
             first_position,
             rows,
@@ -150,7 +147,7 @@ fn request(
         listener: Box::new(Recorder {
             cancel_after_prefill: None,
             cancel_after_quanta: None,
-            open_after_quanta: None,
+            release_after_quanta: None,
             quanta: 0,
             hold: None,
             tokens: Vec::new(),
@@ -206,12 +203,11 @@ impl Running {
     }
 }
 
-/// Starts a hidden generation of `generation`, with a sink whose first call waits at `gate`, and a listener of its own.
+/// Starts the hidden generation with a collector and a listener of its own.
 fn begin_hidden(
     runtime: &EngineRuntime,
     mut generation: GenerationRequest,
     listener: Recorder,
-    gate: Option<Arc<Gate>>,
     cancel: CancelHandle,
 ) -> Running {
     let done = Handoff::new();
@@ -224,7 +220,6 @@ fn begin_hidden(
         .generate_hidden(
             generation,
             Collector {
-                hold: gate,
                 heard: Vec::new(),
                 done: Some(Arc::clone(&heard)),
             },
@@ -234,26 +229,25 @@ fn begin_hidden(
     Running { done, heard }
 }
 
-/// As [`hidden`], with a sink whose first call waits at `hold` (the listener opens it, when it has a count).
+/// As [`hidden`], with the listener optionally publishing a held delivery at the specified retirement.
 fn hidden_held(
     runtime: &EngineRuntime,
     prompt: &[u32],
     max_tokens: u32,
     sampling: SamplingConfig,
-    hold: Option<(usize, Arc<Gate>)>,
+    hold: Option<(usize, Arc<Handoff<Callback>>)>,
 ) -> (Recording, Vec<Delivered>) {
     let generation = request(prompt, max_tokens, Speculation::Off, sampling, &Handoff::new());
-    let gate = hold.as_ref().map(|(_, gate)| Arc::clone(gate));
     let listener = Recorder {
         cancel_after_prefill: None,
         cancel_after_quanta: None,
-        open_after_quanta: hold,
+        release_after_quanta: hold,
         quanta: 0,
         hold: None,
         tokens: Vec::new(),
         done: None,
     };
-    begin_hidden(runtime, generation, listener, gate, CancelHandle::default()).wait()
+    begin_hidden(runtime, generation, listener, CancelHandle::default()).wait()
 }
 
 /// The sequence's draft seed rows: the rows the draft layer's catch-up reads, `rows` of them.
@@ -306,7 +300,7 @@ fn hidden_rows_are_the_seed_rows_the_catch_up_reads() {
     cancelled.listener = Box::new(Recorder {
         cancel_after_prefill: Some(cancel.clone()),
         cancel_after_quanta: None,
-        open_after_quanta: None,
+        release_after_quanta: None,
         quanta: 0,
         hold: None,
         tokens: Vec::new(),
@@ -416,7 +410,6 @@ fn a_request_that_speculates_is_refused() {
     let refused = runtime.generate_hidden(
         request(&prompt(8), 4, Speculation::Artifact, greedy(), &done),
         Collector {
-            hold: None,
             heard: Vec::new(),
             done: None,
         },
@@ -425,17 +418,25 @@ fn a_request_that_speculates_is_refused() {
     assert_eq!(refused.unwrap_err(), AdmissionError::HiddenWithSpeculation);
 }
 
+struct HeldDelivery(Arc<Handoff<Callback>>);
+
+impl Drop for HeldDelivery {
+    fn drop(&mut self) {
+        drop(self.0.abandon());
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU, the native library and the RCO artifact"]
 fn a_held_sink_holds_the_request_back_and_hears_every_row_in_order() {
     let Some(machine) = machine() else { return };
     let (_card, runtime) = rig::resident(&machine);
 
-    // The sink's first call waits at a gate that opens when the third quantum retires: by then one quantum's rows are
-    // in the sink and two wait, the most the owner may keep (the engine asserts it, and fails the request otherwise).
+    // The first delivery holds the sink until the third quantum retires. Subsequent rows wait for the sink.
     let ids = prompt(20);
-    let gate = Arc::new(Gate::default());
-    let (recording, heard) = hidden_held(&runtime, &ids, 12, greedy(), Some((3, gate)));
+    let held = HeldDelivery(Handoff::new());
+    assert!(runtime.hold_next_hidden_delivery_for_tests(Arc::clone(&held.0)));
+    let (recording, heard) = hidden_held(&runtime, &ids, 12, greedy(), Some((3, Arc::clone(&held.0))));
     assert_eq!(recording.outcome.reason, FinishReason::Length);
     let positions: Vec<u64> = heard.iter().map(|call| call.first_position).collect();
     let expected: Vec<u64> = iter::once(0).chain(20..31).collect();
@@ -484,14 +485,14 @@ fn together(
             let listener = Recorder {
                 cancel_after_prefill: None,
                 cancel_after_quanta: cancelled.map(|quanta| (quanta, cancel.clone())),
-                open_after_quanta: None,
+                release_after_quanta: None,
                 quanta: 0,
                 hold: Some(Arc::clone(&gate)),
                 tokens: Vec::new(),
                 done: None,
             };
             let generation = request(ids, new_tokens, Speculation::Off, greedy(), &Handoff::new());
-            begin_hidden(runtime, generation, listener, None, cancel)
+            begin_hidden(runtime, generation, listener, cancel)
         })
         .collect();
     // Every request holds its sequence at its first token until all are admitted, so the requests overlap.
@@ -571,7 +572,7 @@ fn a_hidden_request_shares_passes_with_a_sampled_speculative_one() {
     speculative.listener = Box::new(Recorder {
         cancel_after_prefill: None,
         cancel_after_quanta: None,
-        open_after_quanta: None,
+        release_after_quanta: None,
         quanta: 0,
         hold: Some(Arc::clone(&gate)),
         tokens: Vec::new(),
@@ -581,14 +582,14 @@ fn a_hidden_request_shares_passes_with_a_sampled_speculative_one() {
     let listener = Recorder {
         cancel_after_prefill: None,
         cancel_after_quanta: None,
-        open_after_quanta: None,
+        release_after_quanta: None,
         quanta: 0,
         hold: Some(Arc::clone(&gate)),
         tokens: Vec::new(),
         done: None,
     };
     let generation = request(&hidden_ids, NEW_TOKENS, Speculation::Off, greedy(), &Handoff::new());
-    let running = begin_hidden(&runtime, generation, listener, None, CancelHandle::default());
+    let running = begin_hidden(&runtime, generation, listener, CancelHandle::default());
     gate.open();
     let hidden_together = running.wait();
     let speculative_together = done.wait(WAIT).expect("the generation reports");

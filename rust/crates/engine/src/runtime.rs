@@ -231,6 +231,9 @@ pub fn sized_settings(
     Ok((sizing, resolved))
 }
 
+#[cfg(feature = "test-oracles")]
+pub(crate) type HeldHiddenDelivery = Arc<Handoff<Callback>>;
+
 /// What the frames of the engine share: the lattice and everything that feeds it, and the device.
 pub(crate) struct Core {
     pub(crate) settings: Settings,
@@ -264,6 +267,8 @@ pub(crate) struct Core {
     pub(crate) teardown: Arc<Teardown>,
     /// The hold on each artifact file served (the base and the composite's sources), until the core is dropped.
     pub(crate) guards: Vec<ArtifactGuard>,
+    #[cfg(feature = "test-oracles")]
+    pub(crate) first_hidden_delivery: OnceLock<Handoff<HeldHiddenDelivery>>,
 }
 
 /// Where a stage graph runs.
@@ -1358,6 +1363,15 @@ impl EngineRuntime {
         self.generations.copy_admitted(Arc::new(hook));
     }
 
+    /// Holds this runtime's next hidden delivery after the owner moves out its sink. Returns false if already armed.
+    /// The handoff gets a one-shot offer of the frame. Dropping the offer ends the delivery unrun.
+    #[cfg(feature = "test-oracles")]
+    pub fn hold_next_hidden_delivery_for_tests(&self, delivery: Arc<Handoff<Callback>>) -> bool {
+        let armed = Handoff::empty();
+        armed.send(delivery);
+        self.core.first_hidden_delivery.set(armed).is_ok()
+    }
+
     /// A test hook: `hook` runs on the owner once a restore's rows are reserved, before the cache plans the restore.
     /// It must not block. Set once per engine.
     #[cfg(feature = "test-oracles")]
@@ -1644,6 +1658,8 @@ fn build_composite(
         started,
         teardown,
         guards,
+        #[cfg(feature = "test-oracles")]
+        first_hidden_delivery: OnceLock::new(),
     }))
 }
 
