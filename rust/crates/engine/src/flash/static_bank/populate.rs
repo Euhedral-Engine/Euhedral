@@ -1,6 +1,7 @@
 //! Startup population has one bounded callback window and no waiting thread.
 
 use std::convert::Infallible;
+use std::fmt::Display;
 use std::mem::forget;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -47,6 +48,7 @@ impl PublishedBank {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct FailedPopulation {
     pub error: String,
     /// A failed confirmation prevents freeing the model's cache and allocations.
@@ -311,24 +313,41 @@ fn publish(mut state: Population) {
             0,
             (state, copied),
             move |_| confirm.confirmed(marker),
-            move |(state, copied), confirmed| {
-                if confirmed != Some(true) {
-                    fail(state, "static table publication could not be confirmed".into(), true);
-                } else if let Err(error) = copied {
-                    fail(state, error.to_string(), false);
-                } else if state.start.cancelled() {
-                    fail(state, "static table publication was cancelled".into(), false);
-                } else {
-                    (state.done)(Ok(PublishedBank {
-                        table: state.start.table,
-                        leases: state.held,
-                        arena: state.start.arena,
-                        plan: state.start.plan,
-                    }));
-                }
+            move |(state, copied), confirmed| match publication_result(confirmed, copied, state.start.cancelled()) {
+                Ok(()) => (state.done)(Ok(PublishedBank {
+                    table: state.start.table,
+                    leases: state.held,
+                    arena: state.start.arena,
+                    plan: state.start.plan,
+                })),
+                Err(failure) => fail(state, failure.error, failure.uncertain),
             },
         ),
     );
+}
+
+fn publication_result(
+    confirmed: Option<bool>,
+    copied: Result<(), impl Display>,
+    cancelled: bool,
+) -> Result<(), FailedPopulation> {
+    if confirmed != Some(true) {
+        return Err(FailedPopulation {
+            error: "static table publication could not be confirmed".into(),
+            uncertain: true,
+        });
+    }
+    copied.map_err(|error| FailedPopulation {
+        error: error.to_string(),
+        uncertain: false,
+    })?;
+    if cancelled {
+        return Err(FailedPopulation {
+            error: "static table publication was cancelled".into(),
+            uncertain: false,
+        });
+    }
+    Ok(())
 }
 
 fn fail(state: Population, error: String, uncertain: bool) {
@@ -336,6 +355,12 @@ fn fail(state: Population, error: String, uncertain: bool) {
     let Population { start, held, done, .. } = state;
     if uncertain {
         forget((start, held));
+    } else {
+        drop((start, held));
     }
     done(Err(FailedPopulation { error, uncertain }));
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/flash/static_publication.rs"]
+mod tests;
