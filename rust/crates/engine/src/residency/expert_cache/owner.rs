@@ -50,6 +50,8 @@ pub enum Outcome {
     Failed(CacheError),
     /// The request's own cancel flag was set before a lease was made.
     Cancelled,
+    /// A ready-only claim found no lease it could hand out immediately.
+    NotReady,
 }
 
 /// Told once with a request's outcome, on a worker, once the owner's claim is free. It must not wait.
@@ -141,6 +143,7 @@ pub(crate) struct Request {
 /// What is posted to the owner.
 pub(crate) enum Message {
     Request(Request),
+    Ready(Box<[Option<Request>; 8]>),
     /// A lease was dropped.
     Release {
         slot: u32,
@@ -426,6 +429,11 @@ impl Owner {
     fn handle(&mut self, message: Message) {
         match message {
             Message::Request(request) => self.ask(request, false),
+            Message::Ready(requests) => {
+                for request in (*requests).into_iter().flatten() {
+                    self.ask_ready(request);
+                }
+            }
             Message::Release {
                 slot,
                 generation,
@@ -466,6 +474,29 @@ impl Owner {
         } else {
             None
         }
+    }
+
+    fn ask_ready(&mut self, request: Request) {
+        let outcome = if request.cancel.load(Ordering::Acquire) {
+            Outcome::Cancelled
+        } else if let Some(refusal) = self.refusal() {
+            Outcome::Failed(refusal)
+        } else {
+            match self.shard.claim(request.key, request.bytes, Some(Cause::Slots)) {
+                Ok(Claimed::Resident { slot, generation }) => {
+                    Outcome::Leased(self.lease(request.id, slot, generation, request.bytes, None))
+                }
+                Ok(Claimed::Joined {
+                    slot,
+                    generation,
+                    ready,
+                }) => Outcome::Leased(self.lease(request.id, slot, generation, request.bytes, Some(ready))),
+                Ok(Claimed::Wait(_)) => Outcome::NotReady,
+                Ok(Claimed::Miss(_)) => unreachable!("a ready-only claim cannot reserve an absent record"),
+                Err(error) => Outcome::Failed(error),
+            }
+        };
+        self.told.push(Finished::Told(request.reply, outcome));
     }
 
     /// Serves `request`: a lease now, a load started, or a place in the waiting list. `again` says it was asked before.

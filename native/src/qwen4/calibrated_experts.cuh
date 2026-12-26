@@ -44,8 +44,7 @@ static __device__ __forceinline__ float packed_dot(const unsigned char* activati
 template <bool kGateUp>
 static __device__ __forceinline__ void calibrated_projection(const unsigned char* packed,
         const unsigned char* weights, unsigned short* output, unsigned int rows, unsigned int k,
-        unsigned int n, float input_scale) {
-    const unsigned int row = blockIdx.y;
+        unsigned int n, float input_scale, unsigned int row) {
     const unsigned int column = blockIdx.x * (kCalibratedThreads / 32u) + (threadIdx.x >> 5);
     const nvfp4::Layout w(weights, k, kGateUp ? 2u * n : n);
     const unsigned char* codes = packed + (unsigned long long)row * (k / 2u);
@@ -59,17 +58,10 @@ static __device__ __forceinline__ void calibrated_projection(const unsigned char
     if ((threadIdx.x & 31u) == 0u) output[(unsigned long long)row * n + column] = bfr(value);
 }
 
-}  // namespace q4
-
-// Input is finite BF16 with K divisible by 128. The checkpoint global is shared by every row;
-// each group of 16 values has a saturated, round-to-nearest-even E4M3 scale.
-extern "C" __global__ __launch_bounds__(q4::kCalibratedThreads) void euhedral_q4_calibrated_quantize(
-        const unsigned short* input, unsigned char* packed, unsigned int rows, unsigned int k, float input_scale) {
-    const unsigned int row = blockIdx.x;
+// Quantizes one finite BF16 row with its shared checkpoint scale.
+static __device__ __forceinline__ void calibrated_quantize(
+        const unsigned short* x, unsigned char* codes, unsigned char* scales, unsigned int k, float input_scale) {
     const unsigned int blocks = k / nvfp4::kBlock;
-    const unsigned short* x = input + (unsigned long long)row * k;
-    unsigned char* codes = packed + (unsigned long long)row * (k / 2u);
-    unsigned char* scales = packed + q4::calibrated_scale_offset(rows, k) + (unsigned long long)row * blocks;
     const float inverse_global = __frcp_rn(input_scale);
     const float decoded_global = q4::calibrated_reciprocal(inverse_global);
     const float inverse_fp4_max = q4::calibrated_reciprocal(6.0f);
@@ -93,14 +85,51 @@ extern "C" __global__ __launch_bounds__(q4::kCalibratedThreads) void euhedral_q4
     }
 }
 
+}  // namespace q4
+
+extern "C" __global__ __launch_bounds__(q4::kCalibratedThreads) void euhedral_q4_calibrated_quantize(
+        const unsigned short* input, unsigned char* packed, unsigned int rows, unsigned int k, float input_scale) {
+    const unsigned int row = blockIdx.x;
+    q4::calibrated_quantize(input + (unsigned long long)row * k,
+            packed + (unsigned long long)row * (k / 2u),
+            packed + q4::calibrated_scale_offset(rows, k) + (unsigned long long)row * (k / 16u), k, input_scale);
+}
+
 extern "C" __global__ __launch_bounds__(q4::kCalibratedThreads) void euhedral_q4_calibrated_gate_up_swiglu(
         const unsigned char* packed, const unsigned char* weights, unsigned short* act,
         unsigned int rows, unsigned int hidden, unsigned int inter, float input_scale) {
-    q4::calibrated_projection<true>(packed, weights, act, rows, hidden, inter, input_scale);
+    q4::calibrated_projection<true>(packed, weights, act, rows, hidden, inter, input_scale, blockIdx.y);
 }
 
 extern "C" __global__ __launch_bounds__(q4::kCalibratedThreads) void euhedral_q4_calibrated_down(
         const unsigned char* packed, const unsigned char* weights, unsigned short* output,
         unsigned int rows, unsigned int inter, unsigned int hidden, float input_scale) {
-    q4::calibrated_projection<false>(packed, weights, output, rows, inter, hidden, input_scale);
+    q4::calibrated_projection<false>(packed, weights, output, rows, inter, hidden, input_scale, blockIdx.y);
 }
+
+// One independent calibrated row per expert. Scratch starts at the run's first pair.
+extern "C" __global__ __launch_bounds__(q4::kCalibratedThreads) void euhedral_q4_grouped_calibrated_quantize(
+        const unsigned short* input, unsigned char* packed, unsigned int input_stride,
+        unsigned int scratch_stride, unsigned int k, float input_scale) {
+    const unsigned int expert = blockIdx.x;
+    unsigned char* codes = packed + (unsigned long long)expert * scratch_stride;
+    q4::calibrated_quantize(input + (unsigned long long)expert * input_stride, codes, codes + k / 2u,
+            k, input_scale);
+}
+
+// The launch carries the leased record addresses by value and reads no mutable descriptor slots.
+#define EUHEDRAL_Q4_GROUPED_CALIBRATED(name, gate_up) \
+extern "C" __global__ __launch_bounds__(q4::kCalibratedThreads) void name( \
+        const unsigned char* packed, unsigned short* output, unsigned int scratch_stride, \
+        unsigned int output_stride, unsigned int k, unsigned int n, float input_scale, \
+        const unsigned char* w0, const unsigned char* w1, const unsigned char* w2, const unsigned char* w3, \
+        const unsigned char* w4, const unsigned char* w5, const unsigned char* w6, const unsigned char* w7) { \
+    const unsigned int expert = blockIdx.y; \
+    const unsigned char* weights[] = {w0, w1, w2, w3, w4, w5, w6, w7}; \
+    q4::calibrated_projection<gate_up>(packed + (unsigned long long)expert * scratch_stride, weights[expert], \
+            output + (unsigned long long)expert * output_stride, 1, k, n, input_scale, 0); \
+}
+
+EUHEDRAL_Q4_GROUPED_CALIBRATED(euhedral_q4_grouped_calibrated_gate_up, true)
+EUHEDRAL_Q4_GROUPED_CALIBRATED(euhedral_q4_grouped_calibrated_down, false)
+#undef EUHEDRAL_Q4_GROUPED_CALIBRATED

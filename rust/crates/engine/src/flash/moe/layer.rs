@@ -507,6 +507,42 @@ impl MoeLayer {
         ])
     }
 
+    pub(super) fn grouped_calibrated_launches(
+        &self,
+        records: &[DevicePtr],
+        first_pair: u32,
+        pairs: u32,
+    ) -> Result<[Launch; 6], FlashError> {
+        let Some(calibrated) = self.shape.calibrated else {
+            return Err(FlashError::refused(LAYER, "this layer has no calibrated expert route"));
+        };
+        if pairs > self.shape.layout.max_pairs()
+            || first_pair
+                .checked_add(records.len() as u32)
+                .is_none_or(|end| end > pairs)
+        {
+            return Err(FlashError::refused(LAYER, "group exceeds the block's pair span"));
+        }
+        let first = u64::from(first_pair);
+        let geometry = self.shape.geometry;
+        let row_bytes = BF16 * u64::from(geometry.hidden());
+        ops::grouped_calibrated_experts(
+            ops::GroupedExpertBuffers {
+                pairs: self
+                    .scratch
+                    .descriptor
+                    .offset(self.shape.layout.pairs_offset() as u64 + 8 * first),
+                input: self.regions.mixed,
+                gathered: self.scratch.gathered.offset(first * row_bytes),
+                scratch: self.scratch.calibrated.offset(first * calibrated.scratch_per_pair),
+                output: self.scratch.experts.offset(first * row_bytes),
+            },
+            records,
+            geometry,
+            calibrated.scale_bits.map(f32::from_bits),
+        )
+    }
+
     /// The ordered sum of the block's experts' outputs, combined with the shared expert's gated output into the block's
     /// output. A block that kept no pair has no expert output: the sum is zero.
     pub fn finish_ops(&self, rows: u32, pairs: u32) -> Result<OpList<'static>, FlashError> {

@@ -51,6 +51,9 @@ static const char* const kernels[] = {
     "euhedral_q4_expert_weight_bf16",
     "euhedral_q4_calibrated_mma_gate_up",
     "euhedral_q4_calibrated_mma_down",
+    "euhedral_q4_grouped_calibrated_quantize",
+    "euhedral_q4_grouped_calibrated_gate_up",
+    "euhedral_q4_grouped_calibrated_down",
 };
 
 #define KERNEL_COUNT ((int)(sizeof(kernels) / sizeof(kernels[0])))

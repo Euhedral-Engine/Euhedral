@@ -94,6 +94,9 @@ impl MoeExpert {
 impl<Q: MoeHost> Stage<Q> for MoeExpert {
     fn run(&self, quantum: &Q, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         let plan = quantum.block_plan()?;
+        if plan.grouped(self.index) {
+            return Ok(Submitted::done());
+        }
         let Some((first_item, item_count)) = plan.items(self.index).filter(|_| !quantum.stopped()) else {
             drop(plan.take(self.index));
             return Ok(Submitted::done());

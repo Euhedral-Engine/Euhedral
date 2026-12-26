@@ -572,3 +572,118 @@ pub fn expert_weight(
             .int32(geometry.hidden),
     ))
 }
+
+/// The contiguous pair span and its scratch buffers.
+#[derive(Debug)]
+pub struct GroupedExpertBuffers {
+    pub pairs: DevicePtr,
+    pub input: DevicePtr,
+    pub gathered: DevicePtr,
+    pub scratch: DevicePtr,
+    pub output: DevicePtr,
+}
+
+/// Batches the scalar pipeline over a contiguous run of independent one-row experts.
+/// The launch carries each record address, and each pair has its own packed planes and BF16 activation.
+pub fn grouped_calibrated_experts(
+    buffers: GroupedExpertBuffers,
+    records: &[DevicePtr],
+    geometry: ExpertGeometry,
+    scales: [f32; 2],
+) -> Result<[Launch; 6], FlashError> {
+    let GroupedExpertBuffers {
+        pairs,
+        input,
+        gathered,
+        scratch,
+        output,
+    } = buffers;
+    if !(2..=8).contains(&records.len()) {
+        return Err(FlashError::refused(
+            CALIBRATED_OP,
+            format!("cannot group {} experts", records.len()),
+        ));
+    }
+    check_calibrated_scales(scales[0], scales[1])?;
+    aligned(CALIBRATED_OP, 2, &[("gathered", gathered), ("scratch", scratch)])?;
+    let (activation, stride) = calibrated_scratch_layout(1, geometry)?;
+    let scratch_stride = u32::try_from(stride)
+        .map_err(|_| FlashError::refused(CALIBRATED_OP, "the grouped activation stride exceeds u32".to_owned()))?;
+    let rows = records.len() as u32;
+    if scratch.get().checked_add(stride * u64::from(rows)).is_none() {
+        return Err(FlashError::refused(
+            CALIBRATED_OP,
+            "the grouped scratch extent wraps".to_owned(),
+        ));
+    }
+    let act = scratch.offset(activation);
+    let mut gate = [DevicePtr::NULL; 8];
+    let mut down = [DevicePtr::NULL; 8];
+    for (i, record) in records.iter().copied().enumerate() {
+        aligned(CALIBRATED_OP, 256, &[("record", record)])?;
+        if record
+            .get()
+            .checked_add(geometry.gate_up_offset().max(geometry.down_offset()))
+            .is_none()
+        {
+            return Err(FlashError::refused(
+                CALIBRATED_OP,
+                "a grouped weight pointer wraps".to_owned(),
+            ));
+        }
+        gate[i] = record.offset(geometry.gate_up_offset());
+        down[i] = record.offset(geometry.down_offset());
+    }
+    let pack = |input, input_stride, k, scale| {
+        Qwen4Kernel::GroupedCalibratedQuantize.launch(
+            [rows, 1, 1],
+            [EXPERT_BLOCK, 1, 1],
+            KernelArguments::new()
+                .pointer(input)
+                .pointer(scratch)
+                .int32(input_stride)
+                .int32(scratch_stride)
+                .int32(k)
+                .float32(scale),
+        )
+    };
+    let project = |kernel: Qwen4Kernel, output, output_stride, k, n, scale, addresses: [DevicePtr; 8]| {
+        let args = KernelArguments::new()
+            .pointer(scratch)
+            .pointer(output)
+            .int32(scratch_stride)
+            .int32(output_stride)
+            .int32(k)
+            .int32(n)
+            .float32(scale);
+        kernel.launch(
+            [n / CALIBRATED_COLUMNS, rows, 1],
+            [EXPERT_BLOCK, 1, 1],
+            addresses.into_iter().fold(args, KernelArguments::pointer),
+        )
+    };
+    Ok([
+        expert_gather(pairs, input, gathered, rows, geometry)?,
+        pack(gathered, geometry.hidden, geometry.hidden, scales[0]),
+        project(
+            Qwen4Kernel::GroupedCalibratedGateUp,
+            act,
+            scratch_stride / 2,
+            geometry.hidden,
+            geometry.inter,
+            scales[0],
+            gate,
+        ),
+        pack(act, scratch_stride / 2, geometry.inter, scales[1]),
+        project(
+            Qwen4Kernel::GroupedCalibratedDown,
+            output,
+            geometry.hidden,
+            geometry.inter,
+            geometry.hidden,
+            scales[1],
+            down,
+        ),
+        expert_weight(pairs, output, rows, geometry)?,
+    ])
+}

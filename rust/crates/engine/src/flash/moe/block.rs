@@ -28,6 +28,7 @@ pub struct BlockPlan {
     rows: AtomicU32,
     pairs: AtomicU32,
     active: AtomicU32,
+    grouped: AtomicU32,
     experts: Box<[AtomicU32]>,
     item_starts: Box<[AtomicU32]>,
     pair_starts: Box<[AtomicU32]>,
@@ -45,6 +46,7 @@ impl BlockPlan {
             rows: AtomicU32::new(0),
             pairs: AtomicU32::new(0),
             active: AtomicU32::new(0),
+            grouped: AtomicU32::new(0),
             experts: (0..width).map(|_| AtomicU32::new(0)).collect(),
             item_starts: (0..=width).map(|_| AtomicU32::new(0)).collect(),
             pair_starts: (0..=width).map(|_| AtomicU32::new(0)).collect(),
@@ -63,6 +65,7 @@ impl BlockPlan {
     /// the plan then names none.
     pub fn publish(&self, routing: &Routing) -> Result<(), FlashError> {
         self.release_all();
+        self.grouped.store(0, Ordering::Relaxed);
         let active = routing.active_experts();
         if active > self.width() {
             self.publish_none();
@@ -96,6 +99,7 @@ impl BlockPlan {
     /// Publishes a block that names no expert (a quantum of no rows).
     pub fn publish_none(&self) {
         self.release_all();
+        self.grouped.store(0, Ordering::Relaxed);
         self.rows.store(0, Ordering::Relaxed);
         self.pairs.store(0, Ordering::Relaxed);
         self.active.store(0, Ordering::Release);
@@ -161,6 +165,18 @@ impl BlockPlan {
         if let Some(slot) = self.queued.get(index as usize) {
             slot.send(lease);
         }
+    }
+
+    pub(super) fn mark_grouped(&self, mask: u8) {
+        self.grouped.store(u32::from(mask), Ordering::Release);
+    }
+
+    pub(super) fn grouped(&self, index: u32) -> bool {
+        index < 8 && self.grouped.load(Ordering::Acquire) & (1 << index) != 0
+    }
+
+    pub(super) fn ready(&self, index: u32) -> bool {
+        self.held.get(index as usize).is_some_and(Handoff::is_set)
     }
 
     /// Drops the lease of the `index`-th active expert that no queued work reads, when the quantum is abandoned.
