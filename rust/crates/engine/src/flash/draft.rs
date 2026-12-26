@@ -61,12 +61,12 @@ impl DraftDeviceBytes {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftRequirements {
-    pub horizon: u32,
-    pub prefill_rows: u32,
-    pub device: DraftDeviceBytes,
+    horizon: u32,
+    prefill_rows: u32,
+    device: DraftDeviceBytes,
     /// Readback keys only. The target plan already owns its ordinary selection.
-    pub host_readback: u64,
-    pub weights: Vec<Placement>,
+    host_readback: u64,
+    weights: Vec<Placement>,
     target_shape: FlashModelConfig,
     experts: u32,
     intermediate: u32,
@@ -75,11 +75,19 @@ pub struct DraftRequirements {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftAdmission {
-    pub target: FlashPlan,
-    pub draft: DraftRequirements,
+    target: FlashPlan,
+    draft: DraftRequirements,
 }
 
 impl DraftAdmission {
+    pub fn target(&self) -> &FlashPlan {
+        &self.target
+    }
+
+    pub fn draft(&self) -> &DraftRequirements {
+        &self.draft
+    }
+
     pub fn device_bytes(&self) -> u64 {
         self.target.device.planned() + self.draft.device.total()
     }
@@ -132,6 +140,26 @@ impl DraftAdmission {
 }
 
 impl DraftRequirements {
+    pub fn horizon(&self) -> u32 {
+        self.horizon
+    }
+
+    pub fn prefill_rows(&self) -> u32 {
+        self.prefill_rows
+    }
+
+    pub fn device(&self) -> DraftDeviceBytes {
+        self.device
+    }
+
+    pub fn host_readback(&self) -> u64 {
+        self.host_readback
+    }
+
+    pub fn placements(&self) -> &[Placement] {
+        &self.weights
+    }
+
     /// Dimensions and file ranges of an explicit draft request. This does not place or upload any weights.
     pub fn new(config: &FlashConfig, tensors: &[FlashTensor], horizon: u32) -> Result<Self, FlashError> {
         if !config.qwen4_moe.as_ref().is_some_and(|storage| storage.draft_bf16) {
@@ -439,6 +467,21 @@ impl DraftRequirements {
             return Err(reject(
                 "the draft weight arena is null, unaligned, too short or wraps its address",
             ));
+        }
+
+        for placement in self.placements() {
+            if placement.bytes == 0
+                || !placement.offset.is_multiple_of(ARENA_ALIGNMENT)
+                || placement
+                    .offset
+                    .checked_add(placement.bytes)
+                    .is_none_or(|end| end > self.device.weights)
+            {
+                return Err(reject(format!(
+                    "draft weight {} does not fit its reserved arena",
+                    placement.name
+                )));
+            }
         }
 
         let tensor = |name: &str| -> Result<Weight, FlashError> {

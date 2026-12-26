@@ -201,6 +201,29 @@ fn draft_binds_a_separate_bf16_arena_and_reuses_the_target_embedding_and_head() 
     );
     assert_eq!(bound.moe.experts.count, fixture.config.moe.num_experts);
     assert_eq!(bound.moe.experts.hidden, fixture.config.text.hidden_size);
+    // An oversized allocation must not permit a span outside the admitted reservation.
+    for (offset, extent) in [
+        (bytes, 2),
+        (bytes - ARENA_ALIGNMENT, ARENA_ALIGNMENT + 1),
+        (u64::MAX - ARENA_ALIGNMENT + 1, gate_up.bytes),
+        (gate_up.offset, 0),
+    ] {
+        let mut invalid = draft.clone();
+        let placement = invalid
+            .weights
+            .iter_mut()
+            .find(|weight| weight.name == gate_up.name)
+            .unwrap();
+        placement.offset = offset;
+        placement.bytes = extent;
+        assert!(
+            invalid
+                .bind_addresses(base, bytes + ARENA_ALIGNMENT, &target)
+                .unwrap_err()
+                .to_string()
+                .contains("mtp/layers/0/moe/experts/gate_up does not fit")
+        );
+    }
 }
 
 #[test]
