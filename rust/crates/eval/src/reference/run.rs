@@ -582,25 +582,24 @@ impl LogitsSink for ReferenceSink {
         }
         let logits = logits.to_vec();
         let held = Arc::clone(run);
-        let refused = run.host.spawn_unordered(move |ran| {
-            if !ran {
-                return;
-            }
-            let record = encode_record(&logits);
-            let Some(rows) = held.rows.as_ref() else {
-                return;
-            };
-            let done = Arc::clone(&held);
-            rows.write(
-                held.chunk,
-                step,
-                record,
-                Box::new(move |written| match written {
-                    Ok(()) => done.written[step].store(true, Ordering::Release),
-                    Err(error) => done.fail(error.to_string()),
-                }),
-            );
-        });
+        let refused = run.host.spawn_then(
+            move |ran| ran.then(|| (encode_record(&logits), held)),
+            move |(record, held)| {
+                let Some(rows) = held.rows.as_ref() else {
+                    return;
+                };
+                let done = Arc::clone(&held);
+                rows.write(
+                    held.chunk,
+                    step,
+                    record,
+                    Box::new(move |written| match written {
+                        Ok(()) => done.written[step].store(true, Ordering::Release),
+                        Err(error) => done.fail(error.to_string()),
+                    }),
+                );
+            },
+        );
         if refused.is_err() {
             run.fail(format!("the host runtime refused the encoding of row {step}"));
         }

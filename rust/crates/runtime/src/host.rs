@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
-use euhedral_core::frames::FrameBox;
+use euhedral_core::frames::{FrameBox, TypedFrame};
 use euhedral_core::impls::FrameFactory;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use euhedral_data_structures::sync::Callback;
@@ -20,7 +20,7 @@ use euhedral_io::{AsyncIo, AsyncIoOptions};
 use crate::admission::Admissions;
 use crate::closing::{Closing, Layer, Layers};
 use crate::config::lattice_config;
-use crate::once::OnceFrame;
+use crate::once::{AfterWork, OnceFrame};
 
 /// Why [`HostRuntime::start`] refused or failed.
 #[derive(Debug)]
@@ -272,19 +272,47 @@ impl HostRuntime {
     /// goes to the dead letters with [`DeadLetterReason::SourceCompleted`], uncalled, until they have ended; after that
     /// it comes back to the caller. Thread safe.
     pub fn spawn_unordered(&self, work: impl FnOnce(bool) + Send + 'static) -> Result<(), FrameBox> {
+        self.spawn(|seed, admission| {
+            OnceFrame::unordered(seed, move |ran| {
+                let _admission = admission;
+                work(ran);
+            })
+        })
+    }
+
+    /// Offers an unordered host step and calls `next` from the step's finalizer with any value it produced.
+    /// An unrun step receives `false` once and cannot hand off a successor. An accepted step holds admission until
+    /// it and its finalizer settle, so that a graceful close still admits the follow-up.
+    pub fn spawn_then<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(bool) -> Option<T> + Send + 'static,
+        next: impl FnOnce(T) + Send + 'static,
+    ) -> Result<(), FrameBox> {
+        self.spawn(|seed, admission| {
+            OnceFrame::transition(seed, move |ran| {
+                let staged = step(ran);
+                if !ran {
+                    return None;
+                }
+                staged.map(|staged| -> AfterWork {
+                    Box::new(move || {
+                        let _admission = admission;
+                        next(staged);
+                    })
+                })
+            })
+        })
+    }
+
+    fn spawn(&self, make: impl FnOnce(u64, Option<Admission>) -> TypedFrame<OnceFrame>) -> Result<(), FrameBox> {
         let seed = self.seeds.fetch_add(1, Ordering::Relaxed);
         let pool = &self.closing.layers().pool;
-        if !pool.admissions.admit() {
-            return self.dead_letters.try_send(
-                OnceFrame::unordered(seed, work).into_box(),
-                DeadLetterReason::SourceCompleted,
-            );
-        }
-        let admitted = Admission(Arc::downgrade(pool));
-        let frame = OnceFrame::unordered(seed, move |ran| {
-            let _admission = admitted;
-            work(ran);
-        });
+        let Some(admitted) = self.admit() else {
+            return self
+                .dead_letters
+                .try_send(make(seed, None).into_box(), DeadLetterReason::SourceCompleted);
+        };
+        let frame = make(seed, Some(admitted));
         match pool.frames.offer_by_hash(frame) {
             Ok(()) => Ok(()),
             Err(refused) => self

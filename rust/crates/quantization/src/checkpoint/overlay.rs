@@ -120,16 +120,21 @@ impl Overlaying {
         let held = Handoff::new();
         held.send((self, index));
         // A frame that is refused or discarded unrun is told so, and the call ends as closed.
-        drop(host.spawn_unordered(move |ran| {
-            let Some((overlaying, index)) = held.take() else { return };
-            if !ran {
-                return overlaying.then.end(Err(CheckpointError::Closed));
-            }
-            match link_files(&overlaying.source, &overlaying.target, &overlaying.shard) {
+        drop(host.spawn_then(
+            move |ran| {
+                let (overlaying, index) = held.take()?;
+                if !ran {
+                    overlaying.then.end(Err(CheckpointError::Closed));
+                    return None;
+                }
+                let linked = link_files(&overlaying.source, &overlaying.target, &overlaying.shard);
+                Some((overlaying, index, linked))
+            },
+            |(overlaying, index, linked)| match linked {
                 Ok(()) => overlaying.shard(index),
                 Err(error) => overlaying.then.end(Err(error)),
-            }
-        }));
+            },
+        ));
     }
 
     /// Writes the replacements, then the index that names them.

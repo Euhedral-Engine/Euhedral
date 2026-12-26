@@ -10,7 +10,8 @@ use euhedral_graph::{Deferrable, Wait};
 const UNORDERED_ID: u64 = 0x6f6e_6365;
 
 /// What a frame calls once: `true` when the frame ran on a worker, `false` when it never did.
-type Work = Box<dyn FnOnce(bool) + Send>;
+pub(crate) type AfterWork = Box<dyn FnOnce() + Send>;
+type Work = Box<dyn FnOnce(bool) -> Option<AfterWork> + Send>;
 
 /// A frame that calls its closure exactly once, however the lattice treats it.
 ///
@@ -27,27 +28,45 @@ type Work = Box<dyn FnOnce(bool) + Send>;
 /// again.
 pub struct OnceFrame {
     work: Option<Work>,
+    after: Option<AfterWork>,
 }
 
 impl OnceFrame {
     /// A frame that runs `work` once. Frames with the same `id_hash` run in the order offered, on one CPU.
     pub fn ordered(id_hash: u64, work: impl FnOnce(bool) + Send + 'static) -> TypedFrame<OnceFrame> {
-        Self::frame(FrameHeader::new(id_hash), work)
+        Self::frame(FrameHeader::new(id_hash), move |ran| {
+            work(ran);
+            None
+        })
     }
 
     /// A frame that runs `work` once and keeps no order with other frames: its routing hash is derived from `seed`, so
     /// distinct seeds spread over the partitions.
     pub fn unordered(seed: u64, work: impl FnOnce(bool) + Send + 'static) -> TypedFrame<OnceFrame> {
+        Self::transition(seed, move |ran| {
+            work(ran);
+            None
+        })
+    }
+
+    pub(crate) fn transition(
+        seed: u64,
+        work: impl FnOnce(bool) -> Option<AfterWork> + Send + 'static,
+    ) -> TypedFrame<OnceFrame> {
         let mut header = FrameHeader::new(UNORDERED_ID);
         header.randomize_hash(seed);
         Self::frame(header, work)
     }
 
-    fn frame(header: FrameHeader, work: impl FnOnce(bool) + Send + 'static) -> TypedFrame<OnceFrame> {
+    fn frame(
+        header: FrameHeader,
+        work: impl FnOnce(bool) -> Option<AfterWork> + Send + 'static,
+    ) -> TypedFrame<OnceFrame> {
         TypedFrame::new(
             header,
             OnceFrame {
                 work: Some(Box::new(work)),
+                after: None,
             },
         )
     }
@@ -65,9 +84,15 @@ impl fmt::Debug for OnceFrame {
 impl Frame for OnceFrame {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(work) = self.work.take() {
-            work(true);
+            self.after = work(true);
         }
         Ok(())
+    }
+
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        if let Some(after) = frame.after.take() {
+            after();
+        }
     }
 }
 
@@ -76,7 +101,7 @@ impl Drop for OnceFrame {
     /// dropped and when a pool lets go of a frame it held.
     fn drop(&mut self) {
         if let Some(work) = self.work.take() {
-            work(false);
+            drop(work(false));
         }
     }
 }

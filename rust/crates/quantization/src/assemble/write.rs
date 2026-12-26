@@ -202,17 +202,21 @@ impl Writing {
         cell.send(self);
         let waiting = Arc::clone(&cell);
         // A frame that is refused or discarded unrun is told so: the file is left, as when the I/O engine closes.
-        let started = host.spawn_unordered(move |ran| {
-            let Some(writing) = waiting.take() else { return };
-            if !ran {
-                let context = format!(
-                    "cannot compare {} with the sources: the host runtime is closed, the file was left",
-                    writing.part.display()
-                );
-                return writing.end(Err(CheckpointError::io(context, IoError::from(ErrorKind::Other)).into()));
-            }
-            writing.checked(clash(&copy, &target, &sources), head);
-        });
+        let started = host.spawn_then(
+            move |ran| {
+                let writing = waiting.take()?;
+                if !ran {
+                    let context = format!(
+                        "cannot compare {} with the sources: the host runtime is closed, the file was left",
+                        writing.part.display()
+                    );
+                    writing.end(Err(CheckpointError::io(context, IoError::from(ErrorKind::Other)).into()));
+                    return None;
+                }
+                Some((writing, clash(&copy, &target, &sources)))
+            },
+            move |(writing, found)| writing.checked(found, head),
+        );
         // A refused frame is dropped here, and its closure is told: it ends the call.
         drop(started);
     }

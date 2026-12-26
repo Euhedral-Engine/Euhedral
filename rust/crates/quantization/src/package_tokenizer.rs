@@ -166,14 +166,13 @@ pub fn package_tokenizer(
     let parked = Handoff::new();
     parked.send(job);
     let taken = Arc::clone(&parked);
-    let started = host.spawn_unordered(move |ran| {
-        // A frame that did not run drops the job, which reports itself lost.
-        if let Some(job) = taken.take()
-            && ran
-        {
-            job.read_checkpoint();
-        }
-    });
+    let started = host.spawn_then(
+        move |ran| {
+            let job = taken.take()?;
+            ran.then_some(job)
+        },
+        Job::read_checkpoint,
+    );
     if let Err(refused) = started {
         if let Some(mut job) = parked.take() {
             job.end.abandon();
@@ -363,16 +362,6 @@ struct Checkpoint {
     tokenizer_config: Vec<u8>,
     chat_template: Option<Vec<u8>>,
     generation_config: Vec<u8>,
-}
-
-/// Runs `work` as a frame of `host`; a runtime that refuses or discards it drops `work`, which the run reports as lost
-/// (no output is begun where this is used, so nothing is left).
-fn on_host(host: &Arc<HostRuntime>, work: impl FnOnce() + Send + 'static) {
-    drop(host.spawn_unordered(move |ran| {
-        if ran {
-            work();
-        }
-    }));
 }
 
 type Then<T> = Box<dyn FnOnce(io::Result<T>) + Send>;
@@ -624,19 +613,25 @@ impl Job {
     /// Builds and checks the section on the host runtime: loading the tokenizer is CPU work.
     fn check(self, checkpoint: Checkpoint) {
         let host = Arc::clone(&self.host);
-        on_host(&host, move || {
-            let section = TokenizerFiles::from_checkpoint(
-                checkpoint.tokenizer,
-                checkpoint.tokenizer_config,
-                checkpoint.chat_template,
-                &checkpoint.generation_config,
-            )
-            .and_then(|files| files.encode_checked());
-            match section {
-                Ok(section) => self.read_artifact(section),
-                Err(error) => self.fail(error),
-            }
-        });
+        drop(host.spawn_then(
+            move |ran| {
+                if !ran {
+                    return None;
+                }
+                let section = TokenizerFiles::from_checkpoint(
+                    checkpoint.tokenizer,
+                    checkpoint.tokenizer_config,
+                    checkpoint.chat_template,
+                    &checkpoint.generation_config,
+                )
+                .and_then(|files| files.encode_checked());
+                Some((self, section))
+            },
+            |(job, section)| match section {
+                Ok(section) => job.read_artifact(section),
+                Err(error) => job.fail(error),
+            },
+        ));
     }
 
     /// Finds where the artifact's content ends, from its header and table.
