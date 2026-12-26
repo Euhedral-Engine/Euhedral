@@ -892,3 +892,102 @@ fn a_runtime_closed_with_nothing_outstanding_refuses_admissions() {
     drop(runtime);
     lattice.close().wait();
 }
+
+#[test]
+fn a_host_step_keeps_admission_through_its_finalizer_during_graceful_close() {
+    let runtime = Arc::new(one_worker());
+    let gate = Gate::new();
+    let release = Release(Arc::clone(&gate));
+    let entered = Handoff::new();
+    let followed = Handoff::new();
+    let (inside, step_started) = (Arc::clone(&gate), Arc::clone(&entered));
+    let (runner, reported) = (Arc::clone(&runtime), Arc::clone(&followed));
+    assert!(
+        runtime
+            .spawn_then(
+                move |ran| {
+                    assert!(ran);
+                    step_started.send(());
+                    assert!(inside.wait(), "the test never released the host step");
+                    Some(42)
+                },
+                move |value| {
+                    assert!(runner.spawn_unordered(move |ran| reported.send((ran, value))).is_ok());
+                },
+            )
+            .is_ok()
+    );
+    entered.wait(HANG).expect("the host step never started");
+    let probe = Arc::clone(&followed);
+    let ended = completion_probe(&runtime, move || probe.is_set());
+
+    runtime.close_gracefully(far());
+    drop(release);
+
+    assert!(ended.wait(HANG).expect("the host never finished closing"));
+    assert_eq!(followed.take(), Some((true, 42)));
+}
+
+#[test]
+fn a_refused_host_step_reports_unrun_and_never_offers_its_successor() {
+    let runtime = started();
+    let ended = completion_probe(&runtime, || true);
+    runtime.close_gracefully(far());
+    assert!(ended.wait(HANG).expect("the host never finished closing"));
+
+    let (ran, advanced) = (Handoff::new(), Handoff::new());
+    let (step, next) = (Arc::clone(&ran), Arc::clone(&advanced));
+    let refused = runtime.spawn_then(
+        move |ran| {
+            step.send(ran);
+            Some(42)
+        },
+        move |value| next.send(value),
+    );
+    assert!(refused.is_err());
+    assert!(!ran.is_set());
+    drop(refused);
+    assert_eq!(ran.take(), Some(false));
+    assert!(!advanced.is_set());
+}
+
+#[test]
+fn a_host_step_discarded_by_the_pool_releases_admission_without_a_successor() {
+    let runtime = one_worker();
+    let gate = Gate::new();
+    let release = Release(Arc::clone(&gate));
+    let entered = Handoff::new();
+    let (inside, step_started) = (Arc::clone(&gate), Arc::clone(&entered));
+    assert!(
+        runtime
+            .spawn_unordered(move |ran| {
+                assert!(ran);
+                step_started.send(());
+                assert!(inside.wait(), "the test never released the blocked worker");
+            })
+            .is_ok()
+    );
+    entered.wait(HANG).expect("the worker never reached the gate");
+    let (ran, advanced) = (Handoff::new(), Handoff::new());
+    let (step, next) = (Arc::clone(&ran), Arc::clone(&advanced));
+    assert!(
+        runtime
+            .spawn_then(
+                move |ran| {
+                    step.send(ran);
+                    Some(42)
+                },
+                move |value| next.send(value),
+            )
+            .is_ok()
+    );
+
+    runtime.closing.layers().pool.frames.complete();
+    let ended = completion_probe(&runtime, || true);
+    runtime.close_gracefully(far());
+    drop(release);
+
+    assert!(!ran.wait(HANG).expect("the discarded host frame never settled"));
+    assert!(ended.wait(HANG).expect("the discarded host frame held admission"));
+    assert!(!advanced.is_set());
+}

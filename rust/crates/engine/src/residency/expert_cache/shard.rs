@@ -33,6 +33,7 @@ enum State {
     Loading,
     Resident,
     InUse,
+    Lost,
 }
 
 /// What a request for an expert came to.
@@ -84,6 +85,7 @@ pub(super) struct Shard {
     tail: [u32; 2],
     used: [usize; 2],
     loading: usize,
+    lost: usize,
     pinned: usize,
     leases_open: u64,
     closed: bool,
@@ -142,6 +144,7 @@ impl Shard {
             tail: [NONE; 2],
             used: [0; 2],
             loading: 0,
+            lost: 0,
             pinned: 0,
             leases_open: 0,
             closed: false,
@@ -188,6 +191,9 @@ impl Shard {
         }
         if let Some(cause) = blocked {
             return Ok(Claimed::Wait(cause));
+        }
+        if self.lost == self.slots {
+            return Err(CacheError::DeviceSlotsLost { lost: self.lost });
         }
         let victim = match self.free_head {
             NONE => self.s3_victim(),
@@ -263,6 +269,22 @@ impl Shard {
         Ok(())
     }
 
+    /// Removes a destination whose write cannot be confirmed without making its address reusable.
+    pub(super) fn lose(&mut self, slot: u32, generation: u64) -> Result<(), CacheError> {
+        let index = self.loading_slot(slot, generation, "lost")?;
+        if self.ready[index].take().is_none() {
+            self.pins[index] = 0;
+        }
+        self.directory[self.slot_key[index] as usize] = NONE;
+        self.slot_key[index] = NONE;
+        self.state[index] = State::Lost;
+        self.used[self.queue[index]] -= 1;
+        self.loading -= 1;
+        self.pinned -= 1;
+        self.lost += 1;
+        Ok(())
+    }
+
     /// A lease on `slot` was let go; `fence` is the device work that read it, if any. A lease of an earlier life of the
     /// slot (the shard closed with it open) is ignored. Whether the slot became evictable.
     pub(super) fn release(&mut self, slot: u32, generation: u64, fence: Option<Marker>) -> bool {
@@ -277,7 +299,7 @@ impl Shard {
         self.pins[index] -= 1;
         // A slot whose copy has not retired keeps its place: the leases may all be let go (the kernels that read it
         // wait behind the copy's marker), but the copy is still writing.
-        if self.pins[index] == 0 && self.state[index] != State::Loading {
+        if self.pins[index] == 0 && self.state[index] == State::InUse {
             self.make_evictable(index);
             return true;
         }
@@ -518,6 +540,7 @@ impl Shard {
         for slot in 0..self.slots {
             match self.state[slot] {
                 State::Empty => empty += 1,
+                State::Lost => {}
                 State::Resident => resident += 1,
                 State::InUse => {
                     in_use += 1;
@@ -532,7 +555,7 @@ impl Shard {
                     }
                 }
             }
-            if self.state[slot] != State::Empty {
+            if matches!(self.state[slot], State::Resident | State::InUse | State::Loading) {
                 counted[self.queue[slot]] += 1;
                 let key = self.slot_key[slot] as usize;
                 if self.directory[key] != slot as u32 {

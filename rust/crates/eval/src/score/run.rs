@@ -164,9 +164,9 @@ impl LogitsSink for ScoreSink {
         let logits = logits.to_vec();
         let offset = drive.reference.row_offset(self.index, step);
         let (chunk, drive) = (Arc::clone(&self.chunk), Arc::clone(&self.drive));
-        let then = Box::new(move |done: IoDoneOwned<Vec<u8>>| {
-            frame(Kind::Arrived, step, move || match (done.result, done.buf) {
-                (Ok(read), Some(record)) if read == wanted => drive.scorer.submit(Job {
+        let then = Box::new(move |done: IoDoneOwned<Vec<u8>>| match (done.result, done.buf) {
+            (Ok(read), Some(record)) if read == wanted => frame(Kind::Arrived, step, move || {
+                drive.scorer.submit(Job {
                     chunk,
                     step,
                     row: ScoreRow {
@@ -174,12 +174,16 @@ impl LogitsSink for ScoreSink {
                         record,
                         target: forced,
                     },
-                }),
-                (Ok(read), _) => chunk.fail(format!(
+                });
+            }),
+            (Ok(read), _) => frame(Kind::Arrived, step, move || {
+                chunk.fail(format!(
                     "the reference record of step {step} has {read} of {wanted} bytes"
-                )),
-                (Err(error), _) => chunk.fail(format!("reading the reference record of step {step}: {error}")),
-            })
+                ));
+            }),
+            (Err(error), _) => frame(Kind::Arrived, step, move || {
+                chunk.fail(format!("reading the reference record of step {step}: {error}"));
+            }),
         });
         // The file is held by the drive, which the read's frame holds until it has run.
         let read = self

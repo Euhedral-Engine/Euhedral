@@ -26,7 +26,7 @@ use super::view::View;
 use super::{AssembleError, Done};
 use crate::checkpoint::CheckpointError;
 use crate::checkpoint::io::submit_error;
-use crate::step::{Kind, idle, step};
+use crate::step::{Kind, follow, idle, step};
 
 /// One payload to copy.
 struct Job {
@@ -144,12 +144,16 @@ pub fn write(
         &part,
         spec,
         Box::new(move |opened| {
-            step(Kind::Resolve, move || match opened {
-                Ok(file) => writing.start(file, head),
-                Err(error) => writing.end(Err(
-                    CheckpointError::io(format!("cannot create {context}"), error).into()
-                )),
-            })
+            follow(
+                Kind::Resolve,
+                move || Some((writing, opened)),
+                move |(writing, opened)| match opened {
+                    Ok(file) => writing.start(file, head),
+                    Err(error) => writing.end(Err(
+                        CheckpointError::io(format!("cannot create {context}"), error).into()
+                    )),
+                },
+            )
         }),
     )
     .map_err(|refused| submit_error(&out.display().to_string(), refused.into_error()).into())
@@ -198,17 +202,21 @@ impl Writing {
         cell.send(self);
         let waiting = Arc::clone(&cell);
         // A frame that is refused or discarded unrun is told so: the file is left, as when the I/O engine closes.
-        let started = host.spawn_unordered(move |ran| {
-            let Some(writing) = waiting.take() else { return };
-            if !ran {
-                let context = format!(
-                    "cannot compare {} with the sources: the host runtime is closed, the file was left",
-                    writing.part.display()
-                );
-                return writing.end(Err(CheckpointError::io(context, IoError::from(ErrorKind::Other)).into()));
-            }
-            writing.checked(clash(&copy, &target, &sources), head);
-        });
+        let started = host.spawn_then(
+            move |ran| {
+                let writing = waiting.take()?;
+                if !ran {
+                    let context = format!(
+                        "cannot compare {} with the sources: the host runtime is closed, the file was left",
+                        writing.part.display()
+                    );
+                    writing.end(Err(CheckpointError::io(context, IoError::from(ErrorKind::Other)).into()));
+                    return None;
+                }
+                Some((writing, clash(&copy, &target, &sources)))
+            },
+            move |(writing, found)| writing.checked(found, head),
+        );
         // A refused frame is dropped here, and its closure is told: it ends the call.
         drop(started);
     }
@@ -253,17 +261,17 @@ impl Writing {
             raw,
             0,
             Box::new(move |emptied| {
-                step(Kind::Resolve, move || {
-                    if let Some(writing) = waiting.take() {
-                        match emptied {
-                            Ok(()) => writing.begin(head),
-                            Err(error) => {
-                                let context = format!("cannot empty {}", writing.part.display());
-                                writing.fail(CheckpointError::io(context, error).into());
-                            }
+                follow(
+                    Kind::Resolve,
+                    move || Some((waiting.take()?, emptied)),
+                    move |(writing, emptied)| match emptied {
+                        Ok(()) => writing.begin(head),
+                        Err(error) => {
+                            let context = format!("cannot empty {}", writing.part.display());
+                            writing.fail(CheckpointError::io(context, error).into());
                         }
-                    }
-                })
+                    },
+                )
             }),
         );
         if let Err(refused) = started
@@ -338,20 +346,27 @@ impl Writing {
             offset,
             IoBuf { bytes, filled },
             Box::new(move |written: IoDone| {
-                step(Kind::Resolve, move || {
-                    let Some(mut writing) = cell.take() else {
-                        return;
-                    };
-                    if chunk {
-                        writing.buffer = written.buf.bytes;
-                    }
-                    match written.result {
-                        Ok(moved) if moved == filled => writing.next(),
-                        Ok(moved) => writing
-                            .fail(CheckpointError::Format(format!("a write moved {moved} of {filled} bytes")).into()),
-                        Err(error) => writing.fail(CheckpointError::io("cannot write the artifact file", error).into()),
-                    }
-                })
+                follow(
+                    Kind::Resolve,
+                    move || {
+                        let mut writing = cell.take()?;
+                        if chunk {
+                            writing.buffer = written.buf.bytes;
+                        }
+                        let result = match written.result {
+                            Ok(moved) if moved == filled => Ok(()),
+                            Ok(moved) => Err(CheckpointError::Format(format!(
+                                "a write moved {moved} of {filled} bytes"
+                            ))),
+                            Err(error) => Err(CheckpointError::io("cannot write the artifact file", error)),
+                        };
+                        Some((writing, result))
+                    },
+                    |(writing, result)| match result {
+                        Ok(()) => writing.next(),
+                        Err(error) => writing.fail(error.into()),
+                    },
+                )
             }),
         );
         if let Err(refused) = submitted
@@ -423,20 +438,21 @@ impl Writing {
         let started = io.sync_data(
             raw,
             Box::new(move |synced| {
-                step(Kind::Resolve, move || {
-                    // The file is closed before it is renamed (a file that is open cannot be renamed on Windows).
-                    drop(file);
-                    let Some(writing) = waiting.take() else {
-                        return;
-                    };
-                    match synced {
+                follow(
+                    Kind::Resolve,
+                    move || {
+                        // A file that is open cannot be renamed on Windows.
+                        drop(file);
+                        Some((waiting.take()?, synced))
+                    },
+                    |(writing, synced)| match synced {
                         Ok(()) => writing.rename(),
                         Err(error) => {
                             let context = format!("cannot sync {}", writing.part.display());
                             writing.fail(CheckpointError::io(context, error).into());
                         }
-                    }
-                })
+                    },
+                )
             }),
         );
         if let Err(refused) = started

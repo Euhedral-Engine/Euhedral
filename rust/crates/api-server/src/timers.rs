@@ -62,7 +62,11 @@ impl Timers {
     pub fn attach(lattice: &ControlPlaneLattice, clock: Clock) -> Result<Timers, WorkPoolError> {
         let spec = WorkPoolSpec::new(1, 0, clock.clone(), |_recycler| {
             FrameFactory::new(
-                |id, (at, work): (Instant, Work)| TypedFrame::new(FrameHeader::new(id), Timer { at, work: Some(work) }),
+                |id, (at, work): (Instant, Work)| {
+                    let mut header = FrameHeader::new(id);
+                    header.randomize_hash(id);
+                    TypedFrame::new(header, Timer { at, work: Some(work) })
+                },
                 |(at, work), frame: &mut TypedFrame<Timer>| {
                     frame.at = at;
                     frame.work = Some(work);

@@ -107,6 +107,10 @@ impl CopyLane for RuntimeLanes {
         }
     }
 
+    fn confirmed(&self, marker: Marker) -> bool {
+        self.core.tasks.confirmed(marker)
+    }
+
     fn when_room(&self, task: Task) {
         let tasks = &self.core.tasks;
         retry_or_offer(

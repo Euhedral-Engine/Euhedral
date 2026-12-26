@@ -600,26 +600,34 @@ impl Row for Indexed {
 }
 
 #[test]
-fn the_sample_and_prepare_frames_of_two_sequences_are_on_different_chains() {
-    let sample = |chain: usize| {
-        sample_frame(
-            chain,
-            0,
-            4,
-            greedy_sampler(4),
-            None,
-            Bytes(bf16(&[0.5, 3.0, -1.0, 2.0])),
-            |_| {},
-        )
-        .header()
-        .id_hash()
-    };
-    let prepare = |chain: usize| {
-        let constraint = Guarded::new(Box::new(Fake::new(&[2], Fault::None).0));
-        prepare_frame(chain, 0, constraint, |_| {}).header().id_hash()
-    };
-    assert_ne!(sample(0), sample(1));
-    assert_ne!(prepare(0), prepare(1));
-    assert_eq!(sample(3), sample(3), "one sequence keeps its chain");
-    assert_ne!(sample(0), prepare(0), "a kind of its own");
+fn reversed_sample_frames_complete_the_join_in_row_order() {
+    let vocabulary = 4;
+    let mut rows = SampledRows::new(vec![*greedy_sampler(vocabulary), *greedy_sampler(vocabulary)]);
+    rows.begin(11, 2).unwrap();
+    let first_answer = Answers::default();
+    let second_answer = Answers::default();
+    let first = sample_frame(
+        0,
+        11,
+        4,
+        rows.sampler(0).unwrap(),
+        None,
+        Bytes(bf16(&[0.5, 3.0, -1.0, 2.0])),
+        first_answer.poster(),
+    );
+    let second = sample_frame(
+        0,
+        12,
+        5,
+        rows.sampler(1).unwrap(),
+        None,
+        Bytes(bf16(&[0.5, 1.0, -1.0, 3.0])),
+        second_answer.poster(),
+    );
+    run(second);
+    assert_eq!(rows.answer(second_answer.only()), Answered::Waiting);
+    assert!(rows.waiting());
+    run(first);
+    assert_eq!(rows.answer(first_answer.only()), Answered::Joined);
+    assert_eq!(rows.tokens(), &[1, 3]);
 }

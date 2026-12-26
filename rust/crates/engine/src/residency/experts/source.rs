@@ -22,12 +22,13 @@ use std::iter::once;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use euhedral_core::frames::FrameBox;
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_io::{AsyncIo, Continuation, IoDoneOwned, ReadOptions, Refused};
 
 use super::arena::{SlotWrite, WritePart};
 use super::layout::{ExpertError, ExpertId, ExpertLayout};
-use crate::frames::{Kind, Task, step};
+use crate::frames::{Kind, Task, transition};
 use crate::residency::disk::{ArtifactFile, refuses_alignment};
 use euhedral_inference_model::residency::budget::DiskReadPiece;
 use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
@@ -221,6 +222,7 @@ impl FileRecordSource {
         let shared = Arc::new(Shared {
             pending: AtomicUsize::new(count + 1),
             leaked: AtomicBool::new(false),
+            missing_callbacks: AtomicUsize::new(0),
             skipped: AtomicBool::new(false),
             uncopied: AtomicBool::new(false),
             failure: OnceLock::new(),
@@ -246,7 +248,21 @@ impl FileRecordSource {
         }
         // This call's own count: if it is the last, nothing is left to call `done` but a frame.
         if shared.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let frame = step(Kind::ExpertRead, count, move || shared.finish());
+            let frame = transition(
+                Kind::ExpertRead,
+                count,
+                (),
+                |_| (),
+                move |(), finished| {
+                    if finished.is_none() {
+                        shared.fail(shared.read_error(&io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "the expert load completion did not run",
+                        )));
+                    }
+                    shared.finish();
+                },
+            );
             return Ok(Started::Frame(frame));
         }
         Ok(Started::Reading)
@@ -270,6 +286,7 @@ struct Shared {
     pending: AtomicUsize,
     /// Some part's memory was leaked by the ring.
     leaked: AtomicBool,
+    missing_callbacks: AtomicUsize,
     /// Some part was not read because the load was cancelled.
     skipped: AtomicBool,
     /// Some part was read but not copied to staging because the load was cancelled.
@@ -343,7 +360,7 @@ impl Shared {
             return;
         };
         drop(claim);
-        let outcome = if self.leaked.load(Ordering::Acquire) {
+        let outcome = if self.leaked.load(Ordering::Acquire) || self.missing_callbacks.load(Ordering::Acquire) > 0 {
             ReadOutcome::Lost
         } else if self.skipped.load(Ordering::Acquire) {
             ReadOutcome::Cancelled { filled: false }
@@ -354,6 +371,33 @@ impl Shared {
         };
         drop((destination, copy_to));
         done(outcome);
+    }
+}
+
+/// Balances the submitting part after its synchronous result is known.
+struct PartSubmission<'a>(&'a Shared);
+
+impl Drop for PartSubmission<'_> {
+    fn drop(&mut self) {
+        self.0.tick();
+    }
+}
+
+/// Balances the callback independently of whether I/O built its frame.
+struct PartArrival {
+    shared: Arc<Shared>,
+    pending: bool,
+    missing: bool,
+}
+
+impl Drop for PartArrival {
+    fn drop(&mut self) {
+        if self.pending {
+            if self.missing {
+                self.shared.missing_callbacks.fetch_add(1, Ordering::AcqRel);
+            }
+            self.shared.tick();
+        }
     }
 }
 
@@ -368,29 +412,31 @@ fn submit(shared: &Arc<Shared>, job: PartJob) {
         memory,
     } = job;
     let wanted = memory.len();
-    let ended = Arc::clone(shared);
-    let then: Continuation<IoDoneOwned<WritePart>> = Box::new(move |done| {
-        step(Kind::ExpertRead, index, move || {
-            arrived(
-                &ended,
-                PartEnd {
-                    index,
-                    offset,
-                    len,
-                    direct,
-                    wanted,
-                    copy,
-                },
-                done,
-            );
-        })
-        .into_box()
-    });
+    let _submission = PartSubmission(shared);
+    shared.pending.fetch_add(1, Ordering::AcqRel);
+    let arrival = PartArrival {
+        shared: Arc::clone(shared),
+        pending: true,
+        missing: true,
+    };
+    let callback = PartCallback {
+        end: PartEnd {
+            index,
+            offset,
+            len,
+            direct,
+            wanted,
+            copy,
+        },
+        arrival,
+    };
+    let then: Continuation<IoDoneOwned<WritePart>> = Box::new(move |done| callback.into_frame(done));
     if let Err(error) = shared.port.start(offset, direct, memory, then) {
         // Nothing started: the memory and the frame are gone, unrun.
         let error = shared.read_error(&error);
         shared.fail(error);
-        shared.tick();
+        // The rejected offer dropped its callback before returning. Its missing memory is accounted for by the error.
+        shared.missing_callbacks.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -404,8 +450,45 @@ struct PartEnd {
     copy: Option<WritePart>,
 }
 
-/// A part's read ended: check it, copy it on, and join.
-fn arrived(shared: &Arc<Shared>, end: PartEnd, done: IoDoneOwned<WritePart>) {
+/// Holds the part's staging writer ahead of the arrival guard, so cancellation releases it before reporting.
+struct PartCallback {
+    end: PartEnd,
+    arrival: PartArrival,
+}
+
+impl PartCallback {
+    fn into_frame(self, done: IoDoneOwned<WritePart>) -> FrameBox {
+        let Self { end, arrival } = self;
+        transition(
+            Kind::ExpertRead,
+            end.index,
+            (arrival, Some((end, done))),
+            |(arrival, part)| part.take().and_then(|(end, done)| arrived(&arrival.shared, end, done)),
+            move |(mut arrival, part), retry| {
+                match retry {
+                    Some(Some(job)) => {
+                        // The retry takes this part's count, and records its own callback before the I/O offer.
+                        arrival.pending = false;
+                        submit(&arrival.shared, job);
+                    }
+                    Some(None) => arrival.missing = false,
+                    None if part.as_ref().is_some_and(|(_, done)| done.buf.is_some()) => {
+                        arrival.missing = false;
+                        let error =
+                            io::Error::new(io::ErrorKind::Interrupted, "the expert part completion did not run");
+                        arrival.shared.fail(arrival.shared.read_error(&error));
+                    }
+                    None => {}
+                }
+                drop(part);
+            },
+        )
+        .into_box()
+    }
+}
+
+/// Check and copy a part, or return the read that should replace a rejected direct read.
+fn arrived(shared: &Shared, end: PartEnd, done: IoDoneOwned<WritePart>) -> Option<PartJob> {
     let PartEnd {
         index,
         offset,
@@ -418,9 +501,7 @@ fn arrived(shared: &Arc<Shared>, end: PartEnd, done: IoDoneOwned<WritePart>) {
     let Some(mut memory) = buf else {
         // The ring broke and kept the memory: the slot is lost.
         shared.leaked.store(true, Ordering::Release);
-        drop(copy);
-        shared.tick();
-        return;
+        return None;
     };
     match result {
         Ok(moved) if moved == wanted => {
@@ -445,18 +526,14 @@ fn arrived(shared: &Arc<Shared>, end: PartEnd, done: IoDoneOwned<WritePart>) {
                 shared.skipped.store(true, Ordering::Release);
             } else {
                 memory.shorten(len);
-                submit(
-                    shared,
-                    PartJob {
-                        index,
-                        offset,
-                        len,
-                        direct: false,
-                        copy,
-                        memory,
-                    },
-                );
-                return;
+                return Some(PartJob {
+                    index,
+                    offset,
+                    len,
+                    direct: false,
+                    copy,
+                    memory,
+                });
             }
         }
         Err(error) => {
@@ -464,8 +541,7 @@ fn arrived(shared: &Arc<Shared>, end: PartEnd, done: IoDoneOwned<WritePart>) {
             shared.fail(error);
         }
     }
-    drop((memory, copy));
-    shared.tick();
+    None
 }
 
 impl fmt::Debug for ReadLoad {

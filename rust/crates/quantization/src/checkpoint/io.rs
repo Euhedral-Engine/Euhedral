@@ -14,7 +14,7 @@ use euhedral_inference_runtime::{Handoff, raw_file};
 use euhedral_io::{AsyncIo, IoDoneOwned, OpenSpec, OwnedFile};
 
 use super::CheckpointError;
-use crate::step::{Kind, step};
+use crate::step::{Kind, follow};
 
 /// Where a result goes: called once, from a frame, and must not wait.
 pub type Done<T> = Arc<dyn Fn(Result<T, CheckpointError>) + Send + Sync>;
@@ -125,10 +125,16 @@ pub(crate) fn open_read(io: &AsyncIo, path: &Path, next: Next<OwnedFile>) -> Res
             path,
             OpenSpec::default(),
             Box::new(move |opened| {
-                step(Kind::Resolve, move || {
-                    let Some(next) = parked.take() else { return };
-                    next.call(opened.map_err(|error| CheckpointError::io(format!("cannot open {context}"), error)));
-                })
+                follow(
+                    Kind::Resolve,
+                    move || {
+                        let next = parked.take()?;
+                        let result =
+                            opened.map_err(|error| CheckpointError::io(format!("cannot open {context}"), error));
+                        Some((next, result))
+                    },
+                    |(next, result)| next.call(result),
+                )
             }),
         )
         .map_err(IoError::from)
@@ -157,11 +163,11 @@ pub(crate) fn read_exact(
             offset,
             vec![0u8; len],
             Box::new(move |done: IoDoneOwned<Vec<u8>>| {
-                step(Kind::Resolve, move || {
-                    let _open = file;
-                    let Some(next) = parked.take() else { return };
-                    next.call(finish(done, len, &context));
-                })
+                follow(
+                    Kind::Resolve,
+                    move || Some((parked.take()?, finish(done, len, &context), file)),
+                    |(next, result, _open)| next.call(result),
+                )
             }),
         )
         .map_err(IoError::from)
@@ -234,11 +240,16 @@ pub(crate) fn file_length(
         io.file_len(
             raw,
             Box::new(move |length| {
-                step(Kind::Resolve, move || {
-                    let _open = file;
-                    let Some(next) = parked.take() else { return };
-                    next.call(length.map_err(|error| CheckpointError::io(format!("cannot size {context}"), error)));
-                })
+                follow(
+                    Kind::Resolve,
+                    move || {
+                        let next = parked.take()?;
+                        let result =
+                            length.map_err(|error| CheckpointError::io(format!("cannot size {context}"), error));
+                        Some((next, result, file))
+                    },
+                    |(next, result, _open)| next.call(result),
+                )
             }),
         )
         .map_err(IoError::from)

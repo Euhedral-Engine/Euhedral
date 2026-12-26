@@ -13,6 +13,7 @@
 //! stages that own those launches warm them.
 
 use euhedral_graph::Marker;
+use euhedral_inference_cuda::lanes::SubmitError;
 use euhedral_inference_cuda::{CudaError, KernelOps};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 
@@ -50,27 +51,28 @@ impl Launcher<'_> {
 
 /// Warms the modules the engine's loaded model can launch with only its own buffers: every launch is made in one
 /// submission on the first transfer lane, so the lane's ring holds one marker for all of them. Returns the marker the
-/// lane reaches when they have all run (none if the lane refused the submission, which then warmed nothing).
+/// lane reaches when they have all run (none if the lane refused the work before queuing it).
 pub(crate) fn run(
     core: &Core,
     config: &ModelConfig,
     weights: &Weights,
     workspace: &Workspace,
-) -> (Warmed, Option<Marker>) {
+) -> Result<(Warmed, Option<Marker>), SubmitError> {
     let mut warmed = Warmed::default();
     let submitted = core.lane_table().submit_ops(core.transfer_lane(0), false, |lane| {
         warmed = warm(core, config, weights, workspace, lane);
         Ok::<(), CudaError>(())
     });
     match submitted {
-        Ok(((), marker)) => (warmed, Some(marker)),
-        Err(error) => (
+        Ok(((), marker)) => Ok((warmed, Some(marker))),
+        Err(error @ SubmitError::Lane(_)) => Err(error),
+        Err(error) => Ok((
             Warmed {
                 modules: Vec::new(),
                 failed: vec![format!("warm-up: {error}")],
             },
             None,
-        ),
+        )),
     }
 }
 

@@ -11,11 +11,12 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use euhedral_core::frames::{Frame, FrameError, FrameHeader, TypedFrame};
 use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, OpenSpec};
 
 use super::{MIN_CONTEXT, ReferenceError};
-use crate::frames::{Kind, frame};
+use crate::frames::{Kind, frame, resolve_header};
 use euhedral_inference_quantization::kld::{Reference, encode_head};
 use euhedral_inference_quantization::resume::{ResumeError, ResumeFile, Then};
 
@@ -32,16 +33,45 @@ fn on_file<T: Send + 'static>(then: Done<T>, call: impl FnOnce(Then<T>) -> Resul
     cell.send(then);
     let waiting = Arc::clone(&cell);
     let started = call(Box::new(move |result| {
-        frame(Kind::Resolve, 0, move || {
-            if let Some(then) = waiting.take() {
-                then(result.map_err(ReferenceError::from));
-            }
-        })
+        TypedFrame::new(
+            resolve_header(),
+            FileReply {
+                waiting,
+                result: Some(result),
+                ready: None,
+            },
+        )
+        .into_box()
     }));
     if let Err(error) = started
         && let Some(then) = cell.take()
     {
         then(Err(error.into()));
+    }
+}
+
+type FileOutcome<T> = (Done<T>, Result<T, ReferenceError>);
+
+struct FileReply<T> {
+    waiting: Arc<Handoff<Done<T>>>,
+    result: Option<Result<T, ResumeError>>,
+    ready: Option<FileOutcome<T>>,
+}
+
+impl<T: Send + 'static> Frame for FileReply<T> {
+    fn execute(&mut self, _: &mut FrameHeader) -> Result<(), FrameError> {
+        if let Some(then) = self.waiting.take()
+            && let Some(result) = self.result.take()
+        {
+            self.ready = Some((then, result.map_err(ReferenceError::from)));
+        }
+        Ok(())
+    }
+
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        if let Some((then, result)) = frame.ready.take() {
+            then(result);
+        }
     }
 }
 

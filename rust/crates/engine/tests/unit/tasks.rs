@@ -123,9 +123,7 @@ impl Rig {
 }
 
 #[test]
-fn the_tasks_of_one_chain_reach_one_partition_and_run_in_the_order_they_were_offered() {
-    // The pool's partitions are drained one after the other, so a chain whose tasks were spread over two partitions
-    // would run out of the order it was offered in.
+fn independent_tasks_of_one_chain_each_run_once() {
     let rig = Rig::with_partitions(3);
     let offered: Vec<(usize, usize)> = (0..5).flat_map(|step| (0..8).map(move |chain| (chain, step))).collect();
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -137,12 +135,11 @@ fn the_tasks_of_one_chain_reach_one_partition_and_run_in_the_order_they_were_off
         );
     }
     rig.drain();
-    let ran = locked(&log).clone();
-    assert_eq!(ran.len(), offered.len(), "a task was lost");
-    for chain in 0..8 {
-        let positions: Vec<usize> = ran.iter().filter(|(c, _)| *c == chain).map(|&(_, p)| p).collect();
-        assert_eq!(positions, [0, 1, 2, 3, 4], "chain {chain} ran out of order");
-    }
+    let mut ran = locked(&log).clone();
+    ran.sort_unstable();
+    let mut offered = offered;
+    offered.sort_unstable();
+    assert_eq!(ran, offered);
 }
 
 #[test]
@@ -295,4 +292,39 @@ fn a_forced_close_sends_the_tasks_a_pool_holds_to_the_dead_letters_unrun() {
         Some(false),
         "the held task was run, or lost without being told"
     );
+}
+
+#[test]
+fn a_transition_settles_its_owned_state_when_the_body_panics_or_never_runs() {
+    use crate::frames::transition;
+
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    for (state, panics, killed, discarded) in [
+        (1, false, false, false),
+        (2, true, false, false),
+        (3, false, true, false),
+        (4, false, false, true),
+    ] {
+        let outcomes = Arc::clone(&outcomes);
+        let mut frame = transition(
+            Kind::Startup,
+            0,
+            state,
+            move |state| {
+                assert!(!panics, "the body failed");
+                *state * 2
+            },
+            move |state, result| locked(&outcomes).push((state, result)),
+        );
+        if killed {
+            assert!(frame.header_mut().lend_kill_switch(Arc::new(AtomicBool::new(false))));
+            frame.kill();
+        }
+        if discarded {
+            drop(frame);
+        } else {
+            DefaultExecutor::new().run(frame.into_box());
+        }
+    }
+    assert_eq!(*locked(&outcomes), [(1, Some(2)), (2, None), (3, None), (4, None)]);
 }

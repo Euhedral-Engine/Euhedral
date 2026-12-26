@@ -3,7 +3,7 @@
 
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_data_structures::queues::MpscQueue;
@@ -52,6 +52,7 @@ pub struct ExpertCache {
     source: Arc<OwnerSource>,
     store: Arc<ExpertStore>,
     stats: Arc<CacheStats>,
+    writes: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for ExpertCache {
@@ -87,6 +88,7 @@ impl ExpertCache {
             copier,
         } = config;
         let stats = Arc::new(CacheStats::default());
+        let writes = Arc::new(AtomicUsize::new(0));
         let queue = MpscQueue::<Message>::new(INBOX_CHUNK);
         let (producer, records) = (queue.producer(), queue.consumer());
         let inbox = Arc::new(Inbox::new(producer));
@@ -101,10 +103,16 @@ impl ExpertCache {
             frames,
             copier,
             stats: Arc::clone(&stats),
+            writes: Arc::clone(&writes),
         };
         let owner = Owner::new(records, Arc::clone(&inbox), parts)?;
         let source = OwnerSource::new(inbox, owner, build).map_err(|why| CacheError::Attach { why })?;
-        Ok(ExpertCache { source, store, stats })
+        Ok(ExpertCache {
+            source,
+            store,
+            stats,
+            writes,
+        })
     }
 
     /// Asks for `id`'s expert: `listener` is told, on a worker, with a lease (at once when the expert is resident), the
@@ -166,6 +174,11 @@ impl ExpertCache {
         }
         self.source.post(Message::Close(Arc::clone(&done)));
         done
+    }
+
+    /// Whether every offered copy has settled with proof that its destination may be freed.
+    pub(crate) fn writes_retired(&self) -> bool {
+        self.writes.load(Ordering::Acquire) == 0
     }
 
     /// The counters, read now.

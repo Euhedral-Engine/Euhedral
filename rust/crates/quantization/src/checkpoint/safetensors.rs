@@ -7,15 +7,16 @@ use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use euhedral_io::{AsyncIo, IoDoneOwned, IoMemory, OwnedFile};
+use euhedral_core::frames::FrameBox;
+use euhedral_io::{AsyncIo, Continuation, IoDoneOwned, IoMemory, OwnedFile, Refused};
 use serde_json::Value;
 
-use euhedral_inference_runtime::raw_file;
+use euhedral_inference_runtime::{Handoff, raw_file};
 
 use super::io::{self, Closing, Done, Next, file_length, open_read, read_exact, read_file};
 use super::writer::Source;
 use super::{CheckpointError, report};
-use crate::step::{Kind, idle, step};
+use crate::step::{Kind, follow, idle};
 
 /// The largest header a shard may declare.
 pub const MAX_HEADER_BYTES: u64 = 1 << 30;
@@ -311,58 +312,105 @@ impl Safetensors {
             })?;
             places.push((tensor.shard, offset));
         }
-        let count = ranges.len();
-        let gather = Arc::new(Gather {
-            slots: (0..count).map(|_| Slot(OnceLock::new())).collect(),
-            lengths: ranges.iter().map(|range| range.memory.len()).collect(),
-            names: ranges.iter().map(|range| range.tensor.clone()).collect(),
-            then: Closing::new(then),
-        });
-        for (index, (range, (shard, offset))) in ranges.into_iter().zip(places).enumerate() {
-            let token = Arc::clone(&gather);
-            let store = Arc::clone(self);
-            let submitted = self.io.read_into(
-                raw_file(&self.shards[shard].file),
-                offset,
-                range.memory,
-                Box::new(move |done| {
-                    let _open = store;
-                    match complete(token, index, Outcome::Done(done)) {
-                        Some(finished) => step(Kind::Resolve, move || finished.deliver()),
-                        None => idle(),
-                    }
-                }),
-            );
-            match submitted {
-                Ok(()) => {}
-                Err(refused) if index == 0 => {
-                    // Nothing started: the refusal is the caller's, and the continuation is not called. The refusal
-                    // holds the read's reference to the gather until it is turned into its error.
-                    let error = refused.into_error();
-                    if let Some(gather) = Arc::into_inner(gather) {
-                        drop(gather.then.release());
-                    }
-                    return Err(io::submit_error(&range.tensor, error));
-                }
-                Err(refused) => {
-                    let error = refused.into_error();
-                    // The reads already submitted still end. The ones that were not are failed here, and the last
-                    // reference to the gather delivers.
-                    for rest in index..count {
-                        let reason =
-                            CheckpointError::io(&gather.names[rest], IoError::new(error.kind(), error.to_string()));
-                        let _ = gather.slots[rest].0.set(Outcome::Failed(reason));
-                    }
-                    break;
-                }
-            }
-        }
-        // The reads that already ended may have left this reference as the last.
-        if let Some(finished) = Arc::into_inner(gather) {
-            finished.deliver();
-        }
-        Ok(())
+        submit_ranges(ranges, places, then, self, |(shard, offset), memory, then| {
+            self.io
+                .read_into(raw_file(&self.shards[shard].file), offset, memory, then)
+        })
     }
+}
+
+type ReadReply<B> = Continuation<IoDoneOwned<B>>;
+type ReadOffer<B> = Result<(), Refused<ReadReply<B>, B>>;
+
+fn submit_ranges<B: IoMemory, K: Send + Sync + 'static>(
+    ranges: Vec<ReadRange<B>>,
+    places: Vec<(usize, u64)>,
+    then: Done<Vec<B>>,
+    keep_open: &Arc<K>,
+    mut offer: impl FnMut((usize, u64), B, ReadReply<B>) -> ReadOffer<B>,
+) -> Result<(), CheckpointError> {
+    let count = ranges.len();
+    let lengths = ranges.iter().map(|range| range.memory.len()).collect();
+    let names = ranges.iter().map(|range| range.tensor.clone()).collect();
+    let mut reads = ranges.into_iter().zip(places);
+    let Some((last, place)) = reads.next_back() else {
+        return Err(CheckpointError::Invalid("a read of no ranges".to_owned()));
+    };
+    let gather = Arc::new(Gather {
+        slots: (0..count).map(|_| Slot(OnceLock::new())).collect(),
+        lengths,
+        names,
+        then: Closing::new(then),
+    });
+    for (index, (range, place)) in reads.enumerate() {
+        let token = Arc::clone(&gather);
+        let keep_open = Arc::clone(keep_open);
+        if let Err(refused) = offer(
+            place,
+            range.memory,
+            Box::new(move |done| {
+                let _open = keep_open;
+                finish_range(token, index, done)
+            }),
+        ) {
+            return refuse_ranges(gather, index, refused.into_error());
+        }
+    }
+
+    // An accepted last offer owns the submitter's reference before its callback can run.
+    // The submitter can finish the gather only on refusal.
+    let waiting = Handoff::new();
+    waiting.send(gather);
+    let last_read = Arc::clone(&waiting);
+    let keep_open = Arc::clone(keep_open);
+    let last_index = count - 1;
+    if let Err(refused) = offer(
+        place,
+        last.memory,
+        Box::new(move |done| {
+            let _open = keep_open;
+            match last_read.take() {
+                Some(token) => finish_range(token, last_index, done),
+                None => idle(),
+            }
+        }),
+    ) {
+        let error = refused.into_error();
+        if let Some(gather) = waiting.take() {
+            return refuse_ranges(gather, last_index, error);
+        }
+    }
+    Ok(())
+}
+
+fn finish_range<B: IoMemory>(token: Arc<Gather<B>>, index: usize, done: IoDoneOwned<B>) -> FrameBox {
+    match complete(token, index, Outcome::Done(done)) {
+        Some(finished) => follow(
+            Kind::Resolve,
+            move || Some(finished.collect()),
+            |(then, result)| then.end(result),
+        ),
+        None => idle(),
+    }
+}
+
+fn refuse_ranges<B>(gather: Arc<Gather<B>>, index: usize, error: IoError) -> Result<(), CheckpointError> {
+    if index == 0 {
+        let refusal = io::submit_error(&gather.names[index], error);
+        if let Some(gather) = Arc::into_inner(gather) {
+            drop(gather.then.release());
+        }
+        return Err(refusal);
+    }
+
+    for rest in index..gather.slots.len() {
+        let reason = CheckpointError::io(&gather.names[rest], IoError::new(error.kind(), error.to_string()));
+        let _ = gather.slots[rest].0.set(Outcome::Failed(reason));
+    }
+    if let Some(finished) = Arc::into_inner(gather) {
+        finished.deliver();
+    }
+    Ok(())
 }
 
 /// How one range ended.
@@ -394,8 +442,15 @@ fn complete<B>(token: Arc<Gather<B>>, index: usize, outcome: Outcome<B>) -> Opti
     Arc::into_inner(token)
 }
 
+type GatherResult<B> = (Closing<Vec<B>>, Result<Vec<B>, CheckpointError>);
+
 impl<B> Gather<B> {
     fn deliver(self) {
+        let (then, result) = self.collect();
+        then.end(result);
+    }
+
+    fn collect(self) -> GatherResult<B> {
         let Gather {
             slots,
             lengths,
@@ -420,10 +475,11 @@ impl<B> Gather<B> {
                 }
             }
         }
-        then.end(match failure {
+        let result = match failure {
             Some(error) => Err(error),
             None => Ok(memories),
-        });
+        };
+        (then, result)
     }
 }
 
@@ -534,3 +590,7 @@ impl Opening {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/checkpoint/safetensors.rs"]
+mod tests;

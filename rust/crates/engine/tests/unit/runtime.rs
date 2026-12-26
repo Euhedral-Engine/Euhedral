@@ -15,7 +15,7 @@ use euhedral_inference_settings::Auto;
 
 use super::*;
 use crate::composite::Replacement;
-use crate::frames::{Kind, settled_step, step};
+use crate::frames::{Kind, step, transition};
 use crate::residency::disk::{DiskUse, ReadDone, ReadPort, ReadSpec};
 use euhedral_inference_edrl::WriteClaim;
 use euhedral_inference_model::residency::offload::WindowGeometry;
@@ -282,7 +282,13 @@ fn a_graceful_close_drains_each_layer_only_after_the_one_above_it_ended_and_the_
     let late = Handoff::<bool>::new();
     let work = Arc::clone(&late);
     assert!(
-        tasks.offer(settled_step(Kind::Startup, 0, move |ran| work.send(ran))),
+        tasks.offer(transition(
+            Kind::Startup,
+            0,
+            (),
+            |_| (),
+            move |(), ran| work.send(ran.is_some())
+        )),
         "the pool refused a task before it ended"
     );
     assert_eq!(
@@ -405,7 +411,10 @@ fn a_forced_close_ends_the_layers_from_the_bottom_up_and_the_task_pool_last() {
     let held = Handoff::<bool>::new();
     let marker = timeline.submit(Duration::from_millis(1), &[]);
     let work = Arc::clone(&held);
-    assert!(tasks.after(marker, settled_step(Kind::Startup, 0, move |ran| work.send(ran))));
+    assert!(tasks.after(
+        marker,
+        transition(Kind::Startup, 0, (), |_| (), move |(), ran| work.send(ran.is_some()))
+    ));
     // The top layer never ends, so the close is forced.
     teardown.close();
     assert_eq!(
@@ -475,3 +484,6 @@ fn a_forced_close_with_a_read_in_flight_marks_the_disk_stuck_and_one_without_doe
     clean.close_by(Closing::Forced);
     assert!(!clean.disk_stuck(), "no read was in flight");
 }
+
+#[path = "runtime/overlap.rs"]
+mod overlap;

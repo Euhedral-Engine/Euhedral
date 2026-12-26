@@ -243,17 +243,19 @@ impl LogitsSink for RowSink {
         let offset = source.first_offset + (step * source.row_bytes) as u64;
         let wanted = source.row_bytes;
         let arrived = Arc::clone(&run);
-        let then = Box::new(move |done: IoDoneOwned<Vec<u8>>| {
-            frame(Kind::Arrived, step, move || match (done.result, done.buf) {
-                (Ok(read), Some(buffer)) if read == wanted => {
-                    input.reference = buffer;
-                    offer(Arc::clone(&arrived), input);
-                }
-                (Ok(read), _) => arrived.fail(format!(
+        let then = Box::new(move |done: IoDoneOwned<Vec<u8>>| match (done.result, done.buf) {
+            (Ok(read), Some(buffer)) if read == wanted => {
+                input.reference = buffer;
+                frame(Kind::Arrived, step, move || compute(&arrived, &input))
+            }
+            (Ok(read), _) => frame(Kind::Arrived, step, move || {
+                arrived.fail(format!(
                     "the reference record of step {step} has {read} of {wanted} bytes"
-                )),
-                (Err(error), _) => arrived.fail(format!("reading the reference record of step {step}: {error}")),
-            })
+                ));
+            }),
+            (Err(error), _) => frame(Kind::Arrived, step, move || {
+                arrived.fail(format!("reading the reference record of step {step}: {error}"));
+            }),
         });
         // The file is held by the task, which the run holds until its last frame is gone.
         if let Err(error) = run
