@@ -1,7 +1,7 @@
 //! What a quantum or a prefix-cache copy hands to its place in its sequence's order of conclusion when it ends.
 //!
-//! The place ([`Slot`]) travels with the work: a [`DenseQuantum`] holds one in each segment, and a copy job in its last
-//! group. The frame that ends the work completes the place with its [`Retirement`]; work that is dropped without
+//! The place ([`Slot`]) travels with the work: a [`DenseQuantum`] holds one in each segment, and a copy job's shared
+//! settlement. The frame that ends the work completes the place with its [`Retirement`]; work that is dropped without
 //! having ended passes its place, so the work behind it still concludes.
 
 use euhedral_gpu::Ran;
@@ -37,6 +37,14 @@ pub(crate) enum Kept {
 }
 
 impl Kept {
+    /// Releases the sequence's logical flight count while leaving unconfirmed device resources quarantined.
+    pub(crate) fn end_quarantined_flight(&mut self) {
+        match self {
+            Kept::Whole(quantum) => drop(quantum.take_flights()),
+            Kept::Part { _flight, .. } => drop(_flight.take()),
+        }
+    }
+
     /// The marker of the upload of the quantum's input record.
     pub(crate) fn prepared(&self) -> Option<Marker> {
         match self {

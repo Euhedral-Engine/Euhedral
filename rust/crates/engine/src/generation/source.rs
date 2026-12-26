@@ -67,7 +67,7 @@ use super::request::{
 };
 use super::sampled::{Answered, Guarded, LeasedRow, Prepared, Sampled, SampledRows, prepare_frame, sample_frame};
 use super::teacher_forced::LogitsSink;
-use crate::frames::{Kind, step, transition};
+use crate::frames::{Kind, transition};
 use crate::prefix::{
     CopyJob, FIRST_COPY_SERIAL, Hit, NodeId, PrefixCacheHandle, PromptCheckpoints, RestoreError, Restored,
     SequenceAddresses, Submit,
@@ -114,6 +114,7 @@ pub(crate) enum Message {
     Prepared(Prepared),
     /// The work a parked quantum waited for on the owner's lane has run: the turn lets the quantum go.
     Reaped,
+    ReapLost(Marker),
     /// A quantum the owner admitted did not start.
     StartFailed(Box<StartFailed>),
     /// A prefix-cache copy job of this sequence to admit (see [`copy_submit`]).
@@ -161,6 +162,7 @@ impl fmt::Debug for Message {
             Message::Sampled(sampled) => write!(formatter, "Message::Sampled(step {})", sampled.step),
             Message::Prepared(prepared) => write!(formatter, "Message::Prepared(step {})", prepared.step),
             Message::Reaped => formatter.write_str("Message::Reaped"),
+            Message::ReapLost(marker) => formatter.debug_tuple("Message::ReapLost").field(marker).finish(),
             Message::StartFailed(failed) => write!(formatter, "Message::StartFailed({})", failed.serial),
             Message::Copy(_) => formatter.write_str("Message::Copy"),
             Message::CopyConcluded => formatter.write_str("Message::CopyConcluded"),
@@ -566,7 +568,6 @@ pub(super) struct Run {
     cancel: CancelHandle,
     /// The sink the request hands every row's hidden state to; `None` for a request that does not.
     pub(super) hidden: Option<Hidden>,
-    hidden_copy_unconfirmed: bool,
     /// Turns of the owner that panicked during this request.
     pub(super) panics: u32,
     pub(super) began: Instant,
@@ -801,6 +802,7 @@ pub(crate) struct Owner {
     used: bool,
     pub(super) run: Option<Run>,
     parked: Vec<Parked>,
+    quarantined: bool,
     /// Outcomes to tell once the claim is released: a request's end, and the refusals of requests posted meanwhile.
     finished: VecDeque<Finished>,
     /// A shutdown's wait for the owner to be idle: sent after the last outcome is told.
@@ -849,6 +851,7 @@ impl Owner {
             used: false,
             run: None,
             parked: Vec::new(),
+            quarantined: false,
             finished: VecDeque::new(),
             watch: None,
             sample_steps: 0,
@@ -879,6 +882,12 @@ impl Owner {
     /// Ends the sequence: frees its caches and the graphs recorded against them. The last release of the pinned host
     /// arena waits for the device, so this is the owner's teardown, after the last quantum retired.
     pub(crate) fn close(self) {
+        if self.quarantined {
+            let Owner { sequence, shared, .. } = self;
+            shared.executor.clear_graphs();
+            mem::forget(sequence);
+            return;
+        }
         let sequence = self.release();
         if let Err(busy) = sequence.close() {
             log::error!(
@@ -1134,7 +1143,6 @@ impl Owner {
             stopping: None,
             cancel,
             hidden: None,
-            hidden_copy_unconfirmed: false,
             panics: 0,
             began: Instant::now(),
             capacity,
@@ -1293,6 +1301,7 @@ impl Owner {
             Message::Prepared(prepared) => self.deliver_prepared(prepared),
             // The turn's `reap` is what the message is for.
             Message::Reaped => {}
+            Message::ReapLost(marker) => self.reap_lost(marker),
             Message::StartFailed(failed) => self.start_failed(*failed),
             Message::Copy(request) => self.admit_copy(*request),
             Message::CopyConcluded => self.copies = self.copies.saturating_sub(1),
@@ -1688,8 +1697,8 @@ impl Owner {
 
     /// Lets go of the quanta whose owner-lane work has run.
     fn reap(&mut self) {
-        let lanes = self.shared.core.lanes();
-        self.parked.retain(|parked| !lanes.reached(parked.marker));
+        let tasks = &self.shared.core.tasks;
+        self.parked.retain(|parked| !tasks.confirmed(parked.marker));
     }
 
     /// Keeps `quantum` until the work queued on the owner's lane for it has run. A frame posts to the owner when it
@@ -1704,7 +1713,7 @@ impl Owner {
     /// Keeps `quantum` and `retained` until the lane has reached `marker`, as `park` does for a quantum.
     fn keep(&mut self, marker: Marker, quantum: Option<Kept>, retained: KvRetained) {
         let core = &self.shared.core;
-        if core.lanes().reached(marker) {
+        if core.tasks.confirmed(marker) {
             return;
         }
         self.parked.push(Parked {
@@ -1715,8 +1724,41 @@ impl Owner {
         let address = Arc::clone(&self.shared.address);
         core.tasks.after(
             marker,
-            step(Kind::Reaped, self.id.0, move || address.post(Message::Reaped)),
+            transition(
+                Kind::Reaped,
+                self.id.0,
+                Arc::clone(&core.tasks),
+                move |tasks| tasks.confirmed(marker),
+                move |tasks, confirmed| {
+                    let reached = confirmed.unwrap_or_else(|| tasks.confirmed(marker));
+                    address.post(if reached {
+                        Message::Reaped
+                    } else {
+                        Message::ReapLost(marker)
+                    });
+                },
+            ),
         );
+    }
+
+    fn reap_lost(&mut self, marker: Marker) {
+        let mut lost = false;
+        self.parked.retain_mut(|parked| {
+            if parked.marker != marker {
+                return true;
+            }
+            lost = true;
+            if let Some(mut kept) = parked._quantum.take() {
+                kept.end_quarantined_flight();
+                mem::forget(kept);
+            }
+            mem::forget(mem::take(&mut parked._retained));
+            false
+        });
+        if lost {
+            self.quarantined = true;
+            self.fail("the owner's device work did not retire".to_string());
+        }
     }
 
     /// Ends the request as cancelled if a cancel was asked for: one relaxed atomic load. `conclude` calls it at the top
@@ -2088,11 +2130,9 @@ impl Owner {
     }
 
     fn hidden_copy_failed(&mut self, unconfirmed: bool) {
-        if let Some(run) = self.run.as_mut() {
-            run.hidden_copy_unconfirmed |= unconfirmed;
-            if let Some(hidden) = run.hidden.as_mut() {
-                hidden.copying = false;
-            }
+        self.quarantined |= unconfirmed;
+        if let Some(hidden) = self.run.as_mut().and_then(|run| run.hidden.as_mut()) {
+            hidden.copying = false;
         }
         self.fail("the hidden rows' copy was not confirmed".to_string());
     }
@@ -2512,9 +2552,11 @@ impl Owner {
         }
         let Some(mut run) = self.run.take() else { return };
         run.leave_passes();
-        self.sequence.kv.discard();
-        if let Some(mtp) = self.sequence.mtp_kv.as_mut() {
-            mtp.discard();
+        if !self.quarantined {
+            self.sequence.kv.discard();
+            if let Some(mtp) = self.sequence.mtp_kv.as_mut() {
+                mtp.discard();
+            }
         }
         self.used = true;
         let cached_prompt_tokens = run.cached_prompt_tokens();
@@ -2531,7 +2573,7 @@ impl Owner {
             cached_prompt_tokens,
         };
         self.finished.push_back(run.mode.into_finished(outcome));
-        if run.hidden_copy_unconfirmed {
+        if self.quarantined {
             mem::forget(run.lease);
         }
     }

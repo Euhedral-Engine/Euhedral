@@ -37,7 +37,7 @@ use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 use euhedral_io::{IoDoneOwned, OwnedFile};
 
 use crate::error::EngineError;
-use crate::frames::{Kind, Task, step, transition};
+use crate::frames::{Kind, Task, transition};
 use crate::runtime::Core;
 use crate::stages::SubmitError;
 use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
@@ -535,10 +535,20 @@ pub(crate) fn start(
         };
         let handle = Arc::clone(&shared);
         // The first reads start in frames of their own, one per chain, so the chains spread over the workers.
-        let frame = step(Kind::UploadRead, chain, move || {
-            issue(Arc::clone(&handle), chain, chain, first);
-            issue(handle, chain, chain + chains, second);
-        });
+        let frame = transition(
+            Kind::UploadRead,
+            chain,
+            (handle, first, second),
+            |_| (),
+            move |(handle, first, second), ready| {
+                if ready.is_some() {
+                    issue(Arc::clone(&handle), chain, chain, first);
+                    issue(handle, chain, chain + chains, second);
+                } else {
+                    handle.fail(undelivered("start", chain));
+                }
+            },
+        );
         if !core.tasks.offer(frame) {
             shared.fail(EngineError::Runtime("the engine's task pool is closed".to_string()));
             break;
@@ -562,7 +572,18 @@ fn issue(shared: Arc<Shared>, chain: usize, index: usize, mut loan: PooledPinned
     let raw = raw_file(shared.file(&piece));
     let next = Arc::clone(&shared);
     let then = Box::new(move |done: IoDoneOwned<PooledPinned>| -> FrameBox {
-        step(Kind::UploadRead, chain, move || read_done(next, chain, index, done)).into_box()
+        transition(
+            Kind::UploadRead,
+            chain,
+            (next, Some(done)),
+            move |(shared, done)| done.take().map(|done| checked_read(shared, piece, done)),
+            move |(shared, _), read| match read.flatten() {
+                Some(Ok(loan)) => read_done(shared, chain, index, loan),
+                Some(Err(error)) => shared.fail(error),
+                None => shared.fail(undelivered("read", index)),
+            },
+        )
+        .into_box()
     });
     if let Err(error) = shared.core.io.read_into(raw, piece.file_offset, loan, then) {
         shared.fail(io_error(&shared, piece, error.into_error()));
@@ -589,9 +610,17 @@ fn issue_in_place(shared: Arc<Shared>, chain: usize, index: usize, arena_offset:
     let raw = raw_file(shared.file(&piece));
     let next = Arc::clone(&shared);
     let then = Box::new(move |done: IoDoneOwned<ArenaRange>| -> FrameBox {
-        step(Kind::UploadRead, chain, move || {
-            in_place_done(next, chain, index, loan, done)
-        })
+        transition(
+            Kind::UploadRead,
+            chain,
+            (next, loan, Some(done)),
+            move |(shared, _, done)| done.take().map(|done| checked_read(shared, piece, done)),
+            move |(shared, loan, _), read| match read.flatten() {
+                Some(Ok(range)) => in_place_done(shared, chain, index, loan, range),
+                Some(Err(error)) => shared.fail(error),
+                None => shared.fail(undelivered("read in place", index)),
+            },
+        )
         .into_box()
     });
     if let Err(error) = shared.core.io.read_into(raw, piece.file_offset, range, then) {
@@ -600,21 +629,8 @@ fn issue_in_place(shared: Arc<Shared>, chain: usize, index: usize, arena_offset:
 }
 
 /// A host piece's read ended: check the bytes where they landed, when its format asks for it, and hand the loan on.
-fn in_place_done(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinned, done: IoDoneOwned<ArenaRange>) {
+fn in_place_done(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinned, range: ArenaRange) {
     let piece = shared.pieces[index];
-    let range = match (done.buf, done.result) {
-        (Some(range), Ok(read)) if read == piece.len => range,
-        (Some(_), Ok(read)) => {
-            return shared.fail(short_read(&shared, piece, read));
-        }
-        (_, Err(error)) => return shared.fail(io_error(&shared, piece, error)),
-        (None, Ok(_)) => {
-            return shared.fail(EngineError::Runtime(
-                "the I/O ring failed while a read may still have been writing: the host arena was abandoned"
-                    .to_string(),
-            ));
-        }
-    };
     let finish = move |shared: Arc<Shared>, loan: PooledPinned| {
         shared.read_in_place.fetch_add(piece.len as u64, Ordering::AcqRel);
         shared.completed_pieces.fetch_add(1, Ordering::AcqRel);
@@ -625,17 +641,21 @@ fn in_place_done(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPi
         return finish(shared, loan);
     }
     let tasks = Arc::clone(&shared.core.tasks);
-    let frame = step(Kind::UploadCheck, chain, move || {
-        match shared.verify(piece, range.as_slice()) {
-            Ok(()) => finish(shared, loan),
-            Err(reason) => {
-                let name = shared.names[piece.placement].clone();
-                shared.fail(EngineError::Payload { name, reason });
+    let frame = transition(
+        Kind::UploadCheck,
+        chain,
+        (shared, loan, range),
+        move |(shared, _, range)| shared.verify(piece, range.as_slice()),
+        move |(shared, loan, range), checked| {
+            drop(range);
+            match checked {
+                Some(Ok(())) => finish(shared, loan),
+                Some(Err(reason)) => reject_piece(&shared, piece, reason),
+                None => shared.fail(undelivered("verification", index)),
             }
-        }
-    });
-    // A refused frame is dropped with the chain's handle on the load; the load then ends as failed or never started.
-    let _ = tasks.offer(frame);
+        },
+    );
+    tasks.offer(frame);
 }
 
 fn short_read(shared: &Shared, piece: Piece, read: usize) -> EngineError {
@@ -661,63 +681,83 @@ fn io_error(shared: &Shared, piece: Piece, source: io::Error) -> EngineError {
     }
 }
 
+fn checked_read<T>(shared: &Shared, piece: Piece, done: IoDoneOwned<T>) -> Result<T, EngineError> {
+    match (done.buf, done.result) {
+        (Some(buffer), Ok(read)) if read == piece.len => Ok(buffer),
+        (Some(_), Ok(read)) => Err(short_read(shared, piece, read)),
+        (_, Err(error)) => Err(io_error(shared, piece, error)),
+        (None, Ok(_)) => Err(EngineError::Runtime(
+            "the I/O ring failed while a read may still have been writing: the read buffer was abandoned".to_string(),
+        )),
+    }
+}
+
+fn undelivered(phase: &str, index: usize) -> EngineError {
+    EngineError::Runtime(format!("the {phase} of weight piece {index} did not finish"))
+}
+
+fn reject_piece(shared: &Shared, piece: Piece, reason: String) {
+    let name = shared.names[piece.placement].clone();
+    shared.fail(EngineError::Payload { name, reason });
+}
+
 /// A read ended: check the piece when its format asks for it, then copy it.
-fn read_done(shared: Arc<Shared>, chain: usize, index: usize, done: IoDoneOwned<PooledPinned>) {
+fn read_done(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinned) {
     let piece = shared.pieces[index];
-    let loan = match (done.buf, done.result) {
-        (Some(loan), Ok(read)) if read == piece.len => loan,
-        (Some(_), Ok(read)) => return shared.fail(short_read(&shared, piece, read)),
-        (_, Err(error)) => return shared.fail(io_error(&shared, piece, error)),
-        (None, Ok(_)) => {
-            return shared.fail(EngineError::Runtime(
-                "the I/O ring failed while a read may still have been writing: the staging was abandoned".to_string(),
-            ));
-        }
-    };
     if piece.check == Check::None {
         copy(shared, chain, index, loan);
         return;
     }
     let tasks = Arc::clone(&shared.core.tasks);
-    let frame = step(Kind::UploadCheck, chain, move || {
-        let bytes = &loan.buffer().as_slice()[..piece.len];
-        match shared.verify(piece, bytes) {
-            Ok(()) => copy(shared, chain, index, loan),
-            Err(reason) => {
-                let name = shared.names[piece.placement].clone();
-                shared.fail(EngineError::Payload { name, reason });
-            }
-        }
-    });
-    // A refused frame is dropped with the chain's handle on the load; the load then ends as failed or never started.
-    let _ = tasks.offer(frame);
+    let frame = transition(
+        Kind::UploadCheck,
+        chain,
+        (shared, loan),
+        move |(shared, loan)| shared.verify(piece, &loan.buffer().as_slice()[..piece.len]),
+        move |(shared, loan), checked| match checked {
+            Some(Ok(())) => copy(shared, chain, index, loan),
+            Some(Err(reason)) => reject_piece(&shared, piece, reason),
+            None => shared.fail(undelivered("verification", index)),
+        },
+    );
+    tasks.offer(frame);
 }
 
 /// Queues the copy of a piece on the chain's lane, and a continuation for when it has run. That continuation hands the
 /// loan to the chain's next read: the one piece of the chain that follows the piece being copied by two.
 fn copy(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinned) {
     let tasks = Arc::clone(&shared.core.tasks);
-    let frame = step(Kind::UploadCopy, chain, move || {
-        let piece = shared.pieces[index];
-        let destination = shared.base.offset(piece.arena_offset());
-        let queued = shared
-            .core
-            .lane_table()
-            .submit_ops(shared.core.transfer_lane(chain), false, |kernels| {
-                // SAFETY: the loan stays alive, and its bytes unmodified, in the frame the completion registers
-                // below, which runs only once the lane has reached the marker, after the copy has run.
-                unsafe { kernels.copy_upload_to_device(destination, loan.buffer(), 0, piece.len) }
-            });
-        let marker = match queued {
-            Ok(((), marker)) => marker,
-            Err(SubmitError::Busy) => {
-                // Nothing was queued, so the loan is still the copy's. A full ring does not arise in a normal load
-                // (each chain has its own lane and at most two loans against its markers); Busy is an awaiter's
-                // one-call slot pin, or a ring that drained meanwhile. The copy is tried again when the lane's oldest
-                // marker completes, not at once: re-offering it now could only spin a worker.
+    tasks.offer(copy_frame(shared, chain, index, loan));
+}
+
+fn copy_frame(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinned) -> Task {
+    let piece = shared.pieces[index];
+    transition(
+        Kind::UploadCopy,
+        chain,
+        (shared, loan, false),
+        move |(shared, loan, started)| {
+            if shared.has_failed() {
+                return None;
+            }
+            let destination = shared.base.offset(piece.arena_offset());
+            *started = true;
+            Some(
+                shared
+                    .core
+                    .lane_table()
+                    .submit_ops(shared.core.transfer_lane(chain), false, |kernels| {
+                        // SAFETY: the loan and destination stay alive through the completion's marker.
+                        unsafe { kernels.copy_upload_to_device(destination, loan.buffer(), 0, piece.len) }
+                    }),
+            )
+        },
+        move |(shared, loan, started), queued| match queued {
+            Some(Some(Ok(((), marker)))) => retire_upload(shared, chain, index, loan, marker),
+            Some(Some(Err(SubmitError::Busy))) => {
                 let lane = Arc::clone(shared.core.transfer_lane(chain));
                 let tasks = Arc::clone(&shared.core.tasks);
-                let retry = step(Kind::UploadCopy, chain, move || copy(shared, chain, index, loan));
+                let retry = copy_frame(shared, chain, index, loan);
                 retry_or_offer(
                     &*lane,
                     retry,
@@ -728,45 +768,52 @@ fn copy(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinned) {
                         tasks.offer(frame);
                     },
                 );
-                return;
             }
-            Err(error) => {
-                // The copy may be queued and no marker will say when it ran: the loan must not return to the pool
-                // while the device may still read it. It is leaked; the load has failed and ends the startup.
+            Some(Some(Err(error))) => {
                 if matches!(&error, SubmitError::Lane(_)) {
-                    mem::forget(loan);
-                    shared.upload_unconfirmed.store(true, Ordering::Release);
+                    quarantine_upload(&shared, loan);
                 }
-                return shared.fail(EngineError::from(error));
+                shared.fail(EngineError::from(error));
             }
-        };
-        let tasks = Arc::clone(&shared.core.tasks);
-        let done = transition(
-            Kind::UploadDone,
-            chain,
-            (shared, loan),
-            move |(shared, _)| shared.core.tasks.confirmed(marker),
-            move |(shared, loan), copied| {
-                if copied == Some(true) {
-                    shared.uploaded.fetch_add(piece.len as u64, Ordering::AcqRel);
-                    shared.completed_pieces.fetch_add(1, Ordering::AcqRel);
-                    let next = index + 2 * shared.chains;
-                    issue(shared, chain, next, loan);
-                } else {
-                    if copied.is_some() || !shared.core.tasks.confirmed(marker) {
-                        shared.upload_unconfirmed.store(true, Ordering::Release);
-                        mem::forget(loan);
-                    }
-                    shared.fail(EngineError::Runtime(format!(
-                        "the upload of weight piece {index} did not finish"
-                    )));
+            Some(None) => {}
+            None => {
+                if started {
+                    quarantine_upload(&shared, loan);
                 }
-            },
-        );
-        tasks.after(marker, done);
-    });
-    // A refused frame is dropped with this chain's handle on the load, which then ends as failed.
-    tasks.offer(frame);
+                shared.fail(undelivered("submission", index));
+            }
+        },
+    )
+}
+
+fn quarantine_upload(shared: &Shared, loan: PooledPinned) {
+    shared.upload_unconfirmed.store(true, Ordering::Release);
+    mem::forget(loan);
+}
+
+fn retire_upload(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinned, marker: Marker) {
+    let tasks = Arc::clone(&shared.core.tasks);
+    let done = transition(
+        Kind::UploadDone,
+        chain,
+        (shared, loan),
+        move |(shared, _)| shared.core.tasks.confirmed(marker),
+        move |(shared, loan), copied| {
+            if copied == Some(true) {
+                let piece = shared.pieces[index];
+                shared.uploaded.fetch_add(piece.len as u64, Ordering::AcqRel);
+                shared.completed_pieces.fetch_add(1, Ordering::AcqRel);
+                let next = index + 2 * shared.chains;
+                issue(shared, chain, next, loan);
+            } else {
+                if copied.is_some() || !shared.core.tasks.confirmed(marker) {
+                    quarantine_upload(&shared, loan);
+                }
+                shared.fail(undelivered("upload", index));
+            }
+        },
+    );
+    tasks.after(marker, done);
 }
 
 /// A lane the loader may wait on: its queue, and its id in the pool.

@@ -35,7 +35,7 @@ use euhedral_memory::Claim;
 
 use crate::composite::{Composite, compose, composed_depth, refuse_depth_for_dflash2, refuse_replaced_on_disk};
 use crate::error::EngineError;
-use crate::frames::{Kind, step, transition};
+use crate::frames::{Kind, transition};
 use crate::generation::{Generation, Generations};
 use crate::plan::Plan;
 use crate::residency::disk::{ArtifactFile, DiskReader, DiskWindow, FilePort};
@@ -899,10 +899,10 @@ fn allocate(mut startup: Startup, artifact: Artifact, plan: ResidencyPlan, ends:
             Workspace::allocate_with_records(&core.library, &artifact.config, plan.rows, &regions, records)?;
         workspace.hold(scratch_claim);
         workspace.hold(reserve_claim);
-        let (sequences, marker) = core.lane_table().submit_ops(core.transfer_lane(0), false, |kernels| {
+        let mut sequences = Vec::with_capacity(plan.sequences);
+        let queued = core.lane_table().submit_ops(core.transfer_lane(0), false, |kernels| {
             // The first sequence's state and the MTP layer's cache at the longest context, which its pages grow to.
             let first = plan.first_sequence_bytes(&artifact.config) + plan.mtp_cache_bytes_of(&artifact.config);
-            let mut sequences = Vec::with_capacity(plan.sequences);
             for index in 0..plan.sequences {
                 let mut claims = vec![reservation.claim(Consumer::Cache, plan.kv_device_bytes)?];
                 // The first sequence's state is the runtime reserve's; each one beyond it has its own share.
@@ -924,8 +924,17 @@ fn allocate(mut startup: Startup, artifact: Artifact, plan: ResidencyPlan, ends:
             if let Some(first) = sequences.first() {
                 first.prime_staging(&core.pool, sequences.len())?;
             }
-            Ok::<_, EngineError>(sequences)
-        })?;
+            Ok::<_, EngineError>(())
+        });
+        let marker = match queued {
+            Ok(((), marker)) => marker,
+            Err(error) => {
+                if !sequences.is_empty() {
+                    mem::forget(sequences);
+                }
+                return Err(error.into());
+            }
+        };
         Ok::<_, EngineError>((
             ring,
             arena,
@@ -941,8 +950,10 @@ fn allocate(mut startup: Startup, artifact: Artifact, plan: ResidencyPlan, ends:
     match allocated {
         Ok((ring, arena, host, staging, weights_claim, loans, workspace, sequences, marker)) => {
             // The state is zeroed when the lane reaches the marker; the load starts then.
-            let frame = step(Kind::Startup, 0, move || {
-                load(
+            let frame = transition(
+                Kind::Startup,
+                0,
+                (
                     startup,
                     artifact,
                     plan,
@@ -955,8 +966,48 @@ fn allocate(mut startup: Startup, artifact: Artifact, plan: ResidencyPlan, ends:
                     loans,
                     workspace,
                     sequences,
-                )
-            });
+                ),
+                move |(startup, ..)| startup.core.tasks.confirmed(marker),
+                move |(
+                    startup,
+                    artifact,
+                    plan,
+                    ends,
+                    ring,
+                    arena,
+                    host,
+                    staging,
+                    weights_claim,
+                    loans,
+                    workspace,
+                    sequences,
+                ),
+                      ran| {
+                    if ran == Some(true) {
+                        load(
+                            startup,
+                            artifact,
+                            plan,
+                            ends,
+                            ring,
+                            arena,
+                            host,
+                            staging,
+                            weights_claim,
+                            loans,
+                            workspace,
+                            sequences,
+                        );
+                    } else {
+                        if ran.is_some() || !startup.core.tasks.confirmed(marker) {
+                            mem::forget(sequences);
+                        }
+                        startup.fail(EngineError::Runtime(
+                            "the sequence initialization did not retire".to_string(),
+                        ));
+                    }
+                },
+            );
             core.tasks.after(marker, frame);
         }
         Err(error) => startup.fail(error),
@@ -1134,11 +1185,26 @@ fn assemble(
                 return startup.fail(error);
             }
         };
-        let (warmed, marker) = warmup::run(&startup.core, &artifact.config, &weights, &workspace);
-        let core = Arc::clone(&startup.core);
+        let (warmed, marker) = match warmup::run(&startup.core, &artifact.config, &weights, &workspace) {
+            Ok(warmup) => warmup,
+            Err(error) => {
+                mem::forget((weights, workspace));
+                return startup.fail(EngineError::Runtime(format!("the warm-up retirement could not be registered: {error}")));
+            }
+        };
+        let config = Arc::new(artifact.config);
+        let workspace = Arc::new(workspace);
         // The report and the latch wait for the lane to reach the warm-up's last launch: a completion, not a wait.
-        let tasks = Arc::clone(&core.tasks);
-        let ready = step(Kind::Startup, 0, move || {
+        let tasks = Arc::clone(&startup.core.tasks);
+        let ready = transition(
+            Kind::Startup,
+            0,
+            (startup, plan, config, weights, workspace, sequences, ids),
+            move |(startup, ..)| {
+                let core = &startup.core;
+                if marker.is_some_and(|marker| !core.tasks.confirmed(marker)) {
+                    return None;
+                }
             let in_use = core
                 .library
                 .free_bytes()
@@ -1161,7 +1227,7 @@ fn assemble(
                     ring.slot_bytes
                 );
             }
-            let report = StartupReport {
+            Some(StartupReport {
                 ready: begun.elapsed(),
                 load: stats.elapsed,
                 uploaded_bytes: stats.bytes,
@@ -1181,23 +1247,23 @@ fn assemble(
                 pinned_staging_bytes: core.pool.allocated_bytes(),
                 pinned_growth_during_load: stats.pinned_growth,
                 warmed,
-            };
-            let config = Arc::new(artifact.config);
-            let workspace = Arc::new(workspace);
-            let finish = Finish {
-                startup,
-                plan,
-                config,
-                weights,
-                workspace,
-                sequences,
-                report,
-            };
-            match ids {
-                None => finish.run(None),
-                Some(ids) => ids.copy(&core, finish),
-            }
-        });
+            })
+            },
+            move |(startup, plan, config, weights, workspace, sequences, ids), ready| {
+                let Some(report) = ready.flatten() else {
+                    if marker.is_some_and(|marker| !startup.core.tasks.confirmed(marker)) {
+                        mem::forget((weights, workspace));
+                    }
+                    return startup.fail(EngineError::Runtime("the warm-up did not retire".to_string()));
+                };
+                let core = Arc::clone(&startup.core);
+                let finish = Finish { startup, plan, config, weights, workspace, sequences, report };
+                match ids {
+                    None => finish.run(None),
+                    Some(ids) => ids.copy(&core, finish),
+                }
+            },
+        );
         match marker {
             Some(marker) => {
                 tasks.after(marker, ready);

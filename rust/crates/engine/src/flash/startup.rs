@@ -37,7 +37,7 @@ use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_lau
 use super::ple::{FileShard, NgramRows, ShardBytes};
 use super::start::{check_settings, family_of};
 use crate::error::EngineError;
-use crate::frames::{Kind, step, transition};
+use crate::frames::{Kind, transition};
 use crate::residency::expert_cache::{
     CacheConfig, CacheError, CopyLane, DeviceSlots, ExpertCache, Frames, RuntimeLanes,
 };
@@ -948,15 +948,26 @@ fn pad(mut boot: Boot, planned: Planned, weights: FixedWeights, mut held: Held, 
         let region = DeviceBuffer::alloc(&core.library, sized(bytes, "the widened down projections")?)?;
         let base = region.ptr();
         let launches = pad_launches(&jobs, base, hidden, width, padded).map_err(flash_failed)?;
-        let (_, marker) = core
-            .lane_table()
-            .submit_ops(core.transfer_lane(0), false, |kernels| {
-                for launch in launches {
-                    Op::Launch(launch).queue(kernels).map_err(|error| error.to_string())?;
+        let mut launched = false;
+        let submitted = core.lane_table().submit_ops(core.transfer_lane(0), false, |kernels| {
+            for launch in launches {
+                Op::Launch(launch).queue(kernels).map_err(|error| error.to_string())?;
+                launched = true;
+            }
+            Ok::<_, String>(())
+        });
+        let marker = match submitted {
+            Ok(((), marker)) => marker,
+            Err(error) => {
+                if launched {
+                    held.claims.push(claim);
+                    held.pad = Some(region);
                 }
-                Ok::<_, String>(())
-            })
-            .map_err(|error| EngineError::Runtime(format!("widening the shared down projections: {error}")))?;
+                return Err(EngineError::Runtime(format!(
+                    "widening the shared down projections: {error}"
+                )));
+            }
+        };
         held.claims.push(claim);
         Ok::<_, EngineError>((PaddedDown { jobs, base: Some(base) }, Some((region, marker))))
     })();
@@ -965,13 +976,30 @@ fn pad(mut boot: Boot, planned: Planned, weights: FixedWeights, mut held: Held, 
         Ok((padded_down, Some((region, marker)))) => {
             held.pad = Some(region);
             // The frame may run on any worker: the cache is built, and memory freed on failure, in the engine's pool.
-            let frame = step(Kind::Startup, 0, move || {
-                boot.then(move |boot| build_cache(boot, planned, weights, padded_down, held, rest));
-            });
+            let frame = transition(
+                Kind::Startup,
+                0,
+                (boot, planned, weights, padded_down, held, rest),
+                move |(boot, ..)| boot.core.tasks.confirmed(marker),
+                move |(boot, planned, weights, padded_down, held, rest), ready| {
+                    if ready == Some(true) {
+                        boot.then(move |boot| build_cache(boot, planned, weights, padded_down, held, rest));
+                    } else {
+                        if ready.is_some() || !boot.core.tasks.confirmed(marker) {
+                            mem::forget(held);
+                        }
+                        boot.fail(EngineError::Runtime(
+                            "the shared projection padding did not retire".to_string(),
+                        ));
+                    }
+                },
+            );
             core.tasks.after(marker, frame);
         }
         Err(error) => {
-            drop(held);
+            if held.pad.is_some() {
+                mem::forget(held);
+            }
             boot.fail(error);
         }
     }
