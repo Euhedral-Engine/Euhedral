@@ -4,11 +4,11 @@ use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_model::flash::buffers::{FlashRegions, StreamShape};
 use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 
-fn calibrated_layer() -> MoeLayer {
+fn calibrated_layer(native_available: bool) -> MoeLayer {
     let shape = shape()
         .with_calibrated_experts([0.125f32.to_bits(), 0.25f32.to_bits()])
         .unwrap();
-    let device = Nvfp4Device::with_native_route(false, 8);
+    let device = Nvfp4Device::with_native_route(native_available, 8);
     let weights = weights(false);
     let sizes = MoeLayer::scratch_sizes(&shape, &weights, &device);
     let regions = FlashRegions::over(at(0x1000_0000), 4, StreamShape::new(128, 2).unwrap(), sizes).unwrap();
@@ -17,7 +17,7 @@ fn calibrated_layer() -> MoeLayer {
 
 #[test]
 fn a_calibrated_stage_uses_its_pair_span_and_fences_the_record_lease() {
-    let stage = MoeExpert::new(Arc::new(calibrated_layer()), 2);
+    let stage = MoeExpert::new(Arc::new(calibrated_layer(false)), 2);
     let (lanes, _) = FakeTimeline::pool(&["lane"]);
     let harness = StageHarness::new(lanes).on_lane(LaneId(0)).unwrap();
     let log = Log::default();
@@ -38,9 +38,9 @@ fn a_calibrated_stage_uses_its_pair_span_and_fences_the_record_lease() {
 
 #[test]
 fn calibrated_experts_share_the_descriptor_and_keep_their_device_rows_disjoint() {
-    let layer = calibrated_layer();
-    let first = layer.calibrated_launches(at(0xa000), 0, 2, 6).unwrap();
-    let second = layer.calibrated_launches(at(0xc000), 2, 4, 6).unwrap();
+    let layer = calibrated_layer(false);
+    let first = layer.calibrated_launches(at(0xa000), 0, 2, 6, false).unwrap();
+    let second = layer.calibrated_launches(at(0xc000), 2, 4, 6, false).unwrap();
     assert_eq!(
         first.map(|launch| launch.symbol),
         [
@@ -59,7 +59,21 @@ fn calibrated_experts_share_the_descriptor_and_keep_their_device_rows_disjoint()
     assert_eq!(argument(&second[5], 1) - argument(&first[5], 1), 2 * 128 * 2);
     assert_eq!(argument(&second[2], 1), 0xc000);
     assert_eq!(argument(&second[4], 1), 0xd000);
-    assert!(layer.calibrated_launches(at(0xc000), 3, 4, 6).is_err());
-    assert!(layer.calibrated_launches(at(0xc000), 0, 1, 9).is_err());
-    assert!(layer.calibrated_launches(at(u64::MAX - 255), 0, 1, 6).is_err());
+    assert!(layer.calibrated_launches(at(0xc000), 3, 4, 6, false).is_err());
+    assert!(layer.calibrated_launches(at(0xc000), 0, 1, 9, false).is_err());
+    assert!(layer.calibrated_launches(at(u64::MAX - 255), 0, 1, 6, false).is_err());
+}
+
+#[test]
+fn exact_calibrated_stages_use_scalar_projections_on_a_tensor_core_device() {
+    let layer = calibrated_layer(true);
+    let relaxed = layer.calibrated_launches(at(0xa000), 0, 8, 8, false).unwrap();
+    let exact = layer.calibrated_launches(at(0xa000), 0, 8, 8, true).unwrap();
+    assert_eq!(relaxed[2].symbol, "euhedral_q4_calibrated_mma_gate_up");
+    assert_eq!(relaxed[4].symbol, "euhedral_q4_calibrated_mma_down");
+    assert_eq!(exact[2].symbol, "euhedral_q4_calibrated_gate_up_swiglu");
+    assert_eq!(exact[4].symbol, "euhedral_q4_calibrated_down");
+    for step in [0, 1, 3, 5] {
+        assert_eq!(relaxed[step].line(), exact[step].line());
+    }
 }

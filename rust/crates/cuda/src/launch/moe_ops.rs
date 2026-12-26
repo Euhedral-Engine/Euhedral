@@ -359,6 +359,9 @@ mod tests;
 
 const CALIBRATED_OP: &str = "calibrated expert";
 const CALIBRATED_COLUMNS: u32 = EXPERT_BLOCK / 32;
+const CALIBRATED_MMA_MIN_ROWS: u32 = 8;
+const CALIBRATED_MMA_ROWS: u32 = 16;
+const CALIBRATED_MMA_COLUMNS: u32 = 32;
 
 fn calibrated_scratch_layout(rows: u32, geometry: ExpertGeometry) -> Result<(u64, u64), FlashError> {
     if !(1..=65535).contains(&rows) {
@@ -416,6 +419,34 @@ pub fn calibrated_expert(
     gate_up_input_scale: f32,
     down_input_scale: f32,
 ) -> Result<[Launch; 4], FlashError> {
+    calibrated_expert_for_device(
+        input,
+        gate_up,
+        down,
+        scratch,
+        output,
+        rows,
+        geometry,
+        gate_up_input_scale,
+        down_input_scale,
+        false,
+    )
+}
+
+/// Plans the calibrated chain, allowing the block-scaled tensor-core route when the device supports it.
+#[allow(clippy::too_many_arguments)]
+pub fn calibrated_expert_for_device(
+    input: DevicePtr,
+    gate_up: DevicePtr,
+    down: DevicePtr,
+    scratch: DevicePtr,
+    output: DevicePtr,
+    rows: u32,
+    geometry: ExpertGeometry,
+    gate_up_input_scale: f32,
+    down_input_scale: f32,
+    allow_mma: bool,
+) -> Result<[Launch; 4], FlashError> {
     let (act_offset, scratch_bytes) = calibrated_scratch_layout(rows, geometry)?;
     aligned(CALIBRATED_OP, 256, &[("gate_up", gate_up), ("down", down)])?;
     aligned(
@@ -446,9 +477,25 @@ pub fn calibrated_expert(
                 .float32(scale),
         )
     };
-    let project = |kernel: Qwen4Kernel, weights, destination, k, n, scale| {
+    let mma = allow_mma && rows >= CALIBRATED_MMA_MIN_ROWS && scratch.get().is_multiple_of(4);
+    let (gate_kernel, down_kernel, columns, row_tiles) = if mma {
+        (
+            Qwen4Kernel::CalibratedMmaGateUp,
+            Qwen4Kernel::CalibratedMmaDown,
+            CALIBRATED_MMA_COLUMNS,
+            rows.div_ceil(CALIBRATED_MMA_ROWS),
+        )
+    } else {
+        (
+            Qwen4Kernel::CalibratedGateUpSwiglu,
+            Qwen4Kernel::CalibratedDown,
+            CALIBRATED_COLUMNS,
+            rows,
+        )
+    };
+    let project = |kernel: Qwen4Kernel, weights, destination, k, n: u32, scale| {
         kernel.launch(
-            [n / CALIBRATED_COLUMNS, rows, 1],
+            [n / columns, row_tiles, 1],
             [EXPERT_BLOCK, 1, 1],
             KernelArguments::new()
                 .pointer(scratch)
@@ -463,7 +510,7 @@ pub fn calibrated_expert(
     Ok([
         quantize(input, geometry.hidden, gate_up_input_scale),
         project(
-            Qwen4Kernel::CalibratedGateUpSwiglu,
+            gate_kernel,
             gate_up,
             act,
             geometry.hidden,
@@ -472,7 +519,7 @@ pub fn calibrated_expert(
         ),
         quantize(act, geometry.inter, down_input_scale),
         project(
-            Qwen4Kernel::CalibratedDown,
+            down_kernel,
             down,
             output,
             geometry.inter,

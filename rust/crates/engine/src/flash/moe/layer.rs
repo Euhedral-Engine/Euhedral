@@ -446,6 +446,7 @@ impl MoeLayer {
         first_pair: u32,
         rows: u32,
         pairs: u32,
+        exact: bool,
     ) -> Result<[Launch; 6], FlashError> {
         let Some(calibrated) = self.shape.calibrated else {
             return Err(FlashError::refused(LAYER, "this layer has no calibrated expert route"));
@@ -484,7 +485,7 @@ impl MoeLayer {
         let output = self.scratch.experts.offset(first * row_bytes);
         let scratch = self.scratch.calibrated.offset(first * calibrated.scratch_per_pair);
         let [gate_up_scale, down_scale] = calibrated.scale_bits.map(f32::from_bits);
-        let [pack_gate, gate_up, pack_down, down] = ops::calibrated_expert(
+        let [pack_gate, gate_up, pack_down, down] = ops::calibrated_expert_for_device(
             gathered,
             record.offset(geometry.gate_up_offset()),
             record.offset(geometry.down_offset()),
@@ -494,6 +495,7 @@ impl MoeLayer {
             geometry,
             gate_up_scale,
             down_scale,
+            self.device.supports_native() && !exact,
         )?;
         Ok([
             ops::expert_gather(pair_rows, self.regions.mixed, gathered, rows, geometry)?,

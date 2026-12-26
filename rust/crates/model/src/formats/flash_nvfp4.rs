@@ -43,6 +43,11 @@ impl Nvfp4Device {
         }
     }
 
+    /// Whether the device supports native block-scaled FP4 matrix instructions.
+    pub fn supports_native(&self) -> bool {
+        self.native_available
+    }
+
     /// The expansion scratch a linear of `rows` rows over `in_features` by `out_features` needs: enough for either
     /// kernel of the native route, none below the rows it starts at.
     pub fn expansion_bytes(&self, rows: u32, in_features: u32, out_features: u32) -> u64 {
