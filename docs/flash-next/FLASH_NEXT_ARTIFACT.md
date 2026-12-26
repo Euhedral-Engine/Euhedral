@@ -159,3 +159,38 @@ Layout counts: 1,118 contiguous BF16, 311 row-split NVFP4, 128 interleaved NVFP4
 this machine (checkpoint on exFAT, artifact on ext4, 4 workers) takes about 75 seconds of writing; `verify --checkpoint`
 confirmed all 104,913,171,900 payload bytes equal the checkpoint's, and `Validator.verifyChecksums` checks every CRC-32
 in the Rust reader.
+
+## Qwen4 MoE text artifacts
+
+The NVIDIA Qwen4-35B-A3B-NVFP4 text export uses architecture tag 2 (`qwen4_moe`) in the same EDRL v3 container.
+`tools/convert_flash_next.py convert` reads the ModelOpt configuration and the safetensors index and headers,
+checks the complete text inventory, and writes the existing aligned per-layer expert banks. It verifies the source
+configurations, index, four shards and all tokenizer assets against the digests for the pinned NVIDIA revision.
+The import requires W4A4 ModelOpt experts, FP8 PLE, SiLU and normalized top-k routing. Each record holds gate
+rows followed by up rows in its first projection, then the down projection. Gate and up weight scales must match
+bit for bit. Gate and up input scales must also match, and every expert in a layer must share the same gate/up
+and down input scales. Metadata stores those two F32 bit patterns per layer in `moe.activation_scale_bits`, in layer order.
+
+Fixed text tensors are contiguous BF16. PLE shards use weight format 9 (FP8 E4M3) and layout 6
+(`fp8-shared-scale-v1`), with consecutive rows and no per-shard trailer. The shared FP32 scale is stored by bit
+pattern as `ple.fp8_scale_bits`, and shard rows are ordered by their source shard number. MTP and vision payloads
+are excluded, and the conversion manifest records the source entry counts for those groups.
+
+The tokenizer section includes the official compatibility BPE and Jinja, the source tokenizer configuration,
+and generation-derived special IDs. The sibling `<artifact>.tokenizer` directory also carries the original
+`tiktoken.model` ranks and the generation JSON for independent parity checks.
+The manifest binds each file's SHA-256 and identifies the Qwen4 tokenizer protocol, control IDs and stop IDs.
+The Qwen4 artifact reader validates the container and its text inventory. Serving requires the Qwen4 tokenizer
+protocol and execution path.
+
+### Qwen4 text protocol
+
+The Qwen4 family uses the embedded base BPE ranks with the checkpoint's isolated split and no Unicode
+normalization. Each ordinary content segment is encoded separately and preserves its bytes. Chat framing,
+including the think block, inserts control IDs directly. Chat Completions and Responses default to high
+reasoning effort, and accept off, low, high, and xhigh. Messages keeps the surface's explicit thinking
+controls. The two generation stop IDs are 248046 and 248044.
+
+Generated ordinary IDs preserve literal marker spellings. The think-end control ID closes the reasoning
+block. Qwen4 text requests can use plain conversation history with replayed reasoning. Tool definitions,
+calls, and results require the Qwen4 tool protocol.

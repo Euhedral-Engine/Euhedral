@@ -9,6 +9,7 @@ use euhedral_inference_edrl::{
 /// layer of which 2 serve a token.
 pub fn flash_config() -> FlashConfig {
     FlashConfig {
+        qwen4_moe: None,
         text: TextConfig {
             vocab_size: 32,
             hidden_size: 128,

@@ -82,7 +82,7 @@ fn automatic_sequences_are_one_and_more_than_one_is_refused_not_clamped() {
 fn settings_a_flash_engine_cannot_serve_are_refused_naming_the_setting_and_the_streams_are_returned() {
     let mut settings = Settings::with_model(ModelSettings::default());
     settings.memory.weight_streaming.gpu_streams = 3;
-    assert_eq!(check_settings(&settings).expect("served"), 3);
+    assert_eq!(check_settings(&settings).expect("served"), (3, KvFormat::Nvfp4));
     settings.memory.weight_streaming.gpu_streams = 0;
     let streams = check_settings(&settings).expect_err("no streams").to_string();
     assert!(streams.contains("gpu-streams is 0"), "{streams}");
@@ -91,9 +91,13 @@ fn settings_a_flash_engine_cannot_serve_are_refused_naming_the_setting_and_the_s
     let sequences = check_settings(&settings).expect_err("two sequences").to_string();
     assert!(sequences.contains("max-sequences is 2"), "{sequences}");
     settings.batching.max_sequences = 1;
-    settings.context.kv_cache_format = Auto::Value(KvFormat::Bf16);
-    assert!(check_settings(&settings).is_ok());
+    settings.context.kv_cache_format = Auto::Value(KvFormat::Nvfp4);
+    assert_eq!(check_settings(&settings).unwrap().1, KvFormat::Nvfp4);
     settings.context.kv_cache_format = Auto::Value(KvFormat::Fp8);
-    let cache = check_settings(&settings).expect_err("fp8 cache").to_string();
-    assert!(cache.contains("kv-cache-format") && cache.contains("NVFP4"), "{cache}");
+    assert_eq!(check_settings(&settings).unwrap().1, KvFormat::Fp8);
+    settings.context.kv_cache_format = Auto::Value(KvFormat::Bf16);
+    let cache = check_settings(&settings).expect_err("BF16 cache").to_string();
+    for value in ["kv-cache-format", "bf16", "auto", "nvfp4", "fp8"] {
+        assert!(cache.contains(value), "{cache}");
+    }
 }

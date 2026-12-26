@@ -14,20 +14,23 @@ pub const DATA_ALIGNMENT: u64 = 4096;
 pub const OBJECT_ALIGNMENT: u64 = 256;
 /// The container version of Flash-Next artifacts.
 pub const FLASH_VERSION: u32 = 3;
-/// The only architecture of version 3: `qwen4_exp`.
+/// The Flash-Next architecture of version 3: `qwen4_exp`.
 pub const ARCHITECTURE_QWEN4_EXP: u32 = 1;
+/// The Qwen4 MoE text architecture of version 3.
+pub const ARCHITECTURE_QWEN4_MOE: u32 = 2;
 
 /// The largest the tables may be.
 const MAX_TABLES_BYTES: u64 = 1 << 30;
 
 /// The fixed 64-byte header of a version 3 artifact, big-endian:
-/// `int32 magic, int32 version (3), int32 architecture (1), int32 reserved (0), int64 metadataOffset (64),
+/// `int32 magic, int32 version (3), int32 architecture, int32 reserved (0), int64 metadataOffset (64),
 /// metadataSize, tablesOffset, tablesSize, dataOffset, fileSize`.
 ///
 /// The metadata follows the header and the tables follow the metadata, so those two offsets are derived. `fileSize`
 /// is where the content ends, before any tokenizer section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlashHeader {
+    architecture: u32,
     metadata_size: u64,
     tables_size: u64,
     data_offset: u64,
@@ -72,6 +75,7 @@ impl FlashHeader {
             )));
         }
         Ok(FlashHeader {
+            architecture: ARCHITECTURE_QWEN4_EXP,
             metadata_size,
             tables_size,
             data_offset,
@@ -84,7 +88,7 @@ impl FlashHeader {
         let mut out = [0; FLASH_HEADER_BYTES];
         out[0..4].copy_from_slice(&MAGIC.to_be_bytes());
         out[4..8].copy_from_slice(&FLASH_VERSION.to_be_bytes());
-        out[8..12].copy_from_slice(&ARCHITECTURE_QWEN4_EXP.to_be_bytes());
+        out[8..12].copy_from_slice(&self.architecture.to_be_bytes());
         // Bytes 12..16 are the reserved field, zero.
         out[16..24].copy_from_slice(&(FLASH_HEADER_BYTES as u64).to_be_bytes());
         out[24..32].copy_from_slice(&self.metadata_size.to_be_bytes());
@@ -108,7 +112,7 @@ impl FlashHeader {
             return Err(EdrlError::UnsupportedVersion { found: version });
         }
         let architecture = reader.u32("header architecture")?;
-        if architecture != ARCHITECTURE_QWEN4_EXP {
+        if !matches!(architecture, ARCHITECTURE_QWEN4_EXP | ARCHITECTURE_QWEN4_MOE) {
             return Err(EdrlError::UnsupportedArchitecture { found: architecture });
         }
         let reserved = reader.i32("header reserved field")?;
@@ -135,7 +139,14 @@ impl FlashHeader {
                 metadata_offset + metadata_size
             )));
         }
-        FlashHeader::new(metadata_size, tables_size, data_offset, file_size)
+        let mut header = FlashHeader::new(metadata_size, tables_size, data_offset, file_size)?;
+        header.architecture = architecture;
+        Ok(header)
+    }
+
+    /// The architecture tag in the fixed header.
+    pub fn architecture(&self) -> u32 {
+        self.architecture
     }
 
     /// Checks that the content ends where the header says: `content_end` is the start of the tokenizer section, or

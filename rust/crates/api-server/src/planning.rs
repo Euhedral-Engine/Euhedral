@@ -29,14 +29,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use euhedral_core::frames::FrameBox;
 use euhedral_core::ingest::QueueIngestSink;
+use euhedral_inference_api_protocol::ApiError;
 use euhedral_inference_api_protocol::anthropic::MessagesRequest;
+use euhedral_inference_api_protocol::chat_mapper::map_chat_for;
 use euhedral_inference_api_protocol::generation::{Defaults, GenerationRequest, Sampling};
 use euhedral_inference_api_protocol::json::JsonValue;
+use euhedral_inference_api_protocol::messages_mapper::{map_count_tokens_for, map_messages_for};
 use euhedral_inference_api_protocol::openai::ChatCompletionRequest;
 use euhedral_inference_api_protocol::output_grammar::{GrammarCheck, OutputGrammar};
 use euhedral_inference_api_protocol::responses::ResponsesRequest;
-use euhedral_inference_api_protocol::template::render;
-use euhedral_inference_api_protocol::{ApiError, map_chat, map_count_tokens, map_messages, map_responses};
+use euhedral_inference_api_protocol::responses_mapper::map_responses_for;
+use euhedral_inference_api_protocol::template::{Message, Protocol, render};
 
 use crate::backend::{Backend, BackendError, EncodedPrompt, GenerationConfig, OutputSpec};
 use crate::endpoint::Endpoint;
@@ -358,8 +361,9 @@ impl Planner {
         step(finish, move |finish| {
             let defaults = &planner.inner.defaults;
             let created = now_seconds();
+            let protocol = planner.inner.backend.chat_protocol();
             let mapped = match parsed {
-                Parsed::Chat(request) => map_chat(request, defaults).map(|chat| Mapped {
+                Parsed::Chat(request) => map_chat_for(request, defaults, protocol).map(|chat| Mapped {
                     created,
                     request: chat.generation,
                     endpoint: Endpoint::ChatCompletions,
@@ -367,13 +371,13 @@ impl Planner {
                         include_usage: chat.include_usage,
                     },
                 }),
-                Parsed::Messages(request) => map_messages(request, defaults).map(|request| Mapped {
+                Parsed::Messages(request) => map_messages_for(request, defaults, protocol).map(|request| Mapped {
                     created,
                     request,
                     endpoint: Endpoint::Messages,
                     extras: Extras::Messages,
                 }),
-                Parsed::Responses(request) => map_responses(request, defaults).map(|responses| Mapped {
+                Parsed::Responses(request) => map_responses_for(request, defaults, protocol).map(|responses| Mapped {
                     created,
                     request: responses.generation,
                     endpoint: Endpoint::Responses,
@@ -382,7 +386,7 @@ impl Planner {
                         echo: responses.echo,
                     },
                 }),
-                Parsed::Count(request) => map_count_tokens(request, defaults).map(|request| Mapped {
+                Parsed::Count(request) => map_count_tokens_for(request, defaults, protocol).map(|request| Mapped {
                     created,
                     request,
                     endpoint: Endpoint::Messages,
@@ -391,6 +395,10 @@ impl Planner {
             };
             match mapped {
                 Ok(mapped) => {
+                    if protocol == Protocol::Qwen4 && qwen4_has_tools(&mapped.request) {
+                        finish.fail(ApiError::unsupported_parameter("tools or tool messages for Qwen4 text"));
+                        return None;
+                    }
                     let next = match finish {
                         Finish::Plan(_) => {
                             if let Some(error) = planner.inner.backend.refusal(mapped.endpoint, &mapped.request) {
@@ -431,6 +439,9 @@ impl Planner {
     fn template(&self, mapped: Mapped, grammar: Option<String>, finish: Finish) -> FrameBox {
         let planner = self.clone();
         step(finish, move |finish| {
+            if planner.inner.backend.chat_protocol() == Protocol::Qwen4 {
+                return Some(Box::new(move || planner.encode_qwen4(mapped, grammar, finish)));
+            }
             let prompt = match render(&mapped.request.template, &mapped.request.thinking) {
                 Ok(prompt) => prompt,
                 Err(error) => {
@@ -462,6 +473,26 @@ impl Planner {
                 );
             }
         }
+    }
+
+    fn encode_qwen4(&self, mapped: Mapped, grammar: Option<String>, finish: Finish) {
+        let backend = Arc::clone(&self.inner.backend);
+        let template = mapped.request.template.clone();
+        let thinking = mapped.request.thinking;
+        let planner = self.clone();
+        backend.encode_qwen4_prompt(
+            template,
+            thinking,
+            Box::new(move |encoded| match finish {
+                Finish::Count(guard) => {
+                    guard.finish(encoded.map(|prompt| prompt.token_count()).map_err(backend_failure))
+                }
+                Finish::Plan(guard) => match encoded {
+                    Ok(encoded) => planner.publish(planner.plan_step(mapped, grammar, encoded, guard)),
+                    Err(error) => guard.finish(Err(backend_failure(error))),
+                },
+            }),
+        );
     }
 
     fn plan_step(
@@ -585,3 +616,12 @@ pub(crate) fn new_id() -> String {
 #[cfg(test)]
 #[path = "../tests/unit/planning.rs"]
 mod tests;
+
+fn qwen4_has_tools(request: &GenerationRequest) -> bool {
+    !request.template.tools.is_empty()
+        || request.template.messages.iter().any(|message| match message {
+            Message::Assistant(assistant) => !assistant.tool_calls.is_empty(),
+            Message::Tool(_) => true,
+            _ => false,
+        })
+}

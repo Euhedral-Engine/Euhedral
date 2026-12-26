@@ -1,6 +1,7 @@
 use super::*;
 use euhedral_inference_model::flash::buffers::StreamShape;
 use euhedral_inference_model::flash::sequence::lines;
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Weight;
 
 fn at(address: u64) -> DevicePtr {
     // SAFETY: the tests never dereference it.
@@ -14,11 +15,11 @@ fn weight(address: u64) -> Weight {
     }
 }
 
-fn nvfp4(address: u64) -> Nvfp4Weight {
-    Nvfp4Weight {
+fn nvfp4(address: u64) -> FixedLinear {
+    FixedLinear::Nvfp4(Nvfp4Weight {
         weight: weight(address),
         sd4: false,
-    }
+    })
 }
 
 /// Four heads (two for each of the sizes 2 and 3) over 1000 rows.
@@ -56,7 +57,7 @@ fn weights() -> PleWeights {
 fn sizes(shape: &PleShape, capacity: u32) -> ScratchSizes {
     ScratchSizes {
         layer: shape.scratch_bytes(capacity),
-        expansion: shape.expansion_bytes(&device(), capacity),
+        expansion: shape.expansion_bytes(&weights(), &device(), capacity),
         ..ScratchSizes::default()
     }
 }
@@ -74,7 +75,7 @@ fn apply() -> PleApply {
 
 #[test]
 fn the_apply_queues_javas_operations_in_javas_order() {
-    let ops = apply().ops(3).unwrap();
+    let ops = apply().ops(3, false).unwrap();
     let names: Vec<_> = lines(&ops)
         .iter()
         .map(|line| line.split(' ').next().unwrap().to_owned())
@@ -100,7 +101,7 @@ fn the_apply_queues_javas_operations_in_javas_order() {
 fn the_expand_reads_the_staged_records_and_the_embedding_feeds_both_projections() {
     let apply = apply();
     let scratch = apply.shape.carve(&mut Carver::new(apply.regions.layer_scratch), 3);
-    let lines = lines(&apply.ops(3).unwrap());
+    let lines = lines(&apply.ops(3, false).unwrap());
     // Twelve records (3 rows of 4 heads) of 32 values in 24-byte records.
     assert!(
         lines[0].contains(&format!(
@@ -137,7 +138,7 @@ fn the_expand_reads_the_staged_records_and_the_embedding_feeds_both_projections(
 
 #[test]
 fn the_history_keeps_taps_less_one_rows_at_the_dilation() {
-    let lines = lines(&apply().ops(3).unwrap());
+    let lines = lines(&apply().ops(3, false).unwrap());
     // Two taps' worth of dilation 2: four rows of history over 128 channels.
     assert!(lines[8].ends_with("i3,i128,i4"), "{}", lines[8]);
     assert!(lines[7].ends_with("i3,i128,i3,i2"), "{}", lines[7]);
@@ -241,7 +242,7 @@ fn the_projections_of_nine_rows_or_more_run_on_the_native_route() {
     let regions = regions_of(&shape, 2, 16, sizes(&shape, 16));
     let apply = PleApply::new(shape, weights(), at(0x190000), regions, device()).unwrap();
     let native = |rows| {
-        let ops = apply.ops(rows).unwrap();
+        let ops = apply.ops(rows, false).unwrap();
         [1, 3].map(|index| lines(&ops)[index].contains(",native"))
     };
     assert_eq!(native(8), [false; 2]);
@@ -306,3 +307,7 @@ fn a_quantum_the_apply_cannot_serve_is_refused_before_any_upload() {
     // Ids of three rows, none of whose parts were gathered.
     assert!(message(3, &ids_for(3)).contains("part 0 of the n-gram gather never arrived"));
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/flash/ple/fp8_apply.rs"]
+mod fp8_apply;

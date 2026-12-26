@@ -13,6 +13,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import shutil
 from pathlib import Path
 import struct
 import time
@@ -28,15 +29,20 @@ from euhedral_artifacts.qwen4_source import (BANK_ALIGNMENT, GROUP_ORDINAL, GROU
                                              BankPlan, Plan, SourceCheckpoint, TensorPlan, assign_offsets, build_plan,
                                              ngram_row_bytes)
 
+from euhedral_artifacts.qwen4_moe_source import (
+    ARCHITECTURE as MOE_ARCHITECTURE, PLE_LAYOUT, SOURCE_SHA256, TOKENIZER_FILES, build_moe_plan, source_identity, tokenizer_assets, tokenizer_texts,
+)
+
 VERSION = 3
 HEADER_SIZE = 64
 HEADER_FORMAT = ">iiiiqqqqqq"
 ARCHITECTURE_QWEN4_EXP = 1
+ARCHITECTURE_TAGS = {"qwen4_exp": ARCHITECTURE_QWEN4_EXP, MOE_ARCHITECTURE: 2}
 DATA_ALIGNMENT = 4096
 
-DTYPE_ORDINAL = {"BF16": 0}
-FORMAT_ORDINAL = {"BF16": 0, "NVFP4": 7}
-LAYOUT_ORDINAL = {"contiguous-le-v1": 0, "row-split-k128-v1": 1, "row-interleaved-nvfp4-v1": 4}
+DTYPE_ORDINAL = {"BF16": 0, "F8_E4M3": 3}
+FORMAT_ORDINAL = {"BF16": 0, "NVFP4": 7, "FP8_E4M3": 9}
+LAYOUT_ORDINAL = {"contiguous-le-v1": 0, "row-split-k128-v1": 1, "row-interleaved-nvfp4-v1": 4, PLE_LAYOUT: 6}
 
 TYPE_INT, TYPE_FLOAT, TYPE_BOOL, TYPE_STRING, TYPE_INT_ARRAY, TYPE_STRING_ARRAY = range(6)
 
@@ -132,9 +138,10 @@ def encode_tables(plan: Plan) -> bytes:
     return bytes(out)
 
 
-def encode_header(metadata_size: int, tables_size: int, data_offset: int, file_size: int) -> bytes:
+def encode_header(metadata_size: int, tables_size: int, data_offset: int, file_size: int,
+                  architecture: int = ARCHITECTURE_QWEN4_EXP) -> bytes:
     tables_offset = HEADER_SIZE + metadata_size
-    return struct.pack(HEADER_FORMAT, MAGIC, VERSION, ARCHITECTURE_QWEN4_EXP, 0, HEADER_SIZE, metadata_size,
+    return struct.pack(HEADER_FORMAT, MAGIC, VERSION, architecture, 0, HEADER_SIZE, metadata_size,
                        tables_offset, tables_size, data_offset, file_size)
 
 
@@ -172,6 +179,23 @@ def render_tensor(source: SourceCheckpoint, tensor: TensorPlan) -> np.ndarray:
 def render_bank(source: SourceCheckpoint, bank: BankPlan, low: int, high: int) -> np.ndarray:
     """Expert records `low`..`high` of a bank, as a (high - low, record_bytes) uint8 array."""
     out = np.zeros((high - low, bank.record_bytes), dtype=np.uint8)
+    if bank.separate_experts:
+        for record, expert in zip(out, bank.separate_experts[low:high], strict=True):
+            for projection in bank.projections:
+                rows, width = projection.shape
+                scale_offset, global_offset, _ = nvfp4_offsets((rows, width))
+                sources = ("gate", "up") if projection.name == "gate_up" else ("down",)
+                for field, plane_offset in [("packed", 0), ("scale", scale_offset)]:
+                    start = projection.offset + plane_offset
+                    for name in sources:
+                        data = _u8(source, expert[name][field])
+                        if field == "scale" and np.any(data >= 0x7F):
+                            fail(f"{expert[name][field]} has a negative or nonfinite E4M3 block scale")
+                        record[start:start + data.size] = data
+                        start += data.size
+                start = projection.offset + global_offset
+                record[start:start + 4] = _u8(source, expert[sources[0]]["scale_2"])
+        return out
     for projection in bank.projections:
         parts = bank.parts[projection.name]
         rows, k = projection.shape
@@ -241,8 +265,13 @@ def plan_fingerprint(plan: Plan, metadata_bytes: bytes) -> str:
     return digest.hexdigest()
 
 
-def prepare(source: SourceCheckpoint) -> tuple[Plan, bytes, int, int]:
-    plan = build_plan(source)
+def prepare(source: SourceCheckpoint, *, fixture: bool = False) -> tuple[Plan, bytes, int, int]:
+    if source.config.get("model_type") == MOE_ARCHITECTURE:
+        plan = build_moe_plan(source, fixture=fixture)
+    else:
+        if fixture:
+            fail("synthetic fixture mode is only for miniature Qwen4 MoE checkpoints")
+        plan = build_plan(source)
     metadata = encode_metadata(plan.metadata)
     tables_size = len(encode_tables(plan))
     data_offset = align_up(HEADER_SIZE + len(metadata) + tables_size, DATA_ALIGNMENT)
@@ -251,38 +280,64 @@ def prepare(source: SourceCheckpoint) -> tuple[Plan, bytes, int, int]:
 
 
 def convert(checkpoint: Path, output: Path, jobs: int = 4, force: bool = False,
-            log: Callable[[str], None] = lambda message: print(message, flush=True)) -> dict[str, Any]:
+            log: Callable[[str], None] = lambda message: print(message, flush=True),
+            *, fixture: bool = False) -> dict[str, Any]:
     """Writes the artifact for the NVFP4 checkpoint directory, with its tokenizer. Restartable: an interrupted conversion leaves
     `<output>.partial` and `<output>.progress`, and running it again writes only what is missing."""
     if output.exists() and not force:
         fail(f"output already exists; pass --force: {output}")
+    config = json.loads((checkpoint / "config.json").read_bytes())
+    is_moe = config.get("model_type") == MOE_ARCHITECTURE
+    files = list(SOURCE_SHA256) if is_moe and not fixture else []
+    identity = source_identity(checkpoint, files)
     source = SourceCheckpoint(checkpoint)
-    tokenizer = tokenizer_section.encode(tokenizer_section.from_checkpoint(checkpoint))
-    plan, metadata, data_offset, file_size = prepare(source)
+    plan, metadata, data_offset, file_size = prepare(source, fixture=fixture)
+    assets = tokenizer_assets(checkpoint, fixture=fixture) if is_moe else None
+    texts = tokenizer_texts(checkpoint, fixture=fixture) if is_moe else tokenizer_section.from_checkpoint(checkpoint)
+    tokenizer = tokenizer_section.encode(texts)
     fingerprint = plan_fingerprint(plan, metadata)
+    if is_moe:
+        digest = hashlib.sha256(fingerprint.encode())
+        shard_names = sorted({tensor.path.name for tensor in source.tensors.values()})
+        digest.update(repr((2, source_identity(checkpoint, shard_names))).encode())
+        fingerprint = digest.hexdigest()
     partial = output.with_name(output.name + ".partial")
     progress = output.with_name(output.name + ".progress")
     done: dict[tuple[str, int, int, int], list[int]] = {}
+    items = work_items(plan)
+    item_set = set(items)
     # Bytes past the content are a tokenizer section written by a run stopped before the rename; writing the section
     # again truncates them.
     if partial.exists() and progress.exists() and partial.stat().st_size >= file_size:
-        lines = progress.read_text().splitlines()
-        if lines and json.loads(lines[0]).get("fingerprint") == fingerprint:
-            for line in lines[1:]:
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    break  # a torn last line: that item is rewritten
-                done[(entry["kind"], entry["index"], entry["low"], entry["high"])] = entry["crcs"]
-            log(f"resuming: {len(done)} work items already written")
-        else:
-            done.clear()
+        with progress.open("r+b") as journal:
+            try:
+                marker = json.loads(journal.readline())
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                marker = {}
+            if isinstance(marker, dict) and marker.get("fingerprint") == fingerprint:
+                while True:
+                    start = journal.tell()
+                    line = journal.readline()
+                    if not line:
+                        break
+                    try:
+                        entry = json.loads(line)
+                        item = (entry["kind"], entry["index"], entry["low"], entry["high"])
+                        crcs = entry["crcs"]
+                        expected = 1 if item[0] == "tensor" else item[3] - item[2]
+                        if (not line.endswith(b"\n") or item not in item_set or len(crcs) != expected
+                                or any(type(crc) is not int or not 0 <= crc <= 0xFFFFFFFF for crc in crcs)):
+                            raise ValueError("invalid progress entry")
+                    except (KeyError, TypeError, ValueError, UnicodeDecodeError):
+                        journal.truncate(start)
+                        break
+                    done[item] = crcs
+                log(f"resuming: {len(done)} work items already written")
     if not done:
         output.parent.mkdir(parents=True, exist_ok=True)
         with partial.open("wb") as handle:
             handle.truncate(file_size)
         progress.write_text(json.dumps({"fingerprint": fingerprint}) + "\n")
-    items = work_items(plan)
     todo = [item for item in items if item not in done]
     log(f"{len(plan.tensors)} tensors and {len(plan.banks)} expert banks; {file_size:,} bytes; "
         f"{len(todo)} of {len(items)} work items to write with {jobs} workers")
@@ -323,14 +378,38 @@ def convert(checkpoint: Path, output: Path, jobs: int = 4, force: bool = False,
         handle.flush()
         os.fsync(handle.fileno())
         handle.seek(0)
-        handle.write(encode_header(len(metadata), len(tables), data_offset, file_size))
+        handle.write(encode_header(len(metadata), len(tables), data_offset, file_size,
+                                   ARCHITECTURE_TAGS[plan.metadata["architecture"]]))
         tokenizer_section.write(handle, file_size, tokenizer)
         handle.flush()
         os.fsync(handle.fileno())
+    if assets is not None:
+        directory = output.with_name(output.name + ".tokenizer")
+        directory.mkdir(exist_ok=True)
+        for name, source_name in TOKENIZER_FILES.items():
+            copy = directory / f"{name}.partial"
+            shutil.copyfile(checkpoint / source_name, copy)
+            if sha256(copy) != assets["files"][name]:
+                fail(f"Qwen4 tokenizer asset changed while copying: {source_name}")
+            os.replace(copy, directory / name)
+        assets["directory"] = directory.name
+    if source_identity(checkpoint, files) != identity:
+        fail("the pinned Qwen4 source files changed during import")
     os.replace(partial, output)
     progress.unlink()
     manifest = describe(output)
     manifest["source_checkpoint"] = str(checkpoint)
+    if is_moe:
+        manifest["source_repository"] = None if fixture else "nvidia/Qwen4-35B-A3B-NVFP4"
+        manifest["source_revision"] = plan.metadata["source.revision"]
+        manifest["converter"] = "qwen4-moe-edrl-v1"
+        manifest["precision"] = {"fixed_text": "bf16", "experts": "nvfp4-w4a4", "ple": "e4m3",
+                                 "kv_cache": "runtime-selected"}
+        manifest["excluded_source_entries"] = {
+            group: sum(name.startswith(prefix) for name in source.tensors)
+            for group, prefix in [("mtp", "mtp."), ("vision", "model.visual.")]
+        }
+        manifest["tokenizer_source"] = assets
     manifest["sha256"] = sha256(output)
     Path(f"{output}.manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     source.close()
@@ -360,7 +439,7 @@ def describe(path: Path) -> dict[str, Any]:
                                                                    "vision"))
     return {
         "version": VERSION,
-        "architecture": "qwen4_exp",
+        "architecture": artifact["metadata"]["architecture"],
         "artifact_bytes": sizes,
         "object_count": len(artifact["tensors"]) + len(artifact["banks"]),
         "tensor_count": len(artifact["tensors"]),
@@ -388,12 +467,14 @@ def read_artifact(path: Path) -> dict[str, Any]:
         header = handle.read(HEADER_SIZE)
         magic, version, architecture, reserved, meta_off, meta_size, table_off, table_size, data_off, file_size = (
             struct.unpack(HEADER_FORMAT, header))
-        if magic != MAGIC or version != VERSION or reserved != 0:
+        if magic != MAGIC or version != VERSION or reserved != 0 or architecture not in ARCHITECTURE_TAGS.values():
             fail("not an EDRL version 3 artifact")
         if file_size != tokenizer_section.content_end(path):
             fail("file size does not match the header")
         handle.seek(meta_off)
         metadata = decode_metadata(handle.read(meta_size))
+        if ARCHITECTURE_TAGS.get(metadata.get("architecture")) != architecture:
+            fail("the EDRL header and metadata name different architectures")
         handle.seek(table_off)
         data = handle.read(table_size)
     cursor = 0
@@ -459,12 +540,47 @@ def _verify_range(args: tuple[str, int, int, int, str]) -> tuple[str, int]:
     return label, size
 
 
+def _check_tables(path: Path, artifact: dict[str, Any], plan: Plan) -> None:
+    """Compare every serialized descriptor, preserving each recorded payload CRC for the later CRC pass."""
+    if len(artifact["tensors"]) != len(plan.tensors) or len(artifact["banks"]) != len(plan.banks):
+        fail("the artifact's tensor or expert bank count does not match the checkpoint")
+    for actual, tensor in zip(artifact["tensors"], plan.tensors, strict=True):
+        tensor.crc = actual["crc"]
+    for actual, bank in zip(artifact["banks"], plan.banks, strict=True):
+        if len(actual["index"]) != bank.expert_count:
+            fail(f"the record count for {bank.name} does not match the checkpoint")
+        bank.crcs = [record[2] for record in actual["index"]]
+    with path.open("rb") as handle:
+        handle.seek(artifact["header"]["tables_offset"])
+        if handle.read(artifact["header"]["tables_size"]) != encode_tables(plan):
+            fail("the artifact's typed tensor and bank tables do not match the checkpoint")
+
+
 def verify(path: Path, checkpoint: Path | None = None, jobs: int = 4,
-           log: Callable[[str], None] = lambda message: print(message, flush=True)) -> dict[str, Any]:
+           log: Callable[[str], None] = lambda message: print(message, flush=True),
+           *, fixture: bool = False) -> dict[str, Any]:
     """Checks every written range of the artifact against the tables' CRC-32s, the ranges against each other (no
     overlap, inside the data section), and with `checkpoint` every byte of every object against the checkpoint."""
     artifact = read_artifact(path)
     header = artifact["header"]
+    source, plan = None, None
+    input_files = []
+    input_identity = ()
+    if checkpoint is not None:
+        if artifact["metadata"]["architecture"] == MOE_ARCHITECTURE and not fixture:
+            input_files = list(SOURCE_SHA256)
+            input_identity = source_identity(checkpoint, input_files)
+        source = SourceCheckpoint(checkpoint)
+        plan, metadata, data_offset, file_size = prepare(source, fixture=fixture)
+        if plan.metadata["architecture"] == MOE_ARCHITECTURE:
+            section = tokenizer_section.require(path)
+            if section != tokenizer_section.encode(tokenizer_texts(checkpoint, fixture=fixture)):
+                fail("the embedded Qwen4 tokenizer differs from the checkpoint")
+        if decode_metadata(metadata) != artifact["metadata"]:
+            fail("the checkpoint's metadata do not match the artifact")
+        if data_offset != header["data_offset"] or file_size != header["file_size"]:
+            fail("the checkpoint's plan does not match the artifact's geometry")
+        _check_tables(path, artifact, plan)
     ranges: list[tuple[int, int, str]] = []
     jobs_list: list[tuple[str, int, int, int, str]] = []
     for tensor in artifact["tensors"]:
@@ -489,29 +605,19 @@ def verify(path: Path, checkpoint: Path | None = None, jobs: int = 4,
             checked += size
     log(f"CRC-32 of {len(jobs_list)} ranges ({checked:,} bytes) match")
     result = {"ranges": len(ranges), "crc_bytes": checked}
-    if checkpoint is not None:
-        source = SourceCheckpoint(checkpoint)
-        plan, metadata, data_offset, file_size = prepare(source)
-        by_name = {tensor.name: tensor for tensor in plan.tensors}
-        if data_offset != header["data_offset"] or file_size != header["file_size"]:
-            fail("the checkpoint's plan does not match the artifact's geometry")
-        _STATE.update(plan=plan, source=source, path=str(path))
+    if source is not None and plan is not None:
         compared = 0
         fd = os.open(path, os.O_RDONLY)
         try:
-            for tensor in artifact["tensors"]:
-                planned = by_name[tensor["name"]]
-                if planned.offset != tensor["offset"] or planned.size != tensor["bytes"]:
-                    fail(f"{tensor['name']} is not where the checkpoint's plan puts it")
-                expected = render_tensor(source, planned)
-                actual = os.pread(fd, planned.size, planned.offset) if planned.size < (1 << 30) else None
-                if actual is None:
-                    actual = b"".join(os.pread(fd, min(1 << 28, planned.size - p), planned.offset + p)
-                                      for p in range(0, planned.size, 1 << 28))
-                if actual != bytes(expected):
-                    fail(f"{tensor['name']} differs from the checkpoint")
+            for planned in plan.tensors:
+                expected = memoryview(render_tensor(source, planned))
+                chunk_bytes = 16 << 20
+                for position in range(0, planned.size, chunk_bytes):
+                    chunk = expected[position:position + chunk_bytes]
+                    if os.pread(fd, len(chunk), planned.offset + position) != chunk:
+                        fail(f"{planned.name} differs from the checkpoint at byte {position}")
                 compared += planned.size
-            for index, bank in enumerate(plan.banks):
+            for bank in plan.banks:
                 for low in range(0, bank.expert_count, EXPERT_CHUNK):
                     high = min(low + EXPERT_CHUNK, bank.expert_count)
                     expected = render_bank(source, bank, low, high)
@@ -522,6 +628,8 @@ def verify(path: Path, checkpoint: Path | None = None, jobs: int = 4,
         finally:
             os.close(fd)
         source.close()
+        if input_files and source_identity(source.directory, input_files) != input_identity:
+            fail("the pinned Qwen4 source files changed during verification")
         log(f"{compared:,} bytes equal the checkpoint's")
         result["compared_bytes"] = compared
     return result

@@ -3,6 +3,7 @@ use crate::flash::hyper::HyperShape;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{ScratchSizes, StreamShape};
 use euhedral_inference_model::flash::sequence::{Op, lines};
+use euhedral_inference_settings::KvFormat;
 
 fn at(address: u64) -> DevicePtr {
     // SAFETY: the tests never dereference it.
@@ -209,6 +210,7 @@ fn the_chunk_a_caller_names_reaches_the_body_and_the_default_is_a_first_chunk_wi
     let (hyper, regions) = regions();
     let stage = BlockStage::new(hyper, site(true), site(true), Arc::new(ChunkReader), regions).unwrap();
     let chunk = ChunkAt {
+        kv_format: KvFormat::Nvfp4,
         start: 40,
         key_table: at(0xa000),
         value_table: at(0xb000),

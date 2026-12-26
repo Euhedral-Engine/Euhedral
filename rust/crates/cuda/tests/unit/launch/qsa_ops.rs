@@ -213,6 +213,7 @@ fn selection_runs_a_cta_of_1024_per_row() {
 
 fn attention() -> Attention {
     Attention {
+        format: QsaCacheFormat::Nvfp4,
         queries: at(A),
         gate: at(A + 512),
         key_pages: at(B),
@@ -306,7 +307,7 @@ fn merge_runs_a_warp_per_row_and_head_and_kv_append_a_warp_per_row_and_key_head(
     assert_eq!(launch.args, expected);
     assert!(merge(at(A), at(B), DevicePtr::NULL, at(C), 3, 8, 0, 4096, 512).is_err());
 
-    let launch = kv_append(at(A), at(B), at(C), at(D), 5, 2, 512, 512, 77).unwrap();
+    let launch = kv_append(QsaCacheFormat::Nvfp4, at(A), at(B), at(C), at(D), 5, 2, 512, 512, 77).unwrap();
     assert_eq!(launch.symbol, "euhedral_q4_qsa_kv_append");
     assert_eq!((launch.grid, launch.block), ([3, 1, 1], [128, 1, 1]));
     let expected = KernelArguments::new()
@@ -321,6 +322,32 @@ fn merge_runs_a_warp_per_row_and_head_and_kv_append_a_warp_per_row_and_key_head(
         .int32(77);
     assert_eq!(launch.args, expected);
     assert!(
-        refusal(kv_append(at(A + 8), at(B), at(C), at(D), 5, 2, 512, 512, 77).unwrap_err()).contains("keys 0x1008")
+        refusal(
+            kv_append(
+                QsaCacheFormat::Nvfp4,
+                at(A + 8),
+                at(B),
+                at(C),
+                at(D),
+                5,
+                2,
+                512,
+                512,
+                77
+            )
+            .unwrap_err()
+        )
+        .contains("keys 0x1008")
     );
+}
+
+#[test]
+fn fp8_uses_the_fp8_append_and_selected_attention_kernels() {
+    let mut attention = attention();
+    attention.format = QsaCacheFormat::Fp8;
+    let read = attention.launch().unwrap();
+    let write = kv_append(QsaCacheFormat::Fp8, at(A), at(B), at(C), at(D), 5, 2, 512, 512, 77).unwrap();
+    assert_eq!(read.symbol, "euhedral_q4_qsa_attention_fp8");
+    assert_eq!(read.shared_bytes, 36416);
+    assert_eq!(write.symbol, "euhedral_q4_qsa_kv_append_fp8");
 }

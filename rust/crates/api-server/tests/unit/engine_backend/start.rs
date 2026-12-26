@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::io::Write;
 
 use euhedral_inference_runtime::Handoff;
+use euhedral_inference_settings::ModelSettings;
 
 use euhedral_inference_edrl::{FOOTER_BYTES, TOKENIZER_ENTRIES, TokenizerFooter, TokenizerSection, TokenizerTexts};
 use serde_json::{Value, json};
@@ -212,8 +213,24 @@ fn head(version: u32, architecture: u32) -> Vec<u8> {
 fn the_start_dispatches_on_the_family_the_artifact_names() {
     let dense = artifact_with(&head(2, 0));
     let flash = artifact_with(&head(3, 1));
+    let qwen4 = artifact_with(&head(3, 2));
     assert_eq!(family_at(dense.path()).expect("dense"), ModelFamily::DenseV2);
     assert_eq!(family_at(flash.path()).expect("flash"), ModelFamily::FlashNextV3);
+    assert_eq!(family_at(qwen4.path()).expect("Qwen4"), ModelFamily::Qwen4MoeV3);
+}
+
+#[test]
+fn qwen4_moe_with_a_missing_tokenizer_is_refused_before_device_start() {
+    let qwen4 = artifact_with(&head(3, 2));
+    let settings = Settings::with_model(ModelSettings {
+        artifact: qwen4.path().to_owned(),
+        name: "qwen4".to_owned(),
+    });
+    let result = begin_start(&settings, Path::new("unused-native-library"), None);
+    let Err(StartError::Tokenizer(message)) = result else {
+        panic!("expected tokenizer setup to fail before loading the CUDA library");
+    };
+    assert!(!message.is_empty());
 }
 
 #[test]
@@ -223,10 +240,12 @@ fn an_artifact_of_a_family_this_engine_does_not_serve_is_refused_naming_it() {
         .expect_err("an unknown architecture")
         .to_string();
     assert!(refused.contains("architecture 9"), "{refused}");
+    assert!(refused.contains("qwen4_exp (1) and qwen4_moe (2)"), "{refused}");
     assert!(refused.contains(ARTIFACT_KEY), "{refused}");
     let older = artifact_with(&head(1, 0));
     let refused = family_at(older.path()).expect_err("an unknown version").to_string();
     assert!(refused.contains("version 1"), "{refused}");
+    assert!(refused.contains("3: qwen4_exp and qwen4_moe"), "{refused}");
 }
 
 #[test]

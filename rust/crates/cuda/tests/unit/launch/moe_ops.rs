@@ -127,3 +127,122 @@ fn a_plain_nvfp4_tensor_is_its_codes_its_aligned_scales_and_one_global() {
     // 4 rows of 128 values: 256 code bytes, 32 scale bytes aligned to 256, then the four-byte global.
     assert_eq!(nvfp4_bytes(4, 128), 256 + 256 + 4);
 }
+
+#[test]
+fn calibrated_launches_reuse_the_pack_and_pass_separate_scales() {
+    let geometry = ExpertGeometry::new(2048, 512, 0, 256).unwrap();
+    let launches = calibrated_expert(at(A), at(B), at(C), at(D), at(0x9000), 9, geometry, 0.125, 0.25).unwrap();
+    let lines = launches.map(|launch| launch.line());
+    assert_eq!(
+        lines,
+        [
+            "euhedral_q4_calibrated_quantize grid=9,1,1 block=128,1,1 smem=0 args=p1000,p4000,i9,i2048,i1040187392",
+            "euhedral_q4_calibrated_gate_up_swiglu grid=128,9,1 block=128,1,1 smem=0 args=p4000,p2000,p6880,i9,i2048,i512,i1040187392",
+            "euhedral_q4_calibrated_quantize grid=9,1,1 block=128,1,1 smem=0 args=p6880,p4000,i9,i512,i1048576000",
+            "euhedral_q4_calibrated_down grid=512,9,1 block=128,1,1 smem=0 args=p4000,p3000,p9000,i9,i512,i2048,i1048576000",
+        ]
+    );
+    assert_eq!(calibrated_expert_scratch_bytes(9, geometry).unwrap(), 19_584);
+}
+
+#[test]
+fn calibrated_launches_refuse_scales_that_cannot_quantize_and_rows_that_cannot_launch() {
+    let geometry = ExpertGeometry::new(2048, 512, 0, 256).unwrap();
+    let error = |rows, gate_scale, down_scale| {
+        calibrated_expert(
+            at(A),
+            at(B),
+            at(C),
+            at(D),
+            at(E),
+            rows,
+            geometry,
+            gate_scale,
+            down_scale,
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert!(error(0, 1.0, 1.0).contains("got 0"));
+    assert!(error(65536, 1.0, 1.0).contains("got 65536"));
+    assert!(error(1, f32::NAN, 1.0).contains("gate_up input scale NaN"));
+    assert!(error(1, 1.0, -1.0).contains("down input scale -1"));
+    assert!(error(1, 1.0, 0.0).contains("down input scale 0"));
+    for invalid in [f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN_POSITIVE] {
+        assert!(error(1, invalid, 1.0).contains(&format!("gate_up input scale {invalid}")));
+        assert!(error(1, 1.0, invalid).contains(&format!("down input scale {invalid}")));
+    }
+}
+
+#[test]
+fn calibrated_launches_refuse_pointers_that_cannot_address_their_buffers() {
+    let geometry = ExpertGeometry::new(2048, 512, 0, 256).unwrap();
+    let error = |[input, gate_up, down, scratch, output]: [u64; 5]| {
+        calibrated_expert(
+            at(input),
+            at(gate_up),
+            at(down),
+            at(scratch),
+            at(output),
+            1,
+            geometry,
+            1.0,
+            1.0,
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    let addresses = [A, B, C, D, E];
+    for (index, (name, alignment)) in [
+        ("input", 2),
+        ("gate_up", 256),
+        ("down", 256),
+        ("scratch", 2),
+        ("output", 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for invalid in [0, addresses[index] + alignment / 2] {
+            let mut changed = addresses;
+            changed[index] = invalid;
+            assert!(error(changed).contains(&format!("{name} {invalid:#x} is not {alignment}-byte aligned")));
+        }
+    }
+
+    // The intermediate pointer fits, but the full scratch allocation crosses the address limit.
+    let mut wrapping = addresses;
+    wrapping[3] = u64::MAX - 1535;
+    assert!(error(wrapping).contains("exceeds the address space with 2176 bytes"));
+}
+
+#[test]
+fn calibrated_experts_refuse_a_gate_up_width_that_cannot_be_doubled() {
+    let geometry = ExpertGeometry::new(128, 1 << 31, 0, 256).unwrap();
+    let expected = "twice the intermediate extent must fit u32, got 2147483648";
+    assert!(
+        calibrated_expert_scratch_bytes(1, geometry)
+            .unwrap_err()
+            .to_string()
+            .contains(expected)
+    );
+    assert!(
+        calibrated_expert(at(A), at(B), at(C), at(D), at(E), 1, geometry, 1.0, 1.0)
+            .unwrap_err()
+            .to_string()
+            .contains(expected)
+    );
+}
+
+#[test]
+fn calibrated_scratch_fits_the_down_pack_when_the_intermediate_is_wider() {
+    let geometry = ExpertGeometry::new(128, 512, 0, 256).unwrap();
+    let rows = 3;
+    // Three rows of 256 code bytes, 32 scale bytes, and 1024 BF16 intermediate bytes.
+    assert_eq!(
+        calibrated_expert_scratch_bytes(rows, geometry).unwrap(),
+        3 * (256 + 32 + 1024)
+    );
+    let launches = calibrated_expert(at(A), at(B), at(C), at(D), at(E), rows, geometry, 1.0, 1.0).unwrap();
+    assert!(launches[2].line().contains("args=p4360,p4000,i3,i512,"));
+}

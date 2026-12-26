@@ -413,6 +413,24 @@ fn check_object(
         reason,
     };
     match (format, layout) {
+        (_, L::Fp8SharedScaleV1) => {
+            let &[rows, width] = shape else {
+                return Err(unsupported("an FP8 PLE table is rank 2".into()));
+            };
+            if format != F::Fp8E4m3 || dtype != TensorDataType::Fp8E4m3 || rows == 0 || width == 0 {
+                return Err(unsupported(
+                    "FP8 PLE rows require E4M3 source and storage with positive dimensions".into(),
+                ));
+            }
+            return if rows.checked_mul(width) == Some(bytes) {
+                Ok(())
+            } else {
+                Err(EdrlError::SizeMismatch {
+                    name: name.to_owned(),
+                    bytes,
+                })
+            };
+        }
         (_, L::RowInterleavedNvfp4V1) => {
             let &[rows, k] = shape else {
                 return Err(unsupported("an interleaved NVFP4 table is rank 2".into()));

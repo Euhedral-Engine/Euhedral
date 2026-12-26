@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use euhedral_inference_api_protocol::ApiError;
 use euhedral_inference_api_protocol::generation::GenerationRequest;
+use euhedral_inference_api_protocol::template::{Protocol, TemplateInput, TemplateOptions};
 
 use crate::endpoint::Endpoint;
 use crate::report::EngineReport;
@@ -119,10 +120,28 @@ pub struct GenerationResult {
     pub token_ids: Vec<u32>,
 }
 
+/// One decoded token event. Qwen4 text never carries a reasoning delimiter by spelling alone.
+#[derive(Debug)]
+pub enum DecodedText {
+    /// Legacy text, which may carry textual protocol markers.
+    Text(String),
+    /// Ordinary text from IDs that cannot be protocol markers.
+    Literal(String),
+    /// The think-end ID, preceded by any text flushed at that boundary.
+    ThinkEnd(String),
+}
+
 /// Where a generation's events go. Every method runs on a worker, one call at a time and in order, and must not wait.
 pub trait TextListener: Send {
     /// Newly decoded, non-empty text.
     fn text(&mut self, text: &str);
+
+    /// A token event from a codec with an explicit control vocabulary.
+    fn decoded(&mut self, event: DecodedText) {
+        match event {
+            DecodedText::Text(text) | DecodedText::Literal(text) | DecodedText::ThinkEnd(text) => self.text(&text),
+        }
+    }
 
     /// A prefill quantum retired, before the next is admitted.
     fn prefilled(&mut self) {}
@@ -189,6 +208,24 @@ pub trait Backend: Send + Sync + 'static {
     fn refusal(&self, endpoint: Endpoint, request: &GenerationRequest) -> Option<ApiError> {
         let _ = (endpoint, request);
         None
+    }
+
+    /// How this artifact frames chat.
+    fn chat_protocol(&self) -> Protocol {
+        Protocol::Legacy
+    }
+
+    /// Encodes a Qwen4 conversation while retaining its separate data and control-token segments.
+    fn encode_qwen4_prompt(
+        &self,
+        input: TemplateInput,
+        options: TemplateOptions,
+        then: Next<Result<EncodedPrompt, BackendError>>,
+    ) {
+        let _ = (input, options);
+        then(Err(BackendError::Failed(
+            "the backend does not encode Qwen4 prompts".to_owned(),
+        )));
     }
 
     /// Encodes a rendered prompt on the workers, so that the plan counts its tokens and the generation runs them: a

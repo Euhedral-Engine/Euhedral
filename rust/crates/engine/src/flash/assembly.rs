@@ -23,7 +23,7 @@ use super::embed::EmbedStreams;
 use super::gdn::{GdnBody, GdnShape, GdnWeights};
 use super::head::HeadStage;
 use super::hyper::{HyperShape, HyperWeights};
-use super::load::{FixedWeights, layer_prefix};
+use super::load::{FixedLinear, FixedWeights, layer_prefix};
 use super::moe::expert::MoeExpert;
 use super::moe::fetch::MoeFetch;
 use super::moe::layer::{MoeLayer, MoeShape, MoeWeights};
@@ -286,7 +286,10 @@ impl Blueprint {
         let mut sizes = ScratchSizes {
             hyper: self.hyper.scratch_bytes(capacity),
             layer: self.ple.shape.scratch_bytes(capacity),
-            expansion: self.ple.shape.expansion_bytes(&self.device, capacity),
+            expansion: self
+                .ple
+                .shape
+                .expansion_bytes(&self.ple.weights, &self.device, capacity),
         };
         for block in &self.blocks {
             sizes.layer = sizes.layer.max(block.body.scratch_bytes(capacity));
@@ -294,7 +297,7 @@ impl Blueprint {
         }
         for layer in &self.moe {
             for (_, shape) in &layer.shapes {
-                let needs = MoeLayer::scratch_sizes(shape, layer.weights.shared_down_padded.is_some(), &self.device);
+                let needs = MoeLayer::scratch_sizes(shape, &layer.weights, &self.device);
                 sizes.layer = sizes.layer.max(needs.layer);
                 sizes.expansion = sizes.expansion.max(needs.expansion);
             }
@@ -471,7 +474,7 @@ impl NodeStages for FlashStages {
 fn gdn_weights(weights: &FixedWeights, layer: u32) -> Result<GdnWeights, FlashError> {
     let prefix = format!("{}gdn/", layer_prefix(layer));
     let named = |name: &str| weights.weight(&format!("{prefix}{name}"));
-    let linear = |name: &str| weights.nvfp4(&format!("{prefix}{name}"));
+    let linear = |name: &str| weights.linear(&format!("{prefix}{name}"));
     Ok(GdnWeights {
         qkv: linear("in_proj_qkv")?,
         z: linear("in_proj_z")?,
@@ -488,7 +491,7 @@ fn gdn_weights(weights: &FixedWeights, layer: u32) -> Result<GdnWeights, FlashEr
 fn qsa_weights(weights: &FixedWeights, layer: u32) -> Result<QsaWeights, FlashError> {
     let prefix = format!("{}attention/", layer_prefix(layer));
     let named = |name: &str| weights.weight(&format!("{prefix}{name}"));
-    let linear = |name: &str| weights.nvfp4(&format!("{prefix}{name}"));
+    let linear = |name: &str| weights.linear(&format!("{prefix}{name}"));
     Ok(QsaWeights {
         query: linear("q_proj")?,
         key: linear("k_proj")?,
@@ -534,14 +537,11 @@ fn layer_moe(inputs: &Ingredients<'_>, layer: u32) -> Result<LayerMoe, FlashErro
     };
     // The down projection is `[hidden, inter]`.
     let geometry = ExpertGeometry::new(extent(0)?, extent(1)?, gate_up.record_offset, down.record_offset)?;
-    let shared = |what: &str| inputs.weights.nvfp4(&format!("{prefix}shared_expert/{what}"));
-    let padded = inputs.padded_down.weight(layer).map(|weight| {
-        let sd4 = inputs
-            .weights
-            .nvfp4(&format!("{prefix}shared_expert/down_proj"))
-            .is_ok_and(|down| down.sd4);
-        Nvfp4Weight { weight, sd4 }
-    });
+    let shared = |what: &str| inputs.weights.linear(&format!("{prefix}shared_expert/{what}"));
+    let padded = inputs
+        .padded_down
+        .weight(layer)
+        .map(|weight| FixedLinear::Nvfp4(Nvfp4Weight { weight, sd4: false }));
     let weights = MoeWeights {
         router: inputs.weights.weight(&format!("{prefix}router"))?,
         shared_gate: shared("gate_proj")?,
@@ -550,14 +550,28 @@ fn layer_moe(inputs: &Ingredients<'_>, layer: u32) -> Result<LayerMoe, FlashErro
         shared_down_padded: padded,
         shared_expert_gate: inputs.weights.weight(&format!("{prefix}shared_expert_gate"))?,
     };
+    let scale_bits = inputs
+        .config
+        .qwen4_moe
+        .as_ref()
+        .map(|storage| {
+            storage
+                .activation_scale_bits
+                .get(layer as usize)
+                .copied()
+                .ok_or_else(|| FlashError::refused(OP, format!("missing calibration for expert bank {name}")))
+        })
+        .transpose()?;
     let moe = &inputs.config.moe;
     let mut shapes = Vec::new();
     for bucket in inputs.buckets.sizes() {
         let layout = DescriptorLayout::new(moe.num_experts, moe.experts_per_token, bucket)?;
-        shapes.push((
-            bucket,
-            MoeShape::new(layout, geometry, moe.shared_expert_intermediate_size)?,
-        ));
+        let shape = MoeShape::new(layout, geometry, moe.shared_expert_intermediate_size)?;
+        let shape = match scale_bits {
+            Some(bits) => shape.with_calibrated_experts(bits)?,
+            None => shape,
+        };
+        shapes.push((bucket, shape));
     }
     let bank = u32::try_from(bank).map_err(|_| FlashError::refused(OP, format!("bank {bank}")))?;
     Ok(LayerMoe { bank, weights, shapes })
@@ -595,7 +609,7 @@ fn ple_blueprint(inputs: &Ingredients<'_>, hyper: &HyperShape) -> Result<PleBlue
     )?;
     let prefix = format!("{}ple/", layer_prefix(layer));
     let named = |name: &str| inputs.weights.weight(&format!("{prefix}{name}"));
-    let linear = |name: &str| inputs.weights.nvfp4(&format!("{prefix}{name}"));
+    let linear = |name: &str| inputs.weights.linear(&format!("{prefix}{name}"));
     let weights = PleWeights {
         key_proj: linear("key_proj")?,
         value_proj: linear("value_proj")?,

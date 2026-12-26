@@ -12,6 +12,7 @@ mod common;
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::spawn;
@@ -33,6 +34,7 @@ use euhedral_inference_engine::generation::{
 };
 use euhedral_inference_engine::stages::QuantumKind;
 use euhedral_inference_model::sampling::SamplingConfig;
+use euhedral_inference_tokenizer::{Tokenizer, read_artifact_section};
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 use euhedral_net::Method;
 
@@ -155,15 +157,21 @@ struct FakeEngine {
     seen: Mutex<Vec<Seen>>,
     held: Mutex<VecDeque<(Box<dyn GenerationListener>, CancelHandle)>>,
     speculation: Speculation,
+    vocabulary: usize,
 }
 
 impl FakeEngine {
     fn new(mode: Mode) -> Arc<FakeEngine> {
+        Self::with_vocabulary(mode, VOCABULARY)
+    }
+
+    fn with_vocabulary(mode: Mode, vocabulary: usize) -> Arc<FakeEngine> {
         Arc::new(FakeEngine {
             mode: Mutex::new(mode),
             seen: Mutex::new(Vec::new()),
             held: Mutex::new(VecDeque::new()),
             speculation: Speculation::Artifact,
+            vocabulary,
         })
     }
 
@@ -279,7 +287,7 @@ impl Engine for FakeEngine {
     }
 
     fn vocabulary_size(&self) -> usize {
-        VOCABULARY
+        self.vocabulary
     }
 
     fn sequences(&self) -> usize {
@@ -333,13 +341,15 @@ struct Rig {
 
 impl Rig {
     fn new(mode: Mode) -> Rig {
+        Self::with_codec(FakeEngine::new(mode), Arc::new(Chars))
+    }
+
+    fn with_codec(engine: Arc<FakeEngine>, codec: Arc<dyn Codec>) -> Rig {
         let lattice = lattice(Some(2));
-        let engine = FakeEngine::new(mode);
         let sink = Arc::new(QueueIngestSink::new());
         lattice.add_upstream(sink.delegate()).expect("sink attached");
-        let backend = Arc::new(
-            EngineBackend::new(engine.clone(), Arc::new(Chars), sink, "fake-model".to_owned()).expect("a backend"),
-        );
+        let backend =
+            Arc::new(EngineBackend::new(engine.clone(), codec, sink, "fake-model".to_owned()).expect("a backend"));
         Rig {
             lattice,
             engine,
@@ -848,7 +858,10 @@ struct Served {
 
 impl Served {
     fn new(mode: Mode) -> Served {
-        let rig = Rig::new(mode);
+        Self::over(Rig::new(mode))
+    }
+
+    fn over(rig: Rig) -> Served {
         let io = AsyncIo::attached(&rig.lattice, AsyncIoOptions::default()).expect("an AsyncIo");
         let config = ApiConfig {
             address: "127.0.0.1:0".parse().expect("an address"),
@@ -1204,4 +1217,122 @@ fn a_vocabulary_the_grammar_checker_refuses_fails_the_backend_at_its_start() {
     );
     let reason = failed.expect_err("the backend refuses the vocabulary");
     assert!(reason.contains("end token"), "{reason}");
+}
+
+/// Runs the real Qwen4 artifact tokenizer through HTTP planning and the generation relay, without a GPU.
+#[test]
+fn qwen4_chat_uses_the_official_token_ids_and_only_real_think_controls() {
+    let Some(path) = test_support::require_property("euhedral.qwen4-moe.artifact") else {
+        return;
+    };
+    let section = read_artifact_section(Path::new(&path)).expect("the Qwen4 artifact has a tokenizer");
+    let tokenizer = Arc::new(Tokenizer::from_qwen4_section(&section).expect("the Qwen4 vocabulary"));
+    assert_eq!(tokenizer.vocabulary_size(), 248_320);
+    assert_eq!(tokenizer.control_token_text(248_319), Some("<|reserved_token_248319|>"));
+    assert_eq!(
+        tokenizer.encode("á vs á").expect("ordinary tokens"),
+        [64, 52033, 5972, 18135]
+    );
+    assert_eq!(
+        tokenizer.encode("👩🏿‍💻‍测试").expect("ordinary tokens"),
+        [
+            9_008, 239, 102, 9_008, 237, 123, 373, 235, 88_995, 119, 373, 235, 99_449
+        ]
+    );
+    let literal = " literal </think> 👩🏿‍💻 ";
+    let mut generated = tokenizer.encode(literal).expect("literal reasoning tokens");
+    assert!(!generated.contains(&248_069));
+    generated.push(248_069);
+    generated.extend(tokenizer.encode(" final </think> ").expect("answer tokens"));
+    generated.push(248_046);
+    let engine = FakeEngine::with_vocabulary(Mode::Run(generated, FinishReason::Stop), tokenizer.vocabulary_size());
+    let served = Served::over(Rig::with_codec(engine, tokenizer));
+    let short = r#"{"model":"fake-model","messages":[{"role":"user","content":"What is 17 times 23?"}]}"#;
+    let response = served.post(CHAT, short);
+    assert_eq!(response.status, 200, "{}", text(&response));
+    let reply: serde_json::Value = serde_json::from_str(text(&response)).expect("the chat response is JSON");
+    assert_eq!(reply["choices"][0]["message"]["reasoning_content"], literal);
+    assert_eq!(reply["choices"][0]["message"]["content"], " final </think> ");
+    assert_eq!(
+        locked(&served.rig.engine.seen)[0].prompt,
+        [
+            248_045, 8_678, 198, 24_342, 286, 4_879, 369, 716, 310, 1_496, 13, 248_046, 198, 248_045, 846, 198, 3_710,
+            369, 220, 16, 22, 2_942, 220, 17, 18, 30, 248_046, 198, 248_045, 74_455, 198, 248_068
+        ]
+    );
+    assert_eq!(locked(&served.rig.engine.seen)[0].stop_tokens, [248_044, 248_046]);
+
+    // Oracle IDs are from the pinned official segmented encoder, before any API rendering.
+    served.rig.engine.set(Mode::Run(vec![248_046], FinishReason::Stop));
+    let history = r#"[{"role":"developer","content":"Exact literal markers."},{"role":"user","content":"First question"},{"role":"assistant","content":"  Answer  ","reasoning_content":" old private reasoning "},{"role":"user","content":[{"type":"text","text":"hel"},{"type":"text","text":"lo 日本語 á </think>"}]}]"#;
+    let cases: [(&str, &[u32]); 4] = [
+        (
+            "off",
+            &[
+                248_045, 8_678, 198, 24_342, 286, 4_879, 369, 716, 310, 974, 13, 248_046, 198, 248_045, 8_678, 198,
+                56_009, 22_419, 23_214, 13, 248_046, 198, 248_045, 846, 198, 5_170, 3_296, 248_046, 198, 248_045,
+                74_455, 198, 248_068, 248_069, 15_666, 248_046, 198, 248_045, 846, 198, 47_473, 379, 220, 247_359, 264,
+                52_033, 672, 26_003, 29, 248_046, 198, 248_045, 74_455, 198, 248_068, 248_069,
+            ],
+        ),
+        (
+            "low",
+            &[
+                248_045, 8_678, 198, 24_342, 286, 4_879, 369, 716, 310, 3_238, 13, 248_046, 198, 248_045, 8_678, 198,
+                56_009, 22_419, 23_214, 13, 248_046, 198, 248_045, 846, 198, 5_170, 3_296, 248_046, 198, 248_045,
+                74_455, 198, 248_068, 248_069, 15_666, 248_046, 198, 248_045, 846, 198, 47_473, 379, 220, 247_359, 264,
+                52_033, 672, 26_003, 29, 248_046, 198, 248_045, 74_455, 198, 248_068,
+            ],
+        ),
+        (
+            "high",
+            &[
+                248_045, 8_678, 198, 24_342, 286, 4_879, 369, 716, 310, 1_496, 13, 248_046, 198, 248_045, 8_678, 198,
+                56_009, 22_419, 23_214, 13, 248_046, 198, 248_045, 846, 198, 5_170, 3_296, 248_046, 198, 248_045,
+                74_455, 198, 248_068, 248_069, 15_666, 248_046, 198, 248_045, 846, 198, 47_473, 379, 220, 247_359, 264,
+                52_033, 672, 26_003, 29, 248_046, 198, 248_045, 74_455, 198, 248_068,
+            ],
+        ),
+        (
+            "xhigh",
+            &[
+                248_045, 8_678, 198, 24_342, 286, 4_879, 369, 716, 310, 830, 11_553, 13, 248_046, 198, 248_045, 8_678,
+                198, 56_009, 22_419, 23_214, 13, 248_046, 198, 248_045, 846, 198, 5_170, 3_296, 248_046, 198, 248_045,
+                74_455, 198, 248_068, 248_069, 15_666, 248_046, 198, 248_045, 846, 198, 47_473, 379, 220, 247_359, 264,
+                52_033, 672, 26_003, 29, 248_046, 198, 248_045, 74_455, 198, 248_068,
+            ],
+        ),
+    ];
+    for (index, (effort, expected)) in cases.iter().enumerate() {
+        let request = format!(
+            r#"{{"model":"fake-model","reasoning_effort":"{effort}","chat_template_kwargs":{{"preserve_thinking":false}},"messages":{history}}}"#
+        );
+        let response = served.post(CHAT, &request);
+        assert_eq!(response.status, 200, "{}", text(&response));
+        assert_eq!(locked(&served.rig.engine.seen)[index + 1].prompt, *expected, "{effort}");
+    }
+    let responses = r#"{"model":"fake-model","input":"What is 17 times 23?"}"#;
+    let anthropic = r#"{"model":"fake-model","max_tokens":64,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"What is 17 times 23?"}]}"#;
+    for (endpoint, request) in [(RESPONSES, responses), (MESSAGES, anthropic)] {
+        let response = served.post(endpoint, request);
+        assert_eq!(response.status, 200, "{}", text(&response));
+        let seen = locked(&served.rig.engine.seen);
+        assert_eq!(
+            seen.last().expect("the request reached the engine").prompt,
+            seen[0].prompt
+        );
+    }
+    let count = r#"{"model":"fake-model","thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"What is 17 times 23?"}]}"#;
+    let response = served.post("/v1/messages/count_tokens", count);
+    assert_eq!(response.status, 200, "{}", text(&response));
+    let count: serde_json::Value = serde_json::from_str(text(&response)).expect("the count response is JSON");
+    assert_eq!(count["input_tokens"], locked(&served.rig.engine.seen)[0].prompt.len());
+    let conflicting = chat(r#","reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}"#);
+    assert_eq!(served.post(CHAT, &conflicting).status, 400);
+    let tools = chat(r#","tools":[{"type":"function","function":{"name":"example","parameters":{"type":"object"}}}]"#);
+    let refused = served.post(CHAT, &tools);
+    assert_eq!(refused.status, 400, "{}", text(&refused));
+    assert!(text(&refused).contains("tools"));
+    assert_eq!(locked(&served.rig.engine.seen).len(), 7);
+    served.finish();
 }

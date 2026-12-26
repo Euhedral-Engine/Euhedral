@@ -115,11 +115,11 @@ pub enum EdrlError {
     /// The container version is not the one the reader takes: version 2 for the dense reader (tensor descriptors carry a
     /// persistent weight layout), version 3 for the Flash-Next reader.
     #[error(
-        "unsupported artifact version {found}: the dense reader takes version 2 and the Flash-Next reader version 3"
+        "unsupported artifact version {found}: supported versions are 2 for dense and 3 for qwen4_exp or qwen4_moe"
     )]
     UnsupportedVersion { found: u32 },
-    /// A version 3 file names an architecture other than `qwen4_exp`.
-    #[error("unsupported artifact architecture {found}: only qwen4_exp (1) is supported")]
+    /// A version 3 file names an unknown architecture.
+    #[error("unsupported artifact architecture {found}: expected qwen4_exp (1) or qwen4_moe (2)")]
     UnsupportedArchitecture { found: u32 },
     /// The tables do not hold the inventory the configuration implies.
     #[error("{}", describe(problems))]

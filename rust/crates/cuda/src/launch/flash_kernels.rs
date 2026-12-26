@@ -45,11 +45,19 @@ pub enum Qwen4Kernel {
     LinearTcRowsSplit = 33,
     LinearSplit4 = 34,
     LinearSplit8 = 35,
+    QsaAttentionFp8 = 36,
+    QsaKvAppendFp8 = 37,
+    CalibratedQuantize = 38,
+    CalibratedGateUpSwiglu = 39,
+    CalibratedDown = 40,
+    NgramExpandFp8 = 41,
+    ExpertGather = 42,
+    ExpertWeight = 43,
 }
 
 impl Qwen4Kernel {
     /// Every kernel the engine launches from the table.
-    pub const ALL: [Qwen4Kernel; 36] = [
+    pub const ALL: [Qwen4Kernel; 44] = [
         Qwen4Kernel::LinearBf16,
         Qwen4Kernel::GroupedRmsNorm,
         Qwen4Kernel::ScaledSilu,
@@ -86,6 +94,14 @@ impl Qwen4Kernel {
         Qwen4Kernel::LinearTcRowsSplit,
         Qwen4Kernel::LinearSplit4,
         Qwen4Kernel::LinearSplit8,
+        Qwen4Kernel::QsaAttentionFp8,
+        Qwen4Kernel::QsaKvAppendFp8,
+        Qwen4Kernel::CalibratedQuantize,
+        Qwen4Kernel::CalibratedGateUpSwiglu,
+        Qwen4Kernel::CalibratedDown,
+        Qwen4Kernel::NgramExpandFp8,
+        Qwen4Kernel::ExpertGather,
+        Qwen4Kernel::ExpertWeight,
     ];
 
     /// The kernel's index in the table.
@@ -132,6 +148,14 @@ impl Qwen4Kernel {
             Qwen4Kernel::LinearTcRowsSplit => "euhedral_q4_linear_tc_rows_split_bf16",
             Qwen4Kernel::LinearSplit4 => "euhedral_q4_linear_split4_bf16",
             Qwen4Kernel::LinearSplit8 => "euhedral_q4_linear_split8_bf16",
+            Qwen4Kernel::QsaAttentionFp8 => "euhedral_q4_qsa_attention_fp8",
+            Qwen4Kernel::QsaKvAppendFp8 => "euhedral_q4_qsa_kv_append_fp8",
+            Qwen4Kernel::CalibratedQuantize => "euhedral_q4_calibrated_quantize",
+            Qwen4Kernel::CalibratedGateUpSwiglu => "euhedral_q4_calibrated_gate_up_swiglu",
+            Qwen4Kernel::CalibratedDown => "euhedral_q4_calibrated_down",
+            Qwen4Kernel::NgramExpandFp8 => "euhedral_q4_ngram_expand_fp8",
+            Qwen4Kernel::ExpertGather => "euhedral_q4_expert_gather_bf16",
+            Qwen4Kernel::ExpertWeight => "euhedral_q4_expert_weight_bf16",
         }
     }
 

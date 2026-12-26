@@ -267,6 +267,13 @@ impl Routing {
         (index < self.active_count).then(|| self.active[index as usize])
     }
 
+    /// The range of pair rows owned by the active expert.
+    pub fn expert_pairs(&self, index: u32) -> Option<(u32, u32)> {
+        let expert = self.active_expert(index)? as usize;
+        let first = self.expert_start[expert + 1];
+        Some((first, self.expert_start[expert + 2] - first))
+    }
+
     /// The first work item of the `index`-th active expert.
     pub fn item_start(&self, index: u32) -> Option<u32> {
         (index < self.active_count).then(|| self.item_start[index as usize])

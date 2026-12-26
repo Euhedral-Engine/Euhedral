@@ -3,7 +3,7 @@
 use euhedral_inference_edrl::{
     ComponentGroup, ExpertBank, ExpertProjection, ExpertRecord, FlashTensor, TensorDataType, WeightFormat, WeightLayout,
 };
-use euhedral_inference_settings::{Auto, ByteSize, MemorySettings, WeightStreamingSettings};
+use euhedral_inference_settings::{Auto, ByteSize, KvFormat, MemorySettings, WeightStreamingSettings};
 
 use super::*;
 use crate::flash_config::fixtures::flash_config;
@@ -104,6 +104,7 @@ fn memory(gpu_reserve_mib: u64) -> MemorySettings {
 
 fn inputs(device_free: u64, context: usize) -> FlashPlanInputs {
     FlashPlanInputs {
+        kv_format: KvFormat::Nvfp4,
         device_free,
         host: HostBudget::stated(64 * GIB),
         max_context_tokens: context,
@@ -116,7 +117,7 @@ fn reserved(config: &FlashModelConfig, gpu_reserve_mib: u64, context: usize) -> 
     let sizes = SequenceState::new(config);
     DEFAULT_RUNTIME_RESERVE_BYTES
         + gpu_reserve_mib * MIB
-        + sizes.context_bytes(context).unwrap()
+        + sizes.context_bytes(context, KvFormat::Nvfp4).unwrap()
         + sizes.workspace_bytes(512).unwrap()
         + sizes.shared_down_padding_bytes().unwrap()
 }
@@ -684,4 +685,18 @@ fn the_ngram_tables_are_staged_only_when_every_expert_is_resident_in_ram_and_the
         (ExpertStoreMode::RamCached, NgramMode::MappedFile)
     );
     assert_eq!(storage_of(&cached, "ngram/shard"), Some(StorageClass::FileMapped));
+}
+
+#[test]
+fn fp8_reserves_whole_pages_at_the_fp8_row_width() {
+    let config = config();
+    let context = 257;
+    let mut inputs = inputs(8 * GIB, context);
+    inputs.kv_format = KvFormat::Fp8;
+    let plan = plan(&immovable(), &memory(700), inputs).unwrap();
+    assert_eq!(plan.kv_format, KvFormat::Fp8);
+    assert_eq!(
+        plan.device.kv,
+        2 * 256 * 2 * 272 * config.kv_heads * config.sparse_attention_layers
+    );
 }

@@ -183,3 +183,25 @@ fn the_other_ops_refuse_a_zero_extent_and_a_value_their_kernel_cannot_take() {
     assert!(refused(embedding(at(A + 4), at(B), at(C), 7, 64, 1000)).contains("table 0x1004 is not 16-byte"));
     assert!(refused(repeat_streams(at(A), at(B), 0, 4, 100)).contains("rows must be positive"));
 }
+
+#[test]
+fn fp8_ngram_expansion_refuses_extents_addresses_and_scales_the_kernel_cannot_use() {
+    let error = |records, output, count, width, scale| {
+        ngram_expand_fp8(records, output, count, width, scale)
+            .unwrap_err()
+            .to_string()
+    };
+    let (records, output) = (at(A), at(B));
+    let limit = i32::MAX as u32;
+    assert!(error(records, output, 0, 128, 1.0).contains("count must be positive"));
+    assert!(error(records, output, 1, 0, 1.0).contains("width must be positive"));
+    assert!(error(records, output, limit + 1, 128, 1.0).contains("2147483648 rows"));
+    assert!(error(records, output, 1, u32::MAX, 1.0).contains("width 4294967295"));
+    assert!(ngram_expand_fp8(records, output, limit, limit, 1.0).is_ok());
+    assert!(error(DevicePtr::NULL, output, 1, 128, 1.0).contains("records 0x0"));
+    assert!(error(records, DevicePtr::NULL, 1, 128, 1.0).contains("output 0x0"));
+    assert!(error(records, at(B + 1), 1, 128, 1.0).contains("not 2-byte aligned"));
+    for scale in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(error(records, output, 1, 128, scale).contains(&format!("scale {scale}")));
+    }
+}

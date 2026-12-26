@@ -20,7 +20,6 @@ use std::time::Instant;
 
 use euhedral_graph::{LaneId, QuantumOutcome};
 use euhedral_inference_cuda::{DeviceBuffer, SubmitMode};
-use euhedral_inference_settings::KvFormat;
 
 use super::FlashError;
 use super::assembly::{Blueprint, Ingredients, ngram_ids, sequence_spec};
@@ -144,15 +143,33 @@ impl DeviceStepper {
             device: Nvfp4Device::new(library),
             max_tokens,
         })?;
-        let regions_buffer =
-            DeviceBuffer::alloc(library, blueprint.region_bytes() as usize).map_err(refuse("the regions"))?;
+        let vocabulary = config.text.vocab_size as usize;
+        let carrier = Arc::new(carrier_config(vocabulary));
+        let workspace_rows = WorkspaceRows {
+            rows: u64::from(max_rows),
+            logits_rows: 1,
+        };
+        let region_bytes = blueprint.region_bytes();
+        if model.dimensions.calibrated_experts {
+            let workspace = Workspace::allocation_bytes(&carrier, workspace_rows, &[], 1);
+            let logits = u64::from(config.text.vocab_size) * 2;
+            let selection = size_of::<u64>() as u64;
+            let required = layout.bytes() + region_bytes + workspace + logits + selection;
+            let available = model.plan.device.workspace + model.plan.device.gdn_state + model.plan.device.indexer;
+            if required > available {
+                return Err(FlashError::refused(
+                    OP,
+                    format!("Qwen4 state and workspaces need {required} bytes; the plan admits {available}"),
+                ));
+            }
+        }
+        let regions_buffer = DeviceBuffer::alloc(library, region_bytes as usize).map_err(refuse("the regions"))?;
         let regions = FlashRegions::over(
             regions_buffer.ptr(),
             blueprint.capacity_rows(),
             blueprint.streams(),
             blueprint.scratch(),
         )?;
-        let vocabulary = config.text.vocab_size as usize;
         let logits = DeviceBuffer::alloc(library, vocabulary * 2).map_err(refuse("the logits"))?;
         let layouts = buckets
             .sizes()
@@ -168,27 +185,26 @@ impl DeviceStepper {
             &core.released,
             attention_layers,
             kv_width,
-            KvFormat::Nvfp4,
+            model.plan.kv_format,
             u64::from(max_tokens),
             0,
         )
         .map_err(refuse("the cache"))?;
+        if kv.format() != model.plan.kv_format {
+            return Err(FlashError::refused(
+                "Flash-Next sequence",
+                format!(
+                    "the allocated KV cache format is {:?}; the residency plan requires {:?}",
+                    kv.format(),
+                    model.plan.kv_format
+                ),
+            ));
+        }
         let fresh_context = ngram_ids(config)?.fresh_context();
         let state = SequenceState::new(state_buffer, layout, kv, fresh_context.clone())?;
 
-        let carrier = Arc::new(carrier_config(vocabulary));
-        let workspace = Arc::new(
-            Workspace::allocate(
-                library,
-                &carrier,
-                WorkspaceRows {
-                    rows: u64::from(max_rows),
-                    logits_rows: 1,
-                },
-                &[],
-            )
-            .map_err(refuse("the workspace"))?,
-        );
+        let workspace =
+            Arc::new(Workspace::allocate(library, &carrier, workspace_rows, &[]).map_err(refuse("the workspace"))?);
         let selection = Arc::new(Selection::new(library, 1).map_err(refuse("the selection"))?);
         let readback = Arc::new(RowReadback::new(library, 1, vocabulary).map_err(refuse("the row readback"))?);
 

@@ -30,6 +30,7 @@ pub struct BlockPlan {
     active: AtomicU32,
     experts: Box<[AtomicU32]>,
     item_starts: Box<[AtomicU32]>,
+    pair_starts: Box<[AtomicU32]>,
     held: Box<[Handoff<Box<dyn HeldExpert>>]>,
     /// The leases of submissions that failed after queueing work: only retirement, when the device has stopped,
     /// empties them.
@@ -46,6 +47,7 @@ impl BlockPlan {
             active: AtomicU32::new(0),
             experts: (0..width).map(|_| AtomicU32::new(0)).collect(),
             item_starts: (0..=width).map(|_| AtomicU32::new(0)).collect(),
+            pair_starts: (0..=width).map(|_| AtomicU32::new(0)).collect(),
             held: (0..width).map(|_| Handoff::empty()).collect(),
             queued: (0..width).map(|_| Handoff::empty()).collect(),
         }
@@ -76,11 +78,16 @@ impl BlockPlan {
             let at = index as usize;
             self.experts[at].store(routing.active_expert(index).unwrap_or(0), Ordering::Relaxed);
             self.item_starts[at].store(routing.item_start(index).unwrap_or(0), Ordering::Relaxed);
+            self.pair_starts[at].store(
+                routing.expert_pairs(index).map_or(0, |(first, _)| first),
+                Ordering::Relaxed,
+            );
         }
         let last = active.saturating_sub(1);
         let items = routing.item_start(last).unwrap_or(0) + routing.item_count(last).unwrap_or(0);
         self.item_starts[active as usize].store(items, Ordering::Relaxed);
         self.rows.store(routing.rows(), Ordering::Relaxed);
+        self.pair_starts[active as usize].store(routing.pair_count(), Ordering::Relaxed);
         self.pairs.store(routing.pair_count(), Ordering::Relaxed);
         self.active.store(active, Ordering::Release);
         Ok(())
@@ -123,6 +130,15 @@ impl BlockPlan {
                     .load(Ordering::Relaxed)
                     .saturating_sub(first),
             )
+        })
+    }
+
+    /// The first pair and row count owned by an active expert.
+    pub fn expert_pairs(&self, index: u32) -> Option<(u32, u32)> {
+        (index < self.active()).then(|| {
+            let begin = self.pair_starts[index as usize].load(Ordering::Relaxed);
+            let end = self.pair_starts[index as usize + 1].load(Ordering::Relaxed);
+            (begin, end - begin)
         })
     }
 

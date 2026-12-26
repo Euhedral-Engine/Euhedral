@@ -145,10 +145,20 @@ pub struct TemplateInput {
     pub tools: Vec<ToolDefinition>,
 }
 
+/// The chat protocol selected by the artifact family.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    #[default]
+    Legacy,
+    Qwen4,
+}
+
 /// The template's `reasoning_effort` values. Only `XHigh` and `Low` add system instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
     Low,
+    /// The default Qwen4 protocol effort.
+    High,
     Medium,
     XHigh,
 }
@@ -157,7 +167,7 @@ impl Effort {
     fn instructions(self) -> &'static str {
         match self {
             Self::Low => LOW_INSTRUCTIONS,
-            Self::Medium => "",
+            Self::Medium | Self::High => "",
             Self::XHigh => XHIGH_INSTRUCTIONS,
         }
     }

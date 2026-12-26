@@ -3,11 +3,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use euhedral_inference_edrl::TokenizerSection;
+use serde_json::Value;
 use tokenizers::Tokenizer as HfTokenizer;
 
 use crate::byte_level::ByteLevel;
 use crate::error::TokenizerError;
 use crate::files::{self, ConfigJson, SpecialTokensJson, TokenizerJson};
+use crate::qwen4::{self, BASE_TOKENS, EOS_ID, IM_END_ID, VOCABULARY_SIZE};
 use crate::stream::{Piece, TokenStream};
 
 const TOKENIZER_JSON: &str = "tokenizer.json";
@@ -20,6 +22,7 @@ const SPECIAL_TOKENS: &str = "special_tokens.json";
 /// number of frames at once. Added tokens (`<|im_start|>`, `<think>`, ...) found in a text encode to their own IDs;
 /// everything between them is NFC-normalized, split by the checkpoint's expression and merged by BPE.
 pub struct Tokenizer {
+    qwen4: bool,
     inner: HfTokenizer,
     pieces: Arc<[Piece]>,
     control_ids: HashMap<String, u32>,
@@ -59,7 +62,7 @@ impl Tokenizer {
             pieces,
             control_ids,
             special_ids,
-        } = build_vocabulary(&inner, &description)?;
+        } = build_vocabulary(&inner, &description, None)?;
         let eos_id = resolve_control(&config.eos_token, &control_ids, "EOS")?
             .filter(|id| special_ids.contains(id))
             .ok_or_else(|| TokenizerError::unsupported("the EOS token is not a special added token"))?;
@@ -84,6 +87,7 @@ impl Tokenizer {
         }
 
         Ok(Tokenizer {
+            qwen4: false,
             inner,
             pieces: pieces.into(),
             control_ids,
@@ -94,6 +98,104 @@ impl Tokenizer {
             generation_eos_ids,
             generation_bos_id: special.bos_token_id,
         })
+    }
+
+    /// Builds the Qwen4 ordinary-text BPE and its separate control vocabulary.
+    pub fn from_qwen4_section(section: &TokenizerSection) -> Result<Tokenizer, TokenizerError> {
+        let bytes = file(section, TOKENIZER_JSON)?;
+        let mut document: Value = files::parse(TOKENIZER_JSON, bytes)?;
+        let description: TokenizerJson = files::parse(TOKENIZER_JSON, bytes)?;
+        description.check_qwen4_structure(qwen4::EXPRESSION)?;
+        let added = document
+            .get_mut("added_tokens")
+            .ok_or_else(|| TokenizerError::unsupported("Qwen4 tokenizer lacks added-token metadata"))?;
+        *added = Value::Array(Vec::new());
+        let ordinary = serde_json::to_vec(&document).map_err(|error| TokenizerError::Library(error.to_string()))?;
+        let inner = HfTokenizer::from_bytes(&ordinary).map_err(|error| TokenizerError::Library(error.to_string()))?;
+        let config: Value = files::parse(TOKENIZER_CONFIG, file(section, TOKENIZER_CONFIG)?)?;
+        let added = config
+            .get("added_tokens_decoder")
+            .and_then(Value::as_object)
+            .ok_or_else(|| TokenizerError::unsupported("Qwen4 config lacks its control vocabulary"))?;
+        if added.len() != description.added_tokens.len()
+            || config.get("eos_token").and_then(Value::as_str) != Some("<|im_end|>")
+        {
+            return Err(TokenizerError::unsupported(
+                "Qwen4 config and BPE must name the same controls, with EOS <|im_end|>",
+            ));
+        }
+        for token in &description.added_tokens {
+            if !(i64::from(BASE_TOKENS)..i64::from(VOCABULARY_SIZE)).contains(&token.id)
+                || added
+                    .get(&token.id.to_string())
+                    .and_then(|token| token.get("content"))
+                    .and_then(Value::as_str)
+                    != Some(&token.content)
+            {
+                return Err(TokenizerError::unsupported(format!(
+                    "Qwen4 control token {} disagrees with the source tokenizer configuration",
+                    token.id
+                )));
+            }
+        }
+        let Vocabulary {
+            mut pieces,
+            mut control_ids,
+            ..
+        } = build_vocabulary(&inner, &description, Some(VOCABULARY_SIZE as usize))?;
+        if inner.get_vocab_size(false) != BASE_TOKENS as usize
+            || pieces
+                .get(..BASE_TOKENS as usize)
+                .is_none_or(|base| base.iter().any(|piece| !matches!(piece, Piece::Bytes(_))))
+        {
+            return Err(TokenizerError::unsupported(
+                "Qwen4 requires contiguous base ranks 0 through 248043",
+            ));
+        }
+        for (literal, id) in qwen4::SCAFFOLD {
+            if control_ids.get(literal) != Some(&id) {
+                return Err(TokenizerError::unsupported(format!(
+                    "Qwen4 control {literal} requires ID {id}"
+                )));
+            }
+        }
+        pieces.resize(VOCABULARY_SIZE as usize, Piece::Absent);
+        for (id, piece) in pieces.iter_mut().enumerate().skip(BASE_TOKENS as usize) {
+            if matches!(piece, Piece::Absent) {
+                let text = format!("<|reserved_token_{id}|>");
+                if control_ids.insert(text.clone(), id as u32).is_some() {
+                    return Err(TokenizerError::unsupported(format!(
+                        "Qwen4 reserved token spelling {text} is already used"
+                    )));
+                }
+                *piece = Piece::Control(text.into_boxed_str());
+            }
+        }
+        let special: SpecialTokensJson = files::parse(SPECIAL_TOKENS, file(section, SPECIAL_TOKENS)?)?;
+        if special.eos_token_id.map(files::OneOrMany::into_vec).as_deref() != Some(&[IM_END_ID, EOS_ID])
+            || special.bos_token_id != Some(EOS_ID)
+        {
+            return Err(TokenizerError::unsupported(
+                "Qwen4 generation requires BOS 248044 and stop IDs 248046 and 248044",
+            ));
+        }
+        Ok(Tokenizer {
+            qwen4: true,
+            inner,
+            pieces: pieces.into(),
+            control_ids,
+            eos_id: IM_END_ID,
+            bos_id: None,
+            add_bos: false,
+            add_eos: false,
+            generation_eos_ids: vec![EOS_ID, IM_END_ID],
+            generation_bos_id: Some(EOS_ID),
+        })
+    }
+
+    /// Whether chat framing is the Qwen4 token-ID protocol.
+    pub fn is_qwen4(&self) -> bool {
+        self.qwen4
     }
 
     /// The token IDs of `text`, with no BOS or EOS added.
@@ -216,7 +318,11 @@ struct Vocabulary {
     special_ids: Vec<u32>,
 }
 
-fn build_vocabulary(inner: &HfTokenizer, description: &TokenizerJson) -> Result<Vocabulary, TokenizerError> {
+fn build_vocabulary(
+    inner: &HfTokenizer,
+    description: &TokenizerJson,
+    size_limit: Option<usize>,
+) -> Result<Vocabulary, TokenizerError> {
     let alphabet = ByteLevel::new();
     let vocabulary = inner.get_vocab(false);
     let mut added = Vec::with_capacity(description.added_tokens.len());
@@ -238,6 +344,11 @@ fn build_vocabulary(inner: &HfTokenizer, description: &TokenizerJson) -> Result<
         .and_then(|largest| largest.checked_add(1))
         .ok_or_else(|| TokenizerError::unsupported("the vocabulary has an out-of-range ID"))?;
 
+    if size_limit.is_some_and(|limit| size > limit) {
+        return Err(TokenizerError::unsupported(format!(
+            "vocabulary size {size} exceeds the protocol's ID space"
+        )));
+    }
     let mut pieces = vec![Piece::Absent; size];
     for (token, id) in &vocabulary {
         let bytes = alphabet

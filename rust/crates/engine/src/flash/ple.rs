@@ -22,16 +22,17 @@ use euhedral_inference_cuda::{DevicePtr, KernelOps, PinnedPool, PooledPinned};
 
 pub use self::file_shard::FileShard;
 pub use self::ngram::{
-    GatherDone, MemoryShard, NgramIds, NgramRows, PARTS, PartSlots, PublishError, RowRead, ShardBytes, part_count,
-    part_range,
+    GatherDone, MemoryShard, NgramEncoding, NgramIds, NgramRows, PARTS, PartSlots, PublishError, RowRead, ShardBytes,
+    part_count, part_range,
 };
+use super::load::FixedLinear;
 use super::{FlashError, ops};
 use crate::flash::quantum::FlashQuantum;
 use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes, StreamShape, bf16_bytes};
 use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
-use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 use euhedral_inference_runtime::Handoff;
 
 /// The ids of a quantum's rows and the context after them.
@@ -207,6 +208,7 @@ pub struct PleShape {
     heads: u32,
     row_width: u32,
     record_bytes: u32,
+    encoding: NgramEncoding,
     taps: u32,
     dilation: u32,
     epsilon: f32,
@@ -259,6 +261,7 @@ impl PleShape {
             heads,
             row_width,
             record_bytes,
+            encoding: table.encoding(),
             taps,
             dilation,
             epsilon,
@@ -294,11 +297,12 @@ impl PleShape {
 
     /// The expansion scratch the two projections take for `rows` rows on `device`: what [`PleApply::new`] asks of the
     /// regions.
-    pub fn expansion_bytes(&self, device: &Nvfp4Device, rows: u32) -> u64 {
+    pub fn expansion_bytes(&self, weights: &PleWeights, device: &Nvfp4Device, rows: u32) -> u64 {
         let embed_dim = self.embed_dim();
-        device
-            .expansion_bytes(rows, embed_dim, self.state_width())
-            .max(device.expansion_bytes(rows, embed_dim, self.hidden))
+        weights
+            .key_proj
+            .expansion_bytes(device, rows, embed_dim, self.state_width())
+            .max(weights.value_proj.expansion_bytes(device, rows, embed_dim, self.hidden))
     }
 
     /// The bytes of the scratch of `rows` rows.
@@ -321,11 +325,11 @@ struct PleScratch {
     gated_normed: DevicePtr,
 }
 
-/// The weights of the embedding: the NVFP4 key and value projections, and the BF16 norms and convolution.
+/// The weights of the embedding: the key and value projections, and the BF16 norms and convolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PleWeights {
-    pub key_proj: Nvfp4Weight,
-    pub value_proj: Nvfp4Weight,
+    pub key_proj: FixedLinear,
+    pub value_proj: FixedLinear,
     pub norm_key: Weight,
     pub norm_query: Weight,
     pub norm_conv: Weight,
@@ -358,7 +362,7 @@ impl PleApply {
             StreamShape::new(shape.hidden, shape.streams)?,
             ScratchSizes {
                 layer: shape.scratch_bytes(rows),
-                expansion: shape.expansion_bytes(&device, rows),
+                expansion: shape.expansion_bytes(&weights, &device, rows),
                 ..ScratchSizes::default()
             },
         )?;
@@ -372,25 +376,43 @@ impl PleApply {
     }
 
     /// The operations after the records are on the device, ending with the add into the streams.
-    pub fn ops(&self, rows: u32) -> Result<OpList<'static>, FlashError> {
+    pub fn ops(&self, rows: u32, exact: bool) -> Result<OpList<'static>, FlashError> {
         let shape = &self.shape;
         let weights = &self.weights;
         let scratch = shape.carve(&mut Carver::new(self.regions.layer_scratch), rows);
         let width = shape.state_width();
         let streams = self.regions.state;
         let expansion = self.regions.expansion_scratch();
-        let linear = |weight: Nvfp4Weight, output, n| {
-            self.device
-                .linear(scratch.embedding, weight, output, rows, shape.embed_dim(), n, expansion)
+        let linear = |weight: FixedLinear, output, n| {
+            weight.project(
+                &self.device,
+                scratch.embedding,
+                output,
+                rows,
+                shape.embed_dim(),
+                n,
+                expansion,
+                exact,
+            )
         };
         let mut list = OpList::new();
-        list.push(Op::Launch(ops::ngram_expand(
-            scratch.records,
-            scratch.embedding,
-            rows * shape.heads,
-            shape.row_width,
-            shape.record_bytes,
-        )?));
+        let expanded = match shape.encoding {
+            NgramEncoding::Nvfp4 => ops::ngram_expand(
+                scratch.records,
+                scratch.embedding,
+                rows * shape.heads,
+                shape.row_width,
+                shape.record_bytes,
+            ),
+            NgramEncoding::Fp8 { scale } => ops::ngram_expand_fp8(
+                scratch.records,
+                scratch.embedding,
+                rows * shape.heads,
+                shape.row_width,
+                scale,
+            ),
+        };
+        list.push(Op::Launch(expanded?));
         list.push(linear(weights.key_proj, scratch.key, width)?);
         list.push(Op::Launch(ops::grouped_rms_norm(
             scratch.key,
@@ -529,7 +551,7 @@ impl Launch<FlashQuantum> for PleApply {
         let rows = quantum.rows_u32()?;
         let parts = self.parts(rows, &quantum.ple)?;
         queue_all(&self.uploads(rows, &parts), kernels).map_err(fatal)?;
-        let ops = self.ops(rows).map_err(fatal)?;
+        let ops = self.ops(rows, kernels.exact_numerics()).map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
     }
 }

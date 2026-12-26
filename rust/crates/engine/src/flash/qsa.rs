@@ -16,19 +16,21 @@ pub use euhedral_inference_cuda::launch::qsa_ops as ops;
 
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::{AttentionConfig, QsaConfig};
+use euhedral_inference_settings::KvFormat;
 
 use self::ops::{
-    Attention, BLOCK_TOKENS, HeadNormRope, INDEX_HEADS, INDEX_WIDTH, PARTIAL_FLOATS, POSITION_LIMIT, Scores,
-    completed_blocks,
+    Attention, BLOCK_TOKENS, HeadNormRope, INDEX_HEADS, INDEX_WIDTH, PARTIAL_FLOATS, POSITION_LIMIT, QsaCacheFormat,
+    Scores, completed_blocks,
 };
 use super::FlashError;
 use super::block::{BlockBody, BlockCall};
+use super::load::FixedLinear;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{ALIGNMENT, Carver, bf16_bytes};
 use euhedral_inference_model::flash::chunk::ChunkAt;
 use euhedral_inference_model::flash::qsa_state::{QsaBuffers, QsaState, max_blocks};
 use euhedral_inference_model::flash::sequence::{Op, OpList};
-use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 
 const OP: &str = "qsa layer";
 /// The key and value head width, and the values RoPE rotates.
@@ -220,9 +222,10 @@ impl QsaShape {
 
     /// The linears of the layer as `(in_features, out_features)`: the query and gate, the key and the value (alike)
     /// and the output.
-    fn linear_shapes(&self) -> [(u32, u32); 3] {
+    fn linear_shapes(&self) -> [(u32, u32); 4] {
         [
             (self.hidden, 2 * self.query_width()),
+            (self.hidden, self.key_value_width()),
             (self.hidden, self.key_value_width()),
             (self.query_width(), self.hidden),
         ]
@@ -267,10 +270,10 @@ struct QsaScratch {
 /// norm weights are shared by all heads; `index` is `[(heads + 1) * 128][hidden]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QsaWeights {
-    pub query: Nvfp4Weight,
-    pub key: Nvfp4Weight,
-    pub value: Nvfp4Weight,
-    pub output: Nvfp4Weight,
+    pub query: FixedLinear,
+    pub key: FixedLinear,
+    pub value: FixedLinear,
+    pub output: FixedLinear,
     pub query_norm: Weight,
     pub key_norm: Weight,
     pub index: Weight,
@@ -350,8 +353,14 @@ impl BlockBody for QsaBody {
     fn expansion_bytes(&self, rows: u32) -> u64 {
         self.shape
             .linear_shapes()
-            .iter()
-            .map(|(k, n)| self.device.expansion_bytes(rows, *k, *n))
+            .into_iter()
+            .zip([
+                self.weights.query,
+                self.weights.key,
+                self.weights.value,
+                self.weights.output,
+            ])
+            .map(|((k, n), weight)| weight.expansion_bytes(&self.device, rows, k, n))
             .max()
             .unwrap_or(0)
     }
@@ -360,11 +369,17 @@ impl BlockBody for QsaBody {
         let shape = &self.shape;
         let (rows, start, chunk) = (call.rows, call.chunk.start, call.chunk);
         self.check_chunk(rows, &chunk)?;
+        let format = match chunk.kv_format {
+            KvFormat::Nvfp4 => QsaCacheFormat::Nvfp4,
+            KvFormat::Fp8 => QsaCacheFormat::Fp8,
+            KvFormat::Bf16 => return Err(FlashError::refused(OP, "BF16 cache pages are unsupported")),
+        };
         let scratch = shape.carve(&mut Carver::new(call.scratch), rows);
         let mut list = OpList::new();
         self.project(call, &scratch, &mut list)?;
         self.norm_and_rope(rows, start, &scratch, &mut list)?;
         list.push(Op::Launch(ops::kv_append(
+            format,
             scratch.key_normed,
             scratch.value,
             chunk.key_table,
@@ -377,15 +392,16 @@ impl BlockBody for QsaBody {
         )?));
         self.index_keys(rows, &chunk, &scratch, &mut list)?;
         let selecting = self.select(rows, start, &scratch, &mut list)?;
-        self.attend(rows, &chunk, &scratch, selecting, &mut list)?;
-        list.push(self.device.linear(
+        self.attend(rows, format, &chunk, &scratch, selecting, &mut list)?;
+        list.push(self.weights.output.project(
+            &self.device,
             scratch.gated,
-            self.weights.output,
             call.output,
             rows,
             shape.query_width(),
             shape.hidden,
             call.expansion,
+            call.exact,
         )?);
         Ok(list)
     }
@@ -395,11 +411,17 @@ impl QsaBody {
     /// The query/gate, key and value projections and the indexer projection of `rows` rows.
     fn project(&self, call: &BlockCall, scratch: &QsaScratch, list: &mut OpList<'static>) -> Result<(), FlashError> {
         let (shape, weights, rows) = (&self.shape, &self.weights, call.rows);
-        let mut linear = |weight: Nvfp4Weight, output, n| -> Result<(), FlashError> {
-            list.push(
-                self.device
-                    .linear(call.input, weight, output, rows, shape.hidden, n, call.expansion)?,
-            );
+        let mut linear = |weight: FixedLinear, output, n| -> Result<(), FlashError> {
+            list.push(weight.project(
+                &self.device,
+                call.input,
+                output,
+                rows,
+                shape.hidden,
+                n,
+                call.expansion,
+                call.exact,
+            )?);
             Ok(())
         };
         linear(weights.query, scratch.query, 2 * shape.query_width())?;
@@ -595,6 +617,7 @@ impl QsaBody {
     fn attend(
         &self,
         rows: u32,
+        format: QsaCacheFormat,
         chunk: &ChunkAt,
         scratch: &QsaScratch,
         selecting: bool,
@@ -615,6 +638,7 @@ impl QsaBody {
         };
         list.push(Op::Launch(
             Attention {
+                format,
                 queries: scratch.query,
                 gate,
                 key_pages: chunk.key_table,

@@ -1,5 +1,6 @@
 use super::fixtures::flash_config;
 use super::*;
+use euhedral_inference_settings::KvFormat;
 
 #[test]
 fn the_dimensions_are_the_metadata_s_and_the_layer_split_is_counted() {
@@ -83,10 +84,10 @@ fn the_kv_cache_is_whole_pages_of_two_rows_per_kv_head_in_every_sparse_layer() {
     let config = config();
     let state = SequenceState::new(&config);
     // 1 sparse layer x 1 page x 256 tokens x (K + V) x 144 bytes x 1 row.
-    assert_eq!(state.kv_bytes(1), Some(256 * 2 * 144));
-    assert_eq!(state.kv_bytes(256), Some(256 * 2 * 144));
-    assert_eq!(state.kv_bytes(257), Some(2 * 256 * 2 * 144));
-    assert_eq!(state.kv_bytes(0), Some(0));
+    assert_eq!(state.kv_bytes(1, KvFormat::Nvfp4), Some(256 * 2 * 144));
+    assert_eq!(state.kv_bytes(256, KvFormat::Nvfp4), Some(256 * 2 * 144));
+    assert_eq!(state.kv_bytes(257, KvFormat::Nvfp4), Some(2 * 256 * 2 * 144));
+    assert_eq!(state.kv_bytes(0, KvFormat::Nvfp4), Some(0));
 }
 
 #[test]
@@ -106,8 +107,12 @@ fn the_gdn_state_does_not_grow_with_the_context() {
     // 1 layer: 2 value heads x 16 x 64 x 4 bytes, plus (2 x 16 + 2 x 64) channels x 3 inputs x 2 bytes.
     assert_eq!(state.gdn_state_bytes(), Some(2 * 16 * 64 * 4 + 160 * 3 * 2));
     assert_eq!(
-        state.context_bytes(256),
-        Some(state.kv_bytes(256).unwrap() + state.indexer_bytes(256).unwrap() + state.gdn_state_bytes().unwrap())
+        state.context_bytes(256, KvFormat::Nvfp4),
+        Some(
+            state.kv_bytes(256, KvFormat::Nvfp4).unwrap()
+                + state.indexer_bytes(256).unwrap()
+                + state.gdn_state_bytes().unwrap()
+        )
     );
 }
 
@@ -142,5 +147,23 @@ fn a_shared_expert_whose_width_is_a_multiple_of_256_needs_no_padding_and_another
 fn a_size_that_overflows_is_none_not_a_wrapped_number() {
     let mut config = config();
     config.sparse_attention_layers = u64::MAX;
-    assert_eq!(SequenceState::new(&config).kv_bytes(1 << 20), None);
+    assert_eq!(SequenceState::new(&config).kv_bytes(1 << 20, KvFormat::Nvfp4), None);
+}
+
+#[test]
+fn the_calibrated_plan_reserves_gathered_bf16_rows_and_packed_scratch_for_each_pair() {
+    let uncalibrated = config();
+    let calibrated = FlashModelConfig {
+        calibrated_experts: true,
+        ..uncalibrated.clone()
+    };
+    let rows = 64;
+    let legacy = SequenceState::new(&uncalibrated).workspace_bytes(rows).unwrap();
+    let w4a4 = SequenceState::new(&calibrated).workspace_bytes(rows).unwrap();
+    let packed_width = calibrated.hidden_size.max(calibrated.expert_intermediate_size);
+    let bytes_per_pair = 2 * calibrated.hidden_size + packed_width / 2 + packed_width / 16;
+    assert_eq!(
+        w4a4 - legacy,
+        (64 + 16 + 1) * calibrated.experts_per_token * bytes_per_pair
+    );
 }

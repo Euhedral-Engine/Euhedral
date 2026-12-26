@@ -29,7 +29,7 @@
 
 pub mod selection;
 pub use euhedral_inference_edrl::{ComponentGroup, ExpertBank, FlashTensor};
-use euhedral_inference_settings::MemorySettings;
+use euhedral_inference_settings::{KvFormat, MemorySettings};
 
 use super::budget::{BudgetSource, HOST_ALIGNMENT, HostBudget};
 use super::consumers::{Consumer, ConsumerBytes};
@@ -225,6 +225,7 @@ pub struct BankPlacement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlashPlan {
     pub max_context_tokens: usize,
+    pub kv_format: KvFormat,
     pub mode: FlashMode,
     /// Every fixed object of the artifact, in table order.
     pub objects: Vec<ObjectPlacement>,
@@ -269,6 +270,7 @@ pub struct FlashPlanInputs {
     pub device_free: u64,
     pub host: HostBudget,
     pub max_context_tokens: usize,
+    pub kv_format: KvFormat,
     pub mode: FlashMode,
 }
 
@@ -309,6 +311,11 @@ pub fn plan_flash(
             "context.max-tokens of {context} is longer than the {} positions the model supports",
             config.max_position_embeddings
         )));
+    }
+    if inputs.kv_format == KvFormat::Bf16 {
+        return Err(PlanError::Setting(
+            "context.kv-cache-format is `bf16`; Flash-Next accepts `auto`, `nvfp4` or `fp8`".to_owned(),
+        ));
     }
     config.check_supported()?;
     let free = inputs
@@ -391,7 +398,7 @@ pub fn plan_flash(
     }
 
     // Device state that does not depend on placement.
-    let kv = sized(sizes.kv_bytes(context))?;
+    let kv = sized(sizes.kv_bytes(context, inputs.kv_format))?;
     let indexer = sized(sizes.indexer_bytes(context))?;
     let gdn_state = sized(sizes.gdn_state_bytes())?;
     let padding = sized(sizes.shared_down_padding_bytes())?;
@@ -570,6 +577,7 @@ pub fn plan_flash(
 
     Ok(FlashPlan {
         max_context_tokens: context,
+        kv_format: inputs.kv_format,
         mode,
         objects,
         banks: bank_placements,

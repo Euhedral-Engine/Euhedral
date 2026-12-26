@@ -13,7 +13,7 @@ use crate::flash::config::{
     AttentionConfig, FlashConfig, FlashLayerType, GdnConfig, HyperConnectionConfig, MoeConfig, MtpConfig, NgramConfig,
     PleConfig, QsaConfig, TextConfig, VisionConfig,
 };
-use crate::flash::header::{DATA_ALIGNMENT, FLASH_HEADER_BYTES, FlashHeader, OBJECT_ALIGNMENT};
+use crate::flash::header::{ARCHITECTURE_QWEN4_MOE, DATA_ALIGNMENT, FLASH_HEADER_BYTES, FlashHeader, OBJECT_ALIGNMENT};
 use crate::flash::inventory::ExpectedInventory;
 use crate::flash::metadata::FlashMetadata;
 use crate::flash::ngram::NgramLayout;
@@ -33,6 +33,7 @@ pub const TOKENIZER: TokenizerTexts<'static> = TokenizerTexts {
 /// second layer, one MTP layer and one vision block.
 pub fn tiny_config() -> FlashConfig {
     FlashConfig {
+        qwen4_moe: None,
         text: TextConfig {
             vocab_size: 32,
             hidden_size: 128,
@@ -177,7 +178,7 @@ impl TinyFlash {
                 FlashTensor {
                     name: name.clone(),
                     shape: want.shape.clone(),
-                    dtype: TensorDataType::Bf16,
+                    dtype: want.dtype,
                     format: want.format,
                     layout: want.layout,
                     group: want.group,
@@ -335,6 +336,9 @@ impl TinyFlash {
         )
         .expect("tiny header is valid");
         let mut bytes = header.encode().to_vec();
+        if self.config.qwen4_moe.is_some() {
+            bytes[8..12].copy_from_slice(&ARCHITECTURE_QWEN4_MOE.to_be_bytes());
+        }
         bytes.extend_from_slice(&metadata);
         bytes.extend_from_slice(&tables);
         bytes.resize(usize::try_from(self.content_end).expect("tiny file fits"), 0);
@@ -350,6 +354,9 @@ fn align(value: u64) -> u64 {
 }
 
 fn size_of(shape: &[u64], dtype: TensorDataType, format: WeightFormat, layout: WeightLayout) -> u64 {
+    if layout == WeightLayout::Fp8SharedScaleV1 {
+        return shape.iter().product();
+    }
     if layout == WeightLayout::RowInterleavedNvfp4V1 {
         let &[rows, k] = shape else {
             panic!("an n-gram shard is rank 2")

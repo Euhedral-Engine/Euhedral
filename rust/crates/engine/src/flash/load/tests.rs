@@ -1,4 +1,5 @@
 use euhedral_inference_edrl::TensorDataType;
+use euhedral_inference_settings::KvFormat;
 use std::slice::from_ref;
 
 use euhedral_inference_edrl::WeightFormat;
@@ -61,6 +62,7 @@ fn plan_of(tensors: &[FlashTensor], storage: &[StorageClass]) -> FlashPlan {
         deferred_vision: 0,
     };
     FlashPlan {
+        kv_format: KvFormat::Nvfp4,
         max_context_tokens: 1,
         mode: FlashMode::TEXT,
         objects: tensors
@@ -282,6 +284,8 @@ fn padded_rig(width: u32, extra: Option<u64>) -> (FixedWeights, u32) {
             } else {
                 nvfp4_bytes(hidden, width)
             },
+            format: WeightFormat::Nvfp4,
+            layout: WeightLayout::RowSplitK128V1,
             ..tensor(name, ComponentGroup::FixedText, 0, 0)
         })
         .collect();

@@ -111,3 +111,15 @@ extern "C" __global__ __launch_bounds__(256) void euhedral_q4_conv_history_bf16(
     }
     for (unsigned int i = 0; i < history; i++) history_rows[(unsigned long long)i * channels + c] = kept[i];
 }
+
+// Expands raw E4M3 rows using the table's shared FP32 scale.
+extern "C" __global__ __launch_bounds__(256) void euhedral_q4_ngram_expand_fp8(
+        const unsigned char* __restrict__ records, unsigned short* __restrict__ output,
+        unsigned int width, float scale) {
+    const unsigned long long row = (unsigned long long)blockIdx.x * width;
+    for (unsigned int i = threadIdx.x; i < width; i += blockDim.x) {
+        const unsigned int code = records[row + i];
+        const float magnitude = q4_e4m3(code);
+        output[row + i] = q4::bfr(((code & 128u) ? -magnitude : magnitude) * scale);
+    }
+}

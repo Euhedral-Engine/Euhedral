@@ -219,14 +219,25 @@ impl ShardBytes for MemoryShard {
     }
 }
 
-/// The n-gram table: shards of `shard_rows` rows each (the last may hold fewer), every shard laid out as
-/// [`NgramLayout`] describes and carrying its own global scale. Reads are shared; a read of a file shard waits for the
-/// page cache as a read of a mapped page does.
+/// How a gathered record expands to BF16.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NgramEncoding {
+    Nvfp4,
+    Fp8 { scale: f32 },
+}
+
+#[derive(Debug)]
+enum NgramCodec {
+    Nvfp4(Box<[f32]>),
+    Fp8 { scale: f32 },
+}
+
+/// The n-gram table consists of contiguous shards of `shard_rows` rows each. The last shard may hold fewer.
+/// NVFP4 shards use [`NgramLayout`] and carry independent globals. FP8 shards are raw rows with one table scale.
 #[derive(Debug)]
 pub struct NgramRows {
     shards: Box<[Arc<dyn ShardBytes>]>,
-    layouts: Box<[NgramLayout]>,
-    scales: Box<[f32]>,
+    codec: NgramCodec,
     shard_rows: u64,
     total_rows: u64,
     row_width: u32,
@@ -248,7 +259,7 @@ impl NgramRows {
         Ok((layout.byte_size(), layout.trailer_offset()))
     }
 
-    fn shard_layout(shard: u64, shard_rows: u64, total_rows: u64, row_width: u32) -> Result<NgramLayout, FlashError> {
+    fn rows_in_shard(shard: u64, shard_rows: u64, total_rows: u64) -> Result<u64, FlashError> {
         const OP: &str = "ngram table";
         let first = shard.checked_mul(shard_rows).filter(|first| *first < total_rows);
         let Some(first) = first else {
@@ -257,8 +268,13 @@ impl NgramRows {
                 format!("shard {shard} of {shard_rows} rows is past the table's {total_rows} rows"),
             ));
         };
-        NgramLayout::new(shard_rows.min(total_rows - first), u64::from(row_width))
-            .map_err(|why| FlashError::refused(OP, format!("shard {shard}: {why}")))
+        Ok(shard_rows.min(total_rows - first))
+    }
+
+    fn shard_layout(shard: u64, shard_rows: u64, total_rows: u64, row_width: u32) -> Result<NgramLayout, FlashError> {
+        let rows = Self::rows_in_shard(shard, shard_rows, total_rows)?;
+        NgramLayout::new(rows, u64::from(row_width))
+            .map_err(|why| FlashError::refused("ngram table", format!("shard {shard}: {why}")))
     }
 
     /// The table of `total_rows` rows of `row_width` values over `shards`, `scales` holding each shard's scale (read
@@ -272,6 +288,52 @@ impl NgramRows {
         row_width: u32,
         scales: Vec<f32>,
     ) -> Result<Self, FlashError> {
+        Self::with_codec(
+            shards,
+            shard_rows,
+            total_rows,
+            row_width,
+            NgramCodec::Nvfp4(scales.into()),
+        )
+    }
+
+    /// A table of raw E4M3 rows with one global scale in artifact metadata.
+    pub fn fp8(
+        shards: Vec<Arc<dyn ShardBytes>>,
+        shard_rows: u64,
+        total_rows: u64,
+        row_width: u32,
+        scale: f32,
+    ) -> Result<Self, FlashError> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(FlashError::refused(
+                "ngram table",
+                format!("invalid shared FP8 scale {scale}"),
+            ));
+        }
+        Self::with_codec(shards, shard_rows, total_rows, row_width, NgramCodec::Fp8 { scale })
+    }
+
+    /// The bytes of an FP8 shard, which has no scale trailer.
+    pub fn fp8_shard_bytes(shard: u64, shard_rows: u64, total_rows: u64, row_width: u32) -> Result<u64, FlashError> {
+        let rows = Self::rows_in_shard(shard, shard_rows, total_rows)?;
+        rows.checked_mul(u64::from(row_width))
+            .filter(|bytes| *bytes > 0)
+            .ok_or_else(|| {
+                FlashError::refused(
+                    "ngram table",
+                    format!("invalid FP8 shard {shard} of {rows} x {row_width}"),
+                )
+            })
+    }
+
+    fn with_codec(
+        shards: Vec<Arc<dyn ShardBytes>>,
+        shard_rows: u64,
+        total_rows: u64,
+        row_width: u32,
+        codec: NgramCodec,
+    ) -> Result<Self, FlashError> {
         const OP: &str = "ngram table";
         if shard_rows == 0 || total_rows == 0 || shards.len() as u64 != total_rows.div_ceil(shard_rows) {
             return Err(FlashError::refused(
@@ -282,38 +344,51 @@ impl NgramRows {
                 ),
             ));
         }
-        if scales.len() != shards.len() {
-            return Err(FlashError::refused(
-                OP,
-                format!("{} scales for {} shards", scales.len(), shards.len()),
-            ));
-        }
-        let mut layouts = Vec::with_capacity(shards.len());
+        let (row_bytes, record_bytes) = match &codec {
+            NgramCodec::Nvfp4(scales) => {
+                if scales.len() != shards.len() {
+                    return Err(FlashError::refused(
+                        OP,
+                        format!("{} scales for {} shards", scales.len(), shards.len()),
+                    ));
+                }
+                let width = Self::shard_layout(0, shard_rows, total_rows, row_width)?.row_bytes() as u32;
+                (width, (width + 4).next_multiple_of(4))
+            }
+            NgramCodec::Fp8 { .. } => (row_width, row_width),
+        };
         for (index, shard) in shards.iter().enumerate() {
-            let layout = Self::shard_layout(index as u64, shard_rows, total_rows, row_width)?;
-            if shard.size() < layout.byte_size() {
+            let index = index as u64;
+            let needed = match codec {
+                NgramCodec::Nvfp4(_) => Self::shard_layout(index, shard_rows, total_rows, row_width)?.byte_size(),
+                NgramCodec::Fp8 { .. } => Self::fp8_shard_bytes(index, shard_rows, total_rows, row_width)?,
+            };
+            if shard.size() < needed {
                 return Err(FlashError::refused(
                     OP,
                     format!(
-                        "shard {index} holds {} bytes, its rows of {row_width} values take {}",
-                        shard.size(),
-                        layout.byte_size()
+                        "shard {index} holds {} bytes, its rows of {row_width} values take {needed}",
+                        shard.size()
                     ),
                 ));
             }
-            layouts.push(layout);
         }
-        let row_bytes = layouts[0].row_bytes() as u32;
         Ok(Self {
             shards: shards.into(),
-            layouts: layouts.into(),
-            scales: scales.into(),
+            codec,
             shard_rows,
             total_rows,
             row_width,
             row_bytes,
-            record_bytes: (row_bytes + 4).next_multiple_of(4),
+            record_bytes,
         })
+    }
+
+    pub fn encoding(&self) -> NgramEncoding {
+        match self.codec {
+            NgramCodec::Nvfp4(_) => NgramEncoding::Nvfp4,
+            NgramCodec::Fp8 { scale } => NgramEncoding::Fp8 { scale },
+        }
     }
 
     /// The values of one row.
@@ -321,8 +396,7 @@ impl NgramRows {
         self.row_width
     }
 
-    /// The bytes of one record: the packed row, zeros, then the shard's scale as a little-endian `f32`, in a multiple
-    /// of four bytes.
+    /// Bytes of one gathered record, including the appended shard scale for NVFP4.
     pub fn record_bytes(&self) -> u32 {
         self.record_bytes
     }
@@ -348,10 +422,7 @@ impl NgramRows {
                     return Err(FlashError::refused(OP, format!("row {row} of {}", self.total_rows)));
                 }
                 let shard = (row / self.shard_rows) as usize;
-                // The layout of the shard knows every row of it: the shard of this row was checked at construction.
-                let at = self.layouts[shard]
-                    .row_offset(row % self.shard_rows)
-                    .ok_or_else(|| FlashError::refused(OP, format!("row {row} is not in shard {shard}")))?;
+                let at = (row % self.shard_rows) * u64::from(self.row_bytes);
                 Ok((shard, at))
             })
             .collect()
@@ -483,7 +554,9 @@ impl Gather {
                 .filter(|bytes| bytes.len() == row_bytes)
                 .ok_or_else(|| FlashError::refused("ngram gather", "a row ended without its bytes".to_owned()))?;
             slot[..row_bytes].copy_from_slice(bytes);
-            slot[record - 4..].copy_from_slice(&table.scales[*shard].to_le_bytes());
+            if let NgramCodec::Nvfp4(scales) = &table.codec {
+                slot[record - 4..].copy_from_slice(&scales[*shard].to_le_bytes());
+            }
         }
         Ok(out)
     }

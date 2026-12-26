@@ -62,6 +62,11 @@ impl FlashRuntime {
         self.engine.generate(request, cancel)
     }
 
+    /// The served artifact family.
+    pub fn family(&self) -> ModelFamily {
+        flash_family(&self.model)
+    }
+
     /// The longest prompt plus completion one request may use.
     pub fn context_tokens(&self) -> usize {
         let positions = usize::try_from(self.model.dimensions.max_position_embeddings).unwrap_or(usize::MAX);
@@ -144,12 +149,20 @@ fn sole<R, O>(runtime: Arc<R>, owner: O, close: impl FnOnce(O)) -> Result<(R, O)
     }
 }
 
+fn flash_family(model: &FlashModel) -> ModelFamily {
+    if model.dimensions.calibrated_experts {
+        ModelFamily::Qwen4MoeV3
+    } else {
+        ModelFamily::FlashNextV3
+    }
+}
+
 /// The startup summary: the family, the context, and where the plan puts the model.
 fn summary(model: &FlashModel) -> Vec<String> {
     let device = &model.plan.device;
     let host = &model.plan.host;
     vec![
-        format!("Model family: {}", family_name(ModelFamily::FlashNextV3)),
+        format!("Model family: {}", family_name(flash_family(model))),
         format!(
             "Context {} tokens x 1 sequence: {} MiB free on the GPU at the plan, {} MiB of experts cached on the \
              device in {} slots, {} MiB of pinned host memory",

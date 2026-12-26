@@ -13,12 +13,13 @@ use super::ops::{self, ExpertGeometry, ExpertItems, ROUTER_MAX_EXPERTS, ROUTER_M
 use super::routing::DescriptorLayout;
 use super::source::ExpertSource;
 use crate::flash::FlashError;
+use crate::flash::load::FixedLinear;
 use crate::flash::ops::linear_bf16;
 use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes};
 use euhedral_inference_model::flash::sequence::{Op, OpList};
-use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 
 /// The rows from which the shared expert's down projection reads the activations padded to a multiple of 256 values:
 /// fewer rows take the unpadded weight.
@@ -32,6 +33,13 @@ pub struct MoeShape {
     layout: DescriptorLayout,
     geometry: ExpertGeometry,
     shared_inter: u32,
+    calibrated: Option<CalibratedExperts>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CalibratedExperts {
+    scale_bits: [u32; 2],
+    scratch_per_pair: u64,
 }
 
 impl MoeShape {
@@ -57,7 +65,24 @@ impl MoeShape {
             layout,
             geometry,
             shared_inter,
+            calibrated: None,
         })
+    }
+
+    /// Selects the calibrated expert route and proves its maximum launch shape.
+    pub fn with_calibrated_experts(mut self, scale_bits: [u32; 2]) -> Result<Self, FlashError> {
+        let [gate_up, down] = scale_bits.map(f32::from_bits);
+        ops::check_calibrated_scales(gate_up, down)?;
+        ops::calibrated_expert_scratch_bytes(self.layout.max_pairs(), self.geometry)?;
+        self.calibrated = Some(CalibratedExperts {
+            scale_bits,
+            scratch_per_pair: ops::calibrated_expert_scratch_bytes(1, self.geometry)?,
+        });
+        Ok(self)
+    }
+
+    pub fn has_calibrated_experts(&self) -> bool {
+        self.calibrated.is_some()
     }
 
     pub fn layout(&self) -> &DescriptorLayout {
@@ -87,11 +112,11 @@ impl MoeShape {
 pub struct MoeWeights {
     /// The router `[experts][hidden]`, BF16.
     pub router: Weight,
-    pub shared_gate: Nvfp4Weight,
-    pub shared_up: Nvfp4Weight,
-    pub shared_down: Nvfp4Weight,
+    pub shared_gate: FixedLinear,
+    pub shared_up: FixedLinear,
+    pub shared_down: FixedLinear,
     /// The shared down projection over inputs padded to [`MoeShape::padded_width`], for blocks of many rows.
-    pub shared_down_padded: Option<Nvfp4Weight>,
+    pub shared_down_padded: Option<FixedLinear>,
     /// The shared expert's gate `[1][hidden]`, BF16.
     pub shared_expert_gate: Weight,
 }
@@ -110,6 +135,8 @@ pub struct MoeScratch {
     gate_raw: DevicePtr,
     descriptor: DevicePtr,
     experts: DevicePtr,
+    gathered: DevicePtr,
+    calibrated: DevicePtr,
 }
 
 impl MoeScratch {
@@ -138,7 +165,13 @@ impl MoeScratch {
             routed: carver.take(rows * hidden * BF16),
             gate_raw: carver.take(rows * BF16),
             descriptor: carver.take(layout.bytes() as u64),
-            experts: carver.take(shape.geometry.scratch_bytes(layout.max_pairs())),
+            experts: carver.take(if shape.has_calibrated_experts() {
+                pairs * hidden * BF16
+            } else {
+                shape.geometry.scratch_bytes(layout.max_pairs())
+            }),
+            gathered: carver.take(shape.calibrated.map_or(0, |_| pairs * hidden * BF16)),
+            calibrated: carver.take(shape.calibrated.map_or(0, |route| pairs * route.scratch_per_pair)),
         };
         (scratch, carver.bytes())
     }
@@ -203,7 +236,7 @@ impl MoeLayer {
             ));
         }
         let held = regions.sizes();
-        let needed = Self::scratch_sizes(&shape, weights.shared_down_padded.is_some(), &device);
+        let needed = Self::scratch_sizes(&shape, &weights, &device);
         regions.require(LAYER, regions.shape(), needed).map_err(|error| {
             FlashError::refused(
                 LAYER,
@@ -227,20 +260,24 @@ impl MoeLayer {
     }
 
     /// The block scratch and expansion scratch a layer of `shape` needs from the regions, for sizing them.
-    pub fn scratch_sizes(shape: &MoeShape, padded_down: bool, device: &Nvfp4Device) -> ScratchSizes {
+    pub fn scratch_sizes(shape: &MoeShape, weights: &MoeWeights, device: &Nvfp4Device) -> ScratchSizes {
         ScratchSizes {
             hyper: 0,
             layer: MoeScratch::bytes(shape),
-            expansion: Self::expansion_bytes(shape, padded_down, device),
+            expansion: Self::expansion_bytes(shape, weights, device),
         }
     }
 
-    fn expansion_bytes(shape: &MoeShape, padded_down: bool, device: &Nvfp4Device) -> u64 {
+    fn expansion_bytes(shape: &MoeShape, weights: &MoeWeights, device: &Nvfp4Device) -> u64 {
         let (rows, hidden, inter) = (shape.layout.max_rows(), shape.hidden(), shape.shared_inter);
-        let down = if padded_down { shape.padded_width() } else { inter };
-        device
-            .expansion_bytes(rows, hidden, inter)
-            .max(device.expansion_bytes(rows, down, hidden))
+        let expansion = |weight: FixedLinear, k, n| weight.expansion_bytes(device, rows, k, n);
+        let padded = weights
+            .shared_down_padded
+            .map_or(0, |weight| expansion(weight, shape.padded_width(), hidden));
+        padded
+            .max(expansion(weights.shared_down, inter, hidden))
+            .max(expansion(weights.shared_gate, hidden, inter))
+            .max(expansion(weights.shared_up, hidden, inter))
     }
 
     pub fn shape(&self) -> &MoeShape {
@@ -301,23 +338,25 @@ impl MoeLayer {
         let (hidden, inter) = (shape.hidden(), shape.shared_inter);
         let (input, expansion) = (self.regions.mixed, self.regions.expansion_scratch());
         let mut list: OpList<'static> = smallvec![
-            self.device.linear(
+            weights.shared_gate.project(
+                &self.device,
                 input,
-                weights.shared_gate,
                 scratch.shared_gate,
                 rows,
                 hidden,
                 inter,
-                expansion
+                expansion,
+                exact
             )?,
-            self.device.linear(
+            weights.shared_up.project(
+                &self.device,
                 input,
-                weights.shared_up,
                 scratch.shared_up,
                 rows,
                 hidden,
                 inter,
-                expansion
+                expansion,
+                exact
             )?,
         ];
         match weights.shared_down_padded.filter(|_| rows > PREFILL_ROWS) {
@@ -331,14 +370,15 @@ impl MoeLayer {
                     inter,
                     width,
                 )?));
-                list.push(self.device.linear(
+                list.push(padded.project(
+                    &self.device,
                     scratch.shared_act,
-                    padded,
                     scratch.shared,
                     rows,
                     width,
                     hidden,
                     expansion,
+                    exact,
                 )?);
             }
             None => {
@@ -348,14 +388,15 @@ impl MoeLayer {
                     scratch.shared_act,
                     rows * inter,
                 )?));
-                list.push(self.device.linear(
+                list.push(weights.shared_down.project(
+                    &self.device,
                     scratch.shared_act,
-                    weights.shared_down,
                     scratch.shared,
                     rows,
                     inter,
                     hidden,
                     expansion,
+                    exact,
                 )?);
             }
         }
@@ -398,6 +439,72 @@ impl MoeLayer {
         ])
     }
 
+    /// Plans a contiguous expert span using only its own rows in shared device scratch.
+    pub fn calibrated_launches(
+        &self,
+        record: DevicePtr,
+        first_pair: u32,
+        rows: u32,
+        pairs: u32,
+    ) -> Result<[Launch; 6], FlashError> {
+        let Some(calibrated) = self.shape.calibrated else {
+            return Err(FlashError::refused(LAYER, "this layer has no calibrated expert route"));
+        };
+        let geometry = self.shape.geometry;
+        if rows == 0
+            || pairs > self.shape.layout.max_pairs()
+            || first_pair.checked_add(rows).is_none_or(|end| end > pairs)
+        {
+            return Err(FlashError::refused(
+                LAYER,
+                format!(
+                    "span of {rows} rows at pair {first_pair} exceeds the block's {pairs} pairs (capacity {})",
+                    self.shape.layout.max_pairs()
+                ),
+            ));
+        }
+        if record.is_null()
+            || record
+                .get()
+                .checked_add(geometry.gate_up_offset().max(geometry.down_offset()))
+                .is_none()
+        {
+            return Err(FlashError::refused(
+                LAYER,
+                format!("invalid expert record address {:#x}", record.get()),
+            ));
+        }
+        let first = u64::from(first_pair);
+        let pair_rows = self
+            .scratch
+            .descriptor
+            .offset(self.shape.layout.pairs_offset() as u64 + 8 * first);
+        let row_bytes = BF16 * u64::from(geometry.hidden());
+        let gathered = self.scratch.gathered.offset(first * row_bytes);
+        let output = self.scratch.experts.offset(first * row_bytes);
+        let scratch = self.scratch.calibrated.offset(first * calibrated.scratch_per_pair);
+        let [gate_up_scale, down_scale] = calibrated.scale_bits.map(f32::from_bits);
+        let [pack_gate, gate_up, pack_down, down] = ops::calibrated_expert(
+            gathered,
+            record.offset(geometry.gate_up_offset()),
+            record.offset(geometry.down_offset()),
+            scratch,
+            output,
+            rows,
+            geometry,
+            gate_up_scale,
+            down_scale,
+        )?;
+        Ok([
+            ops::expert_gather(pair_rows, self.regions.mixed, gathered, rows, geometry)?,
+            pack_gate,
+            gate_up,
+            pack_down,
+            down,
+            ops::expert_weight(pair_rows, output, rows, geometry)?,
+        ])
+    }
+
     /// The ordered sum of the block's experts' outputs, combined with the shared expert's gated output into the block's
     /// output. A block that kept no pair has no expert output: the sum is zero.
     pub fn finish_ops(&self, rows: u32, pairs: u32) -> Result<OpList<'static>, FlashError> {
@@ -408,7 +515,11 @@ impl MoeLayer {
             let description = |offset: usize| scratch.descriptor.offset(offset as u64);
             list.push(Op::Launch(ops::expert_combine(
                 geometry,
-                scratch.experts.offset(geometry.weighted_offset(pairs)),
+                if self.shape.has_calibrated_experts() {
+                    scratch.experts
+                } else {
+                    scratch.experts.offset(geometry.weighted_offset(pairs))
+                },
                 description(layout.row_offsets_offset()),
                 description(layout.row_pairs_offset()),
                 scratch.routed,

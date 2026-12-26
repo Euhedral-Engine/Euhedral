@@ -1,6 +1,8 @@
 use super::*;
 use euhedral_inference_model::flash::buffers::Expansion;
 use euhedral_inference_model::flash::sequence::lines;
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Weight;
+use euhedral_inference_settings::KvFormat;
 
 fn at(address: u64) -> DevicePtr {
     // SAFETY: the tests never dereference it.
@@ -14,11 +16,11 @@ fn weight(address: u64) -> Weight {
     }
 }
 
-fn nvfp4(address: u64) -> Nvfp4Weight {
-    Nvfp4Weight {
+fn nvfp4(address: u64) -> FixedLinear {
+    FixedLinear::Nvfp4(Nvfp4Weight {
         weight: weight(address),
         sd4: false,
-    }
+    })
 }
 
 fn attention() -> AttentionConfig {
@@ -71,6 +73,7 @@ fn body() -> QsaBody {
 
 fn chunk(start: u32, tail_slot: u32) -> ChunkAt {
     ChunkAt {
+        kv_format: KvFormat::Nvfp4,
         start,
         key_table: at(0x3000000),
         value_table: at(0x3100000),
@@ -270,6 +273,7 @@ fn attention_reads_the_chunks_page_tables_and_the_ids_only_when_rows_were_select
     let attention = |ids, counts, splits, start, partial| {
         Op::Launch(
             Attention {
+                format: QsaCacheFormat::Nvfp4,
                 queries: scratch.query,
                 gate: scratch.query.offset(512),
                 key_pages: at(0x3000000),
@@ -490,4 +494,13 @@ fn a_body_over_a_state_laid_out_for_fewer_tokens_is_refused_with_both_sizes() {
     let small = QsaState::over(at(0x1000000), 2048).unwrap();
     let err = QsaBody::new(shape, body().weights, &small, Nvfp4Device::with_native_route(true, 8)).unwrap_err();
     assert!(err.to_string().contains("2048 tokens, the layer's shape 4096"));
+}
+
+#[test]
+fn an_fp8_chunk_appends_and_attends_with_fp8_pages() {
+    let mut chunk = chunk(2100, 0);
+    chunk.kv_format = KvFormat::Fp8;
+    let names = names(&body(), 3, chunk);
+    assert_eq!(count(&names, "euhedral_q4_qsa_kv_append_fp8"), 1);
+    assert_eq!(count(&names, "euhedral_q4_qsa_attention_fp8"), 1);
 }

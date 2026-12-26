@@ -12,7 +12,8 @@
 use euhedral_inference_edrl::tiny_flash::{TinyFlash, tiny_config};
 use euhedral_inference_edrl::{
     ComponentGroup, DETECT_BYTES, EdrlError, ExpectedInventory, FLASH_HEADER_BYTES, FlashMetadata, FlashTensor,
-    InventoryProblem, MetadataValue, ModelFamily, NgramLayout, TensorDataType, WeightFormat,
+    InventoryProblem, MetadataValue, ModelFamily, NgramLayout, Qwen4MoeStorage, TensorDataType, WeightFormat,
+    WeightLayout,
 };
 
 const MAGIC: u32 = 0x5157_454E;
@@ -101,6 +102,7 @@ fn the_family_is_read_from_the_first_twelve_bytes() {
     };
     assert_eq!(ModelFamily::detect(&head(2, 0)), Ok(ModelFamily::DenseV2));
     assert_eq!(ModelFamily::detect(&head(3, 1)), Ok(ModelFamily::FlashNextV3));
+    assert_eq!(ModelFamily::detect(&head(3, 2)), Ok(ModelFamily::Qwen4MoeV3));
     assert_eq!(
         ModelFamily::detect(&head(3, 7)),
         Err(EdrlError::UnsupportedArchitecture { found: 7 })
@@ -343,11 +345,16 @@ fn metadata_keys_out_of_order_are_refused() {
 fn an_unknown_version_is_refused_with_a_message_naming_both_readers() {
     let mut image = tiny().image();
     image.bytes[7] = 4;
-    let message = image.open().unwrap_err().to_string();
-    assert!(
-        message.contains("version 4") && message.contains("version 3"),
-        "{message}"
-    );
+    let error = image.open().unwrap_err();
+    assert_eq!(error, EdrlError::UnsupportedVersion { found: 4 });
+    let message = error.to_string();
+    for detail in [
+        "unsupported artifact version 4",
+        "2 for dense",
+        "3 for qwen4_exp or qwen4_moe",
+    ] {
+        assert!(message.contains(detail), "{message}");
+    }
 }
 
 #[test]
@@ -381,4 +388,66 @@ fn a_file_longer_than_its_content_without_a_section_is_refused() {
         message.contains("header declares") && message.contains("content holds"),
         "{message}"
     );
+}
+
+fn tiny_qwen4_moe() -> TinyFlash {
+    let mut config = tiny_config();
+    config.qwen4_moe = Some(Qwen4MoeStorage {
+        source_revision: "00b1f612ea8c24739c2fc38d010d92ce54349e22".into(),
+        activation_scale_bits: vec![[0x3f80_0001, 0x4000_0001], [0x4000_0002, 0x4000_0003]],
+        ple_scale_bits: 0x3e80_0001,
+    });
+    TinyFlash::new(config)
+}
+
+#[test]
+fn qwen4_moe_opens_bf16_text_fp8_ple_and_nvfp4_experts() {
+    let tiny = tiny_qwen4_moe();
+    let artifact = tiny.image().open().unwrap();
+    assert_eq!(artifact.config(), &tiny.config);
+    assert_eq!(artifact.report().banks, 2);
+    let tensors = artifact.tables();
+    let shard = tensors.tensor("text/layers/1/ple/ngram/shard_000").unwrap();
+    assert_eq!(shard.dtype, TensorDataType::Fp8E4m3);
+    assert_eq!(shard.format, WeightFormat::Fp8E4m3);
+    assert_eq!(shard.layout, WeightLayout::Fp8SharedScaleV1);
+    assert_eq!(shard.bytes, shard.shape.iter().product());
+    let fixed = tensors.tensor("text/layers/0/gdn/in_proj_qkv").unwrap();
+    assert_eq!(fixed.format, WeightFormat::Bf16);
+    assert!(tensors.tensor("mtp/fc_hidden").is_none());
+    assert!(tensors.tensor("vision/blocks/0/attn/qkv/weight").is_none());
+}
+
+#[test]
+fn the_header_and_metadata_must_name_the_same_architecture() {
+    let mut image = tiny_qwen4_moe().image();
+    image.bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
+    assert!(invalid(image.open().unwrap_err()).contains("different architectures"));
+}
+
+#[test]
+fn qwen4_moe_refuses_a_missing_activation_scale_pair() {
+    let mut tiny = tiny_qwen4_moe();
+    tiny.metadata
+        .insert("moe.activation_scale_bits", MetadataValue::Ints(vec![0x3f80_0000; 2]));
+    tiny.layout();
+    assert!(invalid(tiny.image().open().unwrap_err()).contains("one activation scale pair per text layer"));
+}
+
+#[test]
+fn qwen4_moe_requires_an_embedded_tokenizer() {
+    let mut tiny = tiny_qwen4_moe();
+    tiny.tokenizer = false;
+    assert!(invalid(tiny.image().open().unwrap_err()).contains("require an embedded tokenizer"));
+}
+
+#[test]
+fn qwen4_moe_refuses_input_scales_with_subnormal_calibration() {
+    let mut tiny = tiny_qwen4_moe();
+    tiny.metadata.insert(
+        "moe.activation_scale_bits",
+        MetadataValue::Ints(vec![0x0080_0000, 0x3f80_0000, 0x3f80_0000, 0x3f80_0000]),
+    );
+    tiny.layout();
+    assert!(invalid(tiny.image().open().unwrap_err()).contains("keep calibrated reciprocals normal"));
 }

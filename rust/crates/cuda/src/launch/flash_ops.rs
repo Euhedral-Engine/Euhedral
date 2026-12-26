@@ -471,3 +471,39 @@ pub fn embedding(
 #[cfg(test)]
 #[path = "../../tests/unit/launch/flash_ops.rs"]
 mod tests;
+
+/// Expands contiguous E4M3 n-gram rows using their table's shared FP32 scale.
+pub fn ngram_expand_fp8(
+    records: DevicePtr,
+    output: DevicePtr,
+    count: u32,
+    width: u32,
+    scale: f32,
+) -> Result<Launch, FlashError> {
+    const OP: &str = "ngram_expand_fp8";
+    positive(OP, &[("count", count), ("width", width)])?;
+    let limit = i32::MAX as u32;
+    if count > limit || width > limit {
+        return Err(FlashError::refused(
+            OP,
+            format!("{count} rows of width {width}: count and width must each be at most {limit}"),
+        ));
+    }
+    aligned(OP, 1, &[("records", records)])?;
+    aligned(OP, 2, &[("output", output)])?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(FlashError::refused(
+            OP,
+            format!("scale {scale} must be finite and positive"),
+        ));
+    }
+    Ok(Qwen4Kernel::NgramExpandFp8.launch(
+        [count, 1, 1],
+        [WARP_BLOCK, 1, 1],
+        KernelArguments::new()
+            .pointer(records)
+            .pointer(output)
+            .int32(width)
+            .float32(scale),
+    ))
+}

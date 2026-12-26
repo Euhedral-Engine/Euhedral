@@ -3,6 +3,7 @@ use crate::flash::metadata::{FlashMetadata, MetadataReader, MetadataValue};
 
 /// The architecture name the metadata records.
 pub const ARCHITECTURE: &str = "qwen4_exp";
+const QWEN4_MOE: &str = "qwen4_moe";
 
 /// The most text layers the format counts.
 pub(crate) const MAX_LAYERS: u32 = 4096;
@@ -181,6 +182,7 @@ pub struct VisionConfig {
 /// is the only way to read one from a file and refuses a configuration whose relations do not hold.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlashConfig {
+    pub qwen4_moe: Option<Qwen4MoeStorage>,
     pub text: TextConfig,
     pub attention: AttentionConfig,
     pub gdn: GdnConfig,
@@ -191,6 +193,27 @@ pub struct FlashConfig {
     pub ple: PleConfig,
     pub mtp: MtpConfig,
     pub vision: VisionConfig,
+}
+
+/// Storage contracts specific to the Qwen4 MoE text artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qwen4MoeStorage {
+    pub source_revision: String,
+    /// FP32 activation scale bits by text layer: [gate/up, down].
+    pub activation_scale_bits: Vec<[u32; 2]>,
+    /// The shared FP32 multiplier for every FP8 PLE shard.
+    pub ple_scale_bits: u32,
+}
+
+fn scale_bits(value: i64) -> Result<u32, EdrlError> {
+    let bits = u32::try_from(value).map_err(|_| EdrlError::invalid(format!("invalid scale bits {value}")))?;
+    let scale = f32::from_bits(bits);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(EdrlError::invalid(format!(
+            "scale bits {bits:#010x} must represent a finite positive F32"
+        )));
+    }
+    Ok(bits)
 }
 
 impl FlashConfig {
@@ -211,12 +234,17 @@ impl FlashConfig {
     pub fn from_metadata(metadata: &FlashMetadata) -> Result<FlashConfig, EdrlError> {
         let mut input = MetadataReader::new(metadata);
         let architecture = input.string("architecture")?;
-        if architecture != ARCHITECTURE {
+        if architecture != ARCHITECTURE && architecture != QWEN4_MOE {
             return Err(EdrlError::invalid(format!(
                 "metadata architecture is '{architecture}', not {ARCHITECTURE}"
             )));
         }
-        input.string("source.model_type")?;
+        let source_type = input.string("source.model_type")?;
+        if architecture == QWEN4_MOE && source_type != QWEN4_MOE {
+            return Err(EdrlError::invalid(format!(
+                "qwen4_moe source model type is {source_type}"
+            )));
+        }
         let layer_types = parse_layer_types(&input.strings("text.layer_types")?)?;
         let text = TextConfig {
             vocab_size: input.count("text.vocab_size")?,
@@ -316,8 +344,30 @@ impl FlashConfig {
                 "unsupported quantization {format} block {block} scales {scale}"
             )));
         }
+        let qwen4_moe = if architecture == QWEN4_MOE {
+            let source_revision = input.string("source.revision")?;
+            let bits = input.longs("moe.activation_scale_bits")?;
+            let (activation_scale_bits, remainder) = bits.as_chunks::<2>();
+            if !remainder.is_empty() {
+                return Err(EdrlError::invalid(
+                    "Qwen4 activation scales must come in gate/up and down pairs",
+                ));
+            }
+            let activation_scale_bits = activation_scale_bits
+                .iter()
+                .map(|&[gate_up, down]| Ok([scale_bits(gate_up)?, scale_bits(down)?]))
+                .collect::<Result<Vec<_>, EdrlError>>()?;
+            Some(Qwen4MoeStorage {
+                source_revision,
+                activation_scale_bits,
+                ple_scale_bits: scale_bits(input.integer("ple.fp8_scale_bits")?)?,
+            })
+        } else {
+            None
+        };
         input.finish()?;
         let config = FlashConfig {
+            qwen4_moe,
             text,
             attention,
             gdn,
@@ -355,8 +405,31 @@ impl FlashConfig {
             &self.mtp,
             &self.vision,
         );
-        m.insert("architecture", text(ARCHITECTURE));
-        m.insert("source.model_type", text(ARCHITECTURE));
+        let architecture = if self.qwen4_moe.is_some() {
+            QWEN4_MOE
+        } else {
+            ARCHITECTURE
+        };
+        m.insert("architecture", text(architecture));
+        m.insert("source.model_type", text(architecture));
+        if let Some(storage) = &self.qwen4_moe {
+            m.insert("source.revision", text(&storage.source_revision));
+            m.insert(
+                "moe.activation_scale_bits",
+                MetadataValue::Ints(
+                    storage
+                        .activation_scale_bits
+                        .iter()
+                        .flatten()
+                        .map(|bits| i64::from(*bits))
+                        .collect(),
+                ),
+            );
+            m.insert(
+                "ple.fp8_scale_bits",
+                MetadataValue::Int(i64::from(storage.ple_scale_bits)),
+            );
+        }
         m.insert("text.vocab_size", int(t.vocab_size));
         m.insert("text.hidden_size", int(t.hidden_size));
         m.insert("text.num_hidden_layers", int(t.num_layers));
@@ -451,6 +524,46 @@ impl FlashConfig {
     /// The relations between the fields that every later size and shape computation relies on. The divisors are
     /// checked positive first: a zero would otherwise be a division by zero, not a refusal.
     pub(crate) fn validate(&self) -> Result<(), EdrlError> {
+        if let Some(storage) = &self.qwen4_moe {
+            let synthetic = storage.source_revision == "synthetic-fixture"
+                && self.text.num_layers <= 4
+                && self.moe.num_experts <= 8
+                && self.text.hidden_size <= 256;
+            if !synthetic
+                && (storage.source_revision.len() != 40
+                    || !storage.source_revision.bytes().all(|c| c.is_ascii_hexdigit()))
+            {
+                return Err(EdrlError::invalid(format!(
+                    "invalid Qwen4 source revision {}",
+                    storage.source_revision
+                )));
+            }
+            if storage.activation_scale_bits.len() != self.text.num_layers as usize {
+                return Err(EdrlError::invalid(
+                    "Qwen4 needs one activation scale pair per text layer",
+                ));
+            }
+            if self.text.hidden_activation != "silu" {
+                return Err(EdrlError::invalid(format!(
+                    "Qwen4 hidden activation is {}, expected silu",
+                    self.text.hidden_activation
+                )));
+            }
+            for bits in storage.activation_scale_bits.iter().flatten() {
+                let scale = f32::from_bits(*bits);
+                if scale < 1024.0 * f32::MIN_POSITIVE || !scale.recip().is_normal() {
+                    return Err(EdrlError::invalid(format!(
+                        "Qwen4 input scale {scale} must keep calibrated reciprocals normal"
+                    )));
+                }
+            }
+            scale_bits(i64::from(storage.ple_scale_bits))?;
+            if self.ple.layers.len() != 1 {
+                return Err(EdrlError::invalid(
+                    "Qwen4 shared FP8 PLE scale requires exactly one PLE layer",
+                ));
+            }
+        }
         let (t, a, g, e, h, n, p, x) = (
             &self.text,
             &self.attention,

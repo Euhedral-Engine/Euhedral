@@ -130,6 +130,7 @@ use euhedral_inference_cuda::DevicePtr;
 use super::layer::{MoeLayer, MoeShape, MoeWeights};
 use super::ops::ExpertGeometry;
 use super::routing::DescriptorLayout;
+use crate::flash::load::FixedLinear;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{FlashRegions, StreamShape};
 use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
@@ -146,11 +147,11 @@ fn weight(address: u64) -> Weight {
     }
 }
 
-fn nvfp4(address: u64) -> Nvfp4Weight {
-    Nvfp4Weight {
+fn nvfp4(address: u64) -> FixedLinear {
+    FixedLinear::Nvfp4(Nvfp4Weight {
         weight: weight(address),
         sd4: false,
-    }
+    })
 }
 
 /// The base of the regions of the fixture layer.
@@ -176,7 +177,7 @@ pub(crate) fn weights(padded: bool) -> MoeWeights {
 /// Regions with as much block scratch as the fixture layer needs, over [`REGIONS`].
 pub(crate) fn regions(extra_scratch: u64) -> FlashRegions {
     let device = Nvfp4Device::with_native_route(false, 8);
-    let mut sizes = MoeLayer::scratch_sizes(&shape(), true, &device);
+    let mut sizes = MoeLayer::scratch_sizes(&shape(), &weights(true), &device);
     sizes.layer += extra_scratch;
     sizes.hyper = 256;
     FlashRegions::over(at(REGIONS), 4, StreamShape::new(128, 2).unwrap(), sizes).unwrap()

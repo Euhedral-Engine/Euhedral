@@ -47,6 +47,7 @@ pub enum WeightFormat {
     Q5G64Fp16 = 6,
     Nvfp4 = 7,
     Trellis = 8,
+    Fp8E4m3 = 9,
 }
 
 impl WeightFormat {
@@ -66,6 +67,7 @@ impl WeightFormat {
             6 => Self::Q5G64Fp16,
             7 => Self::Nvfp4,
             8 => Self::Trellis,
+            9 => Self::Fp8E4m3,
             _ => return Err(out_of_range("tensor weight format", ordinal)),
         })
     }
@@ -80,6 +82,7 @@ pub enum WeightLayout {
     RowSplitK128Sd4V1 = 3,
     RowInterleavedNvfp4V1 = 4,
     TrellisTile16V1 = 5,
+    Fp8SharedScaleV1 = 6,
 }
 
 impl WeightLayout {
@@ -96,6 +99,7 @@ impl WeightLayout {
             3 => Self::RowSplitK128Sd4V1,
             4 => Self::RowInterleavedNvfp4V1,
             5 => Self::TrellisTile16V1,
+            6 => Self::Fp8SharedScaleV1,
             _ => return Err(out_of_range("tensor weight layout", ordinal)),
         })
     }
@@ -150,6 +154,7 @@ pub(crate) fn accepts_byte_size(
         }),
         (_, L::RowSplitK128Sd4V1) => Err("SD4 layout requires NVFP4 storage of BF16 source metadata".into()),
         (_, L::RowInterleavedNvfp4V1) => Err("interleaved NVFP4 rows belong to version 3 artifacts".into()),
+        (_, L::Fp8SharedScaleV1) => Err("FP8 PLE rows belong to Qwen4 MoE version 3 artifacts".into()),
         (_, L::TrellisTile16V1) => Err("trellis tensors are sized by the registered trellis format".into()),
     }
 }

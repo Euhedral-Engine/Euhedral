@@ -3,6 +3,7 @@
 //! got a lattice.
 
 use euhedral_inference_edrl::tiny_flash::tiny_config;
+use euhedral_inference_settings::KvFormat;
 
 use super::*;
 
@@ -59,6 +60,7 @@ const RECORD: u64 = 4096;
 
 fn plan_with(store: ExpertStoreMode, ngram: NgramMode, slots: usize, slot_bytes: u64) -> FlashPlan {
     FlashPlan {
+        kv_format: KvFormat::Nvfp4,
         max_context_tokens: 1,
         mode: FlashMode::TEXT,
         objects: Vec::new(),
@@ -340,3 +342,7 @@ fn a_kept_model_counts_its_bytes_again_and_a_freed_one_stays_at_zero() {
 
 #[path = "../../../tests/unit/flash/expert_retention.rs"]
 mod expert_retention;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/flash/startup_qwen4.rs"]
+mod startup_qwen4;

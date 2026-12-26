@@ -41,6 +41,14 @@ static const char* const kernels[] = {
     "euhedral_q4_linear_tc_rows_split_bf16",
     "euhedral_q4_linear_split4_bf16",
     "euhedral_q4_linear_split8_bf16",
+    "euhedral_q4_qsa_attention_fp8",
+    "euhedral_q4_qsa_kv_append_fp8",
+    "euhedral_q4_calibrated_quantize",
+    "euhedral_q4_calibrated_gate_up_swiglu",
+    "euhedral_q4_calibrated_down",
+    "euhedral_q4_ngram_expand_fp8",
+    "euhedral_q4_expert_gather_bf16",
+    "euhedral_q4_expert_weight_bf16",
 };
 
 #define KERNEL_COUNT ((int)(sizeof(kernels) / sizeof(kernels[0])))

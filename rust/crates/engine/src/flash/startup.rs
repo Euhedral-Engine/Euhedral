@@ -28,7 +28,7 @@ use euhedral_inference_edrl::{
     DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig, FlashHeader, ModelFamily, ReadPlan,
     TokenizerFooter, TokenizerSection, content_end, shard_name,
 };
-use euhedral_inference_settings::Settings;
+use euhedral_inference_settings::{KvFormat, Settings};
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
@@ -301,14 +301,17 @@ fn counted(result: &Result<(), EngineError>, device_bytes: &AtomicU64, allocated
 pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration>) -> (RuntimeOwner, FlashReady) {
     let ready: FlashReady = Handoff::new();
     // The settings are refused before the runtime is built: nothing is opened or allocated for a start that cannot serve them.
-    if let Err(error) = check_settings(settings) {
-        ready.send(Err(error));
-        return (RuntimeOwner::idle(), ready);
-    }
+    let kv_format = match check_settings(settings) {
+        Ok((_, kv_format)) => kv_format,
+        Err(error) => {
+            ready.send(Err(error));
+            return (RuntimeOwner::idle(), ready);
+        }
+    };
     match build(settings, library, close_timeout) {
         Ok(core) => {
             let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
-            begin(core, Arc::clone(&ready));
+            begin(core, Arc::clone(&ready), kv_format);
             (owner, ready)
         }
         Err(error) => {
@@ -320,6 +323,7 @@ pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration
 
 /// The start in flight: the shared parts and the hand-off to send.
 struct Boot {
+    kv_format: KvFormat,
     core: Arc<Core>,
     ready: Option<FlashReady>,
     reservation: Option<PlanReservation>,
@@ -376,8 +380,9 @@ impl Drop for Boot {
     }
 }
 
-fn begin(core: Arc<Core>, ready: FlashReady) {
+fn begin(core: Arc<Core>, ready: FlashReady, kv_format: KvFormat) {
     let boot = Boot {
+        kv_format,
         core,
         ready: Some(ready),
         reservation: None,
@@ -478,7 +483,7 @@ fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Ve
                 .get(..DETECT_BYTES)
                 .and_then(|head| head.try_into().ok())
                 .ok_or_else(|| EngineError::Runtime("the header read returned too few bytes".to_string()))?;
-            if family_of(&head)? != ModelFamily::FlashNextV3 {
+            if family_of(&head)? == ModelFamily::DenseV2 {
                 return Err(EngineError::Runtime(
                     "the artifact is a dense model, not a Flash-Next one".to_string(),
                 ));
@@ -626,6 +631,7 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 tables.banks(),
                 &core.settings.memory,
                 FlashPlanInputs {
+                    kv_format: boot.kv_format,
                     device_free,
                     host: core.host_budget,
                     max_context_tokens: core.settings.context.max_tokens as usize,
@@ -643,9 +649,10 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             let reservation = core.account.admit_flash(&plan)?;
             let admitted = reservation.admitted();
             log::info!(
-                "memory admitted: {} bytes on the device, {} bytes of pinned host memory",
+                "memory admitted: {} bytes on the device, {} bytes of pinned host memory, {:?} KV cache",
                 admitted.device,
-                admitted.host
+                admitted.host,
+                plan.kv_format
             );
             Ok((dimensions, plan, layout, experts, piece, reservation))
         },
@@ -707,6 +714,7 @@ struct NgramGeometry {
     total_rows: u64,
     row_width: u32,
     parts: u32,
+    shared_scale: Option<f32>,
 }
 
 impl NgramGeometry {
@@ -724,12 +732,23 @@ impl NgramGeometry {
             total_rows,
             row_width,
             parts,
+            shared_scale: config
+                .qwen4_moe
+                .as_ref()
+                .map(|storage| f32::from_bits(storage.ple_scale_bits)),
         })
     }
 
     /// The bytes shard `shard` takes and where its scale is in it.
-    fn extent(&self, shard: u32) -> Result<(u64, u64), EngineError> {
-        NgramRows::shard_extent(u64::from(shard), self.shard_rows, self.total_rows, self.row_width)
+    fn extent(&self, shard: u32) -> Result<(u64, Option<u64>), EngineError> {
+        let shard = u64::from(shard);
+        if self.shared_scale.is_some() {
+            return NgramRows::fp8_shard_bytes(shard, self.shard_rows, self.total_rows, self.row_width)
+                .map(|bytes| (bytes, None))
+                .map_err(flash_failed);
+        }
+        NgramRows::shard_extent(shard, self.shard_rows, self.total_rows, self.row_width)
+            .map(|(bytes, trailer)| (bytes, Some(trailer)))
             .map_err(flash_failed)
     }
 }
@@ -767,13 +786,18 @@ fn scale_ranges(
 ) -> Result<Vec<(Range<u64>, &'static str)>, EngineError> {
     let geometry = NgramGeometry::of(config)?;
     let mut ranges = Vec::new();
+    if geometry.shared_scale.is_some() {
+        return Ok(ranges);
+    }
     for layer in ngram_layers(config) {
         for shard in 0..geometry.parts {
             let name = ngram_shard(layer, shard);
             let Some(Home::File { offset, .. }) = home(&name) else {
                 return Err(EngineError::Runtime(format!("the artifact has no n-gram shard {name}")));
             };
-            let (_, trailer) = geometry.extent(shard)?;
+            let Some(trailer) = geometry.extent(shard)?.1 else {
+                continue;
+            };
             let at = offset
                 .checked_add(trailer)
                 .ok_or_else(|| EngineError::Runtime(format!("the scale of {name} is past 64 bits")))?;
@@ -1192,16 +1216,27 @@ fn ngram_tables(
                 .map_err(|why| EngineError::Runtime(format!("sharing the artifact for {name}: {why}")))?;
             shards.push(Arc::new(part));
         }
-        let own = scales
-            .next()
-            .ok_or_else(|| EngineError::Runtime(format!("no scales were read for layer {layer}'s n-gram table")))?;
-        let rows = NgramRows::new(
-            shards,
-            geometry.shard_rows,
-            geometry.total_rows,
-            geometry.row_width,
-            own.to_vec(),
-        )
+        let rows = match geometry.shared_scale {
+            Some(scale) => NgramRows::fp8(
+                shards,
+                geometry.shard_rows,
+                geometry.total_rows,
+                geometry.row_width,
+                scale,
+            ),
+            None => {
+                let own = scales.next().ok_or_else(|| {
+                    EngineError::Runtime(format!("no scales were read for layer {layer}'s n-gram table"))
+                })?;
+                NgramRows::new(
+                    shards,
+                    geometry.shard_rows,
+                    geometry.total_rows,
+                    geometry.row_width,
+                    own.to_vec(),
+                )
+            }
+        }
         .map_err(flash_failed)?;
         out.push((layer, Arc::new(rows)));
     }

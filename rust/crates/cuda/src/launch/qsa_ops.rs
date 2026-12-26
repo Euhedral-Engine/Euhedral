@@ -9,6 +9,13 @@ use crate::launch::flash_kernels::Qwen4Kernel;
 use crate::launch::flash_ops::{aligned, blocks, positive};
 use crate::shapes::{KernelArguments, Launch};
 
+/// Cache page formats read and written by the sparse attention kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QsaCacheFormat {
+    Nvfp4,
+    Fp8,
+}
+
 /// Tokens per indexer block.
 pub const BLOCK_TOKENS: u32 = 4;
 /// Values of an indexer key or query head.
@@ -264,6 +271,7 @@ pub fn select(
 /// `core` unless null); with more, partials go to `partial` and [`merge`] finishes them.
 #[derive(Clone, Copy, Debug)]
 pub struct Attention {
+    pub format: QsaCacheFormat,
     pub queries: DevicePtr,
     pub gate: DevicePtr,
     pub key_pages: DevicePtr,
@@ -317,10 +325,14 @@ impl Attention {
         }
         let units = u64::from(self.rows) * u64::from(self.key_heads) * u64::from(self.splits);
         let grid = u32::try_from(units).map_err(|_| FlashError::refused(OP, format!("{units} units exceed a grid")))?;
-        Ok(Qwen4Kernel::QsaAttention.launch_shared(
+        let kernel = match self.format {
+            QsaCacheFormat::Nvfp4 => Qwen4Kernel::QsaAttention,
+            QsaCacheFormat::Fp8 => Qwen4Kernel::QsaAttentionFp8,
+        };
+        Ok(kernel.launch_shared(
             [grid, 1, 1],
             [96, 1, 1],
-            Qwen4Kernel::QsaAttention.shared_bytes(),
+            kernel.shared_bytes(),
             KernelArguments::new()
                 .pointer(self.queries)
                 .pointer(self.gate)
@@ -388,6 +400,7 @@ pub fn merge(
     reason = "the operands of one launch, as the kernel takes them"
 )]
 pub fn kv_append(
+    format: QsaCacheFormat,
     keys: DevicePtr,
     values: DevicePtr,
     key_pages: DevicePtr,
@@ -402,7 +415,11 @@ pub fn kv_append(
     positive(OP, &[("rows", rows), ("key heads", key_heads)])?;
     aligned(OP, 16, &[("keys", keys), ("values", values)])?;
     let units = u64::from(rows) * u64::from(key_heads);
-    Ok(Qwen4Kernel::QsaKvAppend.launch(
+    let kernel = match format {
+        QsaCacheFormat::Nvfp4 => Qwen4Kernel::QsaKvAppend,
+        QsaCacheFormat::Fp8 => Qwen4Kernel::QsaKvAppendFp8,
+    };
+    Ok(kernel.launch(
         [blocks(OP, units, 4)?, 1, 1],
         [128, 1, 1],
         KernelArguments::new()

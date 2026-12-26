@@ -215,6 +215,14 @@ fn the_qwen4_table_entries_are_the_native_table_in_order() {
         "linear_tc_rows_split_bf16",
         "linear_split4_bf16",
         "linear_split8_bf16",
+        "qsa_attention_fp8",
+        "qsa_kv_append_fp8",
+        "calibrated_quantize",
+        "calibrated_gate_up_swiglu",
+        "calibrated_down",
+        "ngram_expand_fp8",
+        "expert_gather_bf16",
+        "expert_weight_bf16",
     ];
     let table: Vec<String> = qwen4_table().iter().map(|kernel| kernel.name.to_string()).collect();
     let expected: Vec<String> = names.iter().map(|name| format!("euhedral_q4_{name}")).collect();
@@ -324,7 +332,7 @@ fn the_opt_in_shared_bytes_are_the_native_ones() {
         kernel!("euhedral_gdn_chunk_recurrence_bf16").spec().shared_opt_in_bytes,
         31232
     );
-    assert_eq!(with, 1 + 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2 + 4 + 1);
+    assert_eq!(with, 1 + 1 + 1 + 2 + 5 + 2 + 6 + 3 + 1 + 1 + 2 + 4 + 2);
 }
 
 #[test]
