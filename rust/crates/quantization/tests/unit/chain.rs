@@ -184,7 +184,7 @@ fn a_chain_started_on_a_drained_host_ends_with_the_refusal_before_its_first_stag
 }
 
 #[test]
-fn a_continuation_the_pool_gives_up_goes_to_the_dead_letters_and_frees_the_host() {
+fn an_unrun_retirement_reaches_dead_letters_and_releases_admission_without_reusing_scratch() {
     let mut rig = rig();
     let dropped = Arc::new(AtomicUsize::new(0));
     let _ended = rig.begin(Probe(Arc::clone(&dropped)));
@@ -194,8 +194,8 @@ fn a_continuation_the_pool_gives_up_goes_to_the_dead_letters_and_frees_the_host(
     assert!(matches!(rig.letters.wait(HANG), Ok(DeadLetterReason::SourceCompleted)));
     assert_eq!(
         dropped.load(Ordering::SeqCst),
-        1,
-        "the chain's state was given up with the letter"
+        0,
+        "the chain's scratch was never returned without a retirement ticket"
     );
 }
 

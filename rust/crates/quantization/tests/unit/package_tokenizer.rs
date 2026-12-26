@@ -89,7 +89,7 @@ fn a_host_frame_or_an_io_step_discarded_unrun_ends_the_run_once_and_offers_nothi
     let (job, receiver) = armed_job(&host, Arc::clone(&io), &part);
     // A closed runtime refuses the step: its work is dropped unrun.
     host.close();
-    on_host(&host, move || job.read_checkpoint());
+    drop(host.spawn_then(move |ran| ran.then_some(job), Job::read_checkpoint));
     let (job, other) = armed_job(&host, Arc::clone(&io), &part);
     submit(
         job,

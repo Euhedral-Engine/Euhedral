@@ -298,8 +298,17 @@ where
 
 /// A chain waiting for its retirement: what the pool's continuation carries.
 struct Armed<L, P, S, T, E, Q: Stream> {
-    link: Link<L, P, S, T, E, Q>,
+    link: Option<Link<L, P, S, T, E, Q>>,
     next: Option<Stage<P, S, T, E, Q>>,
+}
+
+impl<L, P, S, T, E, Q: Stream> Drop for Armed<L, P, S, T, E, Q> {
+    fn drop(&mut self) {
+        if let Some(Link { state, .. }) = self.link.take() {
+            // The parcel was discarded without a retirement ticket.
+            forget(state);
+        }
+    }
 }
 
 impl<L, P, S, T, E, Q: Stream> sealed::Sealed for Armed<L, P, S, T, E, Q> {}
@@ -313,13 +322,16 @@ where
     T: Send + 'static,
     E: ChainError,
 {
-    fn resume(self: Box<Self>, stream: Q, ticket: RetireTicket) {
-        let Armed { link, next } = *self;
-        resume(stream, link, next, ticket);
+    fn resume(mut self: Box<Self>, stream: Q, ticket: RetireTicket) {
+        if let Some(link) = self.link.take() {
+            resume(stream, link, self.next.take(), ticket);
+        }
     }
 
-    fn refused(self: Box<Self>, stream: Q, error: GpuError) {
-        finish_unsettled(stream, self.link, error);
+    fn refused(mut self: Box<Self>, stream: Q, error: GpuError) {
+        if let Some(link) = self.link.take() {
+            finish_unsettled(stream, link, error);
+        }
     }
 }
 
@@ -362,7 +374,7 @@ where
     let mut link = link;
     #[cfg(feature = "test-hooks")]
     let refused = link.parts.unsettled().take_refusal();
-    let armed = Armed { link, next };
+    let armed = Armed { link: Some(link), next };
     #[cfg(feature = "test-hooks")]
     if refused {
         let error = GpuError::Invalid("the retirement was refused by a test hook".into());
