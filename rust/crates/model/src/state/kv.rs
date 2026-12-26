@@ -62,19 +62,18 @@ pub enum KvError {
     Cuda(#[from] CudaError),
 }
 
-/// What a reservation leaves for the caller: pinned staging that a queued table upload reads. Keep it until the lane
-/// work that queued the reservation has run, whether the reservation succeeded or failed; dropping it then returns
-/// it to the pool. (Outgrown tables are not here: a quantum that reads one holds it, and it is freed with its last
-/// holder.)
+/// The sources and destinations of queued table uploads. The caller holds these through the owner lane's
+/// retirement, including failed reservations. Published tables outlive this hold through the cache and its views.
 #[derive(Debug, Default)]
 pub struct KvRetained {
     pub staging: Vec<PooledPinned>,
+    tables: Vec<Arc<SharedBuffer>>,
 }
 
 impl KvRetained {
     /// Whether nothing is held.
     pub fn is_empty(&self) -> bool {
-        self.staging.is_empty()
+        self.staging.is_empty() && self.tables.is_empty()
     }
 }
 
@@ -321,8 +320,9 @@ impl KvCache {
     }
 
     /// Reserves `rows` contiguous append rows at `start`, without publishing them. The rows continue the submitted
-    /// frontier. This queues stream-ordered allocations and a table upload on `lane` and waits for nothing; what the
-    /// upload reads, and the tables it replaced, are added to `retained`.
+    /// frontier. This queues stream-ordered allocations and table uploads on `lane` and waits for nothing. Each
+    /// upload's source and destination are added to `retained` before enqueue. No table geometry is published until
+    /// every layer accepted its upload.
     ///
     /// The pages and the table are allocated in stream order on `lane`, and the upload is queued through the same
     /// `lane`: an upload queued on another stream could run before that allocation has completed, and write the table
@@ -339,62 +339,64 @@ impl KvCache {
             return Ok(());
         };
         let device = self.host.as_ref().map_or(count, |host| count.min(host.device_pages));
-        let mut slots = self.table_slots.max(1);
+        let published_slots = self.table_slots;
+        let mut slots = published_slots.max(1);
         while slots < count {
             slots *= 2;
         }
         let table_bytes = slots * 2 * 8;
         let plane = self.plane_page_bytes;
         let region = self.host.as_ref().map(|host| host.region.ptr());
-        // Views of earlier quanta keep the store they were taken from: growing makes a copy of it.
-        let store = Arc::make_mut(&mut self.store);
-        for layer in &mut store.layers {
-            while (layer.pages.len() as u64) < device {
-                layer.pages.push(SharedBuffer::new(
-                    lane.alloc_async((2 * plane) as usize)?,
-                    &self.released,
-                ));
-            }
-            let next = if slots == self.table_slots {
-                None
-            } else {
-                Some(SharedBuffer::new(
-                    lane.alloc_async(table_bytes as usize)?,
-                    &self.released,
-                ))
-            };
-            let mut staging = pool.acquire(table_bytes as usize)?;
-            let entries = staging.buffer_mut().as_mut_slice();
-            entries[..table_bytes as usize].fill(0);
-            for page in 0..count {
-                // `count` was checked against the device pages when there is no host region.
-                let address = if page < device {
-                    layer.pages[page as usize].ptr()
-                } else {
-                    region.unwrap_or(DevicePtr::NULL).offset((page - device) * 2 * plane)
-                };
-                write_entry(entries, page, address.get());
-                write_entry(entries, slots + page, address.offset(plane).get());
-            }
-            let target = next
-                .as_ref()
-                .or(layer.table.as_ref())
-                .map(|table| table.ptr())
-                .unwrap_or(DevicePtr::NULL);
-            // The staging is retained from here on: the queued copy reads it even if a later call fails.
-            retained.staging.push(staging);
-            let staged = retained.staging[retained.staging.len() - 1].buffer();
-            // SAFETY: the staging stays alive and unmodified in `retained` until the caller retires it behind the
-            // lane's marker, which is after the copy has run.
-            unsafe { lane.copy_upload_to_device(target, staged, 0, table_bytes as usize) }?;
-            if let Some(next) = next {
-                // The table it replaces stays with the views that hold it.
-                layer.table = Some(next);
-            }
-        }
-        self.table_slots = slots;
-        self.reserved = count * PAGE_TOKENS;
-        Ok(())
+        publish_reservation(
+            &mut self.store,
+            &mut self.table_slots,
+            &mut self.reserved,
+            slots,
+            count,
+            |store| {
+                for layer in &mut store.layers {
+                    while (layer.pages.len() as u64) < device {
+                        layer.pages.push(SharedBuffer::new(
+                            lane.alloc_async((2 * plane) as usize)?,
+                            &self.released,
+                        ));
+                    }
+                    let next = if slots == published_slots {
+                        None
+                    } else {
+                        Some(SharedBuffer::new(
+                            lane.alloc_async(table_bytes as usize)?,
+                            &self.released,
+                        ))
+                    };
+                    let mut staging = pool.acquire(table_bytes as usize)?;
+                    let entries = staging.buffer_mut().as_mut_slice();
+                    write_tables(&mut entries[..table_bytes as usize], slots, count, plane, |page| {
+                        if page < device {
+                            layer.pages[page as usize].ptr()
+                        } else {
+                            region.unwrap_or(DevicePtr::NULL).offset((page - device) * 2 * plane)
+                        }
+                    });
+                    let table = next.as_ref().or(layer.table.as_ref());
+                    let target = table.map_or(DevicePtr::NULL, |table| {
+                        retained.tables.push(Arc::clone(table));
+                        table.ptr()
+                    });
+                    // The staging is retained from here on: the queued copy reads it even if a later call fails.
+                    retained.staging.push(staging);
+                    let staged = retained.staging[retained.staging.len() - 1].buffer();
+                    // SAFETY: the staging stays alive and unmodified in `retained` until the caller retires it behind the
+                    // lane's marker, which is after the copy has run.
+                    unsafe { lane.copy_upload_to_device(target, staged, 0, table_bytes as usize) }?;
+                    if let Some(next) = next {
+                        // The table it replaces stays with the views that hold it.
+                        layer.table = Some(next);
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Records that the writes for `rows` reserved rows after the submitted frontier were queued on the owning
@@ -471,7 +473,8 @@ impl KvCache {
 
     /// The device address of layer `layer`'s V page-address table.
     pub fn value_table(&self, layer: usize) -> Option<DevicePtr> {
-        self.key_table(layer).map(|key| key.offset(self.table_slots * 8))
+        self.key_table(layer)
+            .map(|key| value_table_address(key, self.table_slots))
     }
 
     /// The allocation behind layer `layer`'s page table, for the capture key of a graph that reads it.
@@ -771,6 +774,36 @@ impl KvView {
             )
         }?;
         Ok(())
+    }
+}
+
+/// Publishes one width and one reservation for all layers only after their table uploads have queued.
+fn publish_reservation<S: Clone>(
+    store: &mut Arc<S>,
+    slots: &mut u64,
+    reserved: &mut u64,
+    next_slots: u64,
+    next_pages: u64,
+    grow: impl FnOnce(&mut S) -> Result<(), KvError>,
+) -> Result<(), KvError> {
+    let mut candidate = (**store).clone();
+    grow(&mut candidate)?;
+    *store = Arc::new(candidate);
+    *slots = next_slots;
+    *reserved = next_pages * PAGE_TOKENS;
+    Ok(())
+}
+
+fn value_table_address(key: DevicePtr, slots: u64) -> DevicePtr {
+    key.offset(slots * 8)
+}
+
+fn write_tables(entries: &mut [u8], slots: u64, pages: u64, plane: u64, mut address: impl FnMut(u64) -> DevicePtr) {
+    entries.fill(0);
+    for page in 0..pages {
+        let key = address(page);
+        write_entry(entries, page, key.get());
+        write_entry(entries, slots + page, key.offset(plane).get());
     }
 }
 

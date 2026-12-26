@@ -116,7 +116,7 @@ pub struct FlashQuantum {
     pub(crate) logits_rows: usize,
     selection: Option<Arc<Selection>>,
     row_readback: Option<Arc<RowReadback>>,
-    /// The pinned copy of the input record, held until the quantum is dropped: its upload reads it.
+    /// The pinned input record, retained here until the owner takes it after preparation.
     staging: Option<PooledPinned>,
     uploaded: bool,
     /// The marker of the work that uploaded the input record: the quantum's first stage waits for it on the device.
@@ -261,8 +261,8 @@ impl FlashQuantum {
     }
 
     /// Writes the quantum's input record (its token ids, then its start position) into pinned memory from `pool`, and
-    /// queues its upload to the workspace's input slot through `kernels`. The pinned copy is held until the quantum is
-    /// dropped. Record the marker of the submission that carried it with [`FlashQuantum::prepared_after`]: the
+    /// queues its upload to the workspace's input slot through `kernels`. Keep the pinned copy through owner-lane
+    /// retirement. Record the marker of the submission that carried it with [`FlashQuantum::prepared_after`]: the
     /// quantum's first stage waits for it on the device.
     pub fn prepare(&mut self, pool: &Arc<PinnedPool>, kernels: &mut dyn KernelOps) -> Result<(), PrepareError> {
         let record = encode_input_record(&self.tokens, u64::from(self.placement.start()));
@@ -276,6 +276,11 @@ impl FlashQuantum {
         self.uploaded = true;
         self.prepared = None;
         Ok(())
+    }
+
+    /// Transfers the upload source to the owner that also retains the cache-table upload sources.
+    pub(super) fn take_input_staging(&mut self) -> Option<PooledPinned> {
+        self.staging.take()
     }
 
     /// The marker of the work that uploaded the input record ([`FlashQuantum::prepare`]).

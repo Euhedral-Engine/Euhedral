@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use euhedral_gpu::Gpu;
 use euhedral_graph::{LaneId, Marker, QuantumOutcome};
-use euhedral_inference_cuda::{DeviceBuffer, SubmitMode};
+use euhedral_inference_cuda::{DeviceBuffer, PooledPinned, SubmitMode};
 
 use super::FlashError;
 use super::assembly::{Blueprint, Ingredients, ngram_ids, sequence_spec};
@@ -89,8 +89,8 @@ fn carrier_config(vocabulary: usize) -> ModelConfig {
 
 /// The quantum in flight, and what it holds until it retires.
 struct InFlight {
-    /// The pinned staging of the cache reservation the quantum's stages read.
-    _retained: KvRetained,
+    /// The owner's uploads can outlive graph retirement when Embed was abandoned.
+    preparation: Option<Unsettled<PreparedHold>>,
 }
 
 /// Owner-lane work whose logical request failed before external retirement was established.
@@ -111,11 +111,15 @@ impl<T> Unsettled<T> {
         entered.then(|| Self::new(replacement(), held))
     }
 
+    fn release(mut self) {
+        drop(self.held.take());
+    }
+
     fn reap(slot: &mut Option<Self>, confirm: impl FnOnce(Marker) -> bool) -> bool {
         if slot.as_ref().and_then(|held| held.marker).is_some_and(confirm)
-            && let Some(mut held) = slot.take()
+            && let Some(held) = slot.take()
         {
-            drop(held.held.take());
+            held.release();
             return true;
         }
         false
@@ -131,9 +135,28 @@ impl<T> Drop for Unsettled<T> {
     }
 }
 
+/// Separates graph retirement from the external owner marker when Embed did not run.
+fn finish_preparation<T>(
+    pending: &mut Option<Unsettled<T>>,
+    failed: &mut Option<Unsettled<T>>,
+    embedded: bool,
+    confirmed: impl FnOnce(Marker) -> bool,
+) {
+    if embedded {
+        if let Some(held) = pending.take() {
+            held.release();
+        }
+    } else if !Unsettled::reap(pending, confirmed)
+        && let Some(held) = pending.take()
+    {
+        *failed = Some(held);
+    }
+}
+
 struct PreparedHold {
     _retained: KvRetained,
     _quantum: Option<Box<FlashQuantum>>,
+    _input: Option<PooledPinned>,
 }
 
 struct Verifier {
@@ -435,6 +458,7 @@ impl DeviceStepper {
                     PreparedHold {
                         _retained: retained,
                         _quantum: prepared.map(Box::new),
+                        _input: None,
                     },
                 );
                 self.needs_reset |= self.failed_preparation.is_some();
@@ -450,11 +474,25 @@ impl DeviceStepper {
         };
         quantum.prepared_after(marker);
         let id = quantum.id();
+        let mut preparation = Unsettled::new(
+            Some(marker),
+            PreparedHold {
+                _retained: retained,
+                _input: quantum.take_input_staging(),
+                _quantum: None,
+            },
+        );
         if let Err((error, quantum)) = self.step.start(quantum, &[]) {
-            self.fail_preparation(Some(marker), retained, Some(quantum));
+            if let Some(held) = preparation.held.as_mut() {
+                held._quantum = Some(quantum);
+            }
+            self.failed_preparation = Some(preparation);
+            self.needs_reset = true;
             return Err(error.to_string());
         }
-        self.flight = Some(InFlight { _retained: retained });
+        self.flight = Some(InFlight {
+            preparation: Some(preparation),
+        });
         Ok(id)
     }
 
@@ -475,9 +513,20 @@ impl DeviceStepper {
             PreparedHold {
                 _retained: retained,
                 _quantum: quantum,
+                _input: None,
             },
         ));
         self.needs_reset = true;
+    }
+
+    fn finish_preparation(&mut self, embedded: bool) {
+        let Some(flight) = self.flight.as_mut() else { return };
+        finish_preparation(
+            &mut flight.preparation,
+            &mut self.failed_preparation,
+            embedded,
+            |marker| self.core.tasks.confirmed(marker),
+        );
     }
 
     fn reap_external_failure(&mut self) -> Result<(), String> {
@@ -502,6 +551,12 @@ impl DeviceStepper {
     fn drain_owner_lane_at_shutdown(&mut self) -> bool {
         if self.reap_external_failure().is_err() {
             return false;
+        }
+        if self.flight.as_ref().is_some_and(|flight| flight.preparation.is_some()) {
+            self.finish_preparation(false);
+            if self.failed_preparation.is_some() {
+                return false;
+            }
         }
         let Some(verifier) = &self.verifier else { return true };
         verifier.progress.is_none()
@@ -564,6 +619,10 @@ impl DeviceStepper {
                 return Err(error);
             }
         };
+        // A completed verifier executed Embed, so its waits consumed the preparation marker.
+        if let Some(held) = self.flight.as_mut().and_then(|flight| flight.preparation.take()) {
+            held.release();
+        }
         let [first, second] = choices.tokens;
         if proposed == first {
             let result = self.state.commit(&choices.full_context).map_err(|e| e.to_string());
@@ -672,8 +731,11 @@ impl DeviceStepper {
 
     fn abort_verification(&mut self) {
         self.needs_reset = true;
+        self.finish_preparation(false);
         self.end_verification();
-        self.state.discard();
+        if self.failed_preparation.is_none() {
+            self.state.discard();
+        }
     }
 
     fn end_verification(&mut self) {
@@ -747,7 +809,9 @@ impl Stepper for DeviceStepper {
         if self.needs_reset && !step.fresh {
             return Err("the sequence needs a reset after failed owner-lane work".into());
         }
-        self.flight = None;
+        if self.flight.is_some() {
+            return Err("the preceding Flash graph has not retired".into());
+        }
         self.launch(step, cancel, None)?;
         self.needs_reset = false;
         Ok(())
@@ -770,6 +834,7 @@ impl Stepper for DeviceStepper {
         {
             return Err("verification must settle through its matching retirement".into());
         }
+        self.finish_preparation(true);
         self.flight = None;
         self.state
             .commit(next_context)
@@ -790,8 +855,13 @@ impl Stepper for DeviceStepper {
             .as_ref()
             .is_some_and(|verifier| verifier.progress.is_some())
         {
+            self.finish_preparation(false);
             self.flight = None;
-            self.state.discard();
+            if self.failed_preparation.is_some() {
+                self.needs_reset = true;
+            } else {
+                self.state.discard();
+            }
         }
     }
 }
