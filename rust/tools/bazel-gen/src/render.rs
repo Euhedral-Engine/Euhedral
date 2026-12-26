@@ -715,9 +715,8 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
             && !device
         {
             return Err(format!(
-                "{file} has host tests and #[ignore]d ones, and the test {}/{} is not in DEVICE_TESTS, so its target would \
-                 run the host tests and never the ignored ones: split the file, or list the test in DEVICE_TESTS when every \
-                 test is for the card",
+                "the test {}/{} has host and #[ignore]d cases in its sources (including {file}) and is not in DEVICE_TESTS: \
+                 split the target, or list it in DEVICE_TESTS when every case runs on the card",
                 package.name, test.name
             ));
         }

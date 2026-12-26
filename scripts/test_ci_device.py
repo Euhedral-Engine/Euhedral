@@ -2,6 +2,8 @@
 accounts for every target tagged gpu."""
 
 import importlib.util
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,8 +31,15 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(len(ci_device.problems(output)), 1)
 
     def test_a_count_of_skips_in_a_statistics_line_is_no_problem(self):
-        output = "cache: Some(Stats { captures: 12, skipped: 0, failed: 0, evictions: 0 })\n" + PASS
+        output = "cache: Some(Stats { captures: 12, skipped: 0, failed: 0, evictions: 0, restores: 5 })\n" + PASS
         self.assertEqual(ci_device.problems(output), [])
+
+    def test_a_skip_reason_that_begins_with_a_count_is_a_problem(self):
+        output = "skipped: 1 required model is missing\n" + PASS
+        self.assertEqual(
+            ci_device.problems(output),
+            ["a test skipped, and device tests must run: skipped: 1 required model is missing"],
+        )
 
     def test_a_skip_with_a_comma_is_a_problem(self):
         output = "with the module cache: skipped, set euhedral.kernel.cache to a directory for it\n" + PASS
@@ -47,6 +56,32 @@ class OutputTest(unittest.TestCase):
     def test_skip_lines_are_counted_by_text(self):
         output = "skipped: a\nskipped: b\nskipped: a\n"
         self.assertEqual(ci_device.skip_counts(output), {"skipped: a": 2, "skipped: b": 1})
+
+
+class GroupWrapperTest(unittest.TestCase):
+    def test_a_group_runs_ordinary_and_ignored_cases_in_its_modules(self):
+        wrapper = ROOT / "rust/crates/engine/tests/device_group.sh"
+        gpu_args = [
+            line.split("=", 1)[1]
+            for line in (ROOT / ".bazelrc").read_text().splitlines()
+            if line.startswith("test:gpu --test_arg=")
+        ]
+        with tempfile.TemporaryDirectory() as runfiles:
+            binary = Path(runfiles) / "device_test"
+            binary.write_text(
+                '#!/usr/bin/env bash\n'
+                '[[ "$1" == chosen:: && "$2" == --include-ignored && "$3" == --nocapture && "$#" == 3 ]] || exit 1\n'
+                'printf "%s\\n" "chosen::ordinary" "chosen::ignored"\n'
+            )
+            binary.chmod(0o755)
+            result = subprocess.run(
+                ["bash", str(wrapper), binary.name, "chosen::", *gpu_args],
+                env={**os.environ, "TEST_SRCDIR": runfiles},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        self.assertEqual(result.stdout.splitlines(), ["chosen::ordinary", "chosen::ignored"])
 
 
 BIN = "//rust/crates/engine:device_test"

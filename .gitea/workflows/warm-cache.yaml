@@ -3,7 +3,7 @@
 # call from another workflow cannot, because only a job of a protected ref holds the cache server's write credential, and a
 # pull request's job must never write the server (scripts/lint-warm-cache.py pins the trigger, and `ci.yaml` never calls this
 # file). It builds the workspace in the two configurations the CI runs use: `--config=ci`, the one of the gate (with the same
-# targets as its build step), and `--config=gpu`, the one of the card jobs (the targets of `scripts/ci-device-groups.json`).
+# targets as its build step), and `--config=card-ci`, the card build's configuration for GPU targets.
 # The commands are the gate's and the card build's own, so their action keys are the ones those jobs look up.
 name: warm-cache
 
@@ -39,8 +39,8 @@ jobs:
       - name: Build the device tests
         run: |
           set -euo pipefail
-          # shellcheck disable=SC2046 # the labels are words
-          bazel build --config=gpu --local_resources=memory=4096 $(python3 scripts/ci-device.py labels)
+          bazel build --config=card-ci --local_resources=memory=4096 //...
+          bazel build --compilation_mode=opt --local_resources=memory=4096 //native/bazel:products_test
       - name: Shut down Bazel
         if: always()
         run: bazel shutdown

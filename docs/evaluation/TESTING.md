@@ -53,24 +53,25 @@ runs. `rust/tools/bazel-gen` reads the table and writes, beside the binary, one 
 `scripts/ci-device.py` reads it too. `ci-device.py run JOB` runs one `bazel test --config=gpu` on every target of the job's
 groups, one test at a time, and fails when a test skipped (every skip fails the run), when a target ran no test, or when a module of a group ran no test; it refuses to start when a variable a group needs (`needs` in the table: an artifact, the
 math libraries) is unset, where a test would skip. It prints the tests each target passed. `check` fails unless
-every module of the engine's device binary is in exactly one group and every group is in exactly one job.
+every module of the engine's device binary is in exactly one group and every group is in exactly one job. Grouped targets
+run both ordinary tests and tests marked `#[ignore]` in those modules.
 To run one group by hand, run its target: `bazel test --config=gpu //rust/crates/engine:device_engine_rig_test`.
 
-| Job | Groups | Card | Host |
+| Job | Groups | Card (GiB) | Host (GiB) |
 | --- | --- | --- | --- |
-| `card-light` | kernels, quantization, engine-rig | 5.5 GB | 12 GB |
-| `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 23.5 GB | 13 GB |
-| `card-draft` | engine-draft, servers | 19.5 GB | 9 GB |
+| `card-light` | kernels, quantization, engine-rig | 5.5 | 12 |
+| `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 22 | 13 |
+| `card-draft` | engine-draft, engine-cuts, servers | 19.5 | 9 |
 
-A job asks for the card and the memory once. The card ask is the largest peak measured on the card plus 1.5 GB; the host
-ask is the largest memory its processes hold, plus a quarter (the page cache of the 15.8 GB model file is not counted: the
-kernel takes it back under the cap). No two of the model jobs fit the card together; `card-light` fits beside either. The groups keep the tests that load a model together, so an artifact
-loads once per group, and keep the Flash-Next groups apart, because their whole-model tests pin host memory sized from what
-the cgroup has left. Inside a job one test runs at a time.
+A job leases GPU memory and host memory once. The kernel can reclaim the model file's page cache under the host cap.
+The two model jobs use the card in turn, and the light job can share the card with either. A group runs its cases in one
+process so tests can reuse the loaded model. The Flash-Next groups run separately because their whole-model tests size
+pinned host memory from what the cgroup has left. Inside a job, Bazel runs one test target at a time.
 
 The jobs of a CI run:
 
-- `card-build` builds every card target once, without the card. On a pull request every Bazel command of the build and
+- `card-build` builds and lints the GPU targets with `--config=card-ci` without a card lease. The host gate builds and lints
+  the remaining Rust targets. On a pull request every Bazel command of the build and
   of the card jobs adds `--disk_cache=/cache/bazel-disk` with a 30G bound that Bazel enforces at once, without its five-minute idle delay (a small bound on a scratch store shrank from 118 MB to 102 MB before the command returned) (`ci-device.py flags`: only for a pull request,
   only where `/cache` is a writable directory), the repository's store, so the card jobs find the build's outputs and
   compile nothing, and the next run finds them too. A card test is `external` and `no-cache`: no test result enters the
@@ -93,14 +94,14 @@ The jobs of a CI run:
   the card jobs' build and `gate`, so a Bazel input that nobody listed is not skipped.
 - The native library and the kernel images are data of the device targets: `card-build` builds them, no card job builds either
   and no engine start compiles a kernel. `card-build` then runs `//native/bazel:products_test`, which builds both native products with
-  the pinned Zig and so needs a Linux x86-64 host; the tag `linux-x64-host` keeps it out of `gate` (`test:ci` in `.bazelrc`,
-  which has no disk cache and would build the products again) and out of `windows`. `native-package` still builds the CUDA
+  the pinned Zig and so needs a Linux x86-64 host; the tag `linux-x64-host` keeps it out of the host gate and Windows. `native-package` still builds the CUDA
   products with `cargo xtask native`, because the bundles read `build/native/<id>`.
 - `card-light`, `card-rco` and `card-draft` run the groups above (`scripts/ci-card.sh JOB` does the steps they share).
 - `device` is the one status to require for the card tests: it fails unless every job above passed.
 - `gate`, `windows`, `gate-ok` and `land-guard` are the Bazel gate and the landing guard, as before.
 - `warm-cache` is a separate workflow that a push to an integration branch alone starts. It builds the workspace with
-  `--config=ci` and the card targets with `--config=gpu`, writing the cache server, so a pull request reads what merged.
+  `--config=ci`, the card targets with `--config=card-ci`, and the native products in the products test's configuration.
+  A pull request can reuse those outputs from the cache server.
   No pull request can start it (`scripts/lint-warm-cache.py`).
 
 The runner cancels a run when one of its jobs fails, so no job exists only to report another job's failure.
