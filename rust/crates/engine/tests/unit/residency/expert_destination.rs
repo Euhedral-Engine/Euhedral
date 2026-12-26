@@ -65,3 +65,37 @@ fn a_lost_destination_closes_the_cache_but_cannot_authorize_freeing_its_backing(
     closed.wait(HANG).expect("a lost copy never settled the cache's close");
     assert!(!rig.cache.writes_retired());
 }
+
+#[test]
+fn a_lost_tier_fill_releases_staging_for_the_next_miss() {
+    for completed in [false, true] {
+        let rig = Rig::new(Settings {
+            device_slots: 1,
+            staging_slots: 1,
+            tier_slots: Some(2),
+            ..Settings::default()
+        });
+        let (lost, _) = rig.fetch(0);
+        let Held { memory, then, .. } = locked(&rig.port.held).pop_front().expect("the tier fill read started");
+        forget(memory);
+        if completed {
+            run(then(IoDoneOwned {
+                buf: None,
+                result: Err(io::Error::other("the ring lost the tier destination")),
+                filled: 0,
+            }));
+        } else {
+            drop(then);
+        }
+        rig.poll();
+        assert!(matches!(lost.failure(), CacheError::Transfer { .. }));
+
+        let (next, _) = rig.fetch(1);
+        assert!(
+            rig.port.held() > 0,
+            "a failed tier fill did not take the only staging slot"
+        );
+        rig.settle();
+        assert_eq!(next.lease().id(), id(1));
+    }
+}

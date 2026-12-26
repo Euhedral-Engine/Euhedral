@@ -299,7 +299,7 @@ fn open(startup: Startup) {
 /// Opens the next source of the composite, or goes on to parse when each is open.
 fn sources(startup: Startup, base: Indexed, mut opened: Vec<Indexed>) {
     let Some(replacement) = startup.composite.replacements.get(opened.len()) else {
-        return startup.then(move |startup| parse(startup, base, opened));
+        return parse(startup, base, opened);
     };
     let path = replacement.source.clone();
     open_index(startup, path, false, move |startup, part| {
@@ -501,11 +501,14 @@ fn read_table(
 
 /// Step 2: parses the index, checks it against the model, and reads the trellis segment companions.
 fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
-    let path = base.path.clone();
-    let parsed = (|| {
-        let metadata = Metadata::parse(&base.metadata).map_err(|error| EngineError::artifact(&path, error))?;
+    startup.stage(
+        Some((base, parts)),
+        |startup, index| {
+            let (base, parts) = index.take().ok_or_else(|| EngineError::Runtime("the dense artifact index is missing".to_string()))?;
+            let path = &base.path;
+        let metadata = Metadata::parse(&base.metadata).map_err(|error| EngineError::artifact(path, error))?;
         let mut table = TensorTable::parse(&base.table, &base.header, base.end)
-            .map_err(|error| EngineError::artifact(&path, error))?;
+            .map_err(|error| EngineError::artifact(path, error))?;
         let mut source_of = HashMap::new();
         if startup.composite.has_objects() {
             let tables = parts
@@ -542,17 +545,12 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
                  the model uses {used}"
             );
         }
-        Ok::<_, EngineError>((table, config, source_of, profile.speculation))
-    })();
-    let (table, config, source_of, speculation) = match parsed {
-        Ok(parsed) => parsed,
-        Err(error) => return startup.fail(error),
-    };
+    let speculation = profile.speculation;
     let files: Vec<Arc<OwnedFile>> = iter::once(base.file)
         .chain(parts.into_iter().map(|part| part.file))
         .collect();
     // Every trellis object's `.segments`: a few bytes each, read and checked before the device is touched.
-    let objects: Vec<(String, u64, u64, Range<u64>, usize)> = table
+    let objects: Vec<SegmentRegion> = table
         .entries()
         .iter()
         .filter(|entry| entry.format() == WeightFormat::Trellis && entry.layout() == WeightLayout::TrellisTile16V1)
@@ -574,7 +572,6 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
     let drafter = table
         .get(CONFIG_OBJECT)
         .map(|entry| (entry.range(), source_of.get(entry.name()).copied().unwrap_or(0)));
-    let readers = files.clone();
     let artifact = Artifact {
         files,
         source_of,
@@ -582,6 +579,21 @@ fn parse(startup: Startup, base: Indexed, parts: Vec<Indexed>) {
         config,
         speculation,
     };
+            Ok((artifact, objects, drafter))
+        },
+        |startup, _, (artifact, objects, drafter)| read_companions(startup, artifact, objects, drafter),
+    );
+}
+
+type SegmentRegion = (String, u64, u64, Range<u64>, usize);
+
+fn read_companions(
+    startup: Startup,
+    artifact: Artifact,
+    objects: Vec<SegmentRegion>,
+    drafter: Option<(Range<u64>, usize)>,
+) {
+    let readers = artifact.files.clone();
     if objects.is_empty() && drafter.is_none() {
         return plan(startup, artifact, HashMap::new());
     }
@@ -1105,20 +1117,18 @@ fn load(
     };
     let done = move |outcome: LoadOutcome| {
         // The last frame of the load lets go: the next step is a frame of its own.
-        startup.then(move |startup| {
-            assemble(
-                startup,
-                artifact,
-                plan,
-                ends,
-                ring,
-                (weights_claim, host_claim),
-                staging,
-                workspace,
-                sequences,
-                outcome,
-            )
-        });
+        assemble(
+            startup,
+            artifact,
+            plan,
+            ends,
+            ring,
+            (weights_claim, host_claim),
+            staging,
+            workspace,
+            sequences,
+            outcome,
+        );
     };
     loader::start(
         &core, files, file_of, names, pieces, chains, arena, host_arena, loans, done,
@@ -1142,35 +1152,17 @@ fn assemble(
     sequences: Vec<SequenceState>,
     outcome: LoadOutcome,
 ) {
-    let LoadOutcome { arena, host, result } = outcome;
-    let stats = match result {
-        Ok(stats) => stats,
-        // Freeing the arena waits for the device: it is a task of the engine's pool.
-        Err(error) => {
-            return startup.then(move |startup| {
-                drop((arena, host, staging));
-                drop((workspace, sequences, claims));
-                startup.fail(error);
-            });
-        }
-    };
-    let Some(arena) = arena else {
-        return startup.fail(EngineError::Runtime(
-            "the weight upload arena was quarantined".to_string(),
-        ));
-    };
-    let core = Arc::clone(&startup.core);
-    let layers = artifact.config.num_hidden_layers;
-    let weights = match tensors(&plan, &arena, host.as_ref(), &ends, layers) {
-        Ok(weights) => weights,
-        Err(error) => {
-            return startup.then(move |startup| {
-                drop((arena, host, staging));
-                drop((workspace, sequences, claims));
-                startup.fail(error);
-            });
-        }
-    };
+    startup.stage(
+        Some((artifact, plan, ends, ring, claims, staging, workspace, sequences, outcome)),
+        |startup, inputs| {
+            let (artifact, plan, ends, ring, claims, staging, workspace, sequences, outcome) = inputs.take()
+                .ok_or_else(|| EngineError::Runtime("the dense startup's uploaded weights are missing".to_string()))?;
+            let LoadOutcome { arena, host, result } = outcome;
+            let stats = result?;
+            let arena = arena.ok_or_else(|| EngineError::Runtime("the weight upload arena was quarantined".to_string()))?;
+            let core = &startup.core;
+            let layers = artifact.config.num_hidden_layers;
+            let weights = tensors(&plan, &arena, host.as_ref(), &ends, layers)?;
     let objects = plan.on_device().count();
     let tiers = TierSummary::of(&plan);
     let host_backed_bytes = host_backed_bytes(&plan);
@@ -1202,7 +1194,7 @@ fn assemble(
     let begun = core.started;
     // The pool keeps what the load staged, up to `memory.pinned-buffer-pool` when that is stated; trimming frees
     // pinned memory, which waits for the device, so it is a frame of its own, after the load.
-    startup.then(move |startup| {
+    Ok(move |startup: Startup| {
         trim_pool(&startup.core);
         // The draft head's token ids come back to the host once, in this frame (the pool may allocate here): a drafted
         // token is a row of the head, and the verifier's tokens are the model's.
@@ -1300,7 +1292,10 @@ fn assemble(
                 tasks.offer(ready);
             }
         }
-    });
+    })
+        },
+        |startup, _, warm| startup.then(warm),
+    );
 }
 
 /// The last step of the startup: builds the generation over the model and sets the latch.

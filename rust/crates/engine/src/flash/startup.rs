@@ -190,13 +190,7 @@ impl FlashModel {
             let decided = before.unwrap_or_else(|close_engine| {
                 Release::decide(close_engine(Duration::ZERO), || self.cache_ended(Duration::ZERO))
             });
-            let decided = if matches!(decided, Release::Free)
-                && self.held.cache.as_deref().is_some_and(|cache| !cache.writes_retired())
-            {
-                Release::Keep("the device did not confirm every expert write")
-            } else {
-                decided
-            };
+            let decided = decided.after_teardown(|| self.held.cache.as_deref().is_none_or(ExpertCache::writes_retired));
             conclude(decided, allocated, self, FlashModel::release, mem::forget)
         });
         counted(&result, &teardown.device_bytes, allocated);
@@ -250,6 +244,14 @@ impl Release {
             return Release::Keep("the expert cache did not end its loads");
         }
         Release::Free
+    }
+
+    fn after_teardown(self, expert_writes_retired: impl FnOnce() -> bool) -> Release {
+        if matches!(self, Release::Free) && !expert_writes_retired() {
+            Release::Keep("the device did not confirm every expert write")
+        } else {
+            self
+        }
     }
 }
 
@@ -464,63 +466,73 @@ fn index(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, ranges: V
 
 /// The header and the footer are in `read`: checks the family, then reads what they locate.
 fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Vec<Vec<u8>>) {
-    let located = (|| {
-        let [header_bytes, footer_bytes] = read.as_slice() else {
-            return Err(EngineError::Runtime(
-                "the header and footer reads came back short".to_string(),
-            ));
-        };
-        let head: [u8; DETECT_BYTES] = header_bytes
-            .get(..DETECT_BYTES)
-            .and_then(|head| head.try_into().ok())
-            .ok_or_else(|| EngineError::Runtime("the header read returned too few bytes".to_string()))?;
-        if family_of(&head)? != ModelFamily::FlashNextV3 {
-            return Err(EngineError::Runtime(
-                "the artifact is a dense model, not a Flash-Next one".to_string(),
-            ));
-        }
-        let header_bytes: [u8; FLASH_HEADER_BYTES] = header_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| EngineError::Runtime("the header read returned the wrong number of bytes".to_string()))?;
-        let footer_bytes: [u8; FOOTER_BYTES] = footer_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| EngineError::Runtime("the footer read returned the wrong number of bytes".to_string()))?;
-        let failed = |error| EngineError::artifact(&path, error);
-        let header = FlashHeader::parse(&header_bytes).map_err(failed)?;
-        let footer = TokenizerFooter::parse(&footer_bytes).map_err(failed)?;
-        let plan = ReadPlan::for_flash(&header, length, footer.as_ref()).map_err(failed)?;
-        content_end(length, footer.as_ref()).map_err(failed)?;
-        let ranges: Vec<(Range<u64>, &'static str)> = plan
-            .reads()
-            .iter()
-            .zip(["metadata", "tables", "tokenizer"])
-            .map(|(planned, what)| (planned.range.clone(), what))
-            .collect();
-        Ok((header, footer, ranges))
-    })();
-    let (header, footer, ranges) = match located {
-        Ok(located) => located,
-        Err(error) => return boot.fail(error),
-    };
-    let core = Arc::clone(&boot.core);
-    let (named, handle) = (path.clone(), Arc::clone(&file));
-    let regions: Reads = Box::new(move |read| match read {
-        Ok(read) => {
-            let opened = parse(&named, header, footer, read).map(|artifact| Opened {
-                file: handle,
-                length,
-                artifact: Arc::new(artifact),
-            });
-            match opened {
-                Ok(opened) => lanes(boot, opened),
-                Err(error) => boot.fail(error),
+    boot.stage(
+        (path, file, read),
+        move |_, (path, _, read)| {
+            let [header_bytes, footer_bytes] = read.as_slice() else {
+                return Err(EngineError::Runtime(
+                    "the header and footer reads came back short".to_string(),
+                ));
+            };
+            let head: [u8; DETECT_BYTES] = header_bytes
+                .get(..DETECT_BYTES)
+                .and_then(|head| head.try_into().ok())
+                .ok_or_else(|| EngineError::Runtime("the header read returned too few bytes".to_string()))?;
+            if family_of(&head)? != ModelFamily::FlashNextV3 {
+                return Err(EngineError::Runtime(
+                    "the artifact is a dense model, not a Flash-Next one".to_string(),
+                ));
             }
-        }
-        Err(error) => boot.fail(error),
-    });
-    read_all(&core, file, path, ranges, Vec::new(), regions);
+            let header_bytes: [u8; FLASH_HEADER_BYTES] = header_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| EngineError::Runtime("the header read returned the wrong number of bytes".to_string()))?;
+            let footer_bytes: [u8; FOOTER_BYTES] = footer_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| EngineError::Runtime("the footer read returned the wrong number of bytes".to_string()))?;
+            let failed = |error| EngineError::artifact(path, error);
+            let header = FlashHeader::parse(&header_bytes).map_err(failed)?;
+            let footer = TokenizerFooter::parse(&footer_bytes).map_err(failed)?;
+            let plan = ReadPlan::for_flash(&header, length, footer.as_ref()).map_err(failed)?;
+            content_end(length, footer.as_ref()).map_err(failed)?;
+            let ranges: Vec<(Range<u64>, &'static str)> = plan
+                .reads()
+                .iter()
+                .zip(["metadata", "tables", "tokenizer"])
+                .map(|(planned, what)| (planned.range.clone(), what))
+                .collect();
+            Ok((header, footer, ranges))
+        },
+        move |boot, (path, file, _), (header, footer, ranges)| {
+            let core = Arc::clone(&boot.core);
+            let named = path.clone();
+            let handle = Arc::clone(&file);
+            let regions: Reads = Box::new(move |read| match read {
+                Ok(read) => boot.stage(
+                    Some(read),
+                    move |_, read| {
+                        let read = read.take().ok_or_else(|| {
+                            EngineError::Runtime("the Flash artifact regions are missing".to_string())
+                        })?;
+                        parse(&named, header, footer, read)
+                    },
+                    move |boot, _, artifact| {
+                        lanes(
+                            boot,
+                            Opened {
+                                file: handle,
+                                length,
+                                artifact: Arc::new(artifact),
+                            },
+                        )
+                    },
+                ),
+                Err(error) => boot.fail(error),
+            });
+            read_all(&core, file, path, ranges, Vec::new(), regions);
+        },
+    );
 }
 
 /// Step 2: the artifact from the regions read: metadata, tables and (when the file has one) the tokenizer.
@@ -884,16 +896,14 @@ fn load(boot: Boot, planned: Planned, memory: Memory) {
     let chains = ring.depth;
     let done = move |outcome: LoadOutcome| {
         // The last frame of the load lets go: the next step is a frame of its own.
-        boot.then(move |boot| {
-            let kept = Kept {
-                expert_memory,
-                staging,
-                staging_claim,
-                pool,
-                claims,
-            };
-            assemble(boot, planned, kept, outcome);
-        });
+        let kept = Kept {
+            expert_memory,
+            staging,
+            staging_claim,
+            pool,
+            claims,
+        };
+        assemble(boot, planned, kept, outcome);
     };
     loader::start(&core, files, file_of, names, pieces, chains, arena, host, loans, done);
 }
@@ -909,29 +919,22 @@ struct Kept {
 
 /// Step 6: resolves the fixed weights by address.
 fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
-    let LoadOutcome { arena, host, result } = outcome;
-    if let Err(error) = result {
-        // Freeing the arena waits for the device: it is a task of the engine's pool.
-        return boot.then(move |boot| {
-            drop((arena, host, kept));
-            boot.fail(error);
-        });
-    }
-    let Some(arena) = arena else {
-        return boot.fail(EngineError::Runtime(
-            "the weight upload arena was quarantined".to_string(),
-        ));
-    };
-    let resolved = (|| {
-        let host_base = match &host {
-            // SAFETY: the arena is alive, and the model holds it until it is freed.
-            Some(host) => Some(unsafe { host.device_address() }?),
-            None => None,
-        };
-        planned.layout.resolve(arena.ptr(), host_base).map_err(flash_failed)
-    })();
-    match resolved {
-        Ok(weights) => {
+    boot.stage(
+        Some((planned, kept, outcome)),
+        |_, inputs| {
+            let (planned, kept, outcome) = inputs
+                .take()
+                .ok_or_else(|| EngineError::Runtime("the Flash startup's uploaded weights are missing".to_string()))?;
+            let LoadOutcome { arena, host, result } = outcome;
+            result?;
+            let arena =
+                arena.ok_or_else(|| EngineError::Runtime("the weight upload arena was quarantined".to_string()))?;
+            let host_base = match &host {
+                // SAFETY: the arena is alive, and the model holds it until it is freed.
+                Some(host) => Some(unsafe { host.device_address() }?),
+                None => None,
+            };
+            let weights = planned.layout.resolve(arena.ptr(), host_base).map_err(flash_failed)?;
             let held = Held {
                 cache: None,
                 expert_memory: kept.expert_memory,
@@ -945,13 +948,10 @@ fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
                 staging_claim: kept.staging_claim,
                 pool: kept.pool,
             };
-            boot.then(move |boot| pad(boot, planned, weights, held, rest));
-        }
-        Err(error) => boot.then(move |boot| {
-            drop((arena, host, kept));
-            boot.fail(error);
-        }),
-    }
+            Ok((planned, weights, held, rest))
+        },
+        |boot, _, (planned, weights, held, rest)| boot.then(move |boot| pad(boot, planned, weights, held, rest)),
+    );
 }
 
 /// What the cache is still to be built from.

@@ -22,6 +22,7 @@ use std::iter::once;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use euhedral_core::frames::FrameBox;
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_io::{AsyncIo, Continuation, IoDoneOwned, ReadOptions, Refused};
 
@@ -418,18 +419,49 @@ fn submit(shared: &Arc<Shared>, job: PartJob) {
         pending: true,
         missing: true,
     };
-    let then: Continuation<IoDoneOwned<WritePart>> = Box::new(move |done| {
-        let end = PartEnd {
+    let callback = PartCallback {
+        end: PartEnd {
             index,
             offset,
             len,
             direct,
             wanted,
             copy,
-        };
+        },
+        arrival,
+    };
+    let then: Continuation<IoDoneOwned<WritePart>> = Box::new(move |done| callback.into_frame(done));
+    if let Err(error) = shared.port.start(offset, direct, memory, then) {
+        // Nothing started: the memory and the frame are gone, unrun.
+        let error = shared.read_error(&error);
+        shared.fail(error);
+        // The rejected offer dropped its callback before returning. Its missing memory is accounted for by the error.
+        shared.missing_callbacks.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A part's place in its record, carried to the frame that ends it.
+struct PartEnd {
+    index: usize,
+    offset: u64,
+    len: usize,
+    direct: bool,
+    wanted: usize,
+    copy: Option<WritePart>,
+}
+
+/// Holds the part's staging writer ahead of the arrival guard, so cancellation releases it before reporting.
+struct PartCallback {
+    end: PartEnd,
+    arrival: PartArrival,
+}
+
+impl PartCallback {
+    fn into_frame(self, done: IoDoneOwned<WritePart>) -> FrameBox {
+        let Self { end, arrival } = self;
         transition(
             Kind::ExpertRead,
-            index,
+            end.index,
             (arrival, Some((end, done))),
             |(arrival, part)| part.take().and_then(|(end, done)| arrived(&arrival.shared, end, done)),
             move |(mut arrival, part), retry| {
@@ -452,24 +484,7 @@ fn submit(shared: &Arc<Shared>, job: PartJob) {
             },
         )
         .into_box()
-    });
-    if let Err(error) = shared.port.start(offset, direct, memory, then) {
-        // Nothing started: the memory and the frame are gone, unrun.
-        let error = shared.read_error(&error);
-        shared.fail(error);
-        // The rejected offer dropped its callback before returning. Its missing memory is accounted for by the error.
-        shared.missing_callbacks.fetch_sub(1, Ordering::AcqRel);
     }
-}
-
-/// A part's place in its record, carried to the frame that ends it.
-struct PartEnd {
-    index: usize,
-    offset: u64,
-    len: usize,
-    direct: bool,
-    wanted: usize,
-    copy: Option<WritePart>,
 }
 
 /// Check and copy a part, or return the read that should replace a rejected direct read.

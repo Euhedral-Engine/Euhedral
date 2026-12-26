@@ -695,6 +695,7 @@ impl Owner {
         self.reads = self.reads.saturating_sub(1);
         self.changed(Cause::Reads);
         let id = end.id;
+        let lost_in_tier = matches!(&end.settle, Some(TierSettle::Lost(_)));
         if let Some(settle) = end.settle {
             self.settle_of(id, settle);
         }
@@ -722,8 +723,12 @@ impl Owner {
             ReadOutcome::Lost => {
                 let staging = load.staging.index();
                 let failure = self.failure(id, "the read's memory was lost");
-                self.finish_load(id, None, Outcome::Failed(failure), Keep::Staging);
-                self.lost_slot(staging);
+                if lost_in_tier {
+                    self.end_load(id, None, Outcome::Failed(failure));
+                } else {
+                    self.finish_load(id, None, Outcome::Failed(failure), Keep::Staging);
+                    self.lost_slot(staging);
+                }
             }
         }
     }
@@ -1032,6 +1037,7 @@ fn copy_frame(copier: Arc<dyn CopyLane>, frames: Arc<dyn Frames>, owner: Arc<Inb
                 copier.when_room(again);
             }
             Some(Err(SubmitFailure::Refused(why))) => {
+                drop(job);
                 copy.writes.fetch_sub(1, Ordering::AcqRel);
                 owner.post(Message::Submitted {
                     id,

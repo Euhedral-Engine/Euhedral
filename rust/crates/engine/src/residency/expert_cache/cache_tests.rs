@@ -723,7 +723,13 @@ fn a_copy_the_lane_refuses_fails_the_request_with_the_experts_name_and_gives_its
     });
     locked(&rig.lane.state).refuse = true;
     let (told, _) = rig.fetch(5);
-    rig.settle();
+    let (next, _) = rig.fetch(5);
+    assert!(!next.is_told());
+    rig.port.release_all();
+    rig.poll();
+    rig.lane.run_offered();
+    locked(&rig.lane.state).refuse = false;
+    rig.poll();
     match told.failure() {
         CacheError::Transfer { bank, expert, why } => {
             assert_eq!((bank.as_str(), expert), ("experts", 5));
@@ -731,8 +737,12 @@ fn a_copy_the_lane_refuses_fails_the_request_with_the_experts_name_and_gives_its
         }
         other => panic!("expected a transfer failure, got {other:?}"),
     }
-    locked(&rig.lane.state).refuse = false;
-    drop(rig.lease(5));
+    assert!(
+        rig.port.held() > 0,
+        "the queued retry was able to take the staging slot"
+    );
+    rig.settle();
+    drop(next.lease());
 }
 
 #[test]
