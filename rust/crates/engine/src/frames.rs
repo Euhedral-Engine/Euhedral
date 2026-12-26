@@ -4,10 +4,14 @@
 //! mutates. Frames with one id hash are ordered: they run in the order they were offered, on one CPU. Frames of
 //! different chains differ in their hash, so the chains spread over the CPUs.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use euhedral_core::frames::{FrameHeader, TypedFrame};
 use euhedral_hashing::hasher_api;
 
 use crate::tasks::EngineTask;
+
+static NEXT_TASK_SEED: AtomicU64 = AtomicU64::new(0);
 
 /// What a frame of this engine does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +97,13 @@ where
     R: Send + 'static,
 {
     TypedFrame::new(
-        FrameHeader::new(id_hash(kind, chain)),
+        unordered_header(id_hash(kind, chain)),
         EngineTask::transition(state, body, settle),
     )
+}
+
+pub(crate) fn unordered_header(id: u64) -> FrameHeader {
+    let mut header = FrameHeader::new(id);
+    header.randomize_hash(NEXT_TASK_SEED.fetch_add(1, Ordering::Relaxed));
+    header
 }

@@ -14,7 +14,7 @@ use euhedral_data_structures::sync::Callback;
 use euhedral_graph::{Clock, Deferrable, LanePool, Marker, Wait, WorkPool, WorkPoolError, WorkPoolSpec};
 
 use crate::context::DeviceContext;
-use crate::frames::{Kind, Task, step, unordered_step};
+use crate::frames::{Kind, Task, step, unordered_header, unordered_step};
 
 /// What a task calls once: `true` when it ran on a worker, `false` when it never did.
 type Work = Box<dyn FnMut(bool) + Send>;
@@ -191,7 +191,7 @@ impl Tasks {
         let health = Arc::clone(&poisoned);
         let spec = WorkPoolSpec::new(partitions, lanes, Clock::wall(), |_recycler| {
             FrameFactory::new(
-                |id, context| TypedFrame::new(FrameHeader::new(id), EngineTask::empty(context)),
+                |id, context| TypedFrame::new(unordered_header(id), EngineTask::empty(context)),
                 |context, frame| frame.context = context,
             )
         })
