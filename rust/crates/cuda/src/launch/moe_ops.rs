@@ -80,6 +80,14 @@ impl ExpertGeometry {
         self.inter
     }
 
+    pub fn gate_up_offset(&self) -> u64 {
+        u64::from(self.gate_up_offset)
+    }
+
+    pub fn down_offset(&self) -> u64 {
+        u64::from(self.down_offset)
+    }
+
     /// The bytes of `act` for `pairs` pairs, which is where `weighted` starts (`ExpertOps.Scratch`).
     pub fn weighted_offset(&self, pairs: u32) -> u64 {
         (2 * u64::from(pairs) * u64::from(self.inter)).next_multiple_of(EXPERT_ALIGNMENT)
@@ -377,6 +385,21 @@ pub fn calibrated_expert_scratch_bytes(rows: u32, geometry: ExpertGeometry) -> R
     Ok(bytes)
 }
 
+/// Refuses checkpoint calibration outside the range of the block quantizer.
+pub fn check_calibrated_scales(gate_up_input_scale: f32, down_input_scale: f32) -> Result<(), FlashError> {
+    for (name, scale) in [("gate_up", gate_up_input_scale), ("down", down_input_scale)] {
+        // The least positive E4M3 scale is 1/512. Keep its product normal
+        // even when the approximate global reciprocal rounds down.
+        if scale < 1024.0 * f32::MIN_POSITIVE || !(1.0 / scale).is_normal() {
+            return Err(FlashError::refused(
+                CALIBRATED_OP,
+                format!("{name} input scale {scale} must be positive and keep calibrated reciprocals normal"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Builds four launches for contiguous, finite BF16 rows of a single expert. Queue them in order on one lane. The weights are
 /// complete row-split-k128-v1 tensors, with gate rows followed by up rows in `gate_up`.
 /// Input and SwiGLU each use their projection's own checkpoint activation scale.
@@ -400,16 +423,7 @@ pub fn calibrated_expert(
         2,
         &[("input", input), ("output", output), ("scratch", scratch)],
     )?;
-    for (name, scale) in [("gate_up", gate_up_input_scale), ("down", down_input_scale)] {
-        // The least positive E4M3 scale is 1/512. Keep its product normal
-        // even when the approximate global reciprocal rounds down.
-        if scale < 1024.0 * f32::MIN_POSITIVE || !(1.0 / scale).is_normal() {
-            return Err(FlashError::refused(
-                CALIBRATED_OP,
-                format!("{name} input scale {scale} must be positive and keep calibrated reciprocals normal"),
-            ));
-        }
-    }
+    check_calibrated_scales(gate_up_input_scale, down_input_scale)?;
     if scratch.get().checked_add(scratch_bytes).is_none() {
         return Err(FlashError::refused(
             CALIBRATED_OP,
@@ -466,4 +480,48 @@ pub fn calibrated_expert(
             down_input_scale,
         ),
     ])
+}
+
+/// Gathers the token rows named by the contiguous expert pair span.
+pub fn expert_gather(
+    pairs: DevicePtr,
+    input: DevicePtr,
+    gathered: DevicePtr,
+    rows: u32,
+    geometry: ExpertGeometry,
+) -> Result<Launch, FlashError> {
+    const OP: &str = "expert gather";
+    calibrated_scratch_layout(rows, geometry)?;
+    aligned(OP, 4, &[("pairs", pairs)])?;
+    aligned(OP, 2, &[("input", input), ("gathered", gathered)])?;
+    Ok(Qwen4Kernel::ExpertGather.launch(
+        [rows, 1, 1],
+        [EXPERT_BLOCK, 1, 1],
+        KernelArguments::new()
+            .pointer(pairs)
+            .pointer(input)
+            .pointer(gathered)
+            .int32(geometry.hidden),
+    ))
+}
+
+/// Applies the routing weights of one expert pair span to its BF16 output rows.
+pub fn expert_weight(
+    pairs: DevicePtr,
+    output: DevicePtr,
+    rows: u32,
+    geometry: ExpertGeometry,
+) -> Result<Launch, FlashError> {
+    const OP: &str = "expert routing weight";
+    calibrated_scratch_layout(rows, geometry)?;
+    aligned(OP, 4, &[("pairs", pairs)])?;
+    aligned(OP, 2, &[("output", output)])?;
+    Ok(Qwen4Kernel::ExpertWeight.launch(
+        [rows, 1, 1],
+        [EXPERT_BLOCK, 1, 1],
+        KernelArguments::new()
+            .pointer(pairs)
+            .pointer(output)
+            .int32(geometry.hidden),
+    ))
 }

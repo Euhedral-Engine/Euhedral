@@ -247,3 +247,7 @@ fn a_quantum_whose_staging_does_not_fit_the_layer_fails_the_expert_stage_before_
     assert_eq!(host.word(0), 0);
     assert!(host.log.lines().is_empty());
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/flash/moe/calibrated.rs"]
+mod calibrated;

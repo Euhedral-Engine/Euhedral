@@ -149,3 +149,21 @@ fn a_size_that_overflows_is_none_not_a_wrapped_number() {
     config.sparse_attention_layers = u64::MAX;
     assert_eq!(SequenceState::new(&config).kv_bytes(1 << 20, KvFormat::Nvfp4), None);
 }
+
+#[test]
+fn the_calibrated_plan_reserves_gathered_bf16_rows_and_packed_scratch_for_each_pair() {
+    let uncalibrated = config();
+    let calibrated = FlashModelConfig {
+        calibrated_experts: true,
+        ..uncalibrated.clone()
+    };
+    let rows = 64;
+    let legacy = SequenceState::new(&uncalibrated).workspace_bytes(rows).unwrap();
+    let w4a4 = SequenceState::new(&calibrated).workspace_bytes(rows).unwrap();
+    let packed_width = calibrated.hidden_size.max(calibrated.expert_intermediate_size);
+    let bytes_per_pair = 2 * calibrated.hidden_size + packed_width / 2 + packed_width / 16;
+    assert_eq!(
+        w4a4 - legacy,
+        (64 + 16 + 1) * calibrated.experts_per_token * bytes_per_pair
+    );
+}

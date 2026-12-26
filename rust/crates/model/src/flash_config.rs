@@ -42,6 +42,7 @@ pub struct FlashModelConfig {
     pub num_experts: u64,
     pub experts_per_token: u64,
     pub expert_intermediate_size: u64,
+    pub calibrated_experts: bool,
     pub shared_expert_intermediate_size: u64,
     /// Parallel residual streams.
     pub hyper_connections: u64,
@@ -61,17 +62,6 @@ impl FlashModelConfig {
     ///
     /// [`check_supported`]: FlashModelConfig::check_supported
     pub fn from_flash(flash: &FlashConfig) -> Result<Self, PlanError> {
-        if flash.qwen4_moe.is_some() {
-            return Err(PlanError::Unsupported(
-                "qwen4_moe requires Qwen4 text execution".to_owned(),
-            ));
-        }
-        Self::from_flash_geometry(flash)
-    }
-
-    /// The checked text dimensions for internal planning and component binding.
-    /// Serving admission remains the responsibility of [`Self::from_flash`].
-    pub fn from_flash_geometry(flash: &FlashConfig) -> Result<Self, PlanError> {
         let sparse = flash
             .text
             .layer_types
@@ -99,6 +89,7 @@ impl FlashModelConfig {
             num_experts: wide(flash.moe.num_experts),
             experts_per_token: wide(flash.moe.experts_per_token),
             expert_intermediate_size: wide(flash.moe.intermediate_size),
+            calibrated_experts: flash.qwen4_moe.is_some(),
             shared_expert_intermediate_size: wide(flash.moe.shared_expert_intermediate_size),
             hyper_connections: wide(flash.hyper_connection.count),
         };
@@ -266,7 +257,16 @@ impl<'a> SequenceState<'a> {
             .experts_per_token
             .checked_mul(config.expert_intermediate_size.checked_mul(2)?.checked_add(hidden)?)?
             .checked_mul(2)?;
+        let calibrated = if config.calibrated_experts {
+            let k = hidden.max(config.expert_intermediate_size);
+            config
+                .experts_per_token
+                .checked_mul(hidden.checked_mul(2)?.checked_add(k / 2)?.checked_add(k / 16)?)?
+        } else {
+            0
+        };
         let experts = selected
+            .checked_add(calibrated)?
             .checked_add(config.num_experts.checked_mul(4)?)?
             .checked_add(config.experts_per_token.checked_mul(8)?)?;
         let per_token = stream

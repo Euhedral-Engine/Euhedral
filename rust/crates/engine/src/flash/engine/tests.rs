@@ -63,10 +63,10 @@ impl GenerationListener for Recorder {
     }
 }
 
-fn generate(engine: &FlashEngine, wanted: u32, stops: &[u32]) -> (Vec<u32>, GenerationOutcome) {
+fn generate(engine: &FlashEngine, prompt: &[u32], wanted: u32, stops: &[u32]) -> (Vec<u32>, GenerationOutcome) {
     let done = Handoff::new();
     let request = GenerationRequest {
-        prompt: PROMPT.to_vec(),
+        prompt: prompt.to_vec(),
         max_tokens: wanted,
         stop_tokens: stops.to_vec(),
         speculation: Speculation::Off,
@@ -106,9 +106,9 @@ fn fp8_cache_serves_the_same_short_prompt_twice() {
     assert_eq!(model.plan.kv_format, KvFormat::Fp8);
     println!("device plan: {:?}", model.plan.device);
     let engine = FlashEngine::new(&model).expect("the sequence is allocated");
-    let (first, outcome) = generate(&engine, 16, &STOP);
+    let (first, outcome) = generate(&engine, &PROMPT, 16, &STOP);
     println!("first: {first:?} {:?} in {:?}", outcome.reason, outcome.elapsed);
-    let (second, _) = generate(&engine, 16, &STOP);
+    let (second, _) = generate(&engine, &PROMPT, 16, &STOP);
     println!("second: {second:?}");
     // A stop token ends the run at its first sighting, and is the last token reported.
     let stop = first[first.len() / 2];
@@ -116,7 +116,7 @@ fn fp8_cache_serves_the_same_short_prompt_twice() {
         .iter()
         .position(|token| *token == stop)
         .expect("the token is in the run");
-    let (stopped, outcome) = generate(&engine, 16, &[stop]);
+    let (stopped, outcome) = generate(&engine, &PROMPT, 16, &[stop]);
     assert_eq!(outcome.reason, FinishReason::Stop, "{stopped:?}");
     assert_eq!(stopped, first[..=at], "the run did not end at the stop token");
     assert!(!first.is_empty(), "no token was generated");
@@ -125,3 +125,7 @@ fn fp8_cache_serves_the_same_short_prompt_twice() {
     assert!(engine.close(Duration::from_secs(60)), "the engine kept its sequence");
     model.shutdown(owner, true);
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/flash/qwen4_text.rs"]
+mod qwen4_text;

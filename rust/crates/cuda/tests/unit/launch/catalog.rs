@@ -221,6 +221,8 @@ fn the_qwen4_table_entries_are_the_native_table_in_order() {
         "calibrated_gate_up_swiglu",
         "calibrated_down",
         "ngram_expand_fp8",
+        "expert_gather_bf16",
+        "expert_weight_bf16",
     ];
     let table: Vec<String> = qwen4_table().iter().map(|kernel| kernel.name.to_string()).collect();
     let expected: Vec<String> = names.iter().map(|name| format!("euhedral_q4_{name}")).collect();

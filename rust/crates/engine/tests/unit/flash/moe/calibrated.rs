@@ -1,0 +1,65 @@
+use super::*;
+use crate::flash::moe::testing::{at, shape, weights};
+use euhedral_inference_cuda::shapes::Launch;
+use euhedral_inference_model::flash::buffers::{FlashRegions, StreamShape};
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
+
+fn calibrated_layer() -> MoeLayer {
+    let shape = shape()
+        .with_calibrated_experts([0.125f32.to_bits(), 0.25f32.to_bits()])
+        .unwrap();
+    let device = Nvfp4Device::with_native_route(false, 8);
+    let weights = weights(false);
+    let sizes = MoeLayer::scratch_sizes(&shape, &weights, &device);
+    let regions = FlashRegions::over(at(0x1000_0000), 4, StreamShape::new(128, 2).unwrap(), sizes).unwrap();
+    MoeLayer::new(3, 5, shape, weights, regions, device, Arc::new(Source::default())).unwrap()
+}
+
+#[test]
+fn a_calibrated_stage_uses_its_pair_span_and_fences_the_record_lease() {
+    let stage = MoeExpert::new(Arc::new(calibrated_layer()), 2);
+    let (lanes, _) = FakeTimeline::pool(&["lane"]);
+    let harness = StageHarness::new(lanes).on_lane(LaneId(0)).unwrap();
+    let log = Log::default();
+    let plan = block();
+    assert_eq!(plan.expert_pairs(0), Some((0, 2)));
+    assert_eq!(plan.expert_pairs(1), Some((2, 1)));
+    assert_eq!(plan.expert_pairs(2), Some((3, 3)));
+    plan.hold(2, Lease::boxed(0xa000, Some(marker(3)), &log));
+    let host = Host::new(plan).answering(Ok(Submitted::marker(marker(9))));
+    assert!(harness.run(&stage as &dyn Stage<Host>, &host).result.is_ok());
+    assert_eq!((host.word(4), host.word(5)), (0, 0));
+    assert_eq!(
+        host.log.lines(),
+        ["queue Calibrated { record: DevicePtr(40960), first_pair: 3, rows: 3, pairs: 6 } after [3]"]
+    );
+    assert_eq!(log.lines(), ["fence 0xa000 behind 9", "close 0xa000"]);
+}
+
+#[test]
+fn calibrated_experts_share_the_descriptor_and_keep_their_device_rows_disjoint() {
+    let layer = calibrated_layer();
+    let first = layer.calibrated_launches(at(0xa000), 0, 2, 6).unwrap();
+    let second = layer.calibrated_launches(at(0xc000), 2, 4, 6).unwrap();
+    assert_eq!(
+        first.map(|launch| launch.symbol),
+        [
+            "euhedral_q4_expert_gather_bf16",
+            "euhedral_q4_calibrated_quantize",
+            "euhedral_q4_calibrated_gate_up_swiglu",
+            "euhedral_q4_calibrated_quantize",
+            "euhedral_q4_calibrated_down",
+            "euhedral_q4_expert_weight_bf16",
+        ]
+    );
+    let argument = |launch: &Launch, index| launch.args.arguments().words()[index];
+    assert_eq!(argument(&second[0], 0) - argument(&first[0], 0), 2 * 8);
+    assert_eq!(argument(&second[0], 2) - argument(&first[0], 2), 2 * 128 * 2);
+    assert_eq!(argument(&second[1], 1) - argument(&first[1], 1), 2 * (72 + 128 * 2));
+    assert_eq!(argument(&second[5], 1) - argument(&first[5], 1), 2 * 128 * 2);
+    assert_eq!(argument(&second[2], 1), 0xc000);
+    assert_eq!(argument(&second[4], 1), 0xd000);
+    assert!(layer.calibrated_launches(at(0xc000), 3, 4, 6).is_err());
+    assert!(layer.calibrated_launches(at(0xc000), 0, 1, 9).is_err());
+    assert!(layer.calibrated_launches(at(u64::MAX - 255), 0, 1, 6).is_err());
+}

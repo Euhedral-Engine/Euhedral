@@ -342,9 +342,6 @@ impl Blueprint {
         source: &Arc<dyn ExpertSource>,
     ) -> Result<FlashStages, FlashError> {
         let config = &self.config;
-        if config.qwen4_moe.is_some() {
-            return Err(FlashError::refused(OP, "qwen4_moe requires calibrated routed experts"));
-        }
         let hidden = config.text.hidden_size;
         let vocabulary = config.text.vocab_size;
         let embed = Arc::new(EmbedStreams::new(self.embedding, vocabulary, self.streams, regions)?);
@@ -553,14 +550,28 @@ fn layer_moe(inputs: &Ingredients<'_>, layer: u32) -> Result<LayerMoe, FlashErro
         shared_down_padded: padded,
         shared_expert_gate: inputs.weights.weight(&format!("{prefix}shared_expert_gate"))?,
     };
+    let scale_bits = inputs
+        .config
+        .qwen4_moe
+        .as_ref()
+        .map(|storage| {
+            storage
+                .activation_scale_bits
+                .get(layer as usize)
+                .copied()
+                .ok_or_else(|| FlashError::refused(OP, format!("missing calibration for expert bank {name}")))
+        })
+        .transpose()?;
     let moe = &inputs.config.moe;
     let mut shapes = Vec::new();
     for bucket in inputs.buckets.sizes() {
         let layout = DescriptorLayout::new(moe.num_experts, moe.experts_per_token, bucket)?;
-        shapes.push((
-            bucket,
-            MoeShape::new(layout, geometry, moe.shared_expert_intermediate_size)?,
-        ));
+        let shape = MoeShape::new(layout, geometry, moe.shared_expert_intermediate_size)?;
+        let shape = match scale_bits {
+            Some(bits) => shape.with_calibrated_experts(bits)?,
+            None => shape,
+        };
+        shapes.push((bucket, shape));
     }
     let bank = u32::try_from(bank).map_err(|_| FlashError::refused(OP, format!("bank {bank}")))?;
     Ok(LayerMoe { bank, weights, shapes })

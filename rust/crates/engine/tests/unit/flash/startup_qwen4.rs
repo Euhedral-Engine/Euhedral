@@ -40,13 +40,8 @@ fn the_exported_qwen4_artifact_binds_fixed_projections_and_file_backed_fp8_ple()
         .unwrap(),
     );
     let config = artifact.config();
-    assert!(
-        FlashModelConfig::from_flash(config)
-            .unwrap_err()
-            .to_string()
-            .contains("requires Qwen4 text execution")
-    );
-    let dimensions = FlashModelConfig::from_flash_geometry(config).unwrap();
+    let dimensions = FlashModelConfig::from_flash(config).unwrap();
+    assert!(dimensions.calibrated_experts);
     let host = HostBudget::stated(12 << 30);
     let plan = plan_flash(
         &dimensions,

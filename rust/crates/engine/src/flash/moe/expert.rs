@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use euhedral_graph::{Stage, StageCx, StageError, Submitted, Timeline};
+use euhedral_inference_cuda::DevicePtr;
 
 use super::block::BlockPlan;
 use super::host::{MoeHost, MoeWork};
@@ -105,22 +106,34 @@ impl<Q: MoeHost> Stage<Q> for MoeExpert {
             ))
         })?;
         quantum.check_staging(self.layer.shape().layout())?;
-        // The slot's words are the kernels' only view of the expert's address, so they are written before the copy that
-        // carries them; writing them again on a retry changes nothing.
-        for (word, value) in self
-            .layer
-            .shape()
-            .layout()
-            .slot_words(self.index, lease.device_address())
-        {
-            quantum.put_word(word, value);
-        }
         settle(plan, self.index, lease, |lease| {
-            let work = MoeWork::Expert {
-                index: self.index,
-                first_item,
-                item_count,
-                pairs: plan.pairs(),
+            let work = if self.layer.shape().has_calibrated_experts() {
+                let (first_pair, rows) = plan
+                    .expert_pairs(self.index)
+                    .ok_or_else(|| fatal(format!("the plan has no pair span for expert slot {}", self.index)))?;
+                // SAFETY: the lease owns this device slot until the submission is fenced or retired.
+                let record = unsafe { DevicePtr::from_raw(lease.device_address()) };
+                MoeWork::Calibrated {
+                    record,
+                    first_pair,
+                    rows,
+                    pairs: plan.pairs(),
+                }
+            } else {
+                for (word, value) in self
+                    .layer
+                    .shape()
+                    .layout()
+                    .slot_words(self.index, lease.device_address())
+                {
+                    quantum.put_word(word, value);
+                }
+                MoeWork::Expert {
+                    index: self.index,
+                    first_item,
+                    item_count,
+                    pairs: plan.pairs(),
+                }
             };
             quantum.queue(cx, &self.layer, &lease.ready().into_iter().collect::<Vec<_>>(), work)
         })

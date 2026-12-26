@@ -483,7 +483,7 @@ fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Ve
                 .get(..DETECT_BYTES)
                 .and_then(|head| head.try_into().ok())
                 .ok_or_else(|| EngineError::Runtime("the header read returned too few bytes".to_string()))?;
-            if family_of(&head)? != ModelFamily::FlashNextV3 {
+            if family_of(&head)? == ModelFamily::DenseV2 {
                 return Err(EngineError::Runtime(
                     "the artifact is a dense model, not a Flash-Next one".to_string(),
                 ));

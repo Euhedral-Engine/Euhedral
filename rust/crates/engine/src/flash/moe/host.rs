@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use euhedral_graph::{Marker, StageCx, StageError, Submitted, Timeline};
-use euhedral_inference_cuda::KernelOps;
+use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
 use super::block::BlockPlan;
 use super::layer::MoeLayer;
@@ -27,6 +27,13 @@ pub enum MoeWork {
         index: u32,
         first_item: u32,
         item_count: u32,
+        pairs: u32,
+    },
+    /// One calibrated expert over a contiguous sorted pair span.
+    Calibrated {
+        record: DevicePtr,
+        first_pair: u32,
+        rows: u32,
         pairs: u32,
     },
     /// The copy of the whole description to the device.
@@ -113,6 +120,19 @@ impl Launch<FlashQuantum> for Queued<'_> {
                     Op::Launch(gate_up),
                     Op::Launch(down),
                 ];
+                queue_all(&ops, kernels)
+            }
+            MoeWork::Calibrated {
+                record,
+                first_pair,
+                rows,
+                pairs,
+            } => {
+                let ops = self
+                    .layer
+                    .calibrated_launches(record, first_pair, rows, pairs)
+                    .map_err(fatal)?
+                    .map(Op::Launch);
                 queue_all(&ops, kernels)
             }
             MoeWork::Description => Op::Upload {

@@ -309,3 +309,22 @@ extern "C" __global__ __launch_bounds__(256) void euhedral_q4_expert_combine_bf1
         result[i] = (unsigned int)q4::bfr(total[2 * i]) | ((unsigned int)q4::bfr(total[2 * i + 1]) << 16);
     *destination = make_uint4(result[0], result[1], result[2], result[3]);
 }
+
+// Copies token rows into the contiguous BF16 input for one expert's pair span.
+extern "C" __global__ __launch_bounds__(128) void euhedral_q4_expert_gather_bf16(
+        const q4::ExpertPair* pairs, const unsigned short* input, unsigned short* gathered,
+        unsigned int hidden) {
+    const unsigned long long source = (unsigned long long)pairs[blockIdx.x].token * hidden;
+    const unsigned long long destination = (unsigned long long)blockIdx.x * hidden;
+    for (unsigned int column = threadIdx.x; column < hidden; column += blockDim.x)
+        gathered[destination + column] = input[source + column];
+}
+
+// Applies the routing weight to a BF16 down row in its existing pair slot.
+extern "C" __global__ __launch_bounds__(128) void euhedral_q4_expert_weight_bf16(
+        const q4::ExpertPair* pairs, unsigned short* output, unsigned int hidden) {
+    const float weight = q4::bf((unsigned short)pairs[blockIdx.x].weight);
+    const unsigned long long row = (unsigned long long)blockIdx.x * hidden;
+    for (unsigned int column = threadIdx.x; column < hidden; column += blockDim.x)
+        output[row + column] = q4::bfr(q4::bf(output[row + column]) * weight);
+}
