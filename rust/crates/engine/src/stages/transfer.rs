@@ -313,7 +313,6 @@ impl DiskTier {
         let Some(copies) = &self.copies else {
             return;
         };
-        copies.writes.fetch_add(1, Ordering::AcqRel);
         let (tier, ledger) = (Arc::clone(self), Arc::clone(ledger));
         copies.tasks.after(
             marker,
@@ -406,19 +405,29 @@ impl fmt::Debug for DiskTransfer {
 }
 
 impl Launch for DiskTransfer {
-    fn launch(&self, _quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
-        let window = self
+    fn launch(&self, quantum: &DenseQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        let copies = self
             .tier
             .copies
             .as_ref()
-            .map(|copies| &copies.window)
             .ok_or_else(|| fatal(format!("{} has no disk window to be copied from", self.name)))?;
         let offset = usize::try_from(self.window_offset).map_err(fatal)?;
         let bytes = usize::try_from(self.bytes).map_err(fatal)?;
-        // SAFETY: the window holds the bytes (the stage's gate was released after the read arrived) and the reader does
-        // not read into the slot again until the copy's marker completion frees it; the plan orders the copy behind the
-        // last read of the staging slot and ahead of the next, so no other copy writes it meanwhile.
-        unsafe { kernels.copy_upload_to_device(self.destination, window, offset, bytes) }.map_err(fatal)
+        let ledger = self.admit(quantum.disk.as_ref())?;
+        copies.writes.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: the stage owns the window slot after its gate, and the staging dependency protects the destination.
+        // The ledger and write count retain both ends even if recording the submission's marker fails.
+        let submitted = unsafe { kernels.copy_upload_to_device(self.destination, &copies.window, offset, bytes) };
+        match submitted {
+            Ok(()) => {
+                ledger.submitted(self.use_index);
+                Ok(())
+            }
+            Err(error) => {
+                copies.writes.fetch_sub(1, Ordering::AcqRel);
+                Err(fatal(error))
+            }
+        }
     }
 }
 
