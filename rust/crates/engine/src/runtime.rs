@@ -43,6 +43,7 @@ use crate::prefix::PrefixCacheStats;
 use crate::quantum::body_fault::{BodyFault, Defect, HoldEvent, RunSnapshot, Sighting};
 use crate::residency::disk::DiskReader;
 use crate::residency::weights::Weights;
+use crate::stages::transfer::DiskTier;
 use crate::startup;
 use crate::state::SequenceState;
 use crate::summary;
@@ -961,27 +962,12 @@ impl RuntimeOwner {
             }
             Closing::Forced => close_forced(&runtime.generations, teardown.as_deref()),
         };
-        if !stopped {
-            // A quantum may still be in flight: nothing it uses is freed. The runtime is forgotten, not dropped, because
-            // dropping it frees the sequence's buffers, which waits for the device.
+        if let Err(error) = dense_release(stopped, runtime.weights().disk_tier().map(Arc::as_ref)) {
             if let Some(teardown) = &teardown {
                 teardown.log_leak();
             }
             mem::forget(runtime);
-            return Err(EngineError::Runtime(
-                "a generation or a read of the disk did not end: the device memory stays allocated until the process exits"
-                    .to_string(),
-            ));
-        }
-        if runtime.weights().disk_tier().is_some_and(|tier| !tier.writes_retired()) {
-            if let Some(teardown) = &teardown {
-                teardown.log_leak();
-            }
-            mem::forget(runtime);
-            return Err(EngineError::Runtime(
-                "a disk copy did not retire: its device staging memory stays allocated until the process exits"
-                    .to_string(),
-            ));
+            return Err(error);
         }
         match Arc::try_unwrap(runtime) {
             Ok(runtime) => {
@@ -1002,6 +988,21 @@ impl RuntimeOwner {
             }
         }
     }
+}
+
+pub(crate) fn dense_release(stopped: bool, disk: Option<&DiskTier>) -> Result<(), EngineError> {
+    if !stopped {
+        return Err(EngineError::Runtime(
+            "a generation or a read of the disk did not end: the device memory stays allocated until the process exits"
+                .to_string(),
+        ));
+    }
+    if disk.is_some_and(|tier| !tier.writes_retired()) {
+        return Err(EngineError::Runtime(
+            "a disk copy did not retire: its device staging memory stays allocated until the process exits".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// The requests of a runtime, as its owner's forced close sees them.
