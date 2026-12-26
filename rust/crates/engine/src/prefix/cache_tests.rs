@@ -1204,39 +1204,8 @@ fn order() -> (Order, Arc<AtomicUsize>) {
     (order, concluded)
 }
 
-#[test]
-fn a_split_job_leaves_its_place_with_the_last_group_alone() {
-    let rig = Rig::with(64, 1000);
-    let source = Device::new(FORMAT, 1024);
-    let _captured = rig.capture(&source, &tokens(0, 600), rig.cache.root(), 512, None);
-    let (order, concluded) = order();
-    let copy = order.register();
-    let behind = order.register();
-    let job = rig.next_job();
-    assert!(!job.has_place(), "a job is made without a place");
-    let job = job.in_place(copy);
-    assert!(job.has_place());
-    let mut groups = job.split();
-    let last = groups.len() - 1;
-    assert!(last > 0);
-    for group in &mut groups[..last] {
-        assert!(group.take_place().is_none(), "a group before the last holds no place");
-    }
-    behind.complete(Retirement::Copy);
-    assert!(
-        concluded.load(Ordering::Acquire) == 0,
-        "the groups before the last did not pass the place"
-    );
-    groups[last]
-        .take_place()
-        .expect("the last group holds the place")
-        .complete(Retirement::Copy);
-    assert_eq!(
-        concluded.load(Ordering::Acquire),
-        2,
-        "the job and the one behind it concluded"
-    );
-}
+#[path = "../../tests/unit/prefix/copy_join.rs"]
+mod copy_join;
 
 #[test]
 fn a_job_dropped_without_running_passes_its_place() {
@@ -1246,10 +1215,11 @@ fn a_job_dropped_without_running_passes_its_place() {
     let (order, concluded) = order();
     let copy = order.register();
     let behind = order.register();
-    let groups = rig.next_job().in_place(copy).split();
+    let (groups, admission) = rig.next_job().in_place(copy).split_for_admission();
     behind.complete(Retirement::Copy);
     assert!(concluded.load(Ordering::Acquire) == 0);
     drop(groups);
+    drop(admission);
     assert_eq!(
         concluded.load(Ordering::Acquire),
         1,

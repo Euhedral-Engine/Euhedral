@@ -1,10 +1,10 @@
 //! The device side of the prefix cache's copy jobs: the stage graph that runs a [`CopyJob`] on a transfer lane, the
 //! pinned host arena the jobs address, and the addresses of a sequence's state they copy to and from.
 //!
-//! A job is one stage on one transfer lane: the whole job is one marked submission, whose copies are cut to at most the
-//! piece size, and the job ends (and tells the cache) when the lane reaches that marker. A sequence has a graph of its
-//! own, and each job starts behind the sink of the one before it.
+//! A job uses one transfer lane. Each group submits its pieces under one marker and the job reports after all groups
+//! retire. A sequence has a graph of its own, and each job starts behind the sink of the one before it.
 
+use std::fmt;
 use std::sync::Arc;
 
 use euhedral_graph::{
@@ -16,12 +16,12 @@ use euhedral_inference_cuda::{CudaError, CudaLibrary, DevicePtr, KernelOps, Pinn
 use euhedral_inference_settings::KvFormat;
 use euhedral_memory::Claim;
 
-use crate::prefix::copy::{CopyJob, Direction, Ended, HostArena, Resolve};
+use crate::prefix::copy::{CopyEnded, CopyJob, Direction, Ended, HostArena, Resolve};
 use crate::prefix::layout::Buffer;
 use crate::quantum::{StartError, Started, no_slot_readers};
 use crate::runtime::{Drains, GraphSeat};
 use crate::stages::attention::KvSource;
-use crate::stages::{LaneTable, Retirement, SequenceRefs, Unmarked, fatal, submit_on};
+use crate::stages::{LaneTable, SequenceRefs, Unmarked, fatal, submit_on};
 use euhedral_inference_model::config::{LayerKind, ModelConfig};
 
 /// The first number a copy job takes. A quantum's number counts up from 1, so the jobs' numbers, which count up from
@@ -230,9 +230,15 @@ impl Stage<CopyJob> for CopyStage {
 }
 
 /// Runs the copy jobs of one sequence.
-#[derive(Debug)]
 pub struct Copier {
     graph: Arc<StageGraph<CopyJob>>,
+    ended: CopyEnded,
+}
+
+impl fmt::Debug for Copier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Copier").finish_non_exhaustive()
+    }
 }
 
 impl Copier {
@@ -258,23 +264,18 @@ impl Copier {
             &seat.lattice,
             seat.partitions,
             move |mut job: CopyJob, outcome| {
-                let (serial, last) = (job.serial(), job.is_last());
                 job.finish(match outcome {
                     QuantumOutcome::Completed => Ended::Done,
                     QuantumOutcome::Failed { error, .. } => Ended::Failed(format!("the copy failed: {error:?}")),
                     QuantumOutcome::TimelineFailed { cause } => Ended::Failed(format!("the device failed: {cause}")),
                     QuantumOutcome::Killed => Ended::Cancelled,
                 });
-                // Whatever waited for the job's end (see the order) starts now, and the job concludes in its sequence's order.
-                if last {
-                    ended(serial);
-                    if let Some(place) = job.take_place() {
-                        place.complete(Retirement::Copy);
-                    }
-                }
             },
         )?;
-        Ok(Copier { graph })
+        Ok(Copier {
+            graph,
+            ended: Arc::from(ended),
+        })
     }
 
     /// The copy graph, to be drained by the teardown.
@@ -289,19 +290,21 @@ impl Copier {
     }
 
     /// Starts `job` behind each of `after`: its first group's stage waits on the device for their sinks. The job runs
-    /// in groups of at most the piece size, a frame each, each behind the one before; the last, which reports, is the
-    /// one returned.
+    /// in groups, one marked submission each. Returns the last submission as the device dependency; any group's
+    /// retirement can be the final arrival that reports the job's result.
     pub fn start(&self, job: CopyJob, after: &[&Started]) -> Result<Started, StartError> {
+        let (groups, admission) = job.split_for_admission();
         let mut last: Option<Started> = None;
-        for group in job.split() {
+        for group in groups {
             let started = match &last {
                 Some(previous) => self.start_group(group, &[previous])?,
                 None => self.start_group(group, after)?,
             };
             last = Some(started);
         }
-        // A job has at least one group.
-        last.ok_or(StartError::Closed)
+        let started = last.ok_or(StartError::Closed)?;
+        admission.started(Some(Arc::clone(&self.ended)));
+        Ok(started)
     }
 
     fn start_group(&self, group: CopyJob, after: &[&Started]) -> Result<Started, StartError> {

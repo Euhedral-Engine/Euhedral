@@ -14,9 +14,10 @@
 
 use std::fmt;
 use std::mem;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{Marker, Slot};
 use euhedral_inference_cuda::PinnedBuffer;
 use euhedral_inference_settings::KvFormat;
@@ -105,18 +106,94 @@ pub struct CopyJob {
     /// The sequence's buffers; each group lets go of them when it ends, before the cache is told, so that the answer finds
     /// the sequence at rest.
     buffers: Option<Arc<dyn Resolve>>,
-    ticket: u64,
-    report: Option<Arc<Address<PrefixCache>>>,
     group_bytes: u64,
     on_failure: Option<Arc<AtomicBool>>,
-    /// Whether this group is the job's last, which alone reports.
-    closing: bool,
-    /// The job's place in its sequence's order of conclusion, which the last group holds.
-    place: Option<Slot<Retirement>>,
-    /// Whether this group has been told how it ended.
+    report: Option<CopyReport>,
+    join: Option<Arc<CopyJoin>>,
+    last: bool,
     ended: bool,
-    /// Why a group of the job failed, once one did: the groups after it copy nothing and the last reports it.
-    failed: Arc<OnceLock<String>>,
+}
+
+pub(crate) type CopyEnded = Arc<dyn Fn(u64) + Send + Sync>;
+
+struct CopyReport {
+    serial: u64,
+    ticket: u64,
+    cache: Arc<Address<PrefixCache>>,
+    place: Option<Slot<Retirement>>,
+}
+
+impl CopyReport {
+    fn publish(self, ended: Ended, admitted: Option<&CopyEnded>) {
+        let Self {
+            serial,
+            ticket,
+            cache,
+            place,
+        } = self;
+        cache.post(Message::Done { ticket, ended });
+        if let Some(admitted) = admitted {
+            admitted(serial);
+            if let Some(place) = place {
+                place.complete(Retirement::Copy);
+            }
+        }
+    }
+}
+
+/// Every group settles its own buffers before the final settlement publishes the aggregate.
+struct CopyJoin {
+    remaining: AtomicUsize,
+    failed: OnceLock<Ended>,
+    on_failure: Option<Arc<AtomicBool>>,
+    report: ClaimCell<Option<CopyReport>>,
+    admitted: OnceLock<CopyEnded>,
+}
+
+impl CopyJoin {
+    fn record(&self, ended: Ended) {
+        if matches!(&ended, Ended::Failed(_))
+            && let Some(flag) = &self.on_failure
+        {
+            flag.store(true, Ordering::Release);
+        }
+        if ended != Ended::Done {
+            let _ = self.failed.set(ended);
+        }
+    }
+
+    fn settle(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        let report = self.report.try_claim().and_then(|mut report| report.take());
+        if let Some(report) = report {
+            report.publish(self.failed.get().cloned().unwrap_or(Ended::Done), self.admitted.get());
+        }
+    }
+}
+
+/// The final settlement belongs to the caller admitting the groups, so an early retirement cannot overtake its result.
+pub(crate) struct CopyAdmission(Option<Arc<CopyJoin>>);
+
+impl CopyAdmission {
+    pub(crate) fn started(mut self, ended: Option<CopyEnded>) {
+        if let Some(join) = self.0.take() {
+            if let Some(ended) = ended {
+                let _ = join.admitted.set(ended);
+            }
+            join.settle();
+        }
+    }
+}
+
+impl Drop for CopyAdmission {
+    fn drop(&mut self) {
+        if let Some(join) = self.0.take() {
+            join.record(Ended::Failed("the copy groups were not all admitted".to_string()));
+            join.settle();
+        }
+    }
 }
 
 impl CopyJob {
@@ -128,37 +205,41 @@ impl CopyJob {
             pieces,
             host: link.host,
             buffers: Some(link.buffers),
-            ticket: link.ticket,
-            report: Some(link.cache),
             group_bytes: link.group_bytes,
             on_failure: link.on_failure,
-            closing: true,
-            place: None,
+            report: Some(CopyReport {
+                serial,
+                ticket: link.ticket,
+                cache: link.cache,
+                place: None,
+            }),
+            join: None,
+            last: true,
             ended: false,
-            failed: Arc::new(OnceLock::new()),
         }
     }
 
-    /// The job with its place in its sequence's order of conclusion: the last group's frame completes it when the job
-    /// ends ([`CopyJob::take_place`]), and a job dropped without having run passes it.
+    /// Records the job's place in its sequence's order of conclusion.
     pub(crate) fn in_place(mut self, place: Slot<Retirement>) -> CopyJob {
-        self.place = Some(place);
+        if let Some(report) = &mut self.report {
+            report.place = Some(place);
+        }
         self
     }
 
     /// Whether the job has its place in its sequence's order of conclusion.
     pub(crate) fn has_place(&self) -> bool {
-        self.place.is_some()
+        self.report.as_ref().is_some_and(|report| report.place.is_some())
     }
 
-    /// The place of the job, if this group is the last and holds it.
-    pub(crate) fn take_place(&mut self) -> Option<Slot<Retirement>> {
-        self.place.take()
+    /// Cuts the job into submission groups that jointly publish one result after all groups settle.
+    pub fn split(self) -> Vec<CopyJob> {
+        let (groups, admission) = self.split_for_admission();
+        admission.started(None);
+        groups
     }
 
-    /// Cuts the job into the groups it runs in, one frame each, in order: each holds pieces of at most the group size
-    /// in all. Only the last reports to the cache, and it reports a failure of any group.
-    pub fn split(mut self) -> Vec<CopyJob> {
+    pub(crate) fn split_for_admission(mut self) -> (Vec<CopyJob>, CopyAdmission) {
         let mut groups: Vec<Vec<Piece>> = vec![Vec::new()];
         let mut held = 0u64;
         for piece in mem::take(&mut self.pieces) {
@@ -172,39 +253,44 @@ impl CopyJob {
                 group.push(piece);
             }
         }
+        let join = Arc::new(CopyJoin {
+            remaining: AtomicUsize::new(groups.len() + 1),
+            failed: OnceLock::new(),
+            on_failure: self.on_failure.take(),
+            report: ClaimCell::new(self.report.take()),
+            admitted: OnceLock::new(),
+        });
         let last = groups.len() - 1;
-        let mut jobs = Vec::with_capacity(groups.len());
-        for (index, pieces) in groups.into_iter().enumerate() {
-            jobs.push(CopyJob {
+        let jobs = groups
+            .into_iter()
+            .enumerate()
+            .map(|(index, pieces)| CopyJob {
                 serial: self.serial,
                 sequence: self.sequence,
                 direction: self.direction,
                 pieces,
                 host: Arc::clone(&self.host),
                 buffers: self.buffers.clone(),
-                ticket: self.ticket,
-                report: if index == last { self.report.take() } else { None },
                 group_bytes: self.group_bytes,
-                on_failure: self.on_failure.clone(),
-                closing: index == last,
-                place: if index == last { self.place.take() } else { None },
+                on_failure: None,
+                report: None,
+                join: Some(Arc::clone(&join)),
+                last: index == last,
                 ended: false,
-                failed: Arc::clone(&self.failed),
-            });
-        }
-        // The groups carry the job on: this one has nothing left to tell.
+            })
+            .collect();
         self.ended = true;
-        jobs
+        (jobs, CopyAdmission(Some(join)))
     }
 
-    /// Whether this group is the job's last: the one that reports.
+    /// Whether this group is last in submission order.
     pub fn is_last(&self) -> bool {
-        self.closing
+        self.last
     }
 
-    /// Whether an earlier group of the job failed: this one copies nothing.
+    /// Whether another group reported failure and this group should copy nothing.
     pub fn skipped(&self) -> bool {
-        self.failed.get().is_some()
+        self.join.as_ref().is_some_and(|join| join.failed.get().is_some())
     }
 
     /// The job's number, distinct from every quantum's ([`DenseQuantum::id`](crate::stages::DenseQuantum::id)).
@@ -238,35 +324,18 @@ impl CopyJob {
         if mem::replace(&mut self.ended, true) {
             return;
         }
-        let ended = match (ended, self.failed.get()) {
-            (Ended::Done, Some(why)) => Ended::Failed(why.clone()),
-            (ended, _) => ended,
-        };
-        match &ended {
-            Ended::Failed(why) => {
-                // The first failure is the one told.
-                let _ = self.failed.set(why.clone());
-                // Before the order is told the job ended, so that what runs behind it sees the request ended.
-                if let Some(flag) = &self.on_failure {
-                    flag.store(true, Ordering::Release);
-                }
+        if let Some(join) = &self.join {
+            join.record(ended);
+            self.buffers = None;
+            join.settle();
+        } else if let Some(report) = self.report.take() {
+            if matches!(&ended, Ended::Failed(_))
+                && let Some(flag) = &self.on_failure
+            {
+                flag.store(true, Ordering::Release);
             }
-            Ended::Cancelled => {
-                let _ = self.failed.set("the copy was cancelled".to_string());
-            }
-            Ended::Done => {}
-        }
-        // Every group lets go of the sequence's buffers when its own work ended, not only the last: a group that held them
-        // on past the report would leave the sequence counted in flight after the request was told.
-        self.buffers = None;
-        if !self.closing {
-            return;
-        }
-        if let Some(cache) = self.report.take() {
-            cache.post(Message::Done {
-                ticket: self.ticket,
-                ended,
-            });
+            self.buffers = None;
+            report.publish(ended, None);
         }
     }
 }
