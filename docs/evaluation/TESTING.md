@@ -60,8 +60,8 @@ To run one group by hand, run its target: `bazel test --config=gpu //rust/crates
 | Job | Groups | Card (GiB) | Host (GiB) |
 | --- | --- | --- | --- |
 | `card-light` | kernels, quantization, engine-rig | 5.5 | 12 |
-| `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 22 | 13 |
-| `card-draft` | engine-draft, engine-cuts, servers | 19.5 | 9 |
+| `card-rco` | engine-small, engine-big, engine-lifecycle, engine-prefix | 22 | 15 |
+| `card-draft` | engine-draft, engine-cuts, servers | 19.5 | 11 |
 
 A job leases GPU memory and host memory once. The kernel can reclaim the model file's page cache under the host cap.
 The two model jobs use the card in turn, and the light job can share the card with either. A group runs its cases in one

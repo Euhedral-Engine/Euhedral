@@ -362,8 +362,8 @@ jobs:
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: scripts/ci-card.sh card-light
 
-  # The RCO artifact groups: small, big, lifecycle and prefix. The lifecycle group runs under the 13 GiB host
-  # cap; the full job has room for all four groups in one serial Bazel invocation.
+  # The RCO artifact groups: small, big, lifecycle and prefix. The full job's charged host memory peaked at
+  # 11.27 GiB. Adding a quarter of headroom gives 14.09 GiB, rounded up to 15 GiB.
   card-rco:
     name: card-rco
     needs: [changes, card-build]
@@ -372,7 +372,7 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      ARBITER_ARGS: "--gpu shared:22 --mem 13G --no-learned-cap"
+      ARBITER_ARGS: "--gpu shared:22 --mem 15G --no-learned-cap"
       ARBITER_EST: "2700"
     steps:
       - name: Copy the runner's checkout
@@ -386,8 +386,8 @@ jobs:
           EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES: ${{ vars.EUHEDRAL_TEST_QUANTIZATION_CUDA_LIBRARIES }}
         run: scripts/ci-card.sh card-rco
 
-  # DFlash2, cut invariance and server tests. The revised three-target job ran in 83 s with an 18.19 GiB
-  # attributed device peak; the DFlash2 group also passed under the 9 GiB host cap.
+  # DFlash2, cut invariance and server tests. Charged host memory peaked at 7.77 GiB on the full run and
+  # at 8.8 GiB across recorded runs. Adding a quarter of headroom to the recorded peak gives 11 GiB.
   card-draft:
     name: card-draft
     needs: [changes, card-build]
@@ -396,7 +396,7 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      ARBITER_ARGS: "--gpu shared:19.5 --mem 9G --no-learned-cap"
+      ARBITER_ARGS: "--gpu shared:19.5 --mem 11G --no-learned-cap"
       ARBITER_EST: "1500"
     steps:
       - name: Copy the runner's checkout
