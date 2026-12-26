@@ -374,7 +374,9 @@ impl Blueprint {
             ends.push(Arc::new(EndInject::new(self.hyper, regions)?));
         }
         let final_mix = Arc::new(FinalMix::new(self.hyper, self.final_site, regions)?);
-        let head = Arc::new(HeadStage::new(self.head, logits, &regions, hidden, vocabulary)?);
+        let head = Arc::new(
+            HeadStage::new(self.head, logits, &regions, hidden, vocabulary)?.with_verifier_mix(Arc::clone(&final_mix)),
+        );
         let mut layers = Vec::with_capacity(self.buckets.sizes().len());
         for bucket in self.buckets.sizes() {
             let mut of_bucket = Vec::with_capacity(self.moe.len());

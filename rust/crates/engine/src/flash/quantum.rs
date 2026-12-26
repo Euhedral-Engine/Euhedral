@@ -29,6 +29,8 @@ pub enum Scoring {
     None,
     /// The row's argmax is selected on the device, into these words.
     Device(Arc<Selection>),
+    /// Selects both verification rows in order after their serial head projections.
+    Verification(Arc<Selection>),
     /// The row's logits are copied to the host, which selects.
     Host(Arc<RowReadback>),
 }
@@ -37,7 +39,7 @@ impl Scoring {
     fn kind(&self) -> ScoringKind {
         match self {
             Scoring::None => ScoringKind::None,
-            Scoring::Device(_) => ScoringKind::Device,
+            Scoring::Device(_) | Scoring::Verification(_) => ScoringKind::Device,
             Scoring::Host(_) => ScoringKind::Host,
         }
     }
@@ -102,6 +104,7 @@ pub struct FlashQuantum {
     pub(crate) rows: usize,
     workspace: Arc<Workspace>,
     mode: SubmitMode,
+    verification: bool,
     lanes: LaneTable,
     unmarked: Unmarked,
     pub(crate) tokens: Vec<u32>,
@@ -143,10 +146,25 @@ impl FlashQuantum {
         cancel: CancelHandle,
     ) -> Result<Self, QuantumError> {
         let rows = tokens.len();
+        let verification = matches!(&scoring, Scoring::Verification(_));
+        if let Scoring::Verification(selection) = &scoring
+            && (rows != 2 || selection.capacity() < 2)
+        {
+            return Err(QuantumError::FlashVerification {
+                rows,
+                selections: selection.capacity(),
+            });
+        }
+        let mut mode = mode;
+        if verification {
+            mode.row_exact = true;
+            mode.prompt = false;
+            mode.pdl = false;
+        }
         let logits_rows = admit(&tokens, scoring.kind(), workspace.rows(), config.vocab_size)?;
         let (selection, row_readback) = match scoring {
             Scoring::None => (None, None),
-            Scoring::Device(selection) => (Some(selection), None),
+            Scoring::Device(selection) | Scoring::Verification(selection) => (Some(selection), None),
             Scoring::Host(readback) => (None, Some(readback)),
         };
         Ok(Self {
@@ -154,6 +172,7 @@ impl FlashQuantum {
             rows,
             workspace,
             mode,
+            verification,
             unmarked: Unmarked::new(lanes.len()),
             lanes,
             tokens,
@@ -180,9 +199,23 @@ impl FlashQuantum {
         self.rows
     }
 
+    /// Whether the owner explicitly requested two-row verification.
+    pub fn verifies(&self) -> bool {
+        self.verification
+    }
+
     /// The words and readback the quantum's argmax fills, if it selects on the device.
     pub fn selection(&self) -> Option<&Arc<Selection>> {
         self.selection.as_ref()
+    }
+
+    /// The two greedy selections in input order, after a successful verifier retirement.
+    pub fn verification_tokens(&self) -> Option<[Option<u32>; 2]> {
+        if !self.verifies() {
+            return None;
+        }
+        let keys = self.selection()?;
+        Some([keys.token(0), keys.token(1)])
     }
 
     /// The readback the quantum's logits row is copied to, if the host selects.

@@ -37,13 +37,22 @@ pub enum MoeWork {
         pairs: u32,
     },
     /// Contiguous groups of ready one-row expert pairs.
-    CalibratedGroups { records: [DevicePtr; 8], mask: u8 },
+    CalibratedGroups {
+        records: [DevicePtr; 8],
+        mask: u8,
+    },
     /// The copy of the whole description to the device.
     Description,
+    CalibratedD2Groups {
+        records: [DevicePtr; 16],
+        mask: u16,
+    },
 }
 
 /// What the plan, fetch and expert stages read of the quantum they run for.
 pub trait MoeHost: Send + Sync {
+    /// Whether this work is an explicitly admitted verifier quantum.
+    fn verifies(&self) -> bool;
     /// The experts the quantum's current block names and the leases of those that arrived.
     fn block_plan(&self) -> Result<&Arc<BlockPlan>, StageError>;
 
@@ -155,6 +164,21 @@ impl Launch<FlashQuantum> for Queued<'_> {
                 }
                 queue_all(&ops, kernels)
             }
+            MoeWork::CalibratedD2Groups { records, mask } => {
+                let plan = quantum.block_plan()?;
+                let groups =
+                    super::group::pair_runs(plan, mask).ok_or_else(|| fatal("invalid verification expert spans"))?;
+                let mut ops = smallvec::SmallVec::<[Op<'_>; 32]>::new();
+                for run in groups {
+                    let packet = super::group::pair_records(plan, &records, run)?;
+                    let launches = self
+                        .layer
+                        .grouped_calibrated_launches(&packet[..run.rows], run.first, plan.pairs())
+                        .map_err(fatal)?;
+                    ops.extend(launches.map(Op::Launch));
+                }
+                queue_all(&ops, kernels)
+            }
             MoeWork::Description => Op::Upload {
                 destination: self.layer.descriptor(),
                 source: descriptor,
@@ -168,6 +192,10 @@ impl Launch<FlashQuantum> for Queued<'_> {
 }
 
 impl MoeHost for FlashQuantum {
+    fn verifies(&self) -> bool {
+        FlashQuantum::verifies(self)
+    }
+
     fn block_plan(&self) -> Result<&Arc<BlockPlan>, StageError> {
         Ok(self.moe_block().plan())
     }

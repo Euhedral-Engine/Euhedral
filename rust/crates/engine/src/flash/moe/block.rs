@@ -167,12 +167,12 @@ impl BlockPlan {
         }
     }
 
-    pub(super) fn mark_grouped(&self, mask: u8) {
+    pub(super) fn mark_grouped(&self, mask: u16) {
         self.grouped.store(u32::from(mask), Ordering::Release);
     }
 
     pub(super) fn grouped(&self, index: u32) -> bool {
-        index < 8 && self.grouped.load(Ordering::Acquire) & (1 << index) != 0
+        index < 16 && self.grouped.load(Ordering::Acquire) & (1 << index) != 0
     }
 
     pub(super) fn ready(&self, index: u32) -> bool {

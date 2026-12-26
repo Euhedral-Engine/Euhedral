@@ -6,6 +6,8 @@
 //! weights. The head runs only for a quantum that scores a row ([`FlashQuantum::logits_rows`] above 0), so it runs
 //! only for the last chunk of a prompt.
 
+use std::sync::Arc;
+
 use euhedral_graph::StageError;
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
@@ -37,6 +39,7 @@ pub struct HeadStage {
     final_mixed: DevicePtr,
     hidden: u32,
     vocabulary: u32,
+    mix: Option<Arc<super::block::FinalMix>>,
 }
 
 impl HeadStage {
@@ -89,7 +92,37 @@ impl HeadStage {
             final_mixed: regions.final_mixed,
             hidden,
             vocabulary,
+            mix: None,
         })
+    }
+
+    pub(super) fn with_verifier_mix(mut self, mix: Arc<super::block::FinalMix>) -> Self {
+        self.mix = Some(mix);
+        self
+    }
+
+    fn verify(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        let selection = quantum
+            .selection()
+            .ok_or_else(|| fatal("verification has no selection"))?;
+        let mix = self
+            .mix
+            .as_ref()
+            .ok_or_else(|| fatal("verification has no final mix"))?;
+        let exact = kernels.exact_numerics();
+        for row in 0..2 {
+            queue_all(&mix.ops_for_row(row, exact).map_err(fatal)?, kernels).map_err(fatal)?;
+            let key = selection.device_keys().offset(u64::from(row) * KEY_BYTES as u64);
+            queue_all(&self.ops(exact, Select::Key(key)).map_err(fatal)?, kernels).map_err(fatal)?;
+        }
+        Op::Readback {
+            destination: selection.readback(),
+            offset: 0,
+            source: selection.device_keys(),
+            bytes: 2 * KEY_BYTES,
+        }
+        .queue(kernels)
+        .map_err(fatal)
     }
 
     /// The bytes of the logits row.
@@ -173,6 +206,9 @@ impl Launch<FlashQuantum> for HeadStage {
     fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         if self.idle(quantum) {
             return Ok(());
+        }
+        if quantum.verifies() {
+            return self.verify(quantum, kernels);
         }
         let row = quantum
             .row_readback()

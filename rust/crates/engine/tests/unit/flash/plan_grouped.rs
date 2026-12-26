@@ -69,3 +69,31 @@ fn the_default_step_groups_only_eligible_one_row_calibrated_experts() {
         }
     }
 }
+
+#[test]
+fn verifier_plan_reuses_middle_storage_and_limits_the_fallback_chain_to_two_rows() {
+    use crate::flash::step::Buckets;
+    use euhedral_inference_edrl::Qwen4MoeStorage;
+
+    let mut config = tiny_config();
+    let buckets = Buckets::new(512, 256, 8).unwrap();
+    assert!(buckets.verification_plan(&config).is_err());
+    config.qwen4_moe = Some(Qwen4MoeStorage {
+        source_revision: "synthetic-fixture".to_owned(),
+        activation_scale_bits: vec![[1.0f32.to_bits(); 2]; config.text.num_layers as usize],
+        ple_scale_bits: 1.0f32.to_bits(),
+    });
+    let (storage, verification) = buckets.verification_plan(&config).unwrap();
+    assert_eq!(storage, buckets.bucket_for(2).unwrap());
+    let ready = verification.index_of(NodeKind::MoeGroup(0)).unwrap();
+    let cold = verification.index_of(NodeKind::MoeFetch(0, 15)).unwrap();
+    let expert = verification.index_of(NodeKind::MoeExpert(0, 15)).unwrap();
+    let finish = verification.index_of(NodeKind::MoeFinish(0)).unwrap();
+    assert_eq!(verification.nodes()[cold].after, [ready]);
+    assert!(verification.nodes()[finish].after.contains(&expert));
+    assert!(verification.index_of(NodeKind::MoeExpert(0, 16)).is_none());
+    let ordinary = buckets.plan(&config, storage).unwrap();
+    assert!(ordinary.index_of(NodeKind::MoeGroup(0)).is_none());
+    assert!(ordinary.index_of(NodeKind::MoeExpert(0, 127)).is_some());
+    assert!(Buckets::new(1, 256, 8).unwrap().verification_plan(&config).is_err());
+}

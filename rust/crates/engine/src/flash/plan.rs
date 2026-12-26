@@ -136,6 +136,16 @@ impl DensePlan {
         Self::build(config, Some(width), true)
     }
 
+    pub(super) fn with_verification_moe(config: &FlashConfig, width: u32) -> Result<Self, FlashError> {
+        if !(2..=16).contains(&width) {
+            return Err(FlashError::refused(
+                "dense plan",
+                format!("invalid verifier expert width {width}"),
+            ));
+        }
+        Self::build(config, Some(width), true)
+    }
+
     fn build(config: &FlashConfig, moe_width: Option<u32>, grouped: bool) -> Result<Self, FlashError> {
         let layers = config.text.num_layers as usize;
         if layers == 0 {
