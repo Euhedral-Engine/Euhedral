@@ -26,6 +26,7 @@ pub mod assembly;
 pub mod block;
 pub mod chunks;
 pub mod device;
+pub mod draft;
 pub mod embed;
 pub mod engine;
 pub mod gdn;
