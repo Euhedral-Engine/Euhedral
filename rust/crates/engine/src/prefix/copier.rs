@@ -255,6 +255,8 @@ impl Copier {
             name: "prefix-copy",
             lanes: vec![lane],
         });
+        let home = usize::from(lane.0);
+        seat.fit(&mut spec, home..home + 1);
         let unmarked = Unmarked::new(lanes.len());
         let stage: Arc<dyn Stage<CopyJob>> = Arc::new(CopyStage { lanes, unmarked });
         let graph = StageGraph::new(

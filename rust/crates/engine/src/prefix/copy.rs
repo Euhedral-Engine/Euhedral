@@ -240,6 +240,9 @@ impl CopyJob {
     }
 
     pub(crate) fn split_for_admission(mut self) -> (Vec<CopyJob>, CopyAdmission) {
+        if self.join.is_some() {
+            return (vec![self], CopyAdmission(None));
+        }
         let mut groups: Vec<Vec<Piece>> = vec![Vec::new()];
         let mut held = 0u64;
         for piece in mem::take(&mut self.pieces) {

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use euhedral_inference_cuda::PooledPinned;
 
 use super::mailbox::Address;
+use super::request::{FinishReason, GenerationOutcome};
 use super::source::{Message, Owner};
 use crate::frames::{Kind, Task, transition};
 
@@ -45,6 +46,7 @@ pub(super) struct Hidden {
     queue: VecDeque<HiddenRows>,
     pub(super) copying: bool,
     delivery_failed: bool,
+    failure: Option<&'static str>,
 }
 
 impl Hidden {
@@ -54,6 +56,7 @@ impl Hidden {
             queue: VecDeque::new(),
             copying: false,
             delivery_failed: false,
+            failure: None,
         }
     }
 
@@ -86,15 +89,38 @@ impl Hidden {
         );
     }
 
-    /// The sink came back from a delivery.
-    pub(super) fn returned(&mut self, sink: Box<dyn HiddenSink>) {
-        self.sink = Some(sink);
+    /// Settles the exclusive sink. A failed delivery drains queued rows without calling the sink again.
+    pub(super) fn settle_delivery(&mut self, sink: Option<Box<dyn HiddenSink>>) -> Option<&'static str> {
+        if let Some(sink) = sink {
+            self.sink = Some(sink);
+            None
+        } else {
+            self.delivery_failed = true;
+            self.queue.clear();
+            let why = "delivery of the hidden rows did not finish";
+            self.failure.get_or_insert(why);
+            Some(why)
+        }
     }
 
-    /// No further rows can be sent after delivery fails.
-    pub(super) fn delivery_failed(&mut self) {
-        self.delivery_failed = true;
-        self.queue.clear();
+    /// Records a readback that could not supply the next rows.
+    pub(super) fn copy_failed(&mut self) -> &'static str {
+        self.copying = false;
+        let why = "the hidden rows' copy was not confirmed";
+        self.failure.get_or_insert(why);
+        why
+    }
+
+    /// A token budget or stop token can end generation while rows still owe a delivery.
+    pub(super) fn apply_delivery_result(&self, outcome: &mut GenerationOutcome) {
+        if let Some(failure) = self.failure
+            && matches!(
+                outcome.reason,
+                FinishReason::Length | FinishReason::Stop | FinishReason::ContextFull
+            )
+        {
+            outcome.reason = FinishReason::Failed(failure.to_string());
+        }
     }
 
     /// The sink and the rows of the next delivery, when the sink is in and rows wait.

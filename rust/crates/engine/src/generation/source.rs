@@ -2132,20 +2132,17 @@ impl Owner {
     fn hidden_copy_failed(&mut self, unconfirmed: bool) {
         self.quarantined |= unconfirmed;
         if let Some(hidden) = self.run.as_mut().and_then(|run| run.hidden.as_mut()) {
-            hidden.copying = false;
+            let why = hidden.copy_failed();
+            self.fail(why.to_string());
         }
-        self.fail("the hidden rows' copy was not confirmed".to_string());
     }
 
-    /// A delivery ended: the sink is back, and the rows that waited for it go.
+    /// A delivery ended: if the sink returned successfully, the queued rows may go to it.
     fn hidden_delivered(&mut self, sink: Option<Box<dyn HiddenSink>>) {
-        if let Some(hidden) = self.run.as_mut().and_then(|run| run.hidden.as_mut()) {
-            if let Some(sink) = sink {
-                hidden.returned(sink);
-            } else {
-                hidden.delivery_failed();
-                self.fail("delivery of the hidden rows did not finish".to_string());
-            }
+        if let Some(hidden) = self.run.as_mut().and_then(|run| run.hidden.as_mut())
+            && let Some(why) = hidden.settle_delivery(sink)
+        {
+            self.fail(why.to_string());
         }
         self.deliver_hidden();
     }
@@ -2565,13 +2562,16 @@ impl Owner {
             None if run.generated >= run.wanted => FinishReason::Length,
             None => FinishReason::ContextFull,
         };
-        let outcome = GenerationOutcome {
+        let mut outcome = GenerationOutcome {
             reason,
             prompt_tokens: run.prompt.len(),
             generated: run.generated,
             elapsed: run.began.elapsed(),
             cached_prompt_tokens,
         };
+        if let Some(hidden) = &run.hidden {
+            hidden.apply_delivery_result(&mut outcome);
+        }
         self.finished.push_back(run.mode.into_finished(outcome));
         if self.quarantined {
             mem::forget(run.lease);
