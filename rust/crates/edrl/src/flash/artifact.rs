@@ -84,6 +84,11 @@ impl FlashArtifact {
                 "the EDRL header and metadata name different architectures",
             ));
         }
+        if config.qwen4_moe.is_some() && tokenizer.is_none() {
+            return Err(EdrlError::invalid(
+                "qwen4_moe artifacts require an embedded tokenizer section",
+            ));
+        }
         let tables = FlashTables::parse(tables, &header)?;
         let report = ExpectedInventory::from_config(&config)?.validate(&tables)?;
         Ok(FlashArtifact {

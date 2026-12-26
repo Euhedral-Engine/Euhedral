@@ -302,6 +302,8 @@ class FlashNextConverterTest(unittest.TestCase):
             edrl._work = original
         self.assertFalse(output.exists())
         self.assertTrue(Path(f"{output}.partial").exists())
+        with Path(f"{output}.progress").open("ab") as journal:
+            journal.write(b'{"kind":"bank"')
         edrl.convert(self.checkpoint, output, jobs=1, log=self.quiet)
         self.assertEqual(output.read_bytes(), reference.read_bytes())
 
@@ -350,6 +352,160 @@ class FlashNextConverterTest(unittest.TestCase):
                                   ("U8", (2, 2), b"\0\0\0\0")})
         with self.assertRaises(ValueError):
             edrl.convert(self.checkpoint, self.root / "bad.edrl", jobs=1, log=self.quiet)
+
+
+
+def make_moe_checkpoint(directory: Path) -> None:
+    from euhedral_artifacts.qwen4_moe_source import _PREFIX
+
+    make_checkpoint(directory)
+    source = SourceCheckpoint(directory)
+    fixture = {}
+    ple_prefix = f"{_PREFIX}1.ple.ple_embedding.ngram_embedding"
+    for name, tensor in source.tensors.items():
+        if name.startswith(("mtp.", "model.visual.")):
+            fixture[name] = (tensor.dtype, tensor.shape, bytes(source.view(name)))
+        elif ".mlp.experts." in name or name.startswith(ple_prefix):
+            continue
+        elif name.endswith(".weight_packed"):
+            rows, half = tensor.shape
+            fixture[name.removesuffix("_packed")] = ("BF16", (rows, 2 * half), bytes(rows * half * 4))
+        elif tensor.dtype == "BF16" or tensor.dtype == "I64":
+            fixture[name] = (tensor.dtype, tensor.shape, bytes(source.view(name)))
+    source.close()
+    for shard in directory.glob("*.safetensors"):
+        shard.unlink()
+    for layer in range(LAYERS):
+        for expert in range(EXPERTS):
+            for ordinal, projection in enumerate(("gate", "up", "down")):
+                rows, width = (HIDDEN, MOE) if projection == "down" else (MOE, HIDDEN)
+                prefix = f"{_PREFIX}{layer}.mlp.experts.{expert}.{projection}_proj"
+                packed = bytes([0x1B + ordinal + expert]) * (rows * width // 2)
+                scales = bytes([0x38 + ordinal]) * (rows * width // 16)
+                fixture[f"{prefix}.weight"] = ("U8", (rows, width // 2), packed)
+                fixture[f"{prefix}.weight_scale"] = ("F8_E4M3", (rows, width // 16), scales)
+                fixture[f"{prefix}.weight_scale_2"] = ("F32", (), struct.pack("<f", 1 + expert / 8))
+                fixture[f"{prefix}.input_scale"] = ("F32", (), struct.pack("<f", 4 + 2 * layer + (projection == "down")))
+    for index in range(NGRAM_SHARDS):
+        width = HIDDEN // 2
+        codes = bytes((index + row) % 0x7F for row in range(NGRAM_ROWS * width))
+        fixture[f"{ple_prefix}.shard_{index}.weight"] = ("F8_E4M3", (NGRAM_ROWS, width), codes)
+    # 4 shards of 11 rows provide 44 positions for the two disjoint vocabulary ranges.
+    for name, values in [("ngram_heads_offsets", (0, 20)), ("ngram_heads_vocab_sizes", (20, 21))]:
+        fixture[f"{_PREFIX}1.ple.ple_embedding.{name}"] = ("I64", (2,), struct.pack("<2q", *values))
+    fixture[f"{ple_prefix}.weight_scale"] = ("F32", (1,), struct.pack("<f", 0.25))
+    write_safetensors(directory / "model.safetensors", fixture)
+    (directory / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": dict.fromkeys(fixture, "model.safetensors"),
+    }))
+    model = config()
+    model["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+    model["model_type"] = "qwen4_moe"
+    model["text_config"]["model_type"] = "qwen4_moe_text"
+    model["quantization_config"] = {"quant_method": "modelopt"}
+    (directory / "config.json").write_text(json.dumps(model))
+    quantized = {f"{_PREFIX}{layer}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+                 for layer in range(LAYERS)}
+    quantized[ple_prefix] = {"quant_algo": "FP8"}
+    (directory / "hf_quant_config.json").write_text(json.dumps({
+        "quantization": {"quant_algo": "MIXED_PRECISION", "quantized_layers": quantized}
+    }))
+    (directory / "tiktoken.model").write_bytes(b"YQ== 0\n")
+    (directory / "tokenizer-compat").mkdir()
+    (directory / "tokenizer-compat" / "tokenizer.json").write_text(json.dumps({
+        "normalizer": None, "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []},
+    }))
+    (directory / "tokenizer-compat" / "chat_template.jinja").write_text("compatibility template")
+    config_tokens = {248044: "<|endoftext|>", 248045: "<|im_start|>", 248046: "<|im_end|>",
+                     248058: "<tool_call>", 248059: "</tool_call>", 248068: "<think>", 248069: "</think>"}
+    (directory / "tokenizer_config.json").write_text(json.dumps({
+        "added_tokens_decoder": {token: {"content": text} for token, text in config_tokens.items()}
+    }))
+    (directory / "generation_config.json").write_text(json.dumps({"eos_token_id": [248046, 248044]}))
+
+
+class Qwen4MoeConverterTest(unittest.TestCase):
+    def test_preserves_expert_planes_and_fp8_shards_and_excludes_other_groups(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "source"
+            make_moe_checkpoint(checkpoint)
+            output = Path(root) / "model.edrl"
+            quiet = lambda message: None
+            manifest = edrl.convert(checkpoint, output, jobs=1, log=quiet)
+            self.assertEqual(manifest["architecture"], "qwen4_moe")
+            tokenizer = manifest["tokenizer_source"]
+            self.assertEqual(tokenizer["stop_ids"], [248046, 248044])
+            sidecar = Path(root) / tokenizer["directory"]
+            self.assertEqual(set(path.name for path in sidecar.iterdir()), set(tokenizer["files"]))
+            self.assertEqual((sidecar / "tokenizer.json").read_bytes(),
+                             (checkpoint / "tokenizer-compat" / "tokenizer.json").read_bytes())
+            self.assertGreater(manifest["excluded_source_entries"]["vision"], 0)
+            self.assertGreater(manifest["excluded_source_entries"]["mtp"], 0)
+            self.assertEqual(tokenizer_section.read(output), tokenizer_section.encode((
+                (sidecar / "tokenizer.json").read_text(), (sidecar / "tokenizer_config.json").read_text(),
+                (sidecar / "chat_template.jinja").read_text(), '{"eos_token_id":[248046,248044]}',
+            )))
+            artifact = edrl.read_artifact(output)
+            self.assertEqual(artifact["header"]["architecture"], 2)
+            self.assertEqual(artifact["metadata"]["ple.fp8_scale_bits"], 0x3E800000)
+            self.assertEqual(artifact["metadata"]["moe.activation_scale_bits"][:2], [0x40800000, 0x40A00000])
+            self.assertEqual(len(artifact["banks"]), LAYERS)
+            self.assertEqual(len([tensor for tensor in artifact["tensors"] if tensor["layout"] == 6]), NGRAM_SHARDS)
+            source = SourceCheckpoint(checkpoint)
+            with output.open("rb") as file:
+                bank = artifact["banks"][0]
+                gate_up = bank["projections"][0]
+                offset = bank["index"][0][0] + gate_up["offset"]
+                plane, global_, _ = nvfp4_offsets((2 * MOE, HIDDEN))
+                file.seek(offset)
+                self.assertEqual(file.read(MOE * HIDDEN), bytes([0x1B]) * (MOE * HIDDEN // 2)
+                                 + bytes([0x1C]) * (MOE * HIDDEN // 2))
+                file.seek(offset + plane)
+                self.assertEqual(file.read(MOE * HIDDEN // 8), bytes([0x38]) * (MOE * HIDDEN // 16)
+                                 + bytes([0x39]) * (MOE * HIDDEN // 16))
+                file.seek(offset + global_)
+                self.assertEqual(file.read(4), struct.pack("<f", 1))
+                for tensor in (tensor for tensor in artifact["tensors"] if tensor["layout"] == 6):
+                    shard = int(tensor["name"].rsplit("_", 1)[-1])
+                    source_name = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard}.weight"
+                    file.seek(tensor["offset"])
+                    self.assertEqual(file.read(tensor["bytes"]), bytes(source.view(source_name)))
+            source.close()
+            self.assertEqual(edrl.verify(output, checkpoint, jobs=1, log=quiet)["compared_bytes"],
+                             edrl.verify(output, jobs=1, log=quiet)["crc_bytes"])
+
+    def test_refuses_an_expert_scale_mismatch_before_creating_the_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "source"
+            make_moe_checkpoint(checkpoint)
+            source = SourceCheckpoint(checkpoint)
+            name = "model.language_model.layers.0.mlp.experts.0.up_proj.weight_scale_2"
+            tensor = source.tensors[name]
+            source.close()
+            with tensor.path.open("r+b") as handle:
+                handle.seek(tensor.offset)
+                handle.write(struct.pack("<I", 0x3F800001))
+            output = Path(root) / "model.edrl"
+            with self.assertRaisesRegex(ValueError, r"experts\.0: gate/up weight_scale_2"):
+                edrl.convert(checkpoint, output, jobs=1, log=lambda message: None)
+            self.assertFalse(output.with_suffix(".edrl.partial").exists())
+
+
+    def test_refuses_expert_local_activation_scale_even_if_gate_and_up_match(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "source"
+            make_moe_checkpoint(checkpoint)
+            source = SourceCheckpoint(checkpoint)
+            names = [f"model.language_model.layers.0.mlp.experts.1.{part}_proj.input_scale"
+                     for part in ("gate", "up")]
+            fields = [source.tensors[name] for name in names]
+            source.close()
+            for field in fields:
+                with field.path.open("r+b") as handle:
+                    handle.seek(field.offset)
+                    handle.write(struct.pack("<f", 6))
+            with self.assertRaisesRegex(ValueError, r"experts\.1: gate/up or down input_scale"):
+                edrl.convert(checkpoint, Path(root) / "model.edrl", jobs=1, log=lambda message: None)
 
 
 if __name__ == "__main__":

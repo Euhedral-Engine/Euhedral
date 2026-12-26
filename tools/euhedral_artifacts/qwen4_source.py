@@ -60,6 +60,15 @@ class SourceTensor:
     size: int
 
 
+def unique_object(entries: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in entries:
+        if key in result:
+            fail(f"duplicate JSON property {key}")
+        result[key] = value
+    return result
+
+
 class SourceCheckpoint:
     """The tensors of a (sharded) safetensors checkpoint directory, read lazily through memory maps."""
 
@@ -69,17 +78,36 @@ class SourceCheckpoint:
         self.tensors: dict[str, SourceTensor] = {}
         self._maps: dict[Path, mmap.mmap] = {}
         shards = sorted(directory.glob("*.safetensors"))
+        strict = self.config.get("model_type") == "qwen4_moe"
+        if strict:
+            index = directory / "model.safetensors.index.json"
+            weights = json.loads(index.read_bytes(), object_pairs_hook=unique_object)["weight_map"]
+            if set(weights.values()) != {path.name for path in shards}:
+                fail("checkpoint shards do not match the index")
         if not shards:
             fail(f"no safetensors files in {directory}")
         for shard in shards:
             with shard.open("rb") as handle:
-                header_size = struct.unpack("<Q", handle.read(8))[0]
-                header = json.loads(handle.read(header_size))
+                length = handle.read(8)
+                if len(length) != 8:
+                    fail(f"missing safetensors header size in {shard.name}")
+                header_size = struct.unpack("<Q", length)[0]
+                if header_size > 100_000_000 or 8 + header_size > shard.stat().st_size:
+                    fail(f"safetensors header exceeds the bounds of {shard.name}")
+                header = json.loads(handle.read(header_size), object_pairs_hook=unique_object)
             base = 8 + header_size
+            ranges = []
+            payload_bytes = shard.stat().st_size - base
             for name, entry in header.items():
                 if name == "__metadata__":
                     continue
                 low, high = entry["data_offsets"]
+                if strict:
+                    if weights.get(name) != shard.name:
+                        fail(f"tensor {name} is absent from the index for {shard.name}")
+                    if not (0 <= low <= high <= payload_bytes):
+                        fail(f"tensor {name} is outside {shard.name}")
+                    ranges.append((low, high))
                 if name in self.tensors:
                     fail(f"tensor {name} appears in two shards")
                 shape = tuple(entry["shape"])
@@ -87,10 +115,22 @@ class SourceCheckpoint:
                     fail(f"tensor {name} has unsupported dtype {entry['dtype']}")
                 elements = 1
                 for dimension in shape:
+                    if type(dimension) is not int or dimension <= 0:
+                        fail(f"tensor {name} has invalid dimension {dimension}")
                     elements *= dimension
                 if elements * SAFETENSORS_DTYPES[entry["dtype"]] != high - low:
                     fail(f"tensor {name} byte range does not match its shape")
                 self.tensors[name] = SourceTensor(name, entry["dtype"], shape, shard, base + low, high - low)
+            if strict:
+                end = 0
+                for low, high in sorted(ranges):
+                    if low != end:
+                        fail(f"{shard.name} has overlapping or noncontiguous tensors at offset {low}")
+                    end = high
+                if end != payload_bytes:
+                    fail(f"{shard.name} has unindexed payload bytes")
+        if strict and self.tensors.keys() != weights.keys():
+            fail("checkpoint tensor inventory does not match the index")
 
     def view(self, name: str) -> memoryview:
         tensor = self.tensors[name]
@@ -280,6 +320,7 @@ class BankPlan:
     parts: dict[str, dict[str, str]]  # projection -> packed/scale/scale_2 -> checkpoint name
     offset: int = 0
     crcs: list[int] = field(default_factory=list)
+    separate_experts: list[dict[str, dict[str, str]]] = field(default_factory=list)
 
 
 @dataclass
