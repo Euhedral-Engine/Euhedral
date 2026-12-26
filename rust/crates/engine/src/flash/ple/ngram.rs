@@ -375,24 +375,26 @@ impl NgramRows {
             done: ClaimCell::new(Some(done)),
         });
         for (index, (shard, at)) in places.into_iter().enumerate() {
-            let ended = Arc::clone(&gather);
+            let arrival = RowArrival(Arc::clone(&gather));
             let then: RowRead = Box::new(move |result| {
-                transition(Kind::NgramRead, index, Some(result), Option::take, move |_, result| {
-                    match result.flatten() {
+                transition(
+                    Kind::NgramRead,
+                    index,
+                    Some(result),
+                    Option::take,
+                    move |_, result| match result.flatten() {
                         Some(Ok(bytes)) => {
-                            let _ = ended.rows[index].set(bytes);
+                            let _ = arrival.0.rows[index].set(bytes);
                         }
-                        Some(Err(why)) => ended.fail(index, why),
-                        None => ended.fail(index, "the read completion did not run".to_string()),
-                    }
-                    ended.tick();
-                })
+                        Some(Err(why)) => arrival.0.fail(index, why),
+                        None => arrival.0.fail(index, "the read completion did not run".to_string()),
+                    },
+                )
                 .into_box()
             });
             if let Err(why) = self.shards[shard].start(at, self.row_bytes as usize, then) {
-                // Nothing started: the continuation is gone, unrun.
+                // The launch count keeps the join open while the rejected callback's guard settles.
                 gather.fail(index, why);
-                gather.tick();
             }
         }
         gather.tick();
@@ -433,6 +435,14 @@ struct Gather {
     failure: OnceLock<FlashError>,
     /// Taken once, by the one that brings `pending` to zero.
     done: ClaimCell<Option<GatherDone>>,
+}
+
+struct RowArrival(Arc<Gather>);
+
+impl Drop for RowArrival {
+    fn drop(&mut self) {
+        self.0.tick();
+    }
 }
 
 impl Gather {
