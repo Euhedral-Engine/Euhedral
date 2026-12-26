@@ -1145,3 +1145,29 @@ fn a_cancelled_request_is_told_and_its_sequence_freed_only_once_its_last_quantum
     assert!(free.load(Ordering::SeqCst), "the last drop freed the sequence");
     assert_eq!(told.load(Ordering::SeqCst), 1, "and told the outcome, once");
 }
+
+#[test]
+fn a_frame_event_hands_off_the_turn_and_a_held_claim_leaves_the_event_pending() {
+    let (mailbox, address, mut handoffs) = queued(Probe::new);
+    address.post_from_frame(3);
+    assert_eq!(mailbox.with(|probe| probe.handled.clone()), Some(vec![]));
+    run_frames(&mut handoffs);
+    assert_eq!(mailbox.with(|probe| probe.handled.clone()), Some(vec![3]));
+
+    mailbox
+        .with(|probe| {
+            address.post_from_frame(7);
+            handoffs.poll().expect("the event offered a turn")();
+            assert_eq!(probe.handled, [3]);
+        })
+        .expect("the first owner claim is free");
+    run_frames(&mut handoffs);
+    assert_eq!(mailbox.with(|probe| probe.handled.clone()), Some(vec![3, 7]));
+}
+
+#[test]
+fn a_frame_event_is_still_handled_once_when_the_drive_offer_is_refused() {
+    let (mailbox, address) = mailbox_of(Probe::new, Box::new(|_| false));
+    address.post_from_frame(5);
+    assert_eq!(mailbox.with(|probe| probe.handled.clone()), Some(vec![5]));
+}

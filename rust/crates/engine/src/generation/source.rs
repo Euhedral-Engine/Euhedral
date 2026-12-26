@@ -1624,7 +1624,7 @@ impl Owner {
         constraining.preparing = Some(step);
         let address = Arc::clone(&self.shared.address);
         let frame = prepare_frame(self.id.0, step, constraint, move |prepared| {
-            address.post(Message::Prepared(prepared))
+            address.post_from_frame(Message::Prepared(prepared))
         });
         self.shared.core.tasks.offer(frame);
     }
@@ -1731,7 +1731,7 @@ impl Owner {
                 move |tasks| tasks.confirmed(marker),
                 move |tasks, confirmed| {
                     let reached = confirmed.unwrap_or_else(|| tasks.confirmed(marker));
-                    address.post(if reached {
+                    address.post_from_frame(if reached {
                         Message::Reaped
                     } else {
                         Message::ReapLost(marker)
@@ -2028,7 +2028,7 @@ impl Owner {
                 sampler,
                 constraint.take(),
                 LeasedRow::new(Arc::clone(&lease), row),
-                move |sampled| address.post(Message::Sampled(sampled)),
+                move |sampled| address.post_from_frame(Message::Sampled(sampled)),
             );
             shared.core.tasks.offer(frame);
         }
@@ -2107,13 +2107,13 @@ impl Owner {
             move |(_, tasks)| tasks.confirmed(marker),
             move |(rows, tasks), copied| {
                 if copied == Some(true) {
-                    address.post(Message::HiddenCopied(Box::new(rows)));
+                    address.post_from_frame(Message::HiddenCopied(Box::new(rows)));
                 } else {
                     let unconfirmed = copied.is_some() || !tasks.confirmed(marker);
                     if unconfirmed {
                         mem::forget((rows, source));
                     }
-                    address.post(Message::HiddenCopyFailed { unconfirmed });
+                    address.post_from_frame(Message::HiddenCopyFailed { unconfirmed });
                 }
             },
         );

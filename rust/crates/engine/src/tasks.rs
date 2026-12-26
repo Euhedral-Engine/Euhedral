@@ -1,8 +1,7 @@
-//! The engine's work pool: the frames of its host work, ordered by kind and chain, and the ones that wait for a marker
+//! The engine's work pool: frames of host work, including the ones that wait for a marker
 //! of a device lane.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -16,12 +15,15 @@ use euhedral_graph::{Clock, Deferrable, LanePool, Marker, Wait, WorkPool, WorkPo
 use crate::context::DeviceContext;
 use crate::frames::{Kind, Task, step, unordered_header, unordered_step};
 
-/// What a task calls once: `true` when it ran on a worker, `false` when it never did.
-type Work = Box<dyn FnMut(bool) + Send>;
+enum Phase {
+    Execute,
+    Settle,
+}
 
-/// A closure that runs once, after its marker when it has one. It is called with `true` on the worker that runs it,
-/// and with `false` when the frame ends without running (killed, refused and dropped, or let go of by a pool that
-/// completed), so a continuation it holds is released on every path.
+type Work = Box<dyn FnMut(Phase) + Send>;
+
+/// A one-shot body and the settlement of what it owns. The body runs after its marker when it has one. Refused,
+/// killed, and stranded frames settle even when their bodies did not run.
 pub struct EngineTask {
     work: Option<Work>,
     after: Option<Marker>,
@@ -33,9 +35,9 @@ impl EngineTask {
     /// marker until [`Tasks::after`] says which.
     pub(crate) fn new(work: impl FnOnce(bool) + Send + 'static) -> Self {
         let mut work = Some(work);
-        Self::with_work(move |ran| {
+        Self::with_work(move |phase| {
             if let Some(work) = work.take() {
-                work(ran);
+                work(matches!(phase, Phase::Execute));
             }
         })
     }
@@ -54,8 +56,8 @@ impl EngineTask {
         let mut body = Some(body);
         let mut settle = Some(settle);
         let mut result = None;
-        Self::with_work(move |ran| {
-            if ran {
+        Self::with_work(move |phase| {
+            if matches!(phase, Phase::Execute) {
                 if let (Some(body), Some(state)) = (body.take(), state.as_mut()) {
                     result = Some(body(state));
                 }
@@ -66,7 +68,7 @@ impl EngineTask {
         })
     }
 
-    fn with_work(work: impl FnMut(bool) + Send + 'static) -> Self {
+    fn with_work(work: impl FnMut(Phase) + Send + 'static) -> Self {
         Self {
             work: Some(Box::new(work)),
             after: None,
@@ -89,7 +91,7 @@ impl EngineTask {
 impl Frame for EngineTask {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         if let Some(work) = self.work.as_mut() {
-            work(true);
+            work(Phase::Execute);
         }
         Ok(())
     }
@@ -106,7 +108,7 @@ impl Frame for EngineTask {
 impl EngineTask {
     fn settle(&mut self) {
         if let Some(mut work) = self.work.take() {
-            work(false);
+            work(Phase::Settle);
         }
     }
 }
@@ -151,8 +153,6 @@ pub struct Tasks {
     context: Arc<OnceLock<DeviceContext>>,
     dead_letters: DeadLetterHandle,
     poisoned: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// The seed of the next unordered frame's routing hash.
-    seeds: AtomicU64,
 }
 
 impl fmt::Debug for Tasks {
@@ -207,7 +207,6 @@ impl Tasks {
             context,
             dead_letters,
             poisoned,
-            seeds: AtomicU64::new(0),
         })
     }
 
@@ -218,14 +217,12 @@ impl Tasks {
             .map_err(|_| lanes)
     }
 
-    /// Runs `work` once on a worker, in the order of the frames of `kind` and `chain` offered before and after it.
-    /// `work` is not called when the pool refuses it, which returns `false`.
+    /// Runs work identified by its kind and chain. Returns false when the pool refuses the offer.
     pub(crate) fn run(&self, kind: Kind, chain: usize, work: impl FnOnce() + Send + 'static) -> bool {
         self.offer(step(kind, chain, work))
     }
 
-    /// Offers `task` to the pool, ordered with the frames of its id hash. A task the pool refuses goes to the dead
-    /// letters, and is dropped unrun when they refuse it too; `false` then.
+    /// Offers a task by its routing hash. A refused task goes to dead letters or is dropped unrun.
     pub(crate) fn offer(&self, task: Task) -> bool {
         match self.pool.offer_by_hash(task) {
             Ok(()) => true,
@@ -258,8 +255,7 @@ impl Tasks {
     /// Runs `work` once on any worker: it keeps no order with other frames. `work` is not called when the pool
     /// refuses it, which returns `false`.
     pub(crate) fn unordered(&self, work: impl FnOnce() + Send + 'static) -> bool {
-        let seed = self.seeds.fetch_add(1, Ordering::Relaxed);
-        self.offer(unordered_step(seed, work))
+        self.offer(unordered_step(work))
     }
 
     /// Sends a task the pool refused to the dead letters; it ends there, or here when they have ended, never run.

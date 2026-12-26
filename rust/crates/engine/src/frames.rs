@@ -1,8 +1,4 @@
-//! The frames the engine's host work is made of: one closure each, run once, with the id hash of its kind.
-//!
-//! A frame owns what it needs by value and hands it to the next frame it publishes; nothing is shared that a frame
-//! mutates. Frames with one id hash are ordered: they run in the order they were offered, on one CPU. Frames of
-//! different chains differ in their hash, so the chains spread over the CPUs.
+//! Engine host frames carry work and its continuation. Routing is independent of their logical kind and chain.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,7 +52,7 @@ pub(crate) enum Kind {
 
 /// The id hash of a frame of `kind` on chain `chain`: distinct per kind and chain, mixed so that the chains spread
 /// over the lattice's partitions.
-pub(crate) fn id_hash(kind: Kind, chain: usize) -> u64 {
+fn id_hash(kind: Kind, chain: usize) -> u64 {
     hasher_api::mix(((kind as u64) << 32) | chain as u64 | 1 << 63)
 }
 
@@ -65,14 +61,12 @@ pub(crate) type Task = TypedFrame<EngineTask>;
 
 /// A task of `kind` on `chain` that runs `work` once, if it runs at all.
 pub(crate) fn step(kind: Kind, chain: usize, work: impl FnOnce() + Send + 'static) -> Task {
-    TypedFrame::new(FrameHeader::new(id_hash(kind, chain)), EngineTask::new(once(work)))
+    TypedFrame::new(unordered_header(id_hash(kind, chain)), EngineTask::new(once(work)))
 }
 
-/// A task that keeps no order with any other: its routing hash comes from `seed`.
-pub(crate) fn unordered_step(seed: u64, work: impl FnOnce() + Send + 'static) -> Task {
-    let mut header = FrameHeader::new(0);
-    header.randomize_hash(seed);
-    TypedFrame::new(header, EngineTask::new(once(work)))
+/// A task with no logical chain.
+pub(crate) fn unordered_step(work: impl FnOnce() + Send + 'static) -> Task {
+    TypedFrame::new(unordered_header(0), EngineTask::new(once(work)))
 }
 
 /// `work` as the closure of a task: it runs only when the task does.

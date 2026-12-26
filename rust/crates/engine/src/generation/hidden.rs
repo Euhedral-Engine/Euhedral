@@ -125,7 +125,7 @@ pub(super) fn delivery_frame(
                 (rows.logits_bytes > 0).then(|| &all[rows.hidden_bytes..rows.hidden_bytes + rows.logits_bytes]);
             sink.rows(rows.first_position, rows.rows, hidden, logits);
         },
-        move |sink| address.post(Message::HiddenDelivered(sink)),
+        move |sink| address.post_from_frame(Message::HiddenDelivered(sink)),
     )
 }
 
