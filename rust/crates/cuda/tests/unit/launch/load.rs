@@ -48,13 +48,31 @@ fn the_architecture_specific_modules_compile_for_the_architecture_specific_targe
 fn an_architecture_specific_module_is_unavailable_without_the_target_and_no_other_is() {
     for module in [Module::Nvfp4Native, Module::TrellisFp8] {
         assert_eq!(
-            module_gate(module, false),
+            module_gate(module, ModuleSet::Complete, false),
             Some(Unavailable::ArchitectureSpecificTarget)
         );
-        assert_eq!(module_gate(module, true), None);
+        assert_eq!(module_gate(module, ModuleSet::Complete, true), None);
     }
     for module in [Module::Gdn, Module::Attention, Module::Trellis] {
-        assert_eq!(module_gate(module, false), None);
+        assert_eq!(module_gate(module, ModuleSet::Complete, false), None);
+    }
+}
+
+#[test]
+fn flash_excludes_only_trellis_modules_and_the_complete_catalog_keeps_them() {
+    let complete = sources();
+    let flash = sources().with_modules(ModuleSet::Flash);
+    for spec in KERNELS {
+        let trellis = matches!(spec.module, Module::Trellis | Module::TrellisFp8);
+        assert_eq!(module_gate(spec.module, complete.modules, true), None);
+        for target in [false, true] {
+            let expected = if trellis {
+                Some(Unavailable::ExcludedModule)
+            } else {
+                module_gate(spec.module, complete.modules, target)
+            };
+            assert_eq!(module_gate(spec.module, flash.modules, target), expected);
+        }
     }
 }
 
@@ -130,4 +148,44 @@ fn the_catalog_iterates_in_order_with_its_slots() {
     };
     assert_eq!(table.iter().count(), KERNELS.len());
     assert!(table.iter().enumerate().all(|(index, (id, _))| id.index() == index));
+}
+
+#[test]
+fn a_prebuilt_catalog_requires_every_supported_trellis_module() {
+    use crate::launch::images::ImageManifest;
+
+    for (architecture_target, target) in [(false, "sm_90"), (true, "sm_120")] {
+        let expected = Expected {
+            digests: Digests {
+                sources: 1,
+                options: 2,
+                headers: 3,
+                nvrtc: 4,
+            },
+            compiler: (13, 1),
+            target: target.to_owned(),
+        };
+        for missing in [Module::Trellis, Module::TrellisFp8] {
+            let manifest = ImageManifest {
+                digests: expected.digests,
+                compiler: expected.compiler,
+                target: expected.target.clone(),
+                modules: modules()
+                    .into_iter()
+                    .filter(|module| *module != missing)
+                    .map(|module| (module.root().to_owned(), "module.cubin".to_owned()))
+                    .collect(),
+            };
+            let images = KernelImages::new(PathBuf::from("images"), manifest);
+            let selection = verify_image_modules(&images, &expected, architecture_target);
+            if missing == Module::Trellis || architecture_target {
+                assert!(matches!(
+                    selection,
+                    Err(ImageError::MissingModule { module }) if module == missing.root()
+                ));
+            } else {
+                assert!(matches!(selection, Ok(ModuleSet::Complete)));
+            }
+        }
+    }
 }

@@ -23,7 +23,7 @@ use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
 use euhedral_graph::{
     Clock, DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, LanePool, RetryCounts, StageGraph, StageGraphSpec,
 };
-use euhedral_inference_cuda::launch::load::{KernelTable, load};
+use euhedral_inference_cuda::launch::load::{KernelTable, ModuleSet, load};
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
 use euhedral_inference_edrl::ModelFamily;
 use euhedral_inference_edrl::TensorTable;
@@ -1151,7 +1151,7 @@ impl EngineRuntime {
         close_timeout: Option<Duration>,
         composite: Composite,
     ) -> (RuntimeOwner, ReadyHandoff) {
-        Self::start_composite_with(settings, library, close_timeout, composite, None)
+        Self::start_composite_with(settings, library, close_timeout, composite, None, build_core)
     }
 
     /// [`start_composite`](EngineRuntime::start_composite) loading prebuilt kernel images instead of compiling the
@@ -1164,7 +1164,7 @@ impl EngineRuntime {
         composite: Composite,
         images: Option<KernelImages>,
     ) -> (RuntimeOwner, ReadyHandoff) {
-        Self::start_composite_with(settings, library, close_timeout, composite, images)
+        Self::start_composite_with(settings, library, close_timeout, composite, images, build_core)
     }
 
     fn start_composite_with(
@@ -1173,6 +1173,7 @@ impl EngineRuntime {
         close_timeout: Option<Duration>,
         composite: Composite,
         images: Option<KernelImages>,
+        build: CoreBuilder,
     ) -> (RuntimeOwner, ReadyHandoff) {
         let composite = if composite.is_empty() {
             Composite::default()
@@ -1187,7 +1188,14 @@ impl EngineRuntime {
             }
         };
         let ready = Handoff::new();
-        match build_composite(settings, library, close_timeout, &composite, images) {
+        match build(
+            settings,
+            library,
+            close_timeout,
+            &composite,
+            images,
+            ModuleSet::Complete,
+        ) {
             Ok(core) => {
                 let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
                 startup::run(core, Arc::clone(&ready), composite);
@@ -1570,23 +1578,49 @@ pub(crate) fn hold_artifacts(base: &Path, composite: &Composite) -> Result<Vec<A
         .collect()
 }
 
-/// Builds the lattice, the device with its kernels and the pools of a startup, on the calling thread. The
-/// lanes are not opened here: their rings depend on the sequences the plan resolves ([`Core::open_lanes`]).
-pub(crate) fn build(
+/// Builds the Flash core before artifact admission. Both Flash artifact families use the same
+/// operators, and their inventories and projection loader refuse Trellis weights.
+pub(crate) fn build_flash(
     settings: &Settings,
     library_path: &Path,
     close_timeout: Option<Duration>,
 ) -> Result<Arc<Core>, EngineError> {
-    build_composite(settings, library_path, close_timeout, &Composite::default(), None)
+    build_flash_with(settings, library_path, close_timeout, build_core)
 }
 
-/// [`build`] for a model served from a composite: the engine holds each of its source files too.
-fn build_composite(
+fn build_flash_with(
+    settings: &Settings,
+    library_path: &Path,
+    close_timeout: Option<Duration>,
+    build: CoreBuilder,
+) -> Result<Arc<Core>, EngineError> {
+    build(
+        settings,
+        library_path,
+        close_timeout,
+        &Composite::default(),
+        None,
+        ModuleSet::Flash,
+    )
+}
+
+type CoreBuilder = fn(
+    &Settings,
+    &Path,
+    Option<Duration>,
+    &Composite,
+    Option<KernelImages>,
+    ModuleSet,
+) -> Result<Arc<Core>, EngineError>;
+
+/// Builds the core and holds each file the composite serves.
+fn build_core(
     settings: &Settings,
     library_path: &Path,
     close_timeout: Option<Duration>,
     composite: &Composite,
     images: Option<KernelImages>,
+    modules: ModuleSet,
 ) -> Result<Arc<Core>, EngineError> {
     let started = Instant::now();
     // First, before the engine's own opens of the artifact: it holds every file it serves for its life, and each later
@@ -1626,8 +1660,9 @@ fn build_composite(
     .map(Arc::new)
     .map_err(|error| runtime("the engine's task pool would not start", &error))?;
     let loading = Instant::now();
-    let sources =
-        kernel_sources(&library, settings, images).map_err(|error| runtime("the kernels would not load", &error))?;
+    let sources = kernel_sources(&library, settings, images)
+        .map_err(|error| runtime("the kernels would not load", &error))?
+        .with_modules(modules);
     let kernels = Arc::new(load(&gpu, &sources).map_err(|error| runtime("the kernels would not compile", &error))?);
     log::info!(
         "the kernels compiled and loaded in {:.2} s",
