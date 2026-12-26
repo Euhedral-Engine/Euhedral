@@ -51,6 +51,7 @@ use std::time::{Duration, Instant};
 use euhedral_data_structures::queues::{Consumer, Single};
 use euhedral_gpu::Ran;
 use euhedral_graph::{Marker, QuantumOutcome};
+use euhedral_inference_cuda::lanes::SubmitError as LaneSubmitError;
 use euhedral_inference_cuda::{DevicePtr, SubmitMode};
 
 use super::conclusion::Conclusion;
@@ -66,7 +67,7 @@ use super::request::{
 };
 use super::sampled::{Answered, Guarded, LeasedRow, Prepared, Sampled, SampledRows, prepare_frame, sample_frame};
 use super::teacher_forced::LogitsSink;
-use crate::frames::{Kind, Task, step};
+use crate::frames::{Kind, step, transition};
 use crate::prefix::{
     CopyJob, FIRST_COPY_SERIAL, Hit, NodeId, PrefixCacheHandle, PromptCheckpoints, RestoreError, Restored,
     SequenceAddresses, Submit,
@@ -102,8 +103,11 @@ pub(crate) enum Message {
     Concluded(Box<Retired>),
     /// The hidden rows of a quantum reached pinned memory.
     HiddenCopied(Box<HiddenRows>),
+    HiddenCopyFailed {
+        unconfirmed: bool,
+    },
     /// The sink of a hidden request is free again: a delivery to it ended.
-    HiddenDelivered(Box<dyn HiddenSink>),
+    HiddenDelivered(Option<Box<dyn HiddenSink>>),
     /// The host selected the token of a sampled request (or could not).
     Sampled(Sampled),
     /// The host prepared the next mask of a constrained request (or could not).
@@ -152,6 +156,7 @@ impl fmt::Debug for Message {
         match self {
             Message::Concluded(_) => formatter.write_str("Message::Concluded"),
             Message::HiddenCopied(rows) => write!(formatter, "Message::HiddenCopied(position {})", rows.first_position),
+            Message::HiddenCopyFailed { .. } => formatter.write_str("Message::HiddenCopyFailed"),
             Message::HiddenDelivered(_) => formatter.write_str("Message::HiddenDelivered"),
             Message::Sampled(sampled) => write!(formatter, "Message::Sampled(step {})", sampled.step),
             Message::Prepared(prepared) => write!(formatter, "Message::Prepared(step {})", prepared.step),
@@ -561,6 +566,7 @@ pub(super) struct Run {
     cancel: CancelHandle,
     /// The sink the request hands every row's hidden state to; `None` for a request that does not.
     pub(super) hidden: Option<Hidden>,
+    hidden_copy_unconfirmed: bool,
     /// Turns of the owner that panicked during this request.
     pub(super) panics: u32,
     pub(super) began: Instant,
@@ -1128,6 +1134,7 @@ impl Owner {
             stopping: None,
             cancel,
             hidden: None,
+            hidden_copy_unconfirmed: false,
             panics: 0,
             began: Instant::now(),
             capacity,
@@ -1280,6 +1287,7 @@ impl Owner {
                 }
             }
             Message::HiddenCopied(rows) => self.hidden_copied(*rows),
+            Message::HiddenCopyFailed { unconfirmed } => self.hidden_copy_failed(unconfirmed),
             Message::HiddenDelivered(sink) => self.hidden_delivered(sink),
             Message::Sampled(sampled) => self.deliver_sample(sampled),
             Message::Prepared(prepared) => self.deliver_prepared(prepared),
@@ -2021,16 +2029,22 @@ impl Owner {
             }
             loan.buffer_mut().as_mut_slice()[hidden_bytes..hidden_bytes + logits_bytes].copy_from_slice(row);
         }
-        // One device copy is queued, so a failure to queue it leaves nothing pending on the loan.
-        let (_, marker) = core
-            .lane_table()
-            .submit_ops(core.owner_lane(), false, |kernels| {
-                // SAFETY: the loan is held by the message that follows the copy, which is offered only once the lane has
-                // reached the marker, and the next quantum, which overwrites the sources, is admitted after that message.
-                unsafe { kernels.copy_device_to_readback(loan.buffer_mut(), 0, seeds, hidden_bytes) }
-                    .map_err(why("queueing the hidden rows' copy"))
-            })
-            .map_err(why("the hidden rows' copy"))?;
+        let submission = core.lane_table().submit_ops(core.owner_lane(), false, |kernels| {
+            // SAFETY: the loan is held by the message that follows the copy, which is offered only once the lane has
+            // reached the marker, and the next quantum, which overwrites the sources, is admitted after that message.
+            unsafe { kernels.copy_device_to_readback(loan.buffer_mut(), 0, seeds, hidden_bytes) }
+                .map_err(why("queueing the hidden rows' copy"))
+        });
+        let marker = match submission {
+            Ok(((), marker)) => marker,
+            Err(error) => {
+                if matches!(&error, LaneSubmitError::Lane(_)) {
+                    mem::forget((loan, Arc::clone(&self.sequence.device)));
+                    self.hidden_copy_failed(true);
+                }
+                return Err(why("the hidden rows' copy")(error));
+            }
+        };
         let rows = HiddenRows {
             first_position: flying.start,
             rows: flying.rows,
@@ -2042,7 +2056,25 @@ impl Owner {
             hidden.copying = true;
         }
         let address = Arc::clone(&self.shared.address);
-        let frame = step_frame(self.id.0, move || address.post(Message::HiddenCopied(Box::new(rows))));
+        let tasks = Arc::clone(&core.tasks);
+        let source = Arc::clone(&self.sequence.device);
+        let frame = transition(
+            Kind::Logits,
+            self.id.0,
+            (rows, tasks),
+            move |(_, tasks)| tasks.confirmed(marker),
+            move |(rows, tasks), copied| {
+                if copied == Some(true) {
+                    address.post(Message::HiddenCopied(Box::new(rows)));
+                } else {
+                    let unconfirmed = copied.is_some() || !tasks.confirmed(marker);
+                    if unconfirmed {
+                        mem::forget((rows, source));
+                    }
+                    address.post(Message::HiddenCopyFailed { unconfirmed });
+                }
+            },
+        );
         core.tasks.after(marker, frame);
         Ok(())
     }
@@ -2055,10 +2087,25 @@ impl Owner {
         self.deliver_hidden();
     }
 
+    fn hidden_copy_failed(&mut self, unconfirmed: bool) {
+        if let Some(run) = self.run.as_mut() {
+            run.hidden_copy_unconfirmed |= unconfirmed;
+            if let Some(hidden) = run.hidden.as_mut() {
+                hidden.copying = false;
+            }
+        }
+        self.fail("the hidden rows' copy was not confirmed".to_string());
+    }
+
     /// A delivery ended: the sink is back, and the rows that waited for it go.
-    fn hidden_delivered(&mut self, sink: Box<dyn HiddenSink>) {
+    fn hidden_delivered(&mut self, sink: Option<Box<dyn HiddenSink>>) {
         if let Some(hidden) = self.run.as_mut().and_then(|run| run.hidden.as_mut()) {
-            hidden.returned(sink);
+            if let Some(sink) = sink {
+                hidden.returned(sink);
+            } else {
+                hidden.delivery_failed();
+                self.fail("delivery of the hidden rows did not finish".to_string());
+            }
         }
         self.deliver_hidden();
     }
@@ -2484,6 +2531,9 @@ impl Owner {
             cached_prompt_tokens,
         };
         self.finished.push_back(run.mode.into_finished(outcome));
+        if run.hidden_copy_unconfirmed {
+            mem::forget(run.lease);
+        }
     }
 }
 
@@ -2541,11 +2591,6 @@ fn next_rows(step: Step) -> usize {
         Step::Prefill { rows, .. } => rows,
         _ => 0,
     }
-}
-
-/// A frame that runs `work` once, in the control kind.
-fn step_frame(chain: usize, work: impl FnOnce() + Send + 'static) -> Task {
-    step(Kind::Logits, chain, work)
 }
 
 impl Turn for Owner {

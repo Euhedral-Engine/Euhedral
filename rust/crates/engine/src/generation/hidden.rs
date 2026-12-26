@@ -14,7 +14,7 @@ use euhedral_inference_cuda::PooledPinned;
 
 use super::mailbox::Address;
 use super::source::{Message, Owner};
-use crate::frames::{Kind, Task, step};
+use crate::frames::{Kind, Task, transition};
 
 /// The most quanta whose rows wait in pinned memory for the sink: past it the request admits no quantum until the sink
 /// has taken some, so a slow sink holds back the request instead of piling up pinned memory.
@@ -44,6 +44,7 @@ pub(super) struct Hidden {
     sink: Option<Box<dyn HiddenSink>>,
     queue: VecDeque<HiddenRows>,
     pub(super) copying: bool,
+    delivery_failed: bool,
 }
 
 impl Hidden {
@@ -52,12 +53,13 @@ impl Hidden {
             sink: Some(sink),
             queue: VecDeque::new(),
             copying: false,
+            delivery_failed: false,
         }
     }
 
     /// Whether rows are still on their way to the sink: being copied, waiting, or being delivered.
     pub(super) fn busy(&self) -> bool {
-        self.copying || !self.queue.is_empty() || self.sink.is_none()
+        self.copying || !self.queue.is_empty() || (self.sink.is_none() && !self.delivery_failed)
     }
 
     /// Whether the sink has left a full queue of rows undelivered: the request offers no step until it drains.
@@ -73,6 +75,9 @@ impl Hidden {
     /// Takes in rows whose copy reached pinned memory.
     pub(super) fn arrived(&mut self, rows: HiddenRows) {
         self.copying = false;
+        if self.delivery_failed {
+            return;
+        }
         self.queue.push_back(rows);
         assert!(
             self.queue.len() <= MAX_QUEUED,
@@ -86,6 +91,12 @@ impl Hidden {
         self.sink = Some(sink);
     }
 
+    /// No further rows can be sent after delivery fails.
+    pub(super) fn delivery_failed(&mut self) {
+        self.delivery_failed = true;
+        self.queue.clear();
+    }
+
     /// The sink and the rows of the next delivery, when the sink is in and rows wait.
     pub(super) fn next_delivery(&mut self) -> Option<(Box<dyn HiddenSink>, HiddenRows)> {
         if self.queue.is_empty() {
@@ -97,39 +108,49 @@ impl Hidden {
     }
 }
 
-/// The sink on its way through a delivery frame. It goes back to the owner when the frame has run or is dropped unrun,
-/// so that the request never waits for a sink that is gone.
-struct Delivery {
-    sink: Option<Box<dyn HiddenSink>>,
-    address: Arc<Address<Owner>>,
-}
-
-impl Drop for Delivery {
-    fn drop(&mut self) {
-        if let Some(sink) = self.sink.take() {
-            self.address.post(Message::HiddenDelivered(sink));
-        }
-    }
-}
-
-/// The frame that calls `sink` with `rows`, then tells the owner `sink` is free.
+/// The frame that calls the sink and returns it only after delivery succeeds.
 pub(super) fn delivery_frame(
     chain: usize,
     address: Arc<Address<Owner>>,
     sink: Box<dyn HiddenSink>,
     rows: HiddenRows,
 ) -> Task {
-    let mut delivery = Delivery {
-        sink: Some(sink),
-        address,
-    };
-    step(Kind::Hidden, chain, move || {
-        if let Some(sink) = delivery.sink.as_mut() {
+    deliver(
+        chain,
+        sink,
+        move |sink| {
             let all = rows.loan.buffer().as_slice();
             let hidden = &all[..rows.hidden_bytes];
             let logits =
                 (rows.logits_bytes > 0).then(|| &all[rows.hidden_bytes..rows.hidden_bytes + rows.logits_bytes]);
             sink.rows(rows.first_position, rows.rows, hidden, logits);
-        }
-    })
+        },
+        move |sink| address.post(Message::HiddenDelivered(sink)),
+    )
 }
+
+fn deliver(
+    chain: usize,
+    sink: Box<dyn HiddenSink>,
+    rows: impl FnOnce(&mut dyn HiddenSink) + Send + 'static,
+    post: impl FnOnce(Option<Box<dyn HiddenSink>>) + Send + 'static,
+) -> Task {
+    transition(
+        Kind::Hidden,
+        chain,
+        sink,
+        move |sink| rows(sink.as_mut()),
+        move |sink, delivered| {
+            if delivered.is_some() {
+                post(Some(sink));
+            } else {
+                post(None);
+                drop(sink);
+            }
+        },
+    )
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/generation/hidden.rs"]
+mod tests;

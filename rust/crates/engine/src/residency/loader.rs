@@ -24,7 +24,7 @@
 
 use std::io;
 use std::mem;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 use euhedral_io::{IoDoneOwned, OwnedFile};
 
 use crate::error::EngineError;
-use crate::frames::{Kind, Task, step};
+use crate::frames::{Kind, Task, step, transition};
 use crate::runtime::Core;
 use crate::stages::SubmitError;
 use euhedral_inference_model::residency::nvfp4_layout as nvfp4;
@@ -353,7 +353,7 @@ pub struct LoadStats {
 /// The end of a load: the arena (every byte of it written, on success) and how it went.
 #[derive(Debug)]
 pub struct LoadOutcome {
-    pub arena: DeviceBuffer,
+    pub arena: Option<DeviceBuffer>,
     /// The host arena, when the plan holds weights there; every byte of it is written on success.
     pub host: Option<Arc<HostWeightsArena>>,
     pub result: Result<LoadStats, EngineError>,
@@ -375,6 +375,8 @@ struct Shared {
     host: Option<Arc<HostWeightsArena>>,
     failed: AtomicBool,
     error: OnceLock<EngineError>,
+    completed_pieces: AtomicUsize,
+    upload_unconfirmed: AtomicBool,
     uploaded: AtomicU64,
     read_in_place: AtomicU64,
     started: Instant,
@@ -428,15 +430,26 @@ impl Drop for Shared {
         let (Some(arena), Some(done)) = (self.arena.take(), self.done.take()) else {
             return;
         };
+        let completed = self.completed_pieces.load(Ordering::Acquire);
         let result = match self.error.take() {
             Some(error) => Err(error),
+            None if completed != self.pieces.len() => Err(EngineError::Runtime(format!(
+                "the weight load completed {completed} of {} pieces",
+                self.pieces.len()
+            ))),
             None => Ok(LoadStats {
-                pieces: self.pieces.len(),
+                pieces: completed,
                 bytes: self.uploaded.load(Ordering::Acquire),
                 host_bytes: self.read_in_place.load(Ordering::Acquire),
                 elapsed: self.started.elapsed(),
                 pinned_growth: self.core.pool.allocated_bytes().saturating_sub(self.pinned_at_start),
             }),
+        };
+        let arena = if self.upload_unconfirmed.load(Ordering::Acquire) {
+            mem::forget(arena);
+            None
+        } else {
+            Some(arena)
         };
         done(LoadOutcome {
             arena,
@@ -501,6 +514,8 @@ pub(crate) fn start(
         chains,
         failed: AtomicBool::new(false),
         error: OnceLock::new(),
+        completed_pieces: AtomicUsize::new(0),
+        upload_unconfirmed: AtomicBool::new(false),
         uploaded: AtomicU64::new(0),
         read_in_place: AtomicU64::new(0),
         started: Instant::now(),
@@ -602,6 +617,7 @@ fn in_place_done(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPi
     };
     let finish = move |shared: Arc<Shared>, loan: PooledPinned| {
         shared.read_in_place.fetch_add(piece.len as u64, Ordering::AcqRel);
+        shared.completed_pieces.fetch_add(1, Ordering::AcqRel);
         let next = index + 2 * shared.chains;
         issue(shared, chain, next, loan);
     };
@@ -717,16 +733,36 @@ fn copy(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinned) {
             Err(error) => {
                 // The copy may be queued and no marker will say when it ran: the loan must not return to the pool
                 // while the device may still read it. It is leaked; the load has failed and ends the startup.
-                mem::forget(loan);
+                if matches!(&error, SubmitError::Lane(_)) {
+                    mem::forget(loan);
+                    shared.upload_unconfirmed.store(true, Ordering::Release);
+                }
                 return shared.fail(EngineError::from(error));
             }
         };
         let tasks = Arc::clone(&shared.core.tasks);
-        let chains = shared.chains;
-        let done = step(Kind::UploadDone, chain, move || {
-            shared.uploaded.fetch_add(piece.len as u64, Ordering::AcqRel);
-            issue(shared, chain, index + 2 * chains, loan);
-        });
+        let done = transition(
+            Kind::UploadDone,
+            chain,
+            (shared, loan),
+            move |(shared, _)| shared.core.tasks.confirmed(marker),
+            move |(shared, loan), copied| {
+                if copied == Some(true) {
+                    shared.uploaded.fetch_add(piece.len as u64, Ordering::AcqRel);
+                    shared.completed_pieces.fetch_add(1, Ordering::AcqRel);
+                    let next = index + 2 * shared.chains;
+                    issue(shared, chain, next, loan);
+                } else {
+                    if copied.is_some() || !shared.core.tasks.confirmed(marker) {
+                        shared.upload_unconfirmed.store(true, Ordering::Release);
+                        mem::forget(loan);
+                    }
+                    shared.fail(EngineError::Runtime(format!(
+                        "the upload of weight piece {index} did not finish"
+                    )));
+                }
+            },
+        );
         tasks.after(marker, done);
     });
     // A refused frame is dropped with this chain's handle on the load, which then ends as failed.

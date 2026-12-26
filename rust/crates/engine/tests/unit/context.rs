@@ -45,3 +45,17 @@ fn a_poisoned_device_ends_every_wait_on_its_lanes() {
 fn a_context_without_lanes_ignores_the_health_check() {
     DeviceContext::default().check_health(true);
 }
+
+#[test]
+fn a_marker_reported_reached_by_a_poisoned_lane_cannot_confirm_readback() {
+    let clock = StepClock::new();
+    let (lanes, timelines) = FakeTimeline::pool_stepped(&["lane"], &clock);
+    let marker = timelines[0].submit(COST, &[]);
+    let context = DeviceContext::over(lanes);
+    clock.advance_by(COST);
+
+    assert!(context.confirmed(marker, || false));
+    assert!(!context.confirmed(marker, || true));
+    context.check_health(true);
+    assert!(!context.confirmed(marker, || false));
+}

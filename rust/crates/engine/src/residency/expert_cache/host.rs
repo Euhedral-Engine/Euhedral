@@ -66,6 +66,9 @@ pub trait CopyLane: Send + Sync {
     /// lane has no room for a marker.
     fn mark(&self) -> Result<Marker, SubmitFailure>;
 
+    /// Checks whether the device confirmed a marker before its work can be reused.
+    fn confirmed(&self, marker: Marker) -> bool;
+
     /// Runs `task` once the lane has room again (a copy was refused as `Busy`). Never waits.
     fn when_room(&self, task: Task);
 }

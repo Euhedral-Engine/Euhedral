@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::fs::write;
 use std::io;
 use std::mem::forget;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::Duration;
 
@@ -145,6 +145,7 @@ impl PartPort for FakePort {
 /// for room, and answers the submissions as a test says.
 struct FakeLane {
     queue: QueueId,
+    completed: AtomicU64,
     state: Mutex<LaneState>,
 }
 
@@ -194,7 +195,8 @@ impl FakeLane {
 
     /// Retires every submitted copy.
     fn retire_all(&self) {
-        while let Some((_, frame)) = self.next(|state| state.after.pop_front()) {
+        while let Some((marker, frame)) = self.next(|state| state.after.pop_front()) {
+            self.completed.fetch_max(marker.value, Ordering::Release);
             run(frame.into_box());
         }
     }
@@ -259,6 +261,10 @@ impl CopyLane for FakeLane {
         }
         state.issued += 1;
         Ok(Marker::new(self.queue, LaneId(0), state.issued))
+    }
+
+    fn confirmed(&self, marker: Marker) -> bool {
+        marker.queue == self.queue && marker.value <= self.completed.load(Ordering::Acquire)
     }
 
     fn when_room(&self, task: Task) {
@@ -491,6 +497,7 @@ impl Rig {
             settings.device_slots,
         )?;
         let lane = Arc::new(FakeLane {
+            completed: AtomicU64::new(0),
             queue: QueueId::next(),
             state: Mutex::new(LaneState::default()),
         });

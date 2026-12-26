@@ -14,7 +14,7 @@ use euhedral_inference_edrl::NgramLayout;
 use euhedral_io::Continuation;
 
 use crate::flash::FlashError;
-use crate::frames::{Kind, step};
+use crate::frames::{Kind, transition};
 
 /// The most parts one gather splits into.
 pub const PARTS: usize = 8;
@@ -377,12 +377,13 @@ impl NgramRows {
         for (index, (shard, at)) in places.into_iter().enumerate() {
             let ended = Arc::clone(&gather);
             let then: RowRead = Box::new(move |result| {
-                step(Kind::NgramRead, index, move || {
-                    match result {
-                        Ok(bytes) => {
+                transition(Kind::NgramRead, index, Some(result), Option::take, move |_, result| {
+                    match result.flatten() {
+                        Some(Ok(bytes)) => {
                             let _ = ended.rows[index].set(bytes);
                         }
-                        Err(why) => ended.fail(index, why),
+                        Some(Err(why)) => ended.fail(index, why),
+                        None => ended.fail(index, "the read completion did not run".to_string()),
                     }
                     ended.tick();
                 })

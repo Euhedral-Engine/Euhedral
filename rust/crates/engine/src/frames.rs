@@ -71,12 +71,6 @@ pub(crate) fn unordered_step(seed: u64, work: impl FnOnce() + Send + 'static) ->
     TypedFrame::new(header, EngineTask::new(once(work)))
 }
 
-/// A task of `kind` on `chain` that calls `work` once with whether it ran: `false` when it ended without running (it was
-/// refused, or its pool ended while it was held).
-pub(crate) fn settled_step(kind: Kind, chain: usize, work: impl FnOnce(bool) + Send + 'static) -> Task {
-    TypedFrame::new(FrameHeader::new(id_hash(kind, chain)), EngineTask::new(work))
-}
-
 /// `work` as the closure of a task: it runs only when the task does.
 fn once(work: impl FnOnce() + Send + 'static) -> impl FnOnce(bool) + Send + 'static {
     move |ran| {
@@ -84,4 +78,22 @@ fn once(work: impl FnOnce() + Send + 'static) -> impl FnOnce(bool) + Send + 'sta
             work();
         }
     }
+}
+
+/// A task that publishes the result of its body from its finalizer. An unrun or panicked body has no result.
+pub(crate) fn transition<T, R>(
+    kind: Kind,
+    chain: usize,
+    state: T,
+    body: impl FnOnce(&mut T) -> R + Send + 'static,
+    settle: impl FnOnce(T, Option<R>) + Send + 'static,
+) -> Task
+where
+    T: Send + 'static,
+    R: Send + 'static,
+{
+    TypedFrame::new(
+        FrameHeader::new(id_hash(kind, chain)),
+        EngineTask::transition(state, body, settle),
+    )
 }

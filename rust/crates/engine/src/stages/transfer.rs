@@ -2,6 +2,7 @@
 //! from the disk window the artifact was read into.
 
 use std::fmt;
+use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -9,7 +10,7 @@ use euhedral_graph::{GateRef, Marker, Stage, StageCx, StageError, Submitted, Tim
 use euhedral_inference_cuda::{DevicePtr, HostWeightsArena, KernelOps, PinnedBuffer};
 
 use super::{DenseQuantum, Launch, await_failed, fatal, run_stage};
-use crate::frames::{Kind, step};
+use crate::frames::{Kind, transition};
 use crate::residency::disk::{Claimed, DiskError, DiskReader, DiskUse, FailHandle};
 use crate::tasks::Tasks;
 use euhedral_inference_model::residency::offload::WindowGeometry;
@@ -303,9 +304,33 @@ impl DiskTier {
         let (tier, ledger) = (Arc::clone(self), Arc::clone(ledger));
         copies.tasks.after(
             marker,
-            step(Kind::DiskCopy, window_slot, move || {
-                ledger.freed(use_index, &tier.reader);
-            }),
+            transition(
+                Kind::DiskCopy,
+                window_slot,
+                (tier, ledger),
+                move |(tier, _)| {
+                    tier.copies
+                        .as_ref()
+                        .is_some_and(|copies| copies.tasks.confirmed(marker))
+                },
+                move |(tier, ledger), confirmed| {
+                    let retired = confirmed.unwrap_or_else(|| {
+                        tier.copies
+                            .as_ref()
+                            .is_some_and(|copies| copies.tasks.confirmed(marker))
+                    });
+                    if retired {
+                        ledger.freed(use_index, &tier.reader);
+                    } else {
+                        ledger.fail(format!(
+                            "the disk copy from window slot {window_slot} was not confirmed"
+                        ));
+                        if let Some(copies) = &tier.copies {
+                            mem::forget(Arc::clone(&copies.window));
+                        }
+                    }
+                },
+            ),
         );
     }
 }

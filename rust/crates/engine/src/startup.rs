@@ -35,7 +35,7 @@ use euhedral_memory::Claim;
 
 use crate::composite::{Composite, compose, composed_depth, refuse_depth_for_dflash2, refuse_replaced_on_disk};
 use crate::error::EngineError;
-use crate::frames::{Kind, step};
+use crate::frames::{Kind, step, transition};
 use crate::generation::{Generation, Generations};
 use crate::plan::Plan;
 use crate::residency::disk::{ArtifactFile, DiskReader, DiskWindow, FilePort};
@@ -1037,6 +1037,11 @@ fn assemble(
             });
         }
     };
+    let Some(arena) = arena else {
+        return startup.fail(EngineError::Runtime(
+            "the weight upload arena was quarantined".to_string(),
+        ));
+    };
     let core = Arc::clone(&startup.core);
     let layers = artifact.config.num_hidden_layers;
     let weights = match tensors(&plan, &arena, host.as_ref(), &ends, layers) {
@@ -1247,6 +1252,13 @@ impl Finish {
             startup.fail(error);
         });
     }
+
+    /// Preserve both ends of a copy whose retirement is unconfirmed.
+    fn quarantine_readback(self, loan: PooledPinned, error: EngineError) {
+        let Finish { startup, weights, .. } = self;
+        mem::forget((loan, weights));
+        startup.fail(error);
+    }
 }
 
 /// A pinned buffer that will hold the draft head's token ids, and where they are on the device.
@@ -1271,23 +1283,44 @@ impl DraftIds {
         });
         match queued {
             Ok(((), marker)) => {
-                let frame = step(Kind::Startup, 0, move || {
-                    let ids: Arc<[u32]> = loan.buffer().as_slice()[..bytes]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|word| u32::from_ne_bytes(*word))
-                        .collect();
-                    finish.run(Some(ids));
-                });
+                let frame = transition(
+                    Kind::Startup,
+                    0,
+                    (loan, Arc::clone(&core.tasks)),
+                    move |(loan, tasks)| {
+                        tasks.confirmed(marker).then(|| {
+                            loan.buffer().as_slice()[..bytes]
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|word| u32::from_ne_bytes(*word))
+                                .collect()
+                        })
+                    },
+                    move |(loan, tasks), ids| match ids {
+                        Some(Some(ids)) => {
+                            drop(loan);
+                            finish.run(Some(ids));
+                        }
+                        lost => {
+                            let error =
+                                EngineError::Runtime("the draft head's token id readback did not finish".to_string());
+                            if lost.is_none() && tasks.confirmed(marker) {
+                                drop(loan);
+                                finish.fail(error);
+                            } else {
+                                finish.quarantine_readback(loan, error);
+                            }
+                        }
+                    },
+                );
                 core.tasks.after(marker, frame);
             }
             Err(error) => {
                 // The copy may have been queued before the call failed: the lane may still write the buffer, so it is
                 // not given back to the pool.
                 log::error!("the draft head's token ids could not be copied to the host: {error}");
-                mem::forget(loan);
-                finish.fail(EngineError::from(error));
+                finish.quarantine_readback(loan, EngineError::from(error));
             }
         }
     }

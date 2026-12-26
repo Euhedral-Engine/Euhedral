@@ -27,7 +27,7 @@ use euhedral_io::{AsyncIo, Continuation, IoDoneOwned, ReadOptions, Refused};
 
 use super::arena::{SlotWrite, WritePart};
 use super::layout::{ExpertError, ExpertId, ExpertLayout};
-use crate::frames::{Kind, Task, step};
+use crate::frames::{Kind, Task, transition};
 use crate::residency::disk::{ArtifactFile, refuses_alignment};
 use euhedral_inference_model::residency::budget::DiskReadPiece;
 use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
@@ -246,7 +246,18 @@ impl FileRecordSource {
         }
         // This call's own count: if it is the last, nothing is left to call `done` but a frame.
         if shared.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let frame = step(Kind::ExpertRead, count, move || shared.finish());
+            let frame = transition(
+                Kind::ExpertRead,
+                count,
+                (),
+                |_| (),
+                move |(), finished| {
+                    if finished.is_none() {
+                        shared.leaked.store(true, Ordering::Release);
+                    }
+                    shared.finish();
+                },
+            );
             return Ok(Started::Frame(frame));
         }
         Ok(Started::Reading)
@@ -370,20 +381,31 @@ fn submit(shared: &Arc<Shared>, job: PartJob) {
     let wanted = memory.len();
     let ended = Arc::clone(shared);
     let then: Continuation<IoDoneOwned<WritePart>> = Box::new(move |done| {
-        step(Kind::ExpertRead, index, move || {
-            arrived(
-                &ended,
-                PartEnd {
-                    index,
-                    offset,
-                    len,
-                    direct,
-                    wanted,
-                    copy,
-                },
-                done,
-            );
-        })
+        let end = PartEnd {
+            index,
+            offset,
+            len,
+            direct,
+            wanted,
+            copy,
+        };
+        transition(
+            Kind::ExpertRead,
+            index,
+            (ended, Some((end, done))),
+            |(ended, part)| part.take().and_then(|(end, done)| arrived(ended, end, done)),
+            move |(ended, part), retry| {
+                if let Some(Some(job)) = retry {
+                    submit(&ended, job);
+                } else {
+                    if retry.is_none() {
+                        ended.leaked.store(true, Ordering::Release);
+                    }
+                    drop(part);
+                    ended.tick();
+                }
+            },
+        )
         .into_box()
     });
     if let Err(error) = shared.port.start(offset, direct, memory, then) {
@@ -404,8 +426,8 @@ struct PartEnd {
     copy: Option<WritePart>,
 }
 
-/// A part's read ended: check it, copy it on, and join.
-fn arrived(shared: &Arc<Shared>, end: PartEnd, done: IoDoneOwned<WritePart>) {
+/// Check and copy a part, or return the read that should replace a rejected direct read.
+fn arrived(shared: &Shared, end: PartEnd, done: IoDoneOwned<WritePart>) -> Option<PartJob> {
     let PartEnd {
         index,
         offset,
@@ -418,9 +440,7 @@ fn arrived(shared: &Arc<Shared>, end: PartEnd, done: IoDoneOwned<WritePart>) {
     let Some(mut memory) = buf else {
         // The ring broke and kept the memory: the slot is lost.
         shared.leaked.store(true, Ordering::Release);
-        drop(copy);
-        shared.tick();
-        return;
+        return None;
     };
     match result {
         Ok(moved) if moved == wanted => {
@@ -445,18 +465,14 @@ fn arrived(shared: &Arc<Shared>, end: PartEnd, done: IoDoneOwned<WritePart>) {
                 shared.skipped.store(true, Ordering::Release);
             } else {
                 memory.shorten(len);
-                submit(
-                    shared,
-                    PartJob {
-                        index,
-                        offset,
-                        len,
-                        direct: false,
-                        copy,
-                        memory,
-                    },
-                );
-                return;
+                return Some(PartJob {
+                    index,
+                    offset,
+                    len,
+                    direct: false,
+                    copy,
+                    memory,
+                });
             }
         }
         Err(error) => {
@@ -464,8 +480,7 @@ fn arrived(shared: &Arc<Shared>, end: PartEnd, done: IoDoneOwned<WritePart>) {
             shared.fail(error);
         }
     }
-    drop((memory, copy));
-    shared.tick();
+    None
 }
 
 impl fmt::Debug for ReadLoad {

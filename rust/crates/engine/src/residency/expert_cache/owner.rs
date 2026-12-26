@@ -34,7 +34,7 @@ use super::lease::{ExpertLease, Home};
 use super::shard::{Claimed, Reserved, Shard};
 use super::source::Inbox;
 use super::stats::{CacheStats, Cause};
-use crate::frames::{Kind, Task, settled_step, step};
+use crate::frames::{Kind, Task, transition};
 use crate::residency::experts::{
     ExpertError, ExpertId, ExpertLayout, ExpertStore, HostArena, LoadEnd, RamTierShard, ReadOutcome, Started,
     StoreLoad, TierDirective, TierSettle, shard_of,
@@ -156,6 +156,10 @@ pub(crate) enum Message {
     },
     /// The copy of the load of `id` retired.
     Retired {
+        id: ExpertId,
+    },
+    /// No confirmation arrived for a submitted copy.
+    RetirementLost {
         id: ExpertId,
     },
     /// The copy that may have read staging slot `staging` has retired: the slot is free to be written again.
@@ -419,6 +423,12 @@ impl Owner {
             Message::Read(end) => self.read_ended(end),
             Message::Submitted { id, result } => self.submitted(id, result),
             Message::Retired { id } => self.retired(id),
+            Message::RetirementLost { id } => {
+                self.poison("an expert copy's retirement was not confirmed");
+                if let Some(load) = self.loads.remove(&id) {
+                    forget(load.staging);
+                }
+            }
             Message::Unquarantined { staging } => self.unquarantined(staging),
             Message::Lost { staging } => self.lost_slot(staging),
             Message::Orphaned(reply) => self.told.push(Finished::Told(reply, Reply::abandoned())),
@@ -611,14 +621,7 @@ impl Owner {
         );
         self.reads += 1;
         if let Started::Frame(frame) = started {
-            // A refused frame carried the load's end, which is dropped unrun: the load can only be ended here.
-            if self.frames.offer(frame) {
-                return;
-            }
-            self.reads -= 1;
-            self.changed(Cause::Reads);
-            let outcome = Outcome::Failed(self.failure(id, "the engine's pool took no frame"));
-            self.end_load(id, directive.settle_unstarted(), outcome);
+            self.frames.offer(frame);
         }
     }
 
@@ -738,12 +741,10 @@ impl Owner {
             },
             job,
         );
-        if !self.frames.offer(frame) {
-            let failure = self.failure(id, "the engine's pool took no frame");
-            self.end_load(id, None, Outcome::Failed(failure));
-        } else if let Some(load) = self.loads.get_mut(&id) {
+        if let Some(load) = self.loads.get_mut(&id) {
             load.copy_offered = true;
         }
+        self.frames.offer(frame);
     }
 
     /// What a request is told when its load ends before the copy was made and no failure ended it: its own cancel flag,
@@ -944,53 +945,107 @@ struct Copy {
 /// that runs once there is; nothing waits. It only posts: every outcome is applied by the owner's turn.
 fn copy_frame(copier: Arc<dyn CopyLane>, frames: Arc<dyn Frames>, owner: Arc<Inbox>, copy: Copy, job: CopyJob) -> Task {
     let Copy { id, chain, .. } = copy;
-    step(Kind::ExpertSubmit, chain, move || match copier.submit(&job) {
-        Ok(marker) => {
-            // The owner hears of the submission before the retirement can be: the record is in its inbox before the
-            // frame that posts the retirement is registered.
-            owner.post(Message::Submitted { id, result: Ok(marker) });
-            // The staging bytes were read by the copy once it has retired.
-            frames.after_marker(
-                marker,
-                posts(chain, owner, job, Message::Retired { id }, Message::Retired { id }),
-            );
-        }
-        Err(SubmitFailure::Busy) => {
-            let again = copy_frame(Arc::clone(&copier), frames, owner, copy, job);
-            copier.when_room(again);
-        }
-        Err(SubmitFailure::Refused(why)) => owner.post(Message::Submitted {
-            id,
-            result: Err(Unsubmitted::refused(why)),
-        }),
-        Err(SubmitFailure::Uncertain(why)) => {
-            // The copy may be queued and has no marker: the owner keeps its staging slot out of the free list, and the
-            // next marker of the lane gives it back.
-            owner.post(Message::Submitted {
-                id,
-                result: Err(Unsubmitted::uncertain(why)),
-            });
-            Quarantine {
-                copier,
-                frames,
-                owner,
-                copy,
-                job,
+    transition(
+        Kind::ExpertSubmit,
+        chain,
+        (job, false),
+        {
+            let copier = Arc::clone(&copier);
+            move |(job, started)| {
+                *started = true;
+                copier.submit(job)
             }
-            .run();
-        }
-    })
+        },
+        move |(job, started), result| match result {
+            Some(Ok(marker)) => {
+                // The owner hears of the submission before the retirement can be: the record is in its inbox before the
+                // frame that posts the retirement is registered.
+                owner.post(Message::Submitted { id, result: Ok(marker) });
+                // The staging bytes were read by the copy once it has retired.
+                frames.after_marker(
+                    marker,
+                    retirement(
+                        chain,
+                        marker,
+                        copier,
+                        owner,
+                        job,
+                        Message::Retired { id },
+                        Message::RetirementLost { id },
+                    ),
+                );
+            }
+            Some(Err(SubmitFailure::Busy)) => {
+                let again = copy_frame(Arc::clone(&copier), frames, owner, copy, job);
+                copier.when_room(again);
+            }
+            Some(Err(SubmitFailure::Refused(why))) => owner.post(Message::Submitted {
+                id,
+                result: Err(Unsubmitted::refused(why)),
+            }),
+            Some(Err(SubmitFailure::Uncertain(why))) => {
+                // The copy may be queued and has no marker: the owner keeps its staging slot out of the free list, and the
+                // next marker of the lane gives it back.
+                owner.post(Message::Submitted {
+                    id,
+                    result: Err(Unsubmitted::uncertain(why)),
+                });
+                Quarantine {
+                    copier,
+                    frames,
+                    owner,
+                    copy,
+                    job,
+                }
+                .run();
+            }
+            None if started => {
+                // The frame may have failed after submitting work. Keep the staging slot out of reuse.
+                forget(job);
+                owner.post(Message::Submitted {
+                    id,
+                    result: Err(Unsubmitted::uncertain(
+                        "the expert copy submission did not finish".to_string(),
+                    )),
+                });
+                owner.post(Message::Lost { staging: copy.staging });
+            }
+            None => {
+                drop(job);
+                owner.post(Message::Submitted {
+                    id,
+                    result: Err(Unsubmitted::refused("the expert copy frame did not run".to_string())),
+                });
+            }
+        },
+    )
 }
 
-/// The task that runs behind a copy's marker: it lets go of the copy's job and posts what the retirement means. A task
-/// the pool ends without having run (it was refused or let go of as the pool ended) posts `unrun` instead, so that the
-/// load still ends and a close completes: for a retirement the same record (the pool is going, and nothing will read
-/// the slot), for a quarantine the slot's loss (nothing said the copy ran, so the slot is never written again).
-fn posts(chain: usize, owner: Arc<Inbox>, job: CopyJob, run: Message, unrun: Message) -> Task {
-    settled_step(Kind::ExpertRetire, chain, move |ran| {
-        drop(job);
-        owner.post(if ran { run } else { unrun });
-    })
+/// Release the staging read lease only on confirmed retirement.
+fn retirement(
+    chain: usize,
+    marker: Marker,
+    copier: Arc<dyn CopyLane>,
+    owner: Arc<Inbox>,
+    job: CopyJob,
+    retired: Message,
+    lost: Message,
+) -> Task {
+    transition(
+        Kind::ExpertRetire,
+        chain,
+        (copier, job),
+        move |(copier, _)| copier.confirmed(marker),
+        move |(copier, job), confirmed| {
+            if confirmed.unwrap_or_else(|| copier.confirmed(marker)) {
+                drop(job);
+                owner.post(retired);
+            } else {
+                forget(job);
+                owner.post(lost);
+            }
+        },
+    )
 }
 
 /// A copy that may be queued with no marker of its own, waiting for one behind it.
@@ -1023,8 +1078,10 @@ impl Quarantine {
                 let Copy { chain, staging, .. } = copy;
                 frames.after_marker(
                     marker,
-                    posts(
+                    retirement(
                         chain,
+                        marker,
+                        copier,
                         owner,
                         job,
                         Message::Unquarantined { staging },
@@ -1034,23 +1091,35 @@ impl Quarantine {
             }
             Err(SubmitFailure::Busy) => {
                 let again = Arc::clone(&copier);
-                let frame = step(Kind::ExpertSubmit, copy.chain, move || {
+                let frame = transition(
+                    Kind::ExpertSubmit,
+                    copy.chain,
                     Quarantine {
                         copier,
                         frames,
                         owner,
                         copy,
                         job,
-                    }
-                    .run();
-                });
+                    },
+                    |_| (),
+                    |quarantine, resumed| {
+                        if resumed.is_some() {
+                            quarantine.run();
+                        } else {
+                            quarantine.owner.post(Message::Lost {
+                                staging: quarantine.copy.staging,
+                            });
+                            forget(quarantine.job);
+                        }
+                    },
+                );
                 again.when_room(frame);
             }
             Err(SubmitFailure::Refused(why) | SubmitFailure::Uncertain(why)) => {
                 log::error!("a staging slot is lost: no marker can say when its copy ran: {why}");
                 // The owner forgets the slot's own lease, so nothing writes the slot again: the job's read lease can go.
                 owner.post(Message::Lost { staging: copy.staging });
-                drop(job);
+                forget(job);
             }
         }
     }

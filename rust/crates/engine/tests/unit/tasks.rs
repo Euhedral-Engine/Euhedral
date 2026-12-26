@@ -296,3 +296,38 @@ fn a_forced_close_sends_the_tasks_a_pool_holds_to_the_dead_letters_unrun() {
         "the held task was run, or lost without being told"
     );
 }
+
+#[test]
+fn a_transition_settles_its_owned_state_when_the_body_panics_or_never_runs() {
+    use crate::frames::transition;
+
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    for (state, panics, killed, discarded) in [
+        (1, false, false, false),
+        (2, true, false, false),
+        (3, false, true, false),
+        (4, false, false, true),
+    ] {
+        let outcomes = Arc::clone(&outcomes);
+        let mut frame = transition(
+            Kind::Startup,
+            0,
+            state,
+            move |state| {
+                assert!(!panics, "the body failed");
+                *state * 2
+            },
+            move |state, result| locked(&outcomes).push((state, result)),
+        );
+        if killed {
+            assert!(frame.header_mut().lend_kill_switch(Arc::new(AtomicBool::new(false))));
+            frame.kill();
+        }
+        if discarded {
+            drop(frame);
+        } else {
+            DefaultExecutor::new().run(frame.into_box());
+        }
+    }
+    assert_eq!(*locked(&outcomes), [(1, Some(2)), (2, None), (3, None), (4, None)]);
+}

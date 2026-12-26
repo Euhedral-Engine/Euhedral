@@ -17,7 +17,7 @@ use crate::context::DeviceContext;
 use crate::frames::{Kind, Task, step, unordered_step};
 
 /// What a task calls once: `true` when it ran on a worker, `false` when it never did.
-type Work = Box<dyn FnOnce(bool) + Send>;
+type Work = Box<dyn FnMut(bool) + Send>;
 
 /// A closure that runs once, after its marker when it has one. It is called with `true` on the worker that runs it,
 /// and with `false` when the frame ends without running (killed, refused and dropped, or let go of by a pool that
@@ -32,6 +32,41 @@ impl EngineTask {
     /// A task that runs `work` once, with `true`, on a worker, and with `false` when it ends unrun. It waits for no
     /// marker until [`Tasks::after`] says which.
     pub(crate) fn new(work: impl FnOnce(bool) + Send + 'static) -> Self {
+        let mut work = Some(work);
+        Self::with_work(move |ran| {
+            if let Some(work) = work.take() {
+                work(ran);
+            }
+        })
+    }
+
+    /// Runs the body with owned state, then hands that state and its result to the settlement callback.
+    pub(crate) fn transition<T, R>(
+        state: T,
+        body: impl FnOnce(&mut T) -> R + Send + 'static,
+        settle: impl FnOnce(T, Option<R>) + Send + 'static,
+    ) -> Self
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+    {
+        let mut state = Some(state);
+        let mut body = Some(body);
+        let mut settle = Some(settle);
+        let mut result = None;
+        Self::with_work(move |ran| {
+            if ran {
+                if let (Some(body), Some(state)) = (body.take(), state.as_mut()) {
+                    result = Some(body(state));
+                }
+            } else if let (Some(state), Some(settle)) = (state.take(), settle.take()) {
+                drop(body.take());
+                settle(state, result.take());
+            }
+        })
+    }
+
+    fn with_work(work: impl FnMut(bool) + Send + 'static) -> Self {
         Self {
             work: Some(Box::new(work)),
             after: None,
@@ -53,18 +88,32 @@ impl EngineTask {
 
 impl Frame for EngineTask {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some(work) = self.work.take() {
+        if let Some(work) = self.work.as_mut() {
             work(true);
         }
         Ok(())
+    }
+
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        frame.settle();
+    }
+
+    fn do_finally_with_error(mut frame: TypedFrame<Self>, _error: FrameError) {
+        frame.settle();
+    }
+}
+
+impl EngineTask {
+    fn settle(&mut self) {
+        if let Some(mut work) = self.work.take() {
+            work(false);
+        }
     }
 }
 
 impl Drop for EngineTask {
     fn drop(&mut self) {
-        if let Some(work) = self.work.take() {
-            work(false);
-        }
+        self.settle();
     }
 }
 
@@ -101,6 +150,7 @@ pub struct Tasks {
     /// The lanes' context, once they are opened; the pool's health check and the frames that wait read it.
     context: Arc<OnceLock<DeviceContext>>,
     dead_letters: DeadLetterHandle,
+    poisoned: Arc<dyn Fn() -> bool + Send + Sync>,
     /// The seed of the next unordered frame's routing hash.
     seeds: AtomicU64,
 }
@@ -137,6 +187,8 @@ impl Tasks {
     ) -> Result<Self, WorkPoolError> {
         let context = Arc::new(OnceLock::<DeviceContext>::new());
         let watched = Arc::clone(&context);
+        let poisoned: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(poisoned);
+        let health = Arc::clone(&poisoned);
         let spec = WorkPoolSpec::new(partitions, lanes, Clock::wall(), |_recycler| {
             FrameFactory::new(
                 |id, context| TypedFrame::new(FrameHeader::new(id), EngineTask::empty(context)),
@@ -147,13 +199,14 @@ impl Tasks {
         .with_dead_letters(dead_letters.clone())
         .with_readiness(move |_partition, _limit, _emit| {
             if let Some(context) = watched.get() {
-                context.check_health(poisoned());
+                context.check_health(health());
             }
         });
         Ok(Self {
             pool: build(spec)?,
             context,
             dead_letters,
+            poisoned,
             seeds: AtomicU64::new(0),
         })
     }
@@ -193,6 +246,13 @@ impl Tasks {
         task.after = Some(marker);
         task.context = context.clone();
         self.offer(task)
+    }
+
+    /// Whether this pool's device has confirmed the marker.
+    pub(crate) fn confirmed(&self, marker: Marker) -> bool {
+        self.context
+            .get()
+            .is_some_and(|context| context.confirmed(marker, || (self.poisoned)()))
     }
 
     /// Runs `work` once on any worker: it keeps no order with other frames. `work` is not called when the pool

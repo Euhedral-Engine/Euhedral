@@ -887,6 +887,11 @@ fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
             boot.fail(error);
         });
     }
+    let Some(arena) = arena else {
+        return boot.fail(EngineError::Runtime(
+            "the weight upload arena was quarantined".to_string(),
+        ));
+    };
     let resolved = (|| {
         let host_base = match &host {
             // SAFETY: the arena is alive, and the model holds it until it is freed.

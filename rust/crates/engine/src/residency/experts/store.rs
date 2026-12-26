@@ -17,7 +17,7 @@ use super::arena::HostArena;
 use super::layout::{ExpertError, ExpertId, ExpertLayout};
 use super::source::{FileRecordSource, ReadLoad, ReadOutcome, Started};
 use super::tier::{TierDirective, TierSettle};
-use crate::frames::{Kind, step};
+use crate::frames::{Kind, transition};
 
 /// One load.
 pub struct StoreLoad {
@@ -116,7 +116,7 @@ impl ExpertStore {
         match directive {
             TierDirective::Hit { slot } => {
                 let from = tier(slot)?.read(slot)?;
-                let mut to = self.staging.write(staging_slot)?;
+                let to = self.staging.write(staging_slot)?;
                 if to.capacity() < bytes {
                     return Err(ExpertError::SlotTooSmall {
                         bank: self.layout.bank_name(id.bank).to_owned(),
@@ -125,26 +125,31 @@ impl ExpertStore {
                         needed: bytes,
                     });
                 }
-                // The copy is the one frame; `chain` orders the copies of one tier slot.
-                Ok(Started::Frame(step(Kind::ExpertCopy, slot, move || {
-                    let outcome = if cancel.load(Ordering::Acquire) {
-                        ReadOutcome::Cancelled { filled: false }
-                    } else {
-                        match to.bytes_mut() {
-                            Some(to_bytes) => {
-                                to_bytes[..bytes].copy_from_slice(&from.bytes()[..bytes]);
-                                ReadOutcome::Complete
+                Ok(Started::Frame(transition(
+                    Kind::ExpertCopy,
+                    slot,
+                    (from, to),
+                    move |(from, to)| {
+                        if cancel.load(Ordering::Acquire) {
+                            ReadOutcome::Cancelled { filled: false }
+                        } else {
+                            match to.bytes_mut() {
+                                Some(to_bytes) => {
+                                    to_bytes[..bytes].copy_from_slice(&from.bytes()[..bytes]);
+                                    ReadOutcome::Complete
+                                }
+                                None => ReadOutcome::Failed(ExpertError::SlotBusy {
+                                    slot: staging_slot,
+                                    wanted: "copying",
+                                }),
                             }
-                            // No part of a slot only this load leases can be out: refuse loudly if one is.
-                            None => ReadOutcome::Failed(ExpertError::SlotBusy {
-                                slot: staging_slot,
-                                wanted: "copying",
-                            }),
                         }
-                    };
-                    drop((from, to));
-                    finish(outcome);
-                })))
+                    },
+                    move |job, outcome| {
+                        drop(job);
+                        finish(outcome.unwrap_or(ReadOutcome::Lost));
+                    },
+                )))
             }
             TierDirective::Fill { slot } => {
                 let destination = tier(slot)?.write(slot)?;

@@ -56,7 +56,9 @@ use euhedral_graph::{Gate, StageError};
 use euhedral_inference_cuda::{PinnedBuffer, PinnedRange};
 use euhedral_io::{AsyncIo, IoDoneOwned, IoMemory, OwnedFile, ReadOptions, Refused};
 
-use crate::frames::{Kind, step};
+use thiserror::Error;
+
+use crate::frames::{Kind, transition};
 use crate::generation::{Address, Mailbox, Spawn, Turn};
 use euhedral_inference_model::residency::budget::{DiskReadPiece, HOST_ALIGNMENT};
 use euhedral_inference_model::residency::offload::WindowGeometry;
@@ -498,6 +500,10 @@ impl FilePort {
     }
 }
 
+#[derive(Debug, Error)]
+#[error("the disk read's window range was not returned")]
+struct LostRead;
+
 impl ReadPort for FilePort {
     fn start(&self, spec: ReadSpec, done: ReadDone) -> io::Result<()> {
         let handle = match (&self.file.direct, spec.direct) {
@@ -511,12 +517,23 @@ impl ReadPort for FilePort {
         let file = Arc::clone(&self.file);
         let slot = spec.slot;
         let then = Box::new(move |ended: IoDoneOwned<SlotMemory>| {
-            step(Kind::DiskRead, slot, move || {
-                // The file and the memory are let go before the arrival is told: nothing touches the range after it.
-                let IoDoneOwned { buf, result, .. } = ended;
-                drop((buf, file));
-                done(result);
-            })
+            transition(
+                Kind::DiskRead,
+                slot,
+                (ended, file),
+                |_| (),
+                move |(ended, file), ran| {
+                    let result = if ended.buf.is_none() {
+                        Err(io::Error::other(LostRead))
+                    } else if ran.is_some() {
+                        ended.result
+                    } else {
+                        Err(io::Error::other("the disk read completion did not run"))
+                    };
+                    drop((ended.buf, file));
+                    done(result);
+                },
+            )
             .into_box()
         });
         self.io
@@ -817,6 +834,18 @@ impl DiskOwner {
         };
         self.shared.in_flight.fetch_sub(1, Ordering::SeqCst);
         debug_assert_eq!(pending.ticket, ticket);
+        if result
+            .as_ref()
+            .err()
+            .and_then(io::Error::get_ref)
+            .is_some_and(|source| source.is::<LostRead>())
+        {
+            let why = format!("the disk read of '{}' lost its window range", pending.use_.name);
+            self.told.push(Finished::Fail(pending.fail, why.clone()));
+            self.closed = true;
+            self.fail_waiting(&StageError::Fatal(why));
+            return;
+        }
         let needed = (pending.use_.lead() + pending.use_.bytes) as usize;
         let result = result.and_then(|moved| {
             if moved >= needed {
