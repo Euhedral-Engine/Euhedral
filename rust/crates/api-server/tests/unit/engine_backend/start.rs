@@ -240,10 +240,12 @@ fn an_artifact_of_a_family_this_engine_does_not_serve_is_refused_naming_it() {
         .expect_err("an unknown architecture")
         .to_string();
     assert!(refused.contains("architecture 9"), "{refused}");
+    assert!(refused.contains("qwen4_exp (1) and qwen4_moe (2)"), "{refused}");
     assert!(refused.contains(ARTIFACT_KEY), "{refused}");
     let older = artifact_with(&head(1, 0));
     let refused = family_at(older.path()).expect_err("an unknown version").to_string();
     assert!(refused.contains("version 1"), "{refused}");
+    assert!(refused.contains("3: qwen4_exp and qwen4_moe"), "{refused}");
 }
 
 #[test]

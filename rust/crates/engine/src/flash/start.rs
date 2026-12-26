@@ -111,11 +111,11 @@ pub fn family_of(head: &[u8; DETECT_BYTES]) -> Result<ModelFamily, EngineError> 
             EdrlError::BadMagic { found } => format!("the artifact is not an EDRL file: its magic is {found:#010x}"),
             EdrlError::UnsupportedVersion { found } => {
                 format!(
-                    "the artifact's container version {found} is not one this engine serves (2: dense, 3: Flash-Next)"
+                    "the artifact's container version {found} is not one this engine serves (2: dense, 3: qwen4_exp and qwen4_moe)"
                 )
             }
             EdrlError::UnsupportedArchitecture { found } => {
-                format!("the artifact's model family (architecture {found}) is not served: only qwen4_exp (1) is")
+                format!("the artifact's model family (architecture {found}) is not served: version 3 supports qwen4_exp (1) and qwen4_moe (2)")
             }
             other => other.to_string(),
         })

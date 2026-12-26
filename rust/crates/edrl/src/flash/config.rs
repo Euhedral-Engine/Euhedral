@@ -347,14 +347,15 @@ impl FlashConfig {
         let qwen4_moe = if architecture == QWEN4_MOE {
             let source_revision = input.string("source.revision")?;
             let bits = input.longs("moe.activation_scale_bits")?;
-            let activation_scale_bits = bits.chunks_exact(2);
-            if !activation_scale_bits.remainder().is_empty() {
+            let (activation_scale_bits, remainder) = bits.as_chunks::<2>();
+            if !remainder.is_empty() {
                 return Err(EdrlError::invalid(
                     "Qwen4 activation scales must come in gate/up and down pairs",
                 ));
             }
             let activation_scale_bits = activation_scale_bits
-                .map(|pair| Ok([scale_bits(pair[0])?, scale_bits(pair[1])?]))
+                .iter()
+                .map(|&[gate_up, down]| Ok([scale_bits(gate_up)?, scale_bits(down)?]))
                 .collect::<Result<Vec<_>, EdrlError>>()?;
             Some(Qwen4MoeStorage {
                 source_revision,

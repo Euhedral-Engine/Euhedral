@@ -11,7 +11,7 @@ const QWEN4_PROMPT: [u32; 33] = [
 #[ignore = "needs a GPU, the native library and the exported Qwen4 MoE artifact"]
 fn qwen4_text_generates_twice_with_fp8_kv_and_honors_a_stop_token() {
     let library = test_support::require_property("euhedral.cuda.library").expect("the CUDA library path");
-    let artifact = test_support::require_property("euhedral.qwen4.moe-artifact").expect("the Qwen4 artifact path");
+    let artifact = test_support::require_property("euhedral.qwen4-moe.artifact").expect("the Qwen4 artifact path");
     let context = test_support::test_setting("euhedral.qwen4.moe-context")
         .map_or(256, |value| value.parse().expect("the proof context is an integer"));
     let mut settings = Settings::with_model(ModelSettings {
@@ -54,8 +54,13 @@ fn qwen4_text_generates_twice_with_fp8_kv_and_honors_a_stop_token() {
     model.shutdown(owner, closed_engine);
     assert!(stopped_engine && closed_engine, "the engine did not drain and close");
     assert_eq!(DeviceBuffer::live_bytes(), baseline);
-    assert_eq!(first.len(), 4, "{first_outcome:?}");
-    assert_eq!(first, second, "the same prompt generated different tokens");
+    let expected = [16, 22, 23_985, 220];
+    for (tokens, outcome) in [(&first, &first_outcome), (&second, &second_outcome)] {
+        assert_eq!(outcome.reason, FinishReason::Length);
+        assert_eq!(outcome.generated, expected.len());
+        assert_eq!(tokens.as_slice(), expected, "Qwen4 FP8-KV context {context}");
+    }
     assert_eq!(stopped, first[..1]);
     assert_eq!(stopped_outcome.reason, FinishReason::Stop);
+    assert_eq!(stopped_outcome.generated, 1);
 }
