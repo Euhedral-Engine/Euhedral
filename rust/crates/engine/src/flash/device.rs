@@ -14,7 +14,9 @@
 //! The sequence's state is allocated once and zeroed per request (the stages bake its addresses), and the cache's pages stay allocated between requests and are truncated
 //! at the next request's first chunk. The device allocations are plain allocations, not claims on the memory account.
 
+use std::convert::Infallible;
 use std::fmt::{self, Debug, Display, Formatter};
+use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -28,9 +30,11 @@ use super::moe::block::{MoeBlock, MoeStaging};
 use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
 use super::ple::PleRows;
+use super::prefix::{Checkpoint, Choices, Progress, Repaired, Settled, Verified};
 use super::quantum::{FlashQuantum, Scoring};
 use super::startup::FlashModel;
 use super::step::{Buckets, FlashStep};
+use crate::frames::{Kind, transition};
 use crate::generation::{Address, CancelHandle};
 use crate::runtime::Core;
 use crate::stages::sampling::{RowReadback, Selection};
@@ -88,6 +92,27 @@ struct InFlight {
     _retained: KvRetained,
 }
 
+struct Verifier {
+    selection: Arc<Selection>,
+    checkpoint: Arc<Checkpoint>,
+    progress: Option<(Progress, CancelHandle)>,
+}
+
+/// The separate allocation admitted for verifier state and the graph retirement destination.
+pub struct VerificationSeat {
+    pub bytes: u64,
+    pub retired: Arc<dyn Fn(Verified) + Send + Sync>,
+}
+
+impl Debug for VerificationSeat {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VerificationSeat")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One sequence's device memory, graphs and quantum builder.
 pub struct DeviceStepper {
     core: Arc<Core>,
@@ -102,6 +127,8 @@ pub struct DeviceStepper {
     fresh_context: Box<[i32]>,
     attention_layers: usize,
     flight: Option<InFlight>,
+    verifier: Option<Verifier>,
+    needs_reset: bool,
     // Freed after the graphs and the state that address them.
     _logits: DeviceBuffer,
     _regions: DeviceBuffer,
@@ -116,7 +143,11 @@ impl Debug for DeviceStepper {
 impl DeviceStepper {
     /// Allocates the sequence's device memory over `model` and builds the graphs of every bucket. The retirement of each
     /// quantum is posted to `address`. Returns the stepper and the limits its owner admits requests by.
-    pub(crate) fn new(model: &FlashModel, address: &Arc<OwnerAddress>) -> Result<(Self, Limits), FlashError> {
+    pub(crate) fn new(
+        model: &FlashModel,
+        address: &Arc<OwnerAddress>,
+        verification: Option<VerificationSeat>,
+    ) -> Result<(Self, Limits), FlashError> {
         let core = Arc::clone(model.core());
         let library = &core.library;
         let config = model.artifact.config();
@@ -210,10 +241,36 @@ impl DeviceStepper {
 
         let seat = core.graph_seat();
         let retiring = Arc::clone(address);
-        let step = FlashStep::new(config, buckets, &seat, LaneId(0), &stages, move |quantum, outcome| {
+        let mut step = FlashStep::new(config, buckets, &seat, LaneId(0), &stages, move |quantum, outcome| {
             retiring.post_from_frame(Message::Retired(retired(&quantum, &outcome)));
         })
         .map_err(refuse("the step"))?;
+        let verifier = if let Some(verification) = verification {
+            let heads = config.gdn.num_value_heads;
+            let required = Checkpoint::bytes(&spec, heads) + 2 * size_of::<u64>() as u64;
+            if required > verification.bytes {
+                return Err(FlashError::refused(
+                    OP,
+                    format!(
+                        "verification state needs {required} bytes, reserved {}",
+                        verification.bytes
+                    ),
+                ));
+            }
+            let checkpoint = Arc::new(Checkpoint::allocate(library, &spec, heads, state.layout())?);
+            let selection = Arc::new(Selection::new(library, 2).map_err(refuse("the verification selection"))?);
+            step.install_verifier(config, &seat, LaneId(0), &stages, move |quantum, outcome| {
+                (verification.retired)(verified(&quantum, &outcome));
+            })
+            .map_err(refuse("the verification graph"))?;
+            Some(Verifier {
+                selection,
+                checkpoint,
+                progress: None,
+            })
+        } else {
+            None
+        };
         core.teardown.hold_layers(step.layers());
         let limits = Limits {
             vocabulary,
@@ -233,6 +290,8 @@ impl DeviceStepper {
             fresh_context,
             attention_layers,
             flight: None,
+            verifier,
+            needs_reset: false,
             _logits: logits,
             _regions: regions_buffer,
         };
@@ -247,7 +306,12 @@ impl DeviceStepper {
     /// Builds the quantum of `step` for the request `cancel` ends, and starts it. The owner lane's one submission
     /// reserves the cache rows (after zeroing the state of a request's first chunk), uploads the input record and
     /// frees the buffers the caches let go of.
-    fn launch(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String> {
+    fn launch(
+        &mut self,
+        step: &Step,
+        cancel: &CancelHandle,
+        verification: Option<(Arc<Selection>, Arc<Checkpoint>)>,
+    ) -> Result<u64, String> {
         let rows = u32::try_from(step.tokens.len()).map_err(|_| "a chunk of too many rows".to_owned())?;
         let bucket = self.buckets.bucket_for(rows).map_err(|error| error.to_string())?;
         let layout = self
@@ -278,10 +342,11 @@ impl DeviceStepper {
                     row_exact: false,
                     prompt: false,
                 };
-                let scoring = match step.score {
-                    Score::None => Scoring::None,
-                    Score::Device => Scoring::Device(Arc::clone(selection)),
-                    Score::Host => Scoring::Host(Arc::clone(readback)),
+                let scoring = match (verification, step.score) {
+                    (Some((selection, checkpoint)), _) => Scoring::Verification { selection, checkpoint },
+                    (None, Score::None) => Scoring::None,
+                    (None, Score::Device) => Scoring::Device(Arc::clone(selection)),
+                    (None, Score::Host) => Scoring::Host(Arc::clone(readback)),
                 };
                 let mut quantum = FlashQuantum::new(
                     step.tokens.clone(),
@@ -309,9 +374,156 @@ impl DeviceStepper {
         let mut quantum = quantum;
         quantum.prepared_after(marker);
         // Nothing depends on this quantum, and a held reference keeps it from retiring: let it go at once.
+        let id = quantum.id();
         let _ = self.step.start(quantum, &[]).map_err(|error| error.to_string())?;
         self.flight = Some(InFlight { _retained: retained });
+        Ok(id)
+    }
+
+    /// Begins an explicitly admitted attempt on a live sequence.
+    pub fn begin_verification(&mut self, anchor: u32, proposed: u32, cancel: &CancelHandle) -> Result<(), String> {
+        let verifier = self
+            .verifier
+            .as_ref()
+            .ok_or("the verification graph is not installed")?;
+        if self.flight.is_some()
+            || verifier.progress.is_some()
+            || cancel.is_cancelled()
+            || self.needs_reset
+            || self.state.tracker().position() == 0
+        {
+            return Err("verification needs an idle live sequence".into());
+        }
+        let staging = (Arc::clone(&verifier.selection), Arc::clone(&verifier.checkpoint));
+        let step = Step {
+            tokens: vec![anchor, proposed],
+            score: Score::Device,
+            fresh: false,
+        };
+        let id = self
+            .launch(&step, cancel, Some(staging))
+            .inspect_err(|_| self.abort_verification())?;
+        if let Some(verifier) = self.verifier.as_mut() {
+            verifier.progress = Some((Progress::Verifying { id, proposed }, cancel.clone()));
+        }
         Ok(())
+    }
+
+    /// Settles a retired verification, or starts the repair whose retirement returns through `notify`.
+    pub fn settle_verification(
+        &mut self,
+        verified: Verified,
+        notify: impl FnOnce(Repaired) + Send + 'static,
+    ) -> Result<Option<Settled>, String> {
+        let verifier = self
+            .verifier
+            .as_mut()
+            .ok_or("the verification graph is not installed")?;
+        let (proposed, cancel) = verifier
+            .progress
+            .as_ref()
+            .and_then(|(phase, cancel)| phase.proposed(verified.id).map(|proposed| (proposed, cancel)))
+            .ok_or("verification retirement has no matching attempt")?;
+        if cancel.is_cancelled() {
+            self.abort_verification();
+            return Err("verification was cancelled".into());
+        }
+        let choices = match verified.result {
+            Ok(choices) => choices,
+            Err(error) => {
+                self.abort_verification();
+                return Err(error);
+            }
+        };
+        let [first, second] = choices.tokens;
+        if proposed == first {
+            let result = self.state.commit(&choices.full_context).map_err(|e| e.to_string());
+            if result.is_err() {
+                self.abort_verification();
+            } else {
+                self.end_verification();
+            }
+            return result.map(|_| Some(Settled::Accepted([first, second])));
+        }
+
+        let checkpoint = Arc::clone(&verifier.checkpoint);
+        let core = &self.core;
+        // A failed copy still needs a marker for any earlier copies in this submission.
+        let submitted = core.lane_table().submit_ops(core.owner_lane(), false, |lane| {
+            Ok::<_, Infallible>(checkpoint.repair(lane).map_err(|error| error.to_string()))
+        });
+        let (queued, marker) = match submitted {
+            Ok(submitted) => submitted,
+            Err(error) => {
+                self.abort_verification();
+                return Err(error.to_string());
+            }
+        };
+        verifier.progress = Some((Progress::Repairing(verified.id), cancel.clone()));
+        let tasks = Arc::clone(&core.tasks);
+        let check = Arc::clone(&tasks);
+        let task = transition(
+            Kind::FlashPrefixRepair,
+            0,
+            (choices.first_context, checkpoint, queued),
+            move |_| check.confirmed(marker),
+            move |(context, _, queued), confirmed| {
+                let result = if confirmed == Some(true) {
+                    queued.map(|()| (first, context))
+                } else {
+                    Err("verification prefix repair did not retire".into())
+                };
+                notify(Repaired {
+                    id: verified.id,
+                    result,
+                });
+            },
+        );
+        tasks.after(marker, task);
+        Ok(None)
+    }
+
+    /// Commits the repaired prefix only after its marker has retired.
+    pub fn settle_repair(&mut self, repaired: Repaired) -> Result<Settled, String> {
+        let verifier = self
+            .verifier
+            .as_ref()
+            .ok_or("the verification graph is not installed")?;
+        let cancel = verifier
+            .progress
+            .as_ref()
+            .filter(|(phase, _)| phase.repairing(repaired.id))
+            .map(|(_, cancel)| cancel)
+            .ok_or("repair retirement has no matching attempt")?;
+        let result = if cancel.is_cancelled() {
+            Err("verification repair was cancelled".into())
+        } else {
+            repaired.result.and_then(|(first, context)| {
+                self.state
+                    .commit_repaired_first_row(&context)
+                    .map_err(|error| error.to_string())?;
+                Ok(Settled::Rejected(first))
+            })
+        };
+        if result.is_err() {
+            self.abort_verification();
+        } else {
+            self.end_verification();
+        }
+        result
+    }
+
+    fn abort_verification(&mut self) {
+        self.needs_reset = true;
+        self.end_verification();
+        self.state.discard();
+    }
+
+    fn end_verification(&mut self) {
+        self.flight = None;
+        if let Some(verifier) = self.verifier.as_mut() {
+            verifier.progress = None;
+        }
     }
 }
 
@@ -332,10 +544,54 @@ fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Retired {
     }
 }
 
+fn verified(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Verified {
+    let result = match conclude(outcome, false) {
+        Outcome::Completed => (|| {
+            let [Some(first), Some(second)] = quantum.verification_tokens().ok_or("missing verification selections")?
+            else {
+                return Err("the verification head could not select both rows".into());
+            };
+            let first_context = quantum
+                .ple_rows()
+                .first_context()
+                .ok_or("missing first-row context")?
+                .into();
+            let full_context = quantum
+                .ple_rows()
+                .next_context()
+                .ok_or("missing full verification context")?
+                .into();
+            Ok(Choices {
+                tokens: [first, second],
+                first_context,
+                full_context,
+            })
+        })(),
+        Outcome::Cancelled => Err("verification was cancelled".to_owned()),
+        Outcome::Failed(why) => Err(why),
+    };
+    Verified {
+        id: quantum.id(),
+        result,
+    }
+}
+
 impl Stepper for DeviceStepper {
     fn begin(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String> {
+        if self
+            .verifier
+            .as_ref()
+            .is_some_and(|verifier| verifier.progress.is_some())
+        {
+            return Err("a verification attempt still owns the sequence".into());
+        }
+        if self.needs_reset && !step.fresh {
+            return Err("the sequence needs a reset after an aborted verification".into());
+        }
         self.flight = None;
-        self.launch(step, cancel)
+        self.launch(step, cancel, None)?;
+        self.needs_reset = false;
+        Ok(())
     }
 
     fn selected(&self) -> Option<u32> {
@@ -347,6 +603,13 @@ impl Stepper for DeviceStepper {
     }
 
     fn commit(&mut self, next_context: &[i32]) -> Result<(), String> {
+        if self
+            .verifier
+            .as_ref()
+            .is_some_and(|verifier| verifier.progress.is_some())
+        {
+            return Err("verification must settle through its matching retirement".into());
+        }
         self.flight = None;
         self.state
             .commit(next_context)
@@ -355,7 +618,13 @@ impl Stepper for DeviceStepper {
     }
 
     fn discard(&mut self) {
-        self.flight = None;
-        self.state.discard();
+        if !self
+            .verifier
+            .as_ref()
+            .is_some_and(|verifier| verifier.progress.is_some())
+        {
+            self.flight = None;
+            self.state.discard();
+        }
     }
 }

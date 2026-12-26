@@ -36,6 +36,7 @@ pub mod load;
 pub mod moe;
 pub mod plan;
 pub mod ple;
+pub mod prefix;
 pub mod qsa;
 pub mod quantum;
 pub mod serve;

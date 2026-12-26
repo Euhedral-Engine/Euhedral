@@ -359,14 +359,15 @@ impl Blueprint {
         )?);
         let mut blocks = Vec::with_capacity(self.blocks.len());
         let mut ends = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
+        for (layer, block) in self.blocks.iter().enumerate() {
             let mut stage = BlockStage::new(
                 self.hyper,
                 block.attention_site,
                 block.moe_site,
                 Arc::clone(&block.body),
                 regions,
-            )?;
+            )?
+            .with_layer(layer);
             if let Some(place) = block.kv_layer {
                 stage = stage.with_kv_layer(place);
             }

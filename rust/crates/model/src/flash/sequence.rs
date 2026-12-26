@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 use super::buffers::Expansion;
 use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_cuda::sys::EUHEDRAL_CUDA_ROUTE_UNAVAILABLE;
+use euhedral_inference_cuda::types::{ChunkControl, RecurrenceRecord};
 
 /// One device operation.
 #[allow(
@@ -45,6 +46,7 @@ pub enum Op<'a> {
         key_head_dim: u32,
         value_head_dim: u32,
         output_scale: f32,
+        record: RecurrenceRecord,
     },
     /// `output = residual + delta` (`ExecutionGpu.residualAddBf16`).
     ResidualAdd {
@@ -53,6 +55,12 @@ pub enum Op<'a> {
         output: DevicePtr,
         rows: u32,
         width: u32,
+    },
+    /// The copy between two device ranges.
+    Copy {
+        source: DevicePtr,
+        destination: DevicePtr,
+        bytes: u64,
     },
     /// The copy of `bytes` bytes of a pinned buffer, at `offset`, to the device.
     Upload {
@@ -137,7 +145,8 @@ impl Op<'_> {
                 key_head_dim,
                 value_head_dim,
                 output_scale,
-            } => kernels.gdn_recurrence_bf16(
+                record,
+            } => kernels.gdn_recurrence_recording_bf16(
                 convolved,
                 alpha,
                 beta,
@@ -149,6 +158,8 @@ impl Op<'_> {
                 key_head_dim,
                 value_head_dim,
                 output_scale,
+                record,
+                ChunkControl::NONE,
             ),
             Op::ResidualAdd {
                 residual,
@@ -157,6 +168,11 @@ impl Op<'_> {
                 rows,
                 width,
             } => kernels.residual_add_bf16(residual, delta, output, rows, width),
+            Op::Copy {
+                source,
+                destination,
+                bytes,
+            } => kernels.copy_device_to_device(destination, source, bytes),
             Op::Upload {
                 destination,
                 source,
@@ -215,6 +231,7 @@ impl Op<'_> {
                 key_head_dim,
                 value_head_dim,
                 output_scale,
+                record: _,
             } => format!(
                 "gdn_recurrence {},{},{},{},{},i{rows},i{key_heads},i{value_heads},i{key_head_dim},i{value_head_dim},i{}",
                 address(convolved),
@@ -236,6 +253,13 @@ impl Op<'_> {
                 address(delta),
                 address(output)
             ),
+            Op::Copy {
+                source,
+                destination,
+                bytes,
+            } => {
+                format!("copy {},{},i{bytes}", address(source), address(destination))
+            }
             Op::Upload {
                 destination,
                 offset,

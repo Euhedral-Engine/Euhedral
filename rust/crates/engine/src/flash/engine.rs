@@ -46,7 +46,7 @@ impl FlashEngine {
     pub fn new(model: &FlashModel) -> Result<FlashEngine, FlashError> {
         let queue = MpscQueue::<Message>::new(INBOX);
         let address = OwnerAddress::new();
-        let (stepper, limits) = DeviceStepper::new(model, &address)?;
+        let (stepper, limits) = DeviceStepper::new(model, &address, None)?;
         let owner = FlashOwner::new(stepper, queue.consumer(), limits);
         let mailbox = Arc::new(Mailbox::new(owner, queue.producer(), Generation::spawner(model.core())));
         address.set(&mailbox);

@@ -27,6 +27,7 @@ use self::ops::{
 use super::FlashError;
 use super::block::{BlockBody, BlockCall};
 use super::load::FixedLinear;
+use super::prefix::GdnPrefix;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{ALIGNMENT, Carver, bf16_bytes};
 use euhedral_inference_model::flash::chunk::ChunkAt;
@@ -371,7 +372,7 @@ impl BlockBody for QsaBody {
         self.chunk_ops(call, false)
     }
 
-    fn verify_ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {
+    fn verify_ops(&self, call: &BlockCall, _prefix: Option<GdnPrefix>) -> Result<OpList<'static>, FlashError> {
         self.chunk_ops(call, true)
     }
 }
@@ -403,6 +404,26 @@ impl QsaBody {
             start,
         )?));
         self.index_keys(rows, &chunk, &scratch, &mut list)?;
+        if verifies && start % BLOCK_TOKENS == BLOCK_TOKENS - 2 {
+            // Both rows complete the block, leaving the alternate tail free for the retained first row.
+            let raw = scratch.index.offset(u64::from(INDEX_HEADS * INDEX_WIDTH) * 2);
+            let input = self
+                .buffers
+                .tails
+                .offset(u64::from(chunk.tail_slot) * QsaBuffers::TAIL_BYTES);
+            let output = self
+                .buffers
+                .tails
+                .offset(u64::from(chunk.tail_slot ^ 1) * QsaBuffers::TAIL_BYTES);
+            list.push(Op::Launch(ops::tail(
+                raw,
+                input,
+                output,
+                1,
+                start,
+                shape.index_projection_width(),
+            )?));
+        }
         let selecting = self.select(rows, start, &scratch, &mut list)?;
         if verifies {
             // The endpoint of a pair can choose another reduction partition for the first row.

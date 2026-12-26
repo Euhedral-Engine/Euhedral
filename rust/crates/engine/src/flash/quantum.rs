@@ -17,6 +17,7 @@ use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
 
 use super::moe::block::MoeBlock;
 use super::ple::PleRows;
+use super::prefix::Checkpoint;
 use crate::generation::CancelHandle;
 use crate::quantum::{PrepareError, encode_input_record};
 use crate::stages::sampling::{RowReadback, Selection};
@@ -30,7 +31,10 @@ pub enum Scoring {
     /// The row's argmax is selected on the device, into these words.
     Device(Arc<Selection>),
     /// Selects both verification rows in order after their serial head projections.
-    Verification(Arc<Selection>),
+    Verification {
+        selection: Arc<Selection>,
+        checkpoint: Arc<Checkpoint>,
+    },
     /// The row's logits are copied to the host, which selects.
     Host(Arc<RowReadback>),
 }
@@ -39,7 +43,7 @@ impl Scoring {
     fn kind(&self) -> ScoringKind {
         match self {
             Scoring::None => ScoringKind::None,
-            Scoring::Device(_) | Scoring::Verification(_) => ScoringKind::Device,
+            Scoring::Device(_) | Scoring::Verification { .. } => ScoringKind::Device,
             Scoring::Host(_) => ScoringKind::Host,
         }
     }
@@ -104,7 +108,7 @@ pub struct FlashQuantum {
     pub(crate) rows: usize,
     workspace: Arc<Workspace>,
     mode: SubmitMode,
-    verification: bool,
+    checkpoint: Option<Arc<Checkpoint>>,
     lanes: LaneTable,
     unmarked: Unmarked,
     pub(crate) tokens: Vec<u32>,
@@ -146,8 +150,8 @@ impl FlashQuantum {
         cancel: CancelHandle,
     ) -> Result<Self, QuantumError> {
         let rows = tokens.len();
-        let verification = matches!(&scoring, Scoring::Verification(_));
-        if let Scoring::Verification(selection) = &scoring
+        let verification = matches!(&scoring, Scoring::Verification { .. });
+        if let Scoring::Verification { selection, .. } = &scoring
             && (rows != 2 || selection.capacity() < 2)
         {
             return Err(QuantumError::FlashVerification {
@@ -162,17 +166,18 @@ impl FlashQuantum {
             mode.pdl = false;
         }
         let logits_rows = admit(&tokens, scoring.kind(), workspace.rows(), config.vocab_size)?;
-        let (selection, row_readback) = match scoring {
-            Scoring::None => (None, None),
-            Scoring::Device(selection) | Scoring::Verification(selection) => (Some(selection), None),
-            Scoring::Host(readback) => (None, Some(readback)),
+        let (selection, row_readback, checkpoint) = match scoring {
+            Scoring::None => (None, None, None),
+            Scoring::Device(selection) => (Some(selection), None, None),
+            Scoring::Verification { selection, checkpoint } => (Some(selection), None, Some(checkpoint)),
+            Scoring::Host(readback) => (None, Some(readback), None),
         };
         Ok(Self {
             id: next_quantum_id(),
             rows,
             workspace,
             mode,
-            verification,
+            checkpoint,
             unmarked: Unmarked::new(lanes.len()),
             lanes,
             tokens,
@@ -201,7 +206,11 @@ impl FlashQuantum {
 
     /// Whether the owner explicitly requested two-row verification.
     pub fn verifies(&self) -> bool {
-        self.verification
+        self.checkpoint.is_some()
+    }
+
+    pub fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.checkpoint.as_deref()
     }
 
     /// The words and readback the quantum's argmax fills, if it selects on the device.

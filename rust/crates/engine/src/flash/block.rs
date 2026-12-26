@@ -14,6 +14,7 @@ use euhedral_inference_model::flash::chunk::ChunkAt;
 
 use super::FlashError;
 use super::hyper::{HyperScratch, HyperShape, HyperWeights};
+use super::prefix::GdnPrefix;
 use crate::flash::quantum::FlashQuantum;
 use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::buffers::Expansion;
@@ -42,12 +43,12 @@ pub trait BlockBody: Send + Sync + Debug {
     /// The operations of the block for `call`, in the order they are queued.
     fn ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError>;
 
-    /// The bytes of layer scratch the block takes for `rows` rows.
     /// The exact operator sequence for the two rows of a verifier.
-    fn verify_ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {
+    fn verify_ops(&self, call: &BlockCall, _prefix: Option<GdnPrefix>) -> Result<OpList<'static>, FlashError> {
         self.ops(call)
     }
 
+    /// The bytes of layer scratch the block takes for `rows` rows.
     fn scratch_bytes(&self, rows: u32) -> u64;
 
     /// The bytes of expansion scratch its NVFP4 linears take for `rows` rows.
@@ -93,6 +94,7 @@ pub struct BlockStage {
     regions: FlashRegions,
     /// The layer's place among the layers of the sequence's cache, when its body reads one.
     kv_layer: Option<usize>,
+    layer: usize,
 }
 
 impl BlockStage {
@@ -127,7 +129,13 @@ impl BlockStage {
             body,
             regions,
             kv_layer: None,
+            layer: 0,
         })
+    }
+
+    pub(super) fn with_layer(mut self, layer: usize) -> Self {
+        self.layer = layer;
+        self
     }
 
     /// The stage of a layer whose block reads the page tables of layer `layer` of the quantum's cache.
@@ -197,8 +205,10 @@ impl Launch<FlashQuantum> for BlockStage {
         let rows = rows_of(quantum, &self.regions)?;
         let chunk = self.chunk_of(quantum)?;
         let exact = kernels.exact_numerics();
-        let ops = if quantum.verifies() {
-            self.build_ops(rows, exact, chunk, |body, call| body.verify_ops(call))
+        let ops = if let Some(checkpoint) = quantum.checkpoint() {
+            self.build_ops(rows, exact, chunk, |body, call| {
+                body.verify_ops(call, checkpoint.gdn(self.layer))
+            })
         } else {
             self.ops_at(rows, exact, chunk)
         }
