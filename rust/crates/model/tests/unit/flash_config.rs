@@ -134,13 +134,13 @@ fn the_workspace_counts_every_row_of_the_chunk_and_the_small_workspaces_and_the_
 fn a_shared_expert_whose_width_is_a_multiple_of_256_needs_no_padding_and_another_does() {
     let mut config = config();
     config.shared_expert_intermediate_size = 256;
-    assert_eq!(SequenceState::new(&config).shared_down_padding_bytes(), Some(0));
+    assert_eq!(SequenceState::new(&config).shared_down_padding_bytes(4096), Some(0));
     config.shared_expert_intermediate_size = 128;
     let state = SequenceState::new(&config);
     assert_eq!(state.padded_shared_width(), 256);
     // Per layer: scales 128 x 256 / 2 = 16384; plus 128 x 256 / 16 = 2048 aligned to 256 is 18432; plus the global
     // of 4 bytes, aligned again, is 18688. Two layers, and 4096 rows of 128 padded values in BF16.
-    assert_eq!(state.shared_down_padding_bytes(), Some(2 * 18688 + 4096 * 128 * 2));
+    assert_eq!(state.shared_down_padding_bytes(4096), Some(2 * 18688 + 4096 * 128 * 2));
 }
 
 #[test]

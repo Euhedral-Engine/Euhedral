@@ -151,7 +151,7 @@ impl FlashModelConfig {
             .workspace_bytes(LARGEST_PREFILL_CHUNK_TOKENS)
             .ok_or_else(|| overflow("workspace"))?;
         SequenceState::new(self)
-            .shared_down_padding_bytes()
+            .shared_down_padding_bytes(LARGEST_PREFILL_CHUNK_TOKENS)
             .ok_or_else(|| overflow("shared expert padding"))?;
         Ok(())
     }
@@ -166,7 +166,7 @@ const SMALL_WORKSPACE_ROWS: u64 = 1 + 16;
 /// Rows of one decode or verification step's logits.
 const LOGIT_ROWS: u64 = 8;
 
-/// The longest prefill chunk the plan sizes for.
+/// The largest prefill chunk the base residency plan considers before execution capabilities are known.
 pub const LARGEST_PREFILL_CHUNK_TOKENS: u64 = 4096;
 
 /// The device bytes a running sequence and the execution workspaces need, from the configuration alone: what the
@@ -288,11 +288,11 @@ impl<'a> SequenceState<'a> {
     }
 
     /// Device bytes of the shared expert's down projections padded to [`padded_shared_width`] (one per layer, plain
-    /// NVFP4: codes, 256-aligned scales, the 256-aligned global) and of the padding in the activation of the longest
-    /// prefill chunk; 0 when the width needs none.
+    /// NVFP4: codes, 256-aligned scales, the 256-aligned global) and of the padding in the activation of
+    /// `chunk_tokens` rows; 0 when the width needs none.
     ///
     /// [`padded_shared_width`]: SequenceState::padded_shared_width
-    pub fn shared_down_padding_bytes(&self) -> Option<u64> {
+    pub fn shared_down_padding_bytes(&self, chunk_tokens: u64) -> Option<u64> {
         let config = self.config;
         let width = config.shared_expert_intermediate_size;
         let padded = self.padded_shared_width();
@@ -305,9 +305,7 @@ impl<'a> SequenceState<'a> {
             .checked_add(hidden.checked_mul(padded)? / 16)?
             .next_multiple_of(256)
             .checked_add(4)?;
-        let activation = LARGEST_PREFILL_CHUNK_TOKENS
-            .checked_mul(padded - width)?
-            .checked_mul(2)?;
+        let activation = chunk_tokens.checked_mul(padded - width)?.checked_mul(2)?;
         config
             .num_layers
             .checked_mul(tensor.next_multiple_of(256))?

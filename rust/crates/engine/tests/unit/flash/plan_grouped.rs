@@ -174,3 +174,42 @@ fn each_indexed_reader_waits_for_the_mixed_pack_and_its_own_fetch() {
     config.moe.intermediate_size = 1024;
     ordinary(buckets.plan(&config, 4096).unwrap());
 }
+
+#[test]
+fn wider_prefill_buckets_share_the_pack_when_both_projections_resolve() {
+    use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
+    use euhedral_inference_edrl::Qwen4MoeStorage;
+
+    use crate::flash::step::Buckets;
+
+    let mut config = tiny_config();
+    config.text.hidden_size = 2048;
+    config.moe.num_experts = 256;
+    config.moe.experts_per_token = 8;
+    config.moe.intermediate_size = 512;
+    config.qwen4_moe = Some(Qwen4MoeStorage {
+        source_revision: "test".to_owned(),
+        draft_bf16: false,
+        activation_scale_bits: vec![[1.0_f32.to_bits(); 2]; config.text.num_layers as usize],
+        ple_scale_bits: 1.0_f32.to_bits(),
+    });
+    let has_pack = |buckets: Buckets, rows| {
+        buckets
+            .plan(&config, rows)
+            .unwrap()
+            .nodes()
+            .iter()
+            .any(|node| matches!(node.kind, NodeKind::MoePack(_)))
+    };
+    for rows in [4096, 4352, 7680, 7936] {
+        let buckets = Buckets::new(rows, 256, 8).unwrap();
+        let ready = buckets.with_prefill_kernels(|_| true);
+        assert!(has_pack(ready, rows));
+        assert!(!has_pack(ready, 16));
+        assert!(!has_pack(ready, 1));
+        for missing in [Qwen4Kernel::IndexedGateUp, Qwen4Kernel::IndexedMmaGateUp] {
+            let fallback = buckets.with_prefill_kernels(|kernel| kernel != missing);
+            assert!(!has_pack(fallback, rows));
+        }
+    }
+}

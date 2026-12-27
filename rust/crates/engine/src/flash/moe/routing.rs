@@ -102,6 +102,17 @@ impl DescriptorLayout {
         self.max_pairs
     }
 
+    /// The three host buffers that hold the picked ids, weights, and uploaded descriptor.
+    pub(in crate::flash) fn staging_bytes(&self) -> [usize; 3] {
+        let pairs = self.max_pairs as usize;
+        [4 * pairs, (2 * pairs).next_multiple_of(4), self.bytes]
+    }
+
+    /// The row-dependent host vectors for the picked pairs, their sorted rows and weights, and the row cursors.
+    pub(in crate::flash) fn routing_bytes(&self) -> usize {
+        (3 * self.max_pairs as usize + self.max_rows as usize) * size_of::<u32>()
+    }
+
     /// The most experts a block can name: one per pair, at most every expert. This is the width of the layer's fetch
     /// and expert stages.
     pub fn max_active(&self) -> u32 {

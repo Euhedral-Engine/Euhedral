@@ -20,7 +20,10 @@ use std::sync::Arc;
 
 use euhedral_graph::{EdgeKind, ExternalEdge, GraphError, LaneId, QuantumOutcome, Stage, StageGraph, StageId};
 use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
+use euhedral_inference_cuda::launch::moe_ops::CALIBRATED_MAX_ROWS;
 use euhedral_inference_edrl::FlashConfig;
+use euhedral_inference_model::flash_config::LARGEST_PREFILL_CHUNK_TOKENS;
+use euhedral_inference_model::residency::layout::PAGE_TOKENS;
 use smallvec::SmallVec;
 use thiserror::Error;
 
@@ -34,7 +37,29 @@ use crate::quantum::{Dependency, Predecessor, Started, external_edges, no_slot_r
 const OP: &str = "step";
 
 /// The rows up to which the middle bucket serves.
-const MIDDLE_BUCKET: u32 = 16;
+pub(super) const MIDDLE_BUCKET: u32 = 16;
+
+const INDEXED_EXPERTS: u32 = 256;
+const INDEXED_TOP_K: u32 = 8;
+
+/// The calibrated workspace admits at most 65,535 routed pairs. Keep the chunk on a KV page boundary.
+pub(super) const MAX_INDEXED_PREFILL_CHUNK_TOKENS: u64 =
+    CALIBRATED_MAX_ROWS as u64 / INDEXED_TOP_K as u64 / PAGE_TOKENS * PAGE_TOKENS;
+
+pub(super) fn indexed_prefill_shape(config: &FlashConfig) -> bool {
+    config.qwen4_moe.is_some()
+        && config.text.hidden_size == 2048
+        && config.moe.num_experts == INDEXED_EXPERTS
+        && config.moe.experts_per_token == INDEXED_TOP_K
+        && config.moe.intermediate_size == 512
+}
+
+/// Both projections must resolve. A narrow expert still needs the scalar kernel when others use MMA.
+pub(super) fn indexed_prefill_kernels(resolved: impl Fn(Qwen4Kernel) -> bool) -> bool {
+    [Qwen4Kernel::IndexedGateUp, Qwen4Kernel::IndexedMmaGateUp]
+        .into_iter()
+        .all(resolved)
+}
 
 /// The row buckets of a model, and the width of the MoE block of each.
 ///
@@ -75,12 +100,9 @@ impl Buckets {
         })
     }
 
-    /// Both projections must resolve before graph assembly. A narrow expert still needs the
-    /// scalar kernel while other experts in the same block use the shared pack with MMA.
+    /// Records whether graph assembly can use the shared prefill pack.
     pub(super) fn with_prefill_kernels(mut self, resolved: impl Fn(Qwen4Kernel) -> bool) -> Self {
-        self.indexed_prefill = [Qwen4Kernel::IndexedGateUp, Qwen4Kernel::IndexedMmaGateUp]
-            .into_iter()
-            .all(resolved);
+        self.indexed_prefill = indexed_prefill_kernels(resolved);
         self
     }
 
@@ -141,15 +163,13 @@ impl Buckets {
         if bucket == 1 && config.qwen4_moe.is_some() && (2..=8).contains(&width) {
             return DensePlan::with_grouped_moe(config, width);
         }
+        let rows = u64::from(bucket);
         if self.indexed_prefill
-            && bucket == 4096
-            && self.experts == 256
-            && self.experts_per_token == 8
-            && config.qwen4_moe.is_some()
-            && config.text.hidden_size == 2048
-            && config.moe.num_experts == 256
-            && config.moe.experts_per_token == 8
-            && config.moe.intermediate_size == 512
+            && (LARGEST_PREFILL_CHUNK_TOKENS..=MAX_INDEXED_PREFILL_CHUNK_TOKENS).contains(&rows)
+            && rows.is_multiple_of(PAGE_TOKENS)
+            && self.experts == INDEXED_EXPERTS
+            && self.experts_per_token == INDEXED_TOP_K
+            && indexed_prefill_shape(config)
         {
             return DensePlan::with_indexed_moe(config, width);
         }

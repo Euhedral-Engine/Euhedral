@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn prefill_host_workspace_counts_all_simultaneous_pinned_loans_and_gather_buffers() {
+    let mut config = tiny_config();
+    config.text.hidden_size = 2048;
+    config.moe.num_experts = 256;
+    config.moe.experts_per_token = 8;
+    config.ngram.size = 3;
+    config.ngram.heads_per_ngram = 8;
+
+    // Eight PLE loans of 1 or 2 MiB, three router loans and the 32 KiB input record loan.
+    for (rows, pinned, resident) in [(4096, 9_142_272, 31_080_456), (7936, 18_251_776, 60_757_000)] {
+        assert_eq!(prefill_host_workspace(&config, rows), Some((pinned, resident)));
+    }
+}
+
+#[test]
 #[ignore = "requires the exported Qwen4 artifact"]
 #[allow(
     clippy::disallowed_methods,

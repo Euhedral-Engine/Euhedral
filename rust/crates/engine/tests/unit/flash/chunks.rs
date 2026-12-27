@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn wider_chunks_keep_the_original_short_tail_and_avoid_creating_one() {
+    for (tokens, rows) in [
+        (4096, vec![4096]),
+        (4097, vec![4096, 1]),
+        (7937, vec![7680, 257]),
+        (7952, vec![7680, 272]),
+        (7953, vec![7936, 17]),
+        (8193, vec![7936, 256, 1]),
+        (15873, vec![7936, 7680, 257]),
+    ] {
+        let chunks = prompt_chunks(tokens, 7936).unwrap();
+        let mut start = 0;
+        for (chunk, rows) in chunks.iter().zip(&rows) {
+            assert_eq!(chunk.start, start);
+            assert_eq!(chunk.rows, *rows);
+            start += rows;
+            assert_eq!(chunk.scores, start == tokens);
+        }
+        assert_eq!(chunks.len(), rows.len(), "prompt of {tokens} tokens");
+        assert_eq!(start, tokens);
+    }
+}
+
+#[test]
 fn full_chunks_come_first_and_the_remainder_last() {
     let chunks = prompt_chunks(1100, 512).unwrap();
     let shape: Vec<_> = chunks.iter().map(|c| (c.start, c.rows)).collect();

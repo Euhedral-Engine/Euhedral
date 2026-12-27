@@ -225,13 +225,13 @@ pub struct MoeStaging {
 impl MoeStaging {
     /// The staging of blocks of `layout`'s extents, in loans of `pool`.
     pub fn new(pool: &Arc<PinnedPool>, layout: DescriptorLayout) -> Result<Self, CudaError> {
-        let pairs = layout.max_pairs() as usize;
+        let [ids, weights, descriptor] = layout.staging_bytes();
         let routing = Handoff::empty();
         routing.send(Box::new(Routing::new(layout)));
         Ok(Self {
-            ids: pool.acquire(4 * pairs)?,
-            weights: pool.acquire((2 * pairs).next_multiple_of(4))?,
-            descriptor: pool.acquire(layout.bytes())?,
+            ids: pool.acquire(ids)?,
+            weights: pool.acquire(weights)?,
+            descriptor: pool.acquire(descriptor)?,
             routing,
             layout,
         })
