@@ -247,20 +247,27 @@ pub struct NgramRows {
 }
 
 impl NgramRows {
-    /// The pinned loans and ordinary gather buffers for one calibrated FP8 embedding. Both the completed
-    /// row reads and the contiguous record data can be live during the join.
+    /// The pinned loans and peak ordinary workspace for a widened FP8 gather.
+    /// Counts gather-owned storage and continuation captures. The existing allowance excludes allocator
+    /// overhead, trait-object envelopes, and runtime I/O and frame infrastructure.
     pub(in crate::flash) fn fp8_gather_bytes(records: usize, row_bytes: usize) -> Option<(usize, usize)> {
         let pinned = (0..part_count(records)).try_fold(0usize, |total, part| {
             let bytes = part_range(records, part).len().checked_mul(row_bytes)?;
             total.checked_add(PinnedPool::class_bytes(bytes)?)
         })?;
-        let per_record = row_bytes.checked_mul(2)?
-            + size_of::<u64>()
-            + size_of::<(usize, u64)>()
-            + size_of::<usize>()
-            + size_of::<OnceLock<Vec<u8>>>()
-            + size_of::<RowArrival>();
-        Some((pinned, records.checked_mul(per_record)?))
+        let ids = size_of::<u64>();
+        let place = size_of::<(usize, u64)>();
+        let index = size_of::<usize>();
+        let read = row_bytes.checked_add(index + size_of::<OnceLock<Vec<u8>>>() + size_of::<RowArrival>())?;
+        let direct = read.checked_add(row_bytes)?.checked_add(ids + place)?;
+        // Before issuance, both index arrays and the final layout can coexist, but there are no row reads.
+        let plan = ids + place + 4 * index;
+        // The layout and first outputs stay live while each read captures its read and output indices.
+        // The starter hold keeps the flattened output out of this phase.
+        let issue = read.checked_add(ids + place + 4 * index)?;
+        // Join starts only after the places and first-output array are dropped.
+        let join = read.checked_add(row_bytes)?.checked_add(ids + index)?;
+        Some((pinned, records.checked_mul(direct.max(plan).max(issue).max(join))?))
     }
 
     /// The bytes shard `shard` of a table of `total_rows` rows in shards of `shard_rows` takes, and where its scale (a
@@ -433,61 +440,137 @@ impl NgramRows {
                 format!("rows {}..{} of {} ids", range.start, range.end, ids.len()),
             ));
         };
-        rows.iter()
-            .map(|&row| {
-                if row >= self.total_rows {
-                    return Err(FlashError::refused(OP, format!("row {row} of {}", self.total_rows)));
-                }
-                let shard = (row / self.shard_rows) as usize;
-                let at = (row % self.shard_rows) * u64::from(self.row_bytes);
-                Ok((shard, at))
-            })
-            .collect()
+        let mut places = Vec::with_capacity(rows.len());
+        for &row in rows {
+            if row >= self.total_rows {
+                return Err(FlashError::refused(OP, format!("row {row} of {}", self.total_rows)));
+            }
+            let shard = (row / self.shard_rows) as usize;
+            let at = (row % self.shard_rows) * u64::from(self.row_bytes);
+            places.push((shard, at));
+        }
+        Ok(places)
     }
 
     /// Starts reading the records of `ids[range]` and returns at once; `done` runs, as the work of a frame, when the last
     /// row has been read, with the records, one [`NgramRows::record_bytes`] each in order,
-    /// or the first failure. Every row is its own read, started here: the I/O engine queues what its ring cannot take.
+    /// or the first failure. The I/O engine queues reads its ring cannot take.
     /// Refuses a row outside the table and a range outside `ids`, starting nothing (`done` is dropped unrun); a range of
     /// no rows ends at once, in this call.
     pub fn gather(self: &Arc<Self>, ids: &[u64], range: Range<usize>, done: GatherDone) -> Result<(), FlashError> {
-        let places = self.places(ids, range)?;
+        self.gather_with_reads(ids, range, done, GatherReads::Direct)
+    }
+
+    pub(super) fn gather_with_reads(
+        self: &Arc<Self>,
+        ids: &[u64],
+        range: Range<usize>,
+        done: GatherDone,
+        reads: GatherReads,
+    ) -> Result<(), FlashError> {
+        let mut places = self.places(ids, range)?;
+        let (first_outputs, output_reads) = match reads {
+            GatherReads::Direct => (Vec::new(), Vec::new()),
+            GatherReads::Distinct => distinct_places(&mut places),
+        };
         let count = places.len();
+        let mut layout = Vec::with_capacity(count + output_reads.len());
+        layout.extend(places.iter().map(|place| place.0));
+        layout.extend(output_reads);
+
         let gather = Arc::new(Gather {
             table: Arc::clone(self),
             rows: (0..count).map(|_| OnceLock::new()).collect(),
-            shards: places.iter().map(|place| place.0).collect(),
+            layout,
             // The call's own count: no row ends the gather inside it unless the call has started every row.
             pending: AtomicUsize::new(count + 1),
             failure: OnceLock::new(),
             done: ClaimCell::new(Some(done)),
         });
         for (index, (shard, at)) in places.into_iter().enumerate() {
+            let output = first_outputs.get(index).copied().unwrap_or(index);
             let arrival = RowArrival(Arc::clone(&gather));
             let then: RowRead = Box::new(move |result| {
                 transition(
                     Kind::NgramRead,
-                    index,
+                    output,
                     Some(result),
                     Option::take,
                     move |_, result| match result.flatten() {
                         Some(Ok(bytes)) => {
                             let _ = arrival.0.rows[index].set(bytes);
                         }
-                        Some(Err(why)) => arrival.0.fail(index, why),
-                        None => arrival.0.fail(index, "the read completion did not run".to_string()),
+                        Some(Err(why)) => arrival.0.fail(output, why),
+                        None => arrival.0.fail(output, "the read completion did not run".to_string()),
                     },
                 )
                 .into_box()
             });
             if let Err(why) = self.shards[shard].start(at, self.row_bytes as usize, then) {
                 // The launch count keeps the join open while the rejected callback's guard settles.
-                gather.fail(index, why);
+                gather.fail(output, why);
             }
         }
+        drop(first_outputs);
         gather.tick();
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum GatherReads {
+    Direct,
+    Distinct,
+}
+
+/// Compacts equal locations in the order of their first output. On duplicates, returns each read's
+/// first output for its completion identity and each output's read for the join.
+fn distinct_places(places: &mut Vec<(usize, u64)>) -> (Vec<usize>, Vec<usize>) {
+    let count = places.len();
+    if count < MIN_PART_ROWS {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut order = Vec::with_capacity(count);
+    order.extend(0..count);
+    order.sort_unstable_by_key(|&output| places[output]);
+    let mut outputs = vec![0; count];
+    for group in order.chunk_by(|&left, &right| places[left] == places[right]) {
+        let Some(&first) = group.iter().min() else { continue };
+        for &output in group {
+            outputs[output] = first;
+        }
+    }
+
+    // The sorted permutation is now free to map each first output to its read.
+    let mut output = 0;
+    let mut reads = 0;
+    places.retain(|_| {
+        let first = outputs[output] == output;
+        if first {
+            order[output] = reads;
+            reads += 1;
+        }
+        output += 1;
+        first
+    });
+    if reads == count {
+        return (Vec::new(), Vec::new());
+    }
+
+    for read in &mut outputs {
+        *read = order[*read];
+    }
+    // Once every output names its read, reuse the permutation for the first-output list.
+    let mut next = 0;
+    for (output, &read) in outputs.iter().enumerate() {
+        if read == next {
+            order[next] = output;
+            next += 1;
+        }
+    }
+    order.truncate(reads);
+    (order, outputs)
 }
 
 impl NgramRows {
@@ -516,7 +599,8 @@ pub type GatherDone = Box<dyn FnOnce(Result<Vec<u8>, FlashError>) + Send>;
 struct Gather {
     table: Arc<NgramRows>,
     rows: Box<[OnceLock<Vec<u8>>]>,
-    shards: Vec<usize>,
+    /// Shard per read, followed by the read per output when records are shared.
+    layout: Vec<usize>,
     /// Rows not ended, and the starting call's own count.
     pending: AtomicUsize,
     /// The first row's failure.
@@ -564,15 +648,32 @@ impl Gather {
         }
         let table = &self.table;
         let (row_bytes, record) = (table.row_bytes as usize, table.record_bytes as usize);
-        let mut out = vec![0u8; self.rows.len() * record];
-        for ((slot, row), shard) in out.chunks_exact_mut(record).zip(&self.rows).zip(&self.shards) {
+        let (shards, outputs) = self.layout.split_at(self.rows.len());
+        let output_count = if outputs.is_empty() {
+            self.rows.len()
+        } else {
+            outputs.len()
+        };
+        let mut out = vec![0u8; output_count * record];
+        let copy_record = |slot: &mut [u8], row: &OnceLock<Vec<u8>>, shard: usize| -> Result<(), FlashError> {
             let bytes = row
                 .get()
                 .filter(|bytes| bytes.len() == row_bytes)
                 .ok_or_else(|| FlashError::refused("ngram gather", "a row ended without its bytes".to_owned()))?;
             slot[..row_bytes].copy_from_slice(bytes);
             if let NgramCodec::Nvfp4(scales) = &table.codec {
-                slot[record - 4..].copy_from_slice(&scales[*shard].to_le_bytes());
+                slot[record - 4..].copy_from_slice(&scales[shard].to_le_bytes());
+            }
+            Ok(())
+        };
+        let slots = out.chunks_exact_mut(record);
+        if outputs.is_empty() {
+            for ((slot, row), &shard) in slots.zip(&self.rows).zip(shards) {
+                copy_record(slot, row, shard)?;
+            }
+        } else {
+            for (slot, &read) in slots.zip(outputs) {
+                copy_record(slot, &self.rows[read], shards[read])?;
             }
         }
         Ok(out)

@@ -340,3 +340,6 @@ fn a_part_published_twice_keeps_the_first_and_hands_back_the_second() {
 #[cfg(test)]
 #[path = "../../../../tests/unit/flash/ple/fp8_ngram.rs"]
 mod fp8_ngram;
+
+#[path = "../../../../tests/unit/flash/ple/ngram_distinct.rs"]
+mod distinct;

@@ -315,3 +315,6 @@ mod fp8_apply;
 #[cfg(test)]
 #[path = "../../../tests/unit/flash/ple/gather.rs"]
 mod gather;
+
+#[path = "../../../tests/unit/flash/ple/distinct_prefill.rs"]
+mod distinct_prefill;
