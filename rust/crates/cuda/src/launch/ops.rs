@@ -46,7 +46,7 @@ use crate::launch::q3::{
     Bits, Q3Operands, plan_linear_q3, plan_linear_q45, plan_mx, plan_mx_gate_up_swiglu, plan_p2e2_decode,
     plan_p2e2_expand,
 };
-use crate::launch::queue::{EnqueueError, enqueue_overlapping};
+use crate::launch::queue::{EnqueueError, enqueue_overlapping, enqueue_with_kernel};
 use crate::launch::table::{Geometry, plan_linear_launch, plan_qwen4_launch};
 use crate::library::CudaLibrary;
 use crate::memory::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
@@ -97,6 +97,7 @@ pub struct RusteeOps<'a, Q> {
     /// Whether the launches the catalog marks may overlap their predecessors (programmatic dependent launch).
     pdl: bool,
     began_row_exact: bool,
+    resident_decode: bool,
     /// The C library and the lane's value-0 marker, for the allocations the owner makes on this lane
     /// ([`RusteeOps::on_lane`]).
     lane: Option<(&'a Arc<CudaLibrary>, Marker)>,
@@ -125,6 +126,7 @@ where
             modes,
             pdl: true,
             began_row_exact: modes.row_exact,
+            resident_decode: false,
             lane: None,
         }
     }
@@ -143,6 +145,13 @@ where
     #[must_use]
     pub fn with_pdl(mut self, pdl: bool) -> Self {
         self.pdl = pdl;
+        self
+    }
+
+    /// Enables optional kernels for an admitted ordinary resident decode quantum.
+    #[must_use]
+    pub fn with_resident_decode(mut self, resident_decode: bool) -> Self {
+        self.resident_decode = resident_decode;
         self
     }
 
@@ -177,12 +186,23 @@ where
         call: &'static str,
         plan: impl FnOnce(&mut dyn FnMut(Launch)) -> Result<(), PlanError>,
     ) -> Result<(), CudaError> {
+        self.planned_with_kernel(call, plan, |_| None)
+    }
+
+    fn planned_with_kernel(
+        &mut self,
+        call: &'static str,
+        plan: impl FnOnce(&mut dyn FnMut(Launch)) -> Result<(), PlanError>,
+        select: impl Fn(&Launch) -> Option<&'a CudaKernel>,
+    ) -> Result<(), CudaError> {
         let (queue, table, pdl) = (&mut *self.queue, self.table, self.pdl);
         let mut failure = None;
         let planned = plan(&mut |launch| {
             if failure.is_none() {
                 // SAFETY: as in `enqueue_all`.
-                if let Err(error) = unsafe { enqueue_overlapping(queue, table, &launch, launch.programmatic && pdl) } {
+                if let Err(error) =
+                    unsafe { enqueue_with_kernel(queue, table, &launch, launch.programmatic && pdl, select(&launch)) }
+                {
                     failure = Some(error);
                 }
             }
@@ -441,9 +461,16 @@ where
         } else {
             (kernel, geometry)
         };
-        self.planned("euhedral_cuda_qwen4_launch", |sink| {
-            plan_qwen4_launch(kernel, geometry, words, sizes, target, &mut |launch| sink(launch))
-        })
+        let (table, resident, modes, began_row_exact) =
+            (self.table, self.resident_decode, self.modes, self.began_row_exact);
+        self.planned_with_kernel(
+            "euhedral_cuda_qwen4_launch",
+            |sink| plan_qwen4_launch(kernel, geometry, words, sizes, target, &mut |launch| sink(launch)),
+            |launch| {
+                let slot = super::flash_ops::single_row_bf16_slot(launch, resident, modes, began_row_exact)?;
+                table.single_row_bf16[slot].as_ref()
+            },
+        )
     }
 
     fn linear_nvfp4_bf16(

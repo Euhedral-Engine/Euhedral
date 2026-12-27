@@ -5,17 +5,19 @@
 // torch.nn.Linear without bias. A warp owns one output column and up to 8 rows: the weight row is read once per
 // 8 rows, 16 bytes per lane per step, so one-row decode streams the weights at memory speed.
 //   grid  (ceil(n / 8), ceil(rows / 8)), block 256; k must be a multiple of 8 and all pointers 16-byte aligned.
-extern "C" __global__ __launch_bounds__(256) void euhedral_q4_linear_bf16(
+template <bool SingleRow>
+static __device__ __forceinline__ void linear_bf16(
         const unsigned short* __restrict__ input, const unsigned short* __restrict__ weights,
         unsigned short* __restrict__ output, unsigned int rows, unsigned int k, unsigned int n) {
+    constexpr unsigned int capacity = SingleRow ? 1u : 8u;
     const unsigned int lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const unsigned int column = blockIdx.x * 8u + warp;
     if (column >= n) return;
-    const unsigned int row0 = blockIdx.y * 8u;
-    const unsigned int active = min(8u, rows - row0);
-    float accumulator[8];
+    const unsigned int row0 = SingleRow ? 0u : blockIdx.y * 8u;
+    const unsigned int active = SingleRow ? 1u : min(8u, rows - row0);
+    float accumulator[capacity];
 #pragma unroll
-    for (int r = 0; r < 8; r++) accumulator[r] = 0.0f;
+    for (unsigned int r = 0; r < capacity; r++) accumulator[r] = 0.0f;
     const uint4* weight_row = reinterpret_cast<const uint4*>(weights + (unsigned long long)column * k);
     const unsigned int vectors = k >> 3;
     for (unsigned int v = lane; v < vectors; v += 32u) {
@@ -26,8 +28,8 @@ extern "C" __global__ __launch_bounds__(256) void euhedral_q4_linear_bf16(
         w[4] = __uint_as_float(packed.z << 16); w[5] = __uint_as_float(packed.z & 0xffff0000u);
         w[6] = __uint_as_float(packed.w << 16); w[7] = __uint_as_float(packed.w & 0xffff0000u);
 #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            if ((unsigned int)r < active) {
+        for (unsigned int r = 0; r < capacity; r++) {
+            if (r < active) {
                 const uint4 x = reinterpret_cast<const uint4*>(input + (unsigned long long)(row0 + r) * k)[v];
                 float a = accumulator[r];
                 a = fmaf(w[0], __uint_as_float(x.x << 16), a); a = fmaf(w[1], __uint_as_float(x.x & 0xffff0000u), a);
@@ -39,10 +41,23 @@ extern "C" __global__ __launch_bounds__(256) void euhedral_q4_linear_bf16(
         }
     }
 #pragma unroll
-    for (int r = 0; r < 8; r++) {
+    for (unsigned int r = 0; r < capacity; r++) {
         const float total = q4::warp_sum(accumulator[r]);
-        if (lane == 0 && (unsigned int)r < active) output[(unsigned long long)(row0 + r) * n + column] = q4::bfr(total);
+        if (lane == 0 && r < active) output[(unsigned long long)(row0 + r) * n + column] = q4::bfr(total);
     }
+}
+
+extern "C" __global__ __launch_bounds__(256) void euhedral_q4_linear_bf16(
+        const unsigned short* input, const unsigned short* weights, unsigned short* output,
+        unsigned int rows, unsigned int k, unsigned int n) {
+    linear_bf16<false>(input, weights, output, rows, k, n);
+}
+
+// The one-row entrypoints use the same grid, vector visits and reductions with only one accumulator per lane.
+extern "C" __global__ __launch_bounds__(256) void euhedral_q4_linear_one_row_bf16(
+        const unsigned short* input, const unsigned short* weights, unsigned short* output,
+        unsigned int rows, unsigned int k, unsigned int n) {
+    linear_bf16<true>(input, weights, output, rows, k, n);
 }
 
 // BF16 linear for 1 to 8 rows with K split across warps: each of a CTA's 8 / S columns is summed by S warps over
@@ -50,23 +65,24 @@ extern "C" __global__ __launch_bounds__(256) void euhedral_q4_linear_bf16(
 // so the result is deterministic. For outputs too narrow, or reductions too long, for one warp per column to fill the
 // device (a different summation order from euhedral_q4_linear_bf16, which stays the exact route).
 //   grid (ceil(n / (8 / S)), ceil(rows / 8)), block 256; k a multiple of 8, pointers 16-byte aligned.
-template <int S>
+template <int S, bool SingleRow = false>
 static __device__ __forceinline__ void linear_split(
         const unsigned short* __restrict__ input, const unsigned short* __restrict__ weights,
         unsigned short* __restrict__ output, unsigned int rows, unsigned int k, unsigned int n) {
     constexpr unsigned int kColumns = 8u / S;
-    __shared__ float partial[kColumns][S][8];
+    constexpr unsigned int capacity = SingleRow ? 1u : 8u;
+    __shared__ float partial[kColumns][S][capacity];
     const unsigned int lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const unsigned int slot = warp / S, slice = warp % S;
     const unsigned int column = blockIdx.x * kColumns + slot;
     const bool valid = column < n;
-    const unsigned int row0 = blockIdx.y * 8u;
-    const unsigned int active = min(8u, rows - row0);
+    const unsigned int row0 = SingleRow ? 0u : blockIdx.y * 8u;
+    const unsigned int active = SingleRow ? 1u : min(8u, rows - row0);
     const unsigned int vectors = k >> 3;
     const unsigned int begin = vectors * slice / S, end = vectors * (slice + 1u) / S;
-    float accumulator[8];
+    float accumulator[capacity];
 #pragma unroll
-    for (int r = 0; r < 8; r++) accumulator[r] = 0.0f;
+    for (unsigned int r = 0; r < capacity; r++) accumulator[r] = 0.0f;
     if (valid) {
         const uint4* weight_row = reinterpret_cast<const uint4*>(weights + (unsigned long long)column * k);
         for (unsigned int v = begin + lane; v < end; v += 32u) {
@@ -77,8 +93,8 @@ static __device__ __forceinline__ void linear_split(
             w[4] = __uint_as_float(packed.z << 16); w[5] = __uint_as_float(packed.z & 0xffff0000u);
             w[6] = __uint_as_float(packed.w << 16); w[7] = __uint_as_float(packed.w & 0xffff0000u);
 #pragma unroll
-            for (int r = 0; r < 8; r++) {
-                if ((unsigned int)r < active) {
+            for (unsigned int r = 0; r < capacity; r++) {
+                if (r < active) {
                     const uint4 x = reinterpret_cast<const uint4*>(input + (unsigned long long)(row0 + r) * k)[v];
                     float a = accumulator[r];
                     a = fmaf(w[0], __uint_as_float(x.x << 16), a); a = fmaf(w[1], __uint_as_float(x.x & 0xffff0000u), a);
@@ -91,7 +107,7 @@ static __device__ __forceinline__ void linear_split(
         }
     }
 #pragma unroll
-    for (int r = 0; r < 8; r++) {
+    for (unsigned int r = 0; r < capacity; r++) {
         const float total = q4::warp_sum(accumulator[r]);
         if (lane == 0) partial[slot][slice][r] = total;
     }
@@ -112,6 +128,18 @@ extern "C" __global__ __launch_bounds__(256) void euhedral_q4_linear_split8_bf16
         const unsigned short* input, const unsigned short* weights, unsigned short* output, unsigned int rows,
         unsigned int k, unsigned int n) {
     linear_split<8>(input, weights, output, rows, k, n);
+}
+
+extern "C" __global__ __launch_bounds__(256) void euhedral_q4_linear_split4_one_row_bf16(
+        const unsigned short* input, const unsigned short* weights, unsigned short* output,
+        unsigned int rows, unsigned int k, unsigned int n) {
+    linear_split<4, true>(input, weights, output, rows, k, n);
+}
+
+extern "C" __global__ __launch_bounds__(256) void euhedral_q4_linear_split8_one_row_bf16(
+        const unsigned short* input, const unsigned short* weights, unsigned short* output,
+        unsigned int rows, unsigned int k, unsigned int n) {
+    linear_split<8, true>(input, weights, output, rows, k, n);
 }
 
 // BF16 linear on m16n8k16 tensor cores (the scheme of dflash's linear, docs/speculation/DFLASH2.md): out = bf16(sum_k in * w)

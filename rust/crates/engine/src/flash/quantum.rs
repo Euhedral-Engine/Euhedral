@@ -332,6 +332,10 @@ impl FlashQuantum {
 }
 
 impl StageQuantum for FlashQuantum {
+    fn resident_decode(&self) -> bool {
+        self.static_route.is_some()
+    }
+
     fn lanes(&self) -> &LaneTable {
         &self.lanes
     }
