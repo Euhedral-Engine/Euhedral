@@ -1,8 +1,10 @@
-//! How a prompt is cut into the quanta of its prefill (the prompt loop): full chunks of the planner's
-//! prefill chunk first, the remainder last. Only the last chunk scores its final row; the others run for their state
-//! alone.
+//! How a prompt is cut into the quanta of its prefill. Only the last chunk scores its final row.
+
+use euhedral_inference_model::flash_config::LARGEST_PREFILL_CHUNK_TOKENS;
+use euhedral_inference_model::residency::layout::PAGE_TOKENS;
 
 use super::FlashError;
+use super::step::MIDDLE_BUCKET;
 
 const OP: &str = "prompt chunks";
 
@@ -23,17 +25,43 @@ pub fn prompt_chunks(tokens: usize, chunk: usize) -> Result<Vec<PromptChunk>, Fl
     if chunk == 0 {
         return Err(FlashError::refused(OP, "a chunk of 0 rows".to_owned()));
     }
-    let count = tokens.div_ceil(chunk);
-    Ok((0..count)
-        .map(|index| {
-            let start = index * chunk;
-            PromptChunk {
-                start,
-                rows: chunk.min(tokens - start),
-                scores: index + 1 == count,
-            }
-        })
-        .collect())
+    let base = LARGEST_PREFILL_CHUNK_TOKENS as usize;
+    let small = MIDDLE_BUCKET as usize;
+    let widened = chunk > base;
+    let base_tail = tokens % base;
+    // Keep a short final quantum on its original graph. A wide partition borrows a page to keep any new tail
+    // on the full prefill graph.
+    let bulk = if widened && tokens > base && base_tail <= small {
+        tokens - base_tail
+    } else {
+        tokens
+    };
+    let split = bulk != tokens;
+    let mut chunks = Vec::with_capacity(bulk.div_ceil(chunk) + usize::from(split));
+    let mut start = 0;
+    while start < bulk {
+        let left = bulk - start;
+        let rows = if widened && left > chunk && left - chunk <= small {
+            chunk - PAGE_TOKENS as usize
+        } else {
+            left.min(chunk)
+        };
+        let end = start + rows;
+        chunks.push(PromptChunk {
+            start,
+            rows,
+            scores: end == tokens,
+        });
+        start = end;
+    }
+    if split {
+        chunks.push(PromptChunk {
+            start: bulk,
+            rows: base_tail,
+            scores: true,
+        });
+    }
+    Ok(chunks)
 }
 
 #[cfg(test)]

@@ -263,8 +263,8 @@ pub struct BatchingSettings {
     pub max_sequences_per_pass: Auto<u32>,
     /// Rows in one shared pass; `auto` is `prefill_chunk_tokens`.
     pub max_tokens_per_pass: Auto<u32>,
-    /// Rows of the longest prefill chunk; `auto` is the largest power of two the device, the model and the drafter
-    /// allow, at least 512, which the plan resolves once at start.
+    /// Rows of the longest prefill chunk. The dense plan resolves `auto` to a power of two of at least 512.
+    /// Flash-Next can use spare device space for page-aligned chunks with a fully resident expert bank.
     pub prefill_chunk_tokens: Auto<u32>,
     /// Rows of one step of a teacher-forced run that takes several rows at a time; every sequence is sized to verify
     /// that many rows. 0 (or 1) keeps teacher-forced runs at one row a step and sizes nothing for them.

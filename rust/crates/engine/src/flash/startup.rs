@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::FrameBox;
-use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PooledPinned};
+use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PinnedPool, PooledPinned};
 use euhedral_inference_edrl::{
     DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig, FlashHeader, ModelFamily, ReadPlan,
     TokenizerFooter, TokenizerSection, content_end, shard_name,
@@ -34,10 +34,12 @@ use euhedral_memory::{Claim, SlotArena, TierPool};
 
 use super::FlashError;
 use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_launches, padding};
+use super::moe::routing::DescriptorLayout;
 use super::ple::{FileShard, NgramRows, ShardBytes};
 use super::start::{check_settings, family_of};
 use super::static_bank::populate::{self, PublishedBank};
 use super::static_bank::{StaticBankPlan, StaticChoice, UPLOAD_BYTES};
+use super::step::{MAX_INDEXED_PREFILL_CHUNK_TOKENS, indexed_prefill_kernels, indexed_prefill_shape};
 use crate::error::EngineError;
 use crate::frames::{Kind, transition};
 use crate::residency::expert_cache::{
@@ -59,6 +61,7 @@ use euhedral_inference_model::residency::consumers::Consumer;
 use euhedral_inference_model::residency::flash::{
     ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash,
 };
+use euhedral_inference_model::workspace_layout::input_record_bytes;
 use euhedral_inference_runtime::Handoff;
 
 /// What a Flash-Next start delivers: the model on the device, or why it did not start.
@@ -693,7 +696,7 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             let core = &boot.core;
             let dimensions = FlashModelConfig::from_flash(opened.artifact.config())?;
             let tables = opened.artifact.tables();
-            let plan = plan_flash(
+            let mut plan = plan_flash(
                 &dimensions,
                 tables.tensors(),
                 tables.banks(),
@@ -723,30 +726,46 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 &core.host_budget,
                 streaming.concurrent_reads as usize,
             );
-            let (reservation, static_plan) = match routing {
+            let static_plan = match routing {
                 StaticChoice::Host(reason) => {
                     if opened.artifact.config().qwen4_moe.is_some()
                         || streaming.qwen4_expert_routing == Qwen4ExpertRouting::DeviceIfResident
                     {
                         log::info!("Qwen4 expert routing uses host: {reason:?}");
                     }
-                    (core.account.admit_flash(&plan)?, None)
+                    None
                 }
-                StaticChoice::Device(static_plan) => {
-                    let charge = static_plan.charge();
-                    (
-                        core.account
-                            .admit_flash_with(&plan, charge.device, charge.pinned + charge.host)?,
-                        Some(static_plan),
-                    )
-                }
+                StaticChoice::Device(static_plan) => Some(static_plan),
             };
+            let (route_device, route_pinned, route_host) = static_plan.as_ref().map_or((0, 0, 0), |plan| {
+                let charge = plan.charge();
+                (charge.device, charge.pinned, charge.pinned + charge.host)
+            });
+            let config = opened.artifact.config();
+            let prefill_host = if core.settings.batching.prefill_chunk_tokens.is_auto()
+                && indexed_prefill_shape(config)
+                && indexed_prefill_kernels(|kernel| core.qwen4_kernel_resolved(kernel))
+            {
+                let host = &core.host_budget;
+                let pinnable = host.pinnable_bytes.saturating_sub(plan.host.pinned() + route_pinned);
+                let resident = host.resident_bytes.saturating_sub(plan.host.resident() + route_host);
+                plan.grow_prefill(&dimensions, MAX_INDEXED_PREFILL_CHUNK_TOKENS, route_device, |rows| {
+                    let (pinned, total) = prefill_host_workspace(config, rows)?;
+                    (pinned <= pinnable && total <= resident).then_some(total)
+                })
+            } else {
+                0
+            };
+            let reservation = core
+                .account
+                .admit_flash_with(&plan, route_device, route_host + prefill_host)?;
             let admitted = reservation.admitted();
             log::info!(
-                "memory admitted: {} bytes on the device, {} bytes of pinned host memory, {:?} KV cache",
+                "memory admitted: {} bytes on the device, {} bytes of host memory, {:?} KV cache, {} prefill rows",
                 admitted.device,
                 admitted.host,
-                plan.kv_format
+                plan.kv_format,
+                plan.prefill_chunk_tokens
             );
             Ok((dimensions, plan, layout, experts, piece, reservation, static_plan))
         },
@@ -766,6 +785,34 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             );
         },
     );
+}
+
+/// Pinned and total host workspace used by the widened prefill quantum. The input staging, expert route staging,
+/// and n-gram gather loans can be live together.
+fn prefill_host_workspace(config: &FlashConfig, rows: u64) -> Option<(u64, u64)> {
+    let dims = DescriptorLayout::new(config.moe.num_experts, config.moe.experts_per_token, rows as u32).ok()?;
+    let input = input_record_bytes(rows) as usize;
+    let pinned = dims
+        .staging_bytes()
+        .into_iter()
+        .chain([input])
+        .try_fold(0usize, |total, bytes| {
+            total.checked_add(PinnedPool::class_bytes(bytes)?)
+        })?;
+    let (gather_pinned, gather_host) = if ngram_layers(config).next().is_some() {
+        let heads = config.ngram.heads() as usize;
+        let row_bytes = NgramGeometry::of(config).ok()?.row_width as usize;
+        NgramRows::fp8_gather_bytes((rows as usize).checked_mul(heads)?, row_bytes)?
+    } else {
+        (0, 0)
+    };
+    let pinned = pinned.checked_add(gather_pinned)?;
+    let total = pinned
+        .checked_add(gather_host)?
+        .checked_add(dims.routing_bytes())?
+        .checked_add(input)?
+        .checked_add(rows as usize * size_of::<u32>())?;
+    Some((pinned as u64, total as u64))
 }
 
 /// Refuses an expert cache the plan sized for records the layout does not have, and a read setting of zero: the store

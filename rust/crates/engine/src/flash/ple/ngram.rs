@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::sync::ClaimCell;
+use euhedral_inference_cuda::PinnedPool;
 use euhedral_inference_edrl::NgramLayout;
 use euhedral_io::Continuation;
 
@@ -246,6 +247,22 @@ pub struct NgramRows {
 }
 
 impl NgramRows {
+    /// The pinned loans and ordinary gather buffers for one calibrated FP8 embedding. Both the completed
+    /// row reads and the contiguous record data can be live during the join.
+    pub(in crate::flash) fn fp8_gather_bytes(records: usize, row_bytes: usize) -> Option<(usize, usize)> {
+        let pinned = (0..part_count(records)).try_fold(0usize, |total, part| {
+            let bytes = part_range(records, part).len().checked_mul(row_bytes)?;
+            total.checked_add(PinnedPool::class_bytes(bytes)?)
+        })?;
+        let per_record = row_bytes.checked_mul(2)?
+            + size_of::<u64>()
+            + size_of::<(usize, u64)>()
+            + size_of::<usize>()
+            + size_of::<OnceLock<Vec<u8>>>()
+            + size_of::<RowArrival>();
+        Some((pinned, records.checked_mul(per_record)?))
+    }
+
     /// The bytes shard `shard` of a table of `total_rows` rows in shards of `shard_rows` takes, and where its scale (a
     /// little-endian `f32`) is: the figures to size a shard and to read its scale by. Refuses a shard past the table
     /// and a table the layout cannot hold.

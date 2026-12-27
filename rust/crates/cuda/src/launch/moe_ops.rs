@@ -358,16 +358,18 @@ pub fn expert_combine(
 mod tests;
 
 const CALIBRATED_OP: &str = "calibrated expert";
+/// The row-pair limit of a calibrated expert launch and its workspace.
+pub const CALIBRATED_MAX_ROWS: u32 = 65_535;
 const CALIBRATED_COLUMNS: u32 = EXPERT_BLOCK / 32;
 const CALIBRATED_MMA_MIN_ROWS: u32 = 8;
 const CALIBRATED_MMA_ROWS: u32 = 16;
 const CALIBRATED_MMA_COLUMNS: u32 = 32;
 
 fn calibrated_scratch_layout(rows: u32, geometry: ExpertGeometry) -> Result<(u64, u64), FlashError> {
-    if !(1..=65535).contains(&rows) {
+    if !(1..=CALIBRATED_MAX_ROWS).contains(&rows) {
         return Err(FlashError::refused(
             CALIBRATED_OP,
-            format!("rows must be in 1..=65535, got {rows}"),
+            format!("rows must be in 1..={CALIBRATED_MAX_ROWS}, got {rows}"),
         ));
     }
     if geometry.inter > u32::MAX / 2 {

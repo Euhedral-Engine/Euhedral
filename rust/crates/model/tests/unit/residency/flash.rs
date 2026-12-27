@@ -119,7 +119,7 @@ fn reserved(config: &FlashModelConfig, gpu_reserve_mib: u64, context: usize) -> 
         + gpu_reserve_mib * MIB
         + sizes.context_bytes(context, KvFormat::Nvfp4).unwrap()
         + sizes.workspace_bytes(512).unwrap()
-        + sizes.shared_down_padding_bytes().unwrap()
+        + sizes.shared_down_padding_bytes(4096).unwrap()
 }
 
 fn plan(tensors: &[FlashTensor], memory: &MemorySettings, inputs: FlashPlanInputs) -> Result<FlashPlan, PlanError> {
@@ -403,8 +403,86 @@ fn a_longer_prefill_chunk_takes_at_most_a_tenth_of_the_cache_budget() {
     let plan = plan(&immovable(), &memory(700), inputs(base + GIB, 4096)).unwrap();
     assert_eq!(
         plan.device.workspace,
-        sizes.workspace_bytes(4096).unwrap() + sizes.shared_down_padding_bytes().unwrap()
+        sizes.workspace_bytes(4096).unwrap() + sizes.shared_down_padding_bytes(4096).unwrap()
     );
+}
+
+#[test]
+fn prefill_grows_to_the_largest_page_that_fits_after_auxiliary_allocations() {
+    let mut config = config();
+    config.max_position_embeddings = 8192;
+    let tensors = immovable();
+    let banks = [bank(
+        "text/layers/0/experts",
+        ComponentGroup::RoutedExpert,
+        200,
+        8 * MIB,
+    )];
+    let settings = memory(700);
+    let plan_at = |free| plan_flash(&config, &tensors, &banks, &settings, inputs(free, 8192)).unwrap();
+    let base = plan_at(4 * GIB);
+    assert_eq!(base.prefill_chunk_tokens, 4096);
+    assert_eq!(base.expert_cache.slot_count, 200);
+
+    let sizes = SequenceState::new(&config);
+    let workspace = |rows| sizes.workspace_bytes(rows).unwrap() + sizes.shared_down_padding_bytes(rows).unwrap();
+    let auxiliary = 123_136;
+    let threshold = base.device.planned() + workspace(7680) - workspace(4096) + auxiliary;
+    for (free, rows) in [(threshold - 1, 7424), (threshold, 7680), (4 * GIB, 7936)] {
+        let original = plan_at(free);
+        let mut grown = original.clone();
+        assert_eq!(grown.grow_prefill(&config, 7936, auxiliary, |_| Some(42)), 42);
+
+        assert_eq!(grown.prefill_chunk_tokens, rows);
+        assert_eq!(grown.device.workspace, workspace(rows));
+        assert_eq!(grown.expert_cache, original.expert_cache);
+        assert_eq!(grown.objects, original.objects);
+        assert_eq!(grown.host, original.host);
+        assert_eq!(grown.device.runtime_reserve, original.device.runtime_reserve);
+        assert_eq!(grown.device.planned() + grown.device.slack, free);
+        assert!(grown.device.slack >= auxiliary);
+    }
+}
+
+#[test]
+fn extra_prefill_space_respects_the_context_and_keeps_partial_cache_placement() {
+    let mut config = config();
+    config.max_position_embeddings = 8192;
+    let tensors = immovable();
+    let banks = [bank(
+        "text/layers/0/experts",
+        ComponentGroup::RoutedExpert,
+        200,
+        8 * MIB,
+    )];
+    let settings = memory(700);
+    let plan_at = |free, context| plan_flash(&config, &tensors, &banks, &settings, inputs(free, context)).unwrap();
+
+    let mut short = plan_at(4 * GIB, 5500);
+    short.grow_prefill(&config, 7936, 0, |_| Some(42));
+    assert_eq!(short.prefill_chunk_tokens, 5376);
+
+    let base = plan_at(4 * GIB, 8192);
+    let mut partial = plan_at(base.device.planned() - base.expert_cache.slot_bytes, 8192);
+    assert!(partial.expert_cache.slot_count < base.expert_cache.slot_count);
+    let original = partial.clone();
+    assert_eq!(partial.grow_prefill(&config, 7936, 0, |_| Some(42)), 0);
+    assert_eq!(partial, original);
+}
+
+#[test]
+fn wide_prefill_fits_the_host_workspace_before_taking_device_slack() {
+    let mut config = config();
+    config.max_position_embeddings = 8192;
+    let mut baseline = plan_flash(&config, &immovable(), &banks(), &memory(700), inputs(4 * GIB, 8192)).unwrap();
+    let original = baseline.clone();
+    assert_eq!(baseline.grow_prefill(&config, 7936, 0, |_| None), 0);
+    assert_eq!(baseline, original);
+    assert_eq!(
+        baseline.grow_prefill(&config, 7936, 0, |rows| (rows <= 6144).then_some(256 * MIB)),
+        256 * MIB,
+    );
+    assert_eq!(baseline.prefill_chunk_tokens, 6144);
 }
 
 #[test]

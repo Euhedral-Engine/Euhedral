@@ -33,6 +33,7 @@ use euhedral_inference_settings::{KvFormat, MemorySettings};
 
 use super::budget::{BudgetSource, HOST_ALIGNMENT, HostBudget};
 use super::consumers::{Consumer, ConsumerBytes};
+use super::layout::PAGE_TOKENS;
 use super::offload::{SELECTION_STEP, StagingGeometry};
 use super::placement::ARENA_ALIGNMENT;
 use super::planner::DEFAULT_STAGING_SLOTS;
@@ -246,6 +247,48 @@ pub struct FlashPlan {
 }
 
 impl FlashPlan {
+    /// Spends device slack above a fully resident expert bank on the largest page-aligned prefill chunk the
+    /// execution kernels and context allow. `held_device_bytes` is the cost of auxiliary allocations admitted
+    /// separately. `host_charge` returns the bytes to admit for the wider chunk's host workspace, or `None` when
+    /// it cannot fit the host budget. The returned host charge belongs to the selected larger workspace.
+    pub fn grow_prefill(
+        &mut self,
+        config: &FlashModelConfig,
+        max_chunk_tokens: u64,
+        held_device_bytes: u64,
+        host_charge: impl Fn(u64) -> Option<u64>,
+    ) -> u64 {
+        if self.prefill_chunk_tokens != LARGEST_PREFILL_CHUNK_TOKENS
+            || self.expert_cache.slot_count as u64 != self.expert_cache.total_experts
+        {
+            return 0;
+        }
+        let limit = max_chunk_tokens.min(self.max_context_tokens as u64);
+        let largest = limit / PAGE_TOKENS * PAGE_TOKENS;
+        let available = self.device.slack.saturating_sub(held_device_bytes);
+        let sizes = SequenceState::new(config);
+        let fitting = (self.prefill_chunk_tokens + PAGE_TOKENS..=largest)
+            .rev()
+            .step_by(PAGE_TOKENS as usize)
+            .find_map(|tokens| {
+                let workspace = sizes
+                    .workspace_bytes(tokens)?
+                    .checked_add(sizes.shared_down_padding_bytes(tokens)?)?;
+                let extra = workspace.checked_sub(self.device.workspace)?;
+                if extra > available {
+                    return None;
+                }
+                Some((tokens, workspace, extra, host_charge(tokens)?))
+            });
+        let Some((tokens, workspace, extra, host)) = fitting else {
+            return 0;
+        };
+        self.prefill_chunk_tokens = tokens;
+        self.device.workspace = workspace;
+        self.device.slack -= extra;
+        host
+    }
+
     /// What the plan asks of the memory planner, by consumer: the same list the dense plan is admitted by.
     pub fn consumers(&self) -> Vec<ConsumerBytes> {
         let device = &self.device;
@@ -401,7 +444,7 @@ pub fn plan_flash(
     let kv = sized(sizes.kv_bytes(context, inputs.kv_format))?;
     let indexer = sized(sizes.indexer_bytes(context))?;
     let gdn_state = sized(sizes.gdn_state_bytes())?;
-    let padding = sized(sizes.shared_down_padding_bytes())?;
+    let padding = sized(sizes.shared_down_padding_bytes(LARGEST_PREFILL_CHUNK_TOKENS))?;
     let workspace_of =
         |chunk: u64| sized(sizes.workspace_bytes(chunk)).and_then(|bytes| sized(bytes.checked_add(padding)));
     let state = kv
