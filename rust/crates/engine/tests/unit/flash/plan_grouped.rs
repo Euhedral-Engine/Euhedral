@@ -140,7 +140,7 @@ fn each_indexed_reader_waits_for_the_mixed_pack_and_its_own_fetch() {
         ordinary(buckets.plan(&config, buckets.bucket_for(rows).unwrap()).unwrap());
     }
     ordinary(buckets.verification_plan(&config).unwrap().1);
-    ordinary(DensePlan::with_device_routing(&config).unwrap());
+    ordinary(DensePlan::with_device_routing(&config, Default::default()).unwrap());
     ordinary(
         Buckets::new(2048, 256, 8)
             .unwrap()

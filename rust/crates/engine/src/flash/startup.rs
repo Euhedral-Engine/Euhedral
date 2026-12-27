@@ -36,6 +36,7 @@ use super::FlashError;
 use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_launches, padding};
 use super::moe::routing::DescriptorLayout;
 use super::ple::{FileShard, NgramRows, ShardBytes};
+use super::replay::Layers;
 use super::start::{check_settings, family_of};
 use super::static_bank::populate::{self, PublishedBank};
 use super::static_bank::{StaticBankPlan, StaticChoice, UPLOAD_BYTES};
@@ -729,7 +730,7 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 &core.host_budget,
                 streaming.concurrent_reads as usize,
             );
-            let static_plan = match routing {
+            let mut static_plan = match routing {
                 StaticChoice::Host(reason) => {
                     if opened.artifact.config().qwen4_moe.is_some()
                         || streaming.qwen4_expert_routing == Qwen4ExpertRouting::DeviceIfResident
@@ -770,9 +771,26 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                      expert bank, and enough context, device memory and host workspace"
                 )));
             }
-            let reservation = core
-                .account
-                .admit_flash_with(&plan, route_device, route_host + prefill_host)?;
+            let mut host = route_host + prefill_host;
+            if let Some(bank) = &mut static_plan {
+                let available = core
+                    .host_budget
+                    .resident_bytes
+                    .saturating_sub(plan.host.resident() + host);
+                let runtime = plan
+                    .device
+                    .runtime_reserve
+                    .saturating_sub(core.settings.memory.gpu_reserve.bytes());
+                let layers = Layers::admit(
+                    &config.text.layer_types,
+                    runtime,
+                    available,
+                    core.library.exact_numerics(),
+                    core.settings.kernels.graphs.captures_per_view,
+                );
+                host += bank.admit_replay(layers);
+            }
+            let reservation = core.account.admit_flash_with(&plan, route_device, host)?;
             let admitted = reservation.admitted();
             log::info!(
                 "memory admitted: {} bytes on the device, {} bytes of host memory, {:?} KV cache, {} prefill rows",

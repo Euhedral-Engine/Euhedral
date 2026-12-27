@@ -56,8 +56,7 @@ impl<G: Gpu> fmt::Debug for Site<'_, G> {
     }
 }
 
-/// Runs `launches` at `site` through `cache` under `key` as one marked submission, the quantum's only one on its home
-/// lane.
+/// Runs `launches` at `site` through `cache` under `key` as one marked submission on the quantum's home lane.
 ///
 /// What the run keeps alive for the device goes to `hold`, which the caller holds until the quantum retired. Nothing
 /// waits: a lane with no free marker answers [`StageError::Retry`] before anything was queued. A launch that fails
@@ -87,7 +86,7 @@ where
 }
 
 /// As [`run_cached`], with the hold made here and put in `store` before the result (or a panic of the body) goes on:
-/// the hold is the quantum's, dropped after it retired, never at an unwind. A run that did not start (a retry) keeps
+/// each submission has its own store in the quantum, dropped after retirement. A run that did not start (a retry) keeps
 /// nothing and stores nothing; one that failed or panicked may have queued work that reads what it kept, so its hold
 /// is stored.
 pub fn run_held<G, K, T>(

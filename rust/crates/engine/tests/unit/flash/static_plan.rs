@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn the_device_graph_submits_resident_experts_between_the_block_and_injection() {
     let config = tiny_config();
-    let plan = DensePlan::with_device_routing(&config).expect("device graph");
+    let plan = DensePlan::with_device_routing(&config, Default::default()).expect("device graph");
     plan.spec(LaneId(0)).expect("valid dependency graph");
     for layer in 0..config.text.num_layers as usize {
         let at = |kind| plan.index_of(kind).expect("graph stage");

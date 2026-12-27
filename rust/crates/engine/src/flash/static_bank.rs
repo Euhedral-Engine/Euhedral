@@ -9,6 +9,7 @@ use euhedral_inference_model::residency::flash::{FlashMode, FlashPlan};
 use euhedral_inference_settings::{KvFormat, Qwen4ExpertRouting};
 
 use super::FlashError;
+use super::replay::Layers;
 use crate::residency::expert_cache::ExpertLease;
 use crate::residency::experts::{ExpertId, ExpertLayout};
 
@@ -70,6 +71,7 @@ pub struct StaticBankPlan {
     banks: [u32; LAYERS],
     window: usize,
     charge: StaticBankCharge,
+    pub(super) replay: Layers,
 }
 
 impl StaticBankPlan {
@@ -132,7 +134,20 @@ impl StaticBankPlan {
         {
             return StaticChoice::Host(HostReason::Budget);
         }
-        StaticChoice::Device(Self { banks, window, charge })
+        StaticChoice::Device(Self {
+            banks,
+            window,
+            charge,
+            replay: Layers::default(),
+        })
+    }
+
+    /// The host claim already includes the static graph. Add its recordings only after placing prefill.
+    pub(super) fn admit_replay(&mut self, layers: Layers) -> u64 {
+        self.replay = layers;
+        let bytes = layers.host_bytes();
+        self.charge.host += bytes;
+        bytes
     }
 
     pub fn expert(&self, key: usize) -> Option<ExpertId> {
