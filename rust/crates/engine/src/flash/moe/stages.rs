@@ -292,6 +292,20 @@ impl MoeDeviceSubmission {
             finish: MoeFinish::new(Arc::clone(layer)),
         }
     }
+
+    /// Each projection group and the finish share one submission. After a refusal only the accepted prefix can retire.
+    #[inline]
+    fn submit<Q: ?Sized>(
+        &self,
+        queue: &mut Q,
+        route: impl FnOnce(&MoeDeviceRoute, &mut Q) -> Result<(), StageError>,
+        shared: impl FnOnce(&MoeShared, &mut Q) -> Result<(), StageError>,
+        finish: impl FnOnce(&MoeFinish, &mut Q) -> Result<(), StageError>,
+    ) -> Result<(), StageError> {
+        route(&self.route, queue)?;
+        shared(&self.shared, queue)?;
+        finish(&self.finish, queue)
+    }
 }
 
 impl Launch<FlashQuantum> for MoeDeviceSubmission {
@@ -313,9 +327,12 @@ impl Launch<FlashQuantum> for MoeDeviceSubmission {
         if quantum.verifies() {
             return Err(fatal("verification requires its own expert plan"));
         }
-        self.route.launch(quantum, kernels)?;
-        self.shared.launch(quantum, kernels)?;
-        self.finish.launch(quantum, kernels)
+        self.submit(
+            kernels,
+            |route, queue| route.launch(quantum, queue),
+            |shared, queue| shared.launch(quantum, queue),
+            |finish, queue| finish.launch(quantum, queue),
+        )
     }
 }
 
@@ -323,3 +340,7 @@ eager!(MoeRoute, MoeDeviceSubmission, MoeShared, MoeFinish, MoePack);
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/flash/moe/submission.rs"]
+mod submission_tests;
