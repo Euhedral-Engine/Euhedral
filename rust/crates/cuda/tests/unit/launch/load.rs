@@ -140,6 +140,7 @@ fn the_unmanifested_tree_has_no_cache() {
 #[test]
 fn the_catalog_iterates_in_order_with_its_slots() {
     let table = KernelTable {
+        single_row_bf16: [None, None, None],
         slots: KERNELS
             .iter()
             .map(|_| Slot::Unavailable(Unavailable::SymbolMissing))

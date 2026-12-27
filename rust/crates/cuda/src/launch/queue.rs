@@ -10,8 +10,8 @@ use std::iter::repeat_n;
 
 use euhedral_gpu::cuda::CudaKernel;
 use euhedral_gpu::{
-    Args, Dim3, GpuError, Interleave, Kernel, L2Promotion, LaneEnqueue, Launch as Geometry, MAX_ALIGN, MAX_RANK,
-    MapDataType, OobFill, Swizzle, TensorMap, TiledMap,
+    Args, Dim3, GpuError, Interleave, L2Promotion, LaneEnqueue, Launch as Geometry, MAX_ALIGN, MAX_RANK, MapDataType,
+    OobFill, Swizzle, TensorMap, TiledMap,
 };
 use thiserror::Error;
 

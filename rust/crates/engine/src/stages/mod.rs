@@ -1307,11 +1307,6 @@ impl DenseQuantum {
         self.kind
     }
 
-    /// Whether this is an admitted ordinary resident decode quantum.
-    fn resident_decode(&self) -> bool {
-        false
-    }
-
     /// The markers of the quantum's failed submissions, which its home lane is ordered behind on abandonment.
     pub fn unmarked(&self) -> &Unmarked {
         &self.unmarked
@@ -1399,6 +1394,11 @@ pub trait StageQuantum: Send + Sync + 'static {
 
     /// The mode its submissions run in.
     fn submit_mode(&self) -> SubmitMode;
+
+    /// Whether this is an admitted ordinary resident decode quantum.
+    fn resident_decode(&self) -> bool {
+        false
+    }
 
     /// The markers of the quantum's failed submissions, which its home lane is ordered behind on abandonment.
     fn failed_markers(&self) -> &Unmarked;

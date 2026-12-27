@@ -619,8 +619,7 @@ pub fn load(gpu: &Arc<CudaGpu>, sources: &KernelSources) -> Result<KernelTable, 
     // that lists its `sm_XYa` target; without either only those modules are unavailable, as in the native loader.
     let architecture_target = gpu.arch().0 == 12 && nvrtc.arch_specific_target_for(gpu.arch()).is_ok();
     let (modules, timings) = compile_all(gpu, sources, architecture_target, sources.modules, None)?;
-    let single_row_bf16 = gpu.arch() == (12, 0) && architecture_target && matches!(sources.modules, ModuleSet::Flash);
-    resolve(gpu, sources, modules, timings, architecture_target, single_row_bf16)
+    resolve(gpu, sources, modules, timings, architecture_target)
 }
 
 /// [`load`] with prebuilt images: the compiler is not run, and it need not load; the bundled one names the version the
@@ -639,7 +638,7 @@ fn load_images(
     };
     let selection = verify_image_modules(images, &expected, architecture_target)?;
     let (modules, timings) = compile_all(gpu, sources, architecture_target, selection, Some(images))?;
-    resolve(gpu, sources, modules, timings, architecture_target, false)
+    resolve(gpu, sources, modules, timings, architecture_target)
 }
 
 fn verify_image_modules(
@@ -662,10 +661,11 @@ fn resolve(
     modules: Vec<(Module, Compiled)>,
     timings: Vec<ModuleTiming>,
     architecture_target: bool,
-    resolve_single_row_bf16: bool,
 ) -> Result<KernelTable, LoadError> {
     let mut single_row_bf16 = [None, None, None];
-    if resolve_single_row_bf16
+    if gpu.arch() == (12, 0)
+        && architecture_target
+        && matches!(sources.modules, ModuleSet::Flash)
         && let Some((_, Compiled::Module(module))) = modules.iter().find(|(id, _)| *id == Module::Qwen4)
     {
         for (slot, symbol) in single_row_bf16
