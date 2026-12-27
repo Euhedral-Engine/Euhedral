@@ -71,6 +71,7 @@ fn linear_entries_map_to_their_named_kernels() {
         (58, "euhedral_q4_bank_pack_down"),
         (59, "euhedral_q4_bank_down_mma"),
         (60, "euhedral_q4_bank_down_scalar"),
+        (61, "euhedral_q4_head_int8"),
     ] {
         let (result, launches) = plan_qwen4(index);
         assert_eq!(result, Ok(()));
@@ -107,10 +108,11 @@ fn words_are_typed_by_size_and_narrowed() {
 #[test]
 fn the_launcher_refusals() {
     // The argument-count and the index checks.
-    for (table, kernel, last_ok) in [(Table::Linear, 11, 10), (Table::Qwen4, 61, 60)] {
-        assert_eq!(plan(table, last_ok, GEOMETRY, &[], &[]).0, Ok(()));
+    for table in [Table::Linear, Table::Qwen4] {
+        let first_invalid = i32::try_from(table.len()).unwrap();
+        assert_eq!(plan(table, first_invalid - 1, GEOMETRY, &[], &[]).0, Ok(()));
         assert_eq!(
-            plan(table, kernel, GEOMETRY, &[], &[]),
+            plan(table, first_invalid, GEOMETRY, &[], &[]),
             (Err(PlanError::InvalidArgument), vec![])
         );
         assert_eq!(
