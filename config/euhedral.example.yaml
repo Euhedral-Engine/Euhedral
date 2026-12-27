@@ -69,11 +69,12 @@ memory:
   runtime-headroom: auto                      # optional, default auto: device memory kept above what the workspace, scratch, first sequence state and MTP cache need, for the kernels the driver loads after the plan is admitted (auto = 320MiB)
   runtime-reserve: auto                       # optional, default auto: device memory the dense model's plan keeps beside the weights and the cache for the first sequence's state, the workspaces and the kernel modules (auto = 1280MiB)
   pinned-buffer-pool: auto                    # optional, default auto: released pinned buffers kept for reuse (auto = the larger of 64MiB and RAM/256)
-  weight-streaming:                           # models that stream weights from disk (Qwen3.8-Flash-Next)
+  weight-streaming:                           # Flash-Next expert weights stored on disk
     concurrent-reads: 8                       # optional, default 8: artifact records read at once
     read-split: 1                             # optional, default 1: parts one record read is split into
     copy-streams: 4                           # optional, default 4: CUDA streams copying expert weights to the GPU
     gpu-streams: 2                            # optional, default 2: GPU streams a step runs on
+    qwen4-expert-routing: host                 # optional, default host: device-if-resident preloads a complete eligible Qwen4 bank at startup
   host-layers:                                # layers whose weights stay in host memory
     compute: auto                             # optional, default auto: auto | cpu | stream (cpu reads the weights in place; stream copies them to the GPU)
     gemv-rows: auto                           # optional, default auto: rows of one CPU GEMV chunk (auto = sized from the cache and the row's byte size)
