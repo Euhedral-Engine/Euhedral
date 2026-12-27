@@ -21,10 +21,24 @@ flowchart TB
     Combine --> Next[Inject result and advance to next layer]
 ```
 
-The router's device-completion edge makes its selection safe to read on the host. The plan groups work by expert and submits a copy of its description. Each active expert has a fetch and a compute stage. An expert can submit as soon as it has its lease and its graph dependencies are satisfied. Its stream waits for any required copy marker and the plan's upload. The combine stage follows the shared and routed expert stages. The order of additions within the combine kernel is independent of the order in which branches supplied their results.
+The router's device-completion edge makes its selection safe to read on the host. The plan groups work by expert and submits a copy of its description. On the cache-backed path each active expert has a fetch and a compute stage. An expert can submit as soon as it has its lease and its graph dependencies are satisfied. Its stream waits for any required copy marker and the plan's upload. The combine stage follows the shared and routed expert stages. The order of additions within the combine kernel is independent of the order in which branches supplied their results.
 
 If the previous quantum is still in flight, the embedding waits on its final device marker before writing shared
 workspace. The n-gram ID stage uses quantum-private state. Its parallel gathers join at the per-layer embedding.
+
+## Resident Qwen4 prefill
+
+With `device-if-resident`, startup can publish the complete calibrated expert bank and hold its leases until the
+model drains. When the native grouped kernels and indexed pack are available, the largest prompt bucket uses a
+single expert stage per layer for chunks above 16 rows. Smaller chunks, verification, and exact arithmetic retain
+their existing graphs. A partial bank keeps the cache-backed path.
+
+The host still groups the router choices by expert. Each tile names the logical expert and a span in the compact
+pair list. The expert stage waits for the descriptor upload, the packed input rows, and the shared branch. It
+checks the bank addresses before the projections, applies each pair's routing weight once, and accumulates in
+ascending expert order. The last layer copies all status words into the unused staging slots even when the
+prompt chunk skips scoring. Retirement checks every layer before publishing the rows. A canceled or failed
+chunk publishes no rows, and its storage stays live until the queued work retires.
 
 ## Expert loads
 

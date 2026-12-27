@@ -54,7 +54,7 @@ pub enum NodeKind {
     /// Publishes a single pack of mixed rows to all the indexed experts in the layer.
     MoePack(usize),
     MoeIndexedExpert(usize, u32),
-    /// Applies the compact pair weights and finishes the indexed layer after every expert.
+    /// Runs any resident projections, then weights and combines the compact indexed pairs.
     MoeIndexedFinish(usize),
     /// The sum of layer `n`'s experts, with the shared expert's gated output.
     MoeFinish(usize),
@@ -125,6 +125,7 @@ enum ExpertDispatch {
     Individual,
     Grouped,
     Indexed,
+    Resident,
 }
 
 enum MoePlan {
@@ -195,6 +196,16 @@ impl DensePlan {
         )
     }
 
+    pub(super) fn with_resident_prefill(config: &FlashConfig) -> Result<Self, FlashError> {
+        Self::build(
+            config,
+            MoePlan::Host {
+                width: 0,
+                dispatch: ExpertDispatch::Resident,
+            },
+        )
+    }
+
     pub(super) fn with_device_routing(config: &FlashConfig) -> Result<Self, FlashError> {
         Self::build(config, MoePlan::Device)
     }
@@ -228,7 +239,7 @@ impl DensePlan {
                 4 + 2 * u64::from(width)
                     + match dispatch {
                         ExpertDispatch::Individual => 0,
-                        ExpertDispatch::Indexed => 1,
+                        ExpertDispatch::Indexed | ExpertDispatch::Resident => 1,
                         ExpertDispatch::Grouped => 2,
                     }
             }
@@ -288,13 +299,20 @@ impl DensePlan {
             nodes.len() - 1
         };
         let route = add(Node::new(NodeKind::MoeRoute(layer), vec![block]));
-        let pack = (dispatch == ExpertDispatch::Indexed).then(|| add(Node::new(NodeKind::MoePack(layer), vec![block])));
+        let pack = matches!(dispatch, ExpertDispatch::Indexed | ExpertDispatch::Resident)
+            .then(|| add(Node::new(NodeKind::MoePack(layer), vec![block])));
         let shared = add(Node::new(NodeKind::MoeShared(layer), vec![block]));
         let plan = add(Node {
             kind: NodeKind::MoePlan(layer),
             after: vec![],
             completed: vec![route],
         });
+        if let (ExpertDispatch::Resident, Some(published)) = (dispatch, pack) {
+            return add(Node::new(
+                NodeKind::MoeIndexedFinish(layer),
+                vec![shared, plan, published],
+            ));
+        }
         let mut finish_after = vec![shared];
         let fetch_after = if dispatch == ExpertDispatch::Grouped {
             let fetch_all = add(Node::new(NodeKind::MoeFetchAll(layer), vec![plan]));

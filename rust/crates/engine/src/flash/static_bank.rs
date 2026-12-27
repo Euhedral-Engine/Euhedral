@@ -1,4 +1,4 @@
-//! Admission and immutable slot maps for the calibrated single-row device router.
+//! Admission and immutable slot maps shared by calibrated device decode and grouped prompt projections.
 
 use std::mem::size_of;
 

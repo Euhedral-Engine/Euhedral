@@ -9,6 +9,7 @@
 //! holds what they share (shape, weights, scratch, the source of experts) and lists each step's operations;
 //! [`block::MoeBlock`] is what a quantum carries between them.
 
+mod bank;
 pub mod block;
 pub mod expert;
 pub mod fetch;

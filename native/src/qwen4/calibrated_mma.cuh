@@ -33,10 +33,10 @@ struct RoutedRows {
 template <bool kGateUp, class Rows>
 static __device__ __forceinline__ void calibrated_mma(const unsigned char* packed,
         const unsigned char* weights, unsigned short* output, unsigned int rows, unsigned int k,
-        unsigned int n, float input_scale, Rows source) {
+        unsigned int n, float input_scale, Rows source, unsigned int tile) {
     const unsigned int lane = threadIdx.x & 31u;
     const unsigned int group = lane >> 2, pair = lane & 3u;
-    const unsigned int row = blockIdx.y * kCalibratedMmaRows + group;
+    const unsigned int row = tile * kCalibratedMmaRows + group;
     const unsigned int lo = source(row), hi = source(row + 8u);
     const unsigned int column = blockIdx.x * kCalibratedMmaColumns + (threadIdx.x >> 5) * 8u;
     const unsigned int weight_row = column + group;
@@ -86,13 +86,13 @@ static __device__ __forceinline__ void calibrated_mma(const unsigned char* packe
 extern "C" __global__ __launch_bounds__(q4::kCalibratedMmaThreads) void euhedral_q4_calibrated_mma_gate_up(
         const unsigned char* packed, const unsigned char* weights, unsigned short* act,
         unsigned int rows, unsigned int hidden, unsigned int inter, float input_scale) {
-    q4::calibrated_mma<true>(packed, weights, act, rows, hidden, inter, input_scale, q4::ContiguousRows{rows});
+    q4::calibrated_mma<true>(packed, weights, act, rows, hidden, inter, input_scale, q4::ContiguousRows{rows}, blockIdx.y);
 }
 
 extern "C" __global__ __launch_bounds__(q4::kCalibratedMmaThreads) void euhedral_q4_calibrated_mma_down(
         const unsigned char* packed, const unsigned char* weights, unsigned short* output,
         unsigned int rows, unsigned int inter, unsigned int hidden, float input_scale) {
-    q4::calibrated_mma<false>(packed, weights, output, rows, inter, hidden, input_scale, q4::ContiguousRows{rows});
+    q4::calibrated_mma<false>(packed, weights, output, rows, inter, hidden, input_scale, q4::ContiguousRows{rows}, blockIdx.y);
 }
 
 extern "C" __global__ __launch_bounds__(q4::kCalibratedMmaThreads) void euhedral_q4_indexed_mma_gate_up(
@@ -100,5 +100,5 @@ extern "C" __global__ __launch_bounds__(q4::kCalibratedMmaThreads) void euhedral
         unsigned int rows, unsigned int hidden, unsigned int inter, float input_scale,
         const q4::ExpertPair* pairs, unsigned int source_rows) {
     q4::calibrated_mma<true>(packed, weights, act, rows, hidden, inter, input_scale,
-            q4::RoutedRows{source_rows, rows, pairs});
+            q4::RoutedRows{source_rows, rows, pairs}, blockIdx.y);
 }

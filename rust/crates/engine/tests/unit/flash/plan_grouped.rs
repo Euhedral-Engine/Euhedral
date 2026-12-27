@@ -212,3 +212,85 @@ fn wider_prefill_buckets_share_the_pack_when_both_projections_resolve() {
         }
     }
 }
+
+#[test]
+fn bank_consumers_wait_for_pack_descriptor_and_shared_without_fetching() {
+    use crate::flash::step::Buckets;
+    use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel::*;
+    use euhedral_inference_edrl::Qwen4MoeStorage;
+    let mut config = tiny_config();
+    config.text.hidden_size = 2048;
+    config.moe.intermediate_size = 512;
+    config.moe.num_experts = 256;
+    config.moe.experts_per_token = 8;
+    let ordinary = Buckets::new(7936, 256, 8).unwrap();
+    let buckets = ordinary.with_prefill_kernels(|_| true);
+    config.qwen4_moe = Some(Qwen4MoeStorage {
+        draft_bf16: false,
+        source_revision: "fixture".into(),
+        activation_scale_bits: vec![[1f32.to_bits(); 2]; config.text.num_layers as usize],
+        ple_scale_bits: 1f32.to_bits(),
+    });
+    let compact = buckets.plan(&config, 7936).unwrap();
+    let fallback = |candidate: Buckets| {
+        let plan = candidate.plan(&config, 7936).unwrap();
+        assert_eq!(plan, compact);
+        assert!(!candidate.uses_bank(7936, true, false).unwrap());
+    };
+    let unindexed = ordinary.with_resident_prefill(&config, true, true, false, |_| true);
+    assert_eq!(
+        unindexed.plan(&config, 7936).unwrap(),
+        ordinary.plan(&config, 7936).unwrap()
+    );
+    assert!(!unindexed.uses_bank(7936, true, false).unwrap());
+    fallback(buckets.with_resident_prefill(&config, false, true, false, |_| true));
+    fallback(buckets.with_resident_prefill(&config, true, false, false, |_| true));
+    fallback(buckets.with_resident_prefill(&config, true, true, true, |_| true));
+    for missing in [
+        BankCheck,
+        BankGateMma,
+        BankGateScalar,
+        BankPackDown,
+        BankDownMma,
+        BankDownScalar,
+    ] {
+        fallback(buckets.with_resident_prefill(&config, true, true, false, |k| k != missing));
+    }
+    let resident = buckets.with_resident_prefill(&config, true, true, false, |_| true);
+    assert_eq!(resident.sizes(), buckets.sizes());
+    for size in [1, 16] {
+        assert_eq!(
+            resident.plan(&config, size).unwrap(),
+            buckets.plan(&config, size).unwrap()
+        );
+    }
+    assert_eq!(
+        resident.verification_plan(&config).unwrap(),
+        buckets.verification_plan(&config).unwrap()
+    );
+    assert!(resident.uses_bank(17, true, false).unwrap());
+    assert!(resident.uses_bank(17, false, false).is_err());
+    assert!(resident.uses_bank(17, true, true).is_err());
+    assert!(!resident.uses_bank(1, false, false).unwrap());
+    assert!(!resident.uses_bank(2, false, true).unwrap());
+    assert!(!resident.uses_bank(16, true, false).unwrap());
+    let plan = resident.plan(&config, 7936).unwrap();
+    plan.spec(LaneId(0)).unwrap();
+    for i in 0..config.text.num_layers as usize {
+        let at = |kind| plan.index_of(kind).unwrap();
+        assert_eq!(
+            plan.nodes()[at(NodeKind::MoeIndexedFinish(i))].after,
+            [
+                at(NodeKind::MoeShared(i)),
+                at(NodeKind::MoePlan(i)),
+                at(NodeKind::MoePack(i))
+            ]
+        );
+        assert_eq!(
+            plan.nodes()[at(NodeKind::MoePlan(i))].completed,
+            [at(NodeKind::MoeRoute(i))]
+        );
+        assert!(plan.index_of(NodeKind::MoeFetch(i, 0)).is_none());
+        assert!(compact.index_of(NodeKind::MoeFetch(i, 0)).is_some());
+    }
+}

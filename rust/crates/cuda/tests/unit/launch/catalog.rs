@@ -233,15 +233,22 @@ fn the_qwen4_table_entries_are_the_native_table_in_order() {
         "indirect_down",
         "indexed_gate_up",
         "indexed_mma_gate_up",
+        "linear_tc_rows_shared_bf16",
+        "bank_check",
+        "bank_gate_mma",
+        "bank_gate_scalar",
+        "bank_pack_down",
+        "bank_down_mma",
+        "bank_down_scalar",
     ];
     let table: Vec<String> = qwen4_table().iter().map(|kernel| kernel.name.to_string()).collect();
-    let mut expected: Vec<String> = names.iter().map(|name| format!("euhedral_q4_{name}")).collect();
-    expected.push("euhedral_q4_linear_tc_rows_shared_bf16".to_owned());
+    let expected: Vec<String> = names.iter().map(|name| format!("euhedral_q4_{name}")).collect();
     assert_eq!(table, expected);
     for kernel in qwen4_table() {
         assert_eq!(kernel.family, Family::Qwen4Table);
         let expected_module = if kernel.name.starts_with("euhedral_q4_calibrated_mma_")
             || kernel.name == "euhedral_q4_indexed_mma_gate_up"
+            || kernel.name.starts_with("euhedral_q4_bank_")
         {
             Module::Nvfp4Native
         } else {

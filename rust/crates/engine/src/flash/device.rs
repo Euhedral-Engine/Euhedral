@@ -228,8 +228,16 @@ impl DeviceStepper {
             .map_err(|_| FlashError::refused(OP, format!("a context of {} tokens", model.plan.max_context_tokens)))?;
         let max_rows = u32::try_from(model.plan.prefill_chunk_tokens)
             .map_err(|_| FlashError::refused(OP, format!("a chunk of {} tokens", model.plan.prefill_chunk_tokens)))?;
+        let static_route = model.static_bank_view();
         let buckets = Buckets::new(max_rows, config.moe.num_experts, config.moe.experts_per_token)?
-            .with_prefill_kernels(|kernel| core.qwen4_kernel_resolved(kernel));
+            .with_prefill_kernels(|kernel| core.qwen4_kernel_resolved(kernel))
+            .with_resident_prefill(
+                config,
+                static_route.is_some(),
+                Nvfp4Device::new(library).supports_native(),
+                library.exact_numerics(),
+                |kernel| core.qwen4_kernel_resolved(kernel),
+            );
         let source: Arc<dyn ExpertSource> = model
             .shared_cache()
             .ok_or_else(|| FlashError::refused(OP, "the model has no expert cache"))?;
@@ -319,7 +327,6 @@ impl DeviceStepper {
             retiring.post_from_frame(Message::Retired(retired(&quantum, &outcome)));
         })
         .map_err(refuse("the step"))?;
-        let static_route = model.static_bank_view();
         if static_route.is_some() {
             let retiring = Arc::clone(address);
             step.install_static_route(config, &seat, LaneId(0), &stages, move |quantum, outcome| {
@@ -412,6 +419,18 @@ impl DeviceStepper {
             .find(|(of, _)| *of == bucket)
             .map(|(_, layout)| *layout)
             .ok_or_else(|| format!("no MoE layout for the bucket of {rows} rows"))?;
+        let bank_prefill = if self
+            .buckets
+            .uses_bank(rows, step.prefill, verification.is_some())
+            .map_err(|error| error.to_string())?
+        {
+            Some(
+                self.static_route
+                    .ok_or("a resident prefill requires a published bank")?,
+            )
+        } else {
+            None
+        };
         let staging = MoeStaging::new(&self.core.pool, layout).map_err(|error| error.to_string())?;
         let block = Arc::new(MoeBlock::new(staging, &layout).map_err(|error| error.to_string())?);
         let mut retained = KvRetained::default();
@@ -460,9 +479,10 @@ impl DeviceStepper {
                 prepared = Some(quantum);
                 let quantum = prepared.as_mut().ok_or("missing prepared Flash quantum")?;
                 quantum.static_route = static_route;
+                quantum.bank_prefill = bank_prefill;
                 quantum.prompt_arithmetic =
                     super::quantum::PromptArithmetic::for_step(qwen4, step.prefill, rows, verifies);
-                if static_route.is_some() {
+                if static_route.is_some() || bank_prefill.is_some() {
                     for word in 0..super::static_bank::LAYERS {
                         quantum
                             .moe_block()
@@ -802,7 +822,7 @@ fn route_failure(read: impl Fn(usize) -> u32) -> Result<(), String> {
 fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Retired {
     let result = match conclude(outcome, false) {
         Outcome::Completed => (|| {
-            if quantum.static_route.is_some() {
+            if quantum.static_route.is_some() || quantum.bank_prefill.is_some() {
                 let status = quantum.moe_block().staging().descriptor();
                 route_failure(|layer| status.word(layer).load(Ordering::Acquire))?;
             }

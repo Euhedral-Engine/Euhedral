@@ -14,6 +14,7 @@ use super::host::{MoeHost, MoeWork};
 use super::layer::MoeLayer;
 use crate::flash::FlashError;
 use crate::flash::quantum::FlashQuantum;
+use crate::flash::static_bank::{LAYERS, STATUS_BYTES, UPLOAD_BYTES};
 use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::sequence::{Op, queue_all};
 
@@ -172,6 +173,12 @@ impl<Q: MoeHost> Stage<Q> for MoePlan {
             return Err(fatal(format!("layer {}: {error}", self.layer.index())));
         }
         routing.fill(&mut |word, value| quantum.put_word(word, value));
+        if quantum.resident_prefill()
+            && let Err(error) = super::bank::write_tiles(&routing, |word, value| quantum.put_word(word, value))
+        {
+            quantum.give_back(routing);
+            return Err(fatal(error));
+        }
         let published = plan.publish(&routing);
         quantum.give_back(routing);
         published.map_err(|error| fatal(format!("layer {}: {error}", self.layer.index())))?;
@@ -204,6 +211,33 @@ impl Launch<FlashQuantum> for MoeFinish {
     fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
         let plan = quantum.moe_block().plan();
+        if let Some(bank) = quantum.bank_prefill {
+            if !self.indexed
+                || quantum.static_route.is_some()
+                || quantum.verifies()
+                || kernels.exact_numerics()
+                || kernels.row_exact()
+            {
+                return Err(fatal("incompatible resident prefill launch"));
+            }
+            if quantum.stopped() {
+                return Ok(());
+            }
+            let ops = self.layer.bank_ops(bank, plan, rows).map_err(fatal)?;
+            queue_all(&ops, kernels).map_err(fatal)?;
+            // Ordered after the descriptor upload. Retire the status copy even on chunks that skip the head.
+            if self.layer.index() as usize + 1 == LAYERS {
+                Op::Readback {
+                    destination: quantum.moe_block().staging().descriptor(),
+                    offset: 0,
+                    source: bank.table.offset(UPLOAD_BYTES as u64),
+                    bytes: STATUS_BYTES,
+                }
+                .queue(kernels)
+                .map_err(fatal)?;
+            }
+            return Ok(());
+        }
         let ops = if self.indexed {
             if quantum.static_route.is_some() || quantum.verifies() || rows != plan.rows() {
                 return Err(fatal("incompatible indexed expert finish plan"));

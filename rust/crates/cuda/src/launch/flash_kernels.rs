@@ -64,11 +64,17 @@ pub enum Qwen4Kernel {
     IndexedGateUp = 52,
     IndexedMmaGateUp = 53,
     LinearTcRowsShared = 54,
+    BankCheck = 55,
+    BankGateMma = 56,
+    BankGateScalar = 57,
+    BankPackDown = 58,
+    BankDownMma = 59,
+    BankDownScalar = 60,
 }
 
 impl Qwen4Kernel {
     /// Every kernel the engine launches from the table.
-    pub const ALL: [Qwen4Kernel; 55] = [
+    pub const ALL: [Qwen4Kernel; 61] = [
         Qwen4Kernel::LinearBf16,
         Qwen4Kernel::GroupedRmsNorm,
         Qwen4Kernel::ScaledSilu,
@@ -124,6 +130,12 @@ impl Qwen4Kernel {
         Qwen4Kernel::IndexedGateUp,
         Qwen4Kernel::IndexedMmaGateUp,
         Qwen4Kernel::LinearTcRowsShared,
+        Qwen4Kernel::BankCheck,
+        Qwen4Kernel::BankGateMma,
+        Qwen4Kernel::BankGateScalar,
+        Qwen4Kernel::BankPackDown,
+        Qwen4Kernel::BankDownMma,
+        Qwen4Kernel::BankDownScalar,
     ];
 
     /// The kernel's index in the table.
@@ -189,6 +201,12 @@ impl Qwen4Kernel {
             Qwen4Kernel::IndexedGateUp => "euhedral_q4_indexed_gate_up",
             Qwen4Kernel::IndexedMmaGateUp => "euhedral_q4_indexed_mma_gate_up",
             Qwen4Kernel::LinearTcRowsShared => "euhedral_q4_linear_tc_rows_shared_bf16",
+            Qwen4Kernel::BankCheck => "euhedral_q4_bank_check",
+            Qwen4Kernel::BankGateMma => "euhedral_q4_bank_gate_mma",
+            Qwen4Kernel::BankGateScalar => "euhedral_q4_bank_gate_scalar",
+            Qwen4Kernel::BankPackDown => "euhedral_q4_bank_pack_down",
+            Qwen4Kernel::BankDownMma => "euhedral_q4_bank_down_mma",
+            Qwen4Kernel::BankDownScalar => "euhedral_q4_bank_down_scalar",
         }
     }
 
