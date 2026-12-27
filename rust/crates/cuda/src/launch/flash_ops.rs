@@ -6,8 +6,10 @@
 
 use crate::DevicePtr;
 use crate::flash_error::FlashError;
+use crate::launch::catalog::Launch as PlannedLaunch;
 use crate::launch::flash_kernels::Qwen4Kernel;
 use crate::shapes::{KernelArguments, Launch};
+use crate::types::Modes;
 
 pub(super) const SINGLE_ROW_BF16_SYMBOLS: [&str; 3] = [
     "euhedral_q4_linear_one_row_bf16",
@@ -17,9 +19,9 @@ pub(super) const SINGLE_ROW_BF16_SYMBOLS: [&str; 3] = [
 
 /// Chooses an optional binary-compatible kernel after the ordinary Qwen4 plan is formed.
 pub(super) fn single_row_bf16_slot(
-    launch: &super::catalog::Launch,
+    launch: &PlannedLaunch,
     resident_decode: bool,
-    modes: crate::types::Modes,
+    modes: Modes,
     began_row_exact: bool,
 ) -> Option<usize> {
     if !resident_decode || modes.prompt || modes.exact_numerics || modes.row_exact || began_row_exact {

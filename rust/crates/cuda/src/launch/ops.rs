@@ -199,10 +199,11 @@ where
         let mut failure = None;
         let planned = plan(&mut |launch| {
             if failure.is_none() {
+                let programmatic = launch.programmatic && pdl;
+                let kernel = select(&launch);
                 // SAFETY: as in `enqueue_all`.
-                if let Err(error) =
-                    unsafe { enqueue_with_kernel(queue, table, &launch, launch.programmatic && pdl, select(&launch)) }
-                {
+                let queued = unsafe { enqueue_with_kernel(queue, table, &launch, programmatic, kernel) };
+                if let Err(error) = queued {
                     failure = Some(error);
                 }
             }

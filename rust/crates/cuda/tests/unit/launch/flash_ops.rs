@@ -226,8 +226,6 @@ fn singleton_prompt_projection_preserves_real_rows_and_matches_tiled_arithmetic(
 
 #[test]
 fn only_ordinary_resident_single_rows_select_the_specialized_warp_linear() {
-    use crate::types::Modes;
-
     let ordinary = Modes::default();
     for (k, n, slot) in [(256, 8192, 0), (2048, 512, 1), (8192, 4, 2)] {
         let launch = linear(1, k, n, false).planned().unwrap();
