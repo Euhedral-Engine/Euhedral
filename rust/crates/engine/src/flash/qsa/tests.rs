@@ -87,7 +87,6 @@ fn call(body: &QsaBody, rows: u32, chunk: ChunkAt) -> BlockCall {
         output: at(0x210000),
         rows,
         exact: false,
-        prompt_arithmetic: Default::default(),
         scratch: at(0x4000000),
         expansion: Expansion {
             address: at(0x8000000),

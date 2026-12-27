@@ -17,6 +17,7 @@
 use euhedral_graph::Marker;
 
 use crate::error::CudaError;
+use crate::launch::gdn::RecurrenceShape;
 use crate::memory::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer};
 use crate::types::Partials;
 use crate::types::{ChunkControl, ConvolutionRecord, RecurrenceRecord};
@@ -385,7 +386,7 @@ pub trait KernelOps {
         record: ConvolutionRecord,
     ) -> Result<(), CudaError>;
     /// Runs one prompt row with the aligned GDN recurrence used for longer prompts.
-    fn gdn_prompt_singleton_c8(&mut self, _shape: &crate::launch::gdn::RecurrenceShape) -> Result<(), CudaError> {
+    fn gdn_prompt_singleton_c8(&mut self, _shape: &RecurrenceShape) -> Result<(), CudaError> {
         Err(CudaError::Argument(
             "singleton GDN recurrence is unavailable on this queue".into(),
         ))

@@ -6,6 +6,7 @@
 //! addresses.
 
 use euhedral_inference_cuda::DevicePtr;
+use euhedral_inference_cuda::launch::gdn::RecurrenceShape;
 use euhedral_inference_cuda::types::RecurrenceRecord;
 use euhedral_inference_edrl::GdnConfig;
 use euhedral_inference_model::flash::gdn_state::FlashGdnState;
@@ -15,6 +16,7 @@ use super::block::{BlockBody, BlockCall};
 use super::load::FixedLinear;
 use super::ops;
 use super::prefix::{GdnPrefix, retain_history};
+use super::quantum::PromptArithmetic;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, bf16_bytes, f32_bytes};
 use euhedral_inference_model::flash::sequence::{Op, OpList};
@@ -214,17 +216,26 @@ impl BlockBody for GdnBody {
     }
 
     fn ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {
-        self.ops_with_prefix(call, None)
+        self.ops_with_prefix(call, None, PromptArithmetic::Ordinary)
+    }
+
+    fn singleton_prompt_ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {
+        self.ops_with_prefix(call, None, PromptArithmetic::Singleton)
     }
 
     fn verify_ops(&self, call: &BlockCall, prefix: Option<GdnPrefix>) -> Result<OpList<'static>, FlashError> {
         let prefix = prefix.ok_or_else(|| FlashError::refused("GDN verification", "missing prefix checkpoint"))?;
-        self.ops_with_prefix(call, Some(prefix))
+        self.ops_with_prefix(call, Some(prefix), PromptArithmetic::Ordinary)
     }
 }
 
 impl GdnBody {
-    fn ops_with_prefix(&self, call: &BlockCall, prefix: Option<GdnPrefix>) -> Result<OpList<'static>, FlashError> {
+    fn ops_with_prefix(
+        &self,
+        call: &BlockCall,
+        prefix: Option<GdnPrefix>,
+        arithmetic: PromptArithmetic,
+    ) -> Result<OpList<'static>, FlashError> {
         let shape = &self.shape;
         let weights = &self.weights;
         let (rows, exact) = (call.rows, call.exact);
@@ -240,7 +251,7 @@ impl GdnBody {
                 n,
                 call.expansion,
                 exact,
-                call.prompt_arithmetic.projection(),
+                arithmetic.projection(),
             )
         };
         let mut list = OpList::new();
@@ -254,7 +265,7 @@ impl GdnBody {
             shape.hidden,
             heads,
             exact,
-            call.prompt_arithmetic.projection(),
+            arithmetic.projection(),
         )?));
         list.push(Op::Launch(ops::linear_bf16_for_rows(
             call.input,
@@ -264,7 +275,7 @@ impl GdnBody {
             shape.hidden,
             heads,
             exact,
-            call.prompt_arithmetic.projection(),
+            arithmetic.projection(),
         )?));
         list.push(Op::Launch(ops::gdn_conv(
             scratch.qkv,
@@ -302,6 +313,7 @@ impl GdnBody {
             rows,
             heads,
         )?));
+        let output_scale = (1.0 / f64::from(HEAD_DIM).sqrt()) as f32;
         let recurrence = |row: u32, rows, record| Op::GdnRecurrence {
             convolved: scratch.convolved.offset(bf16_bytes(row, channels)),
             alpha: scratch.alpha.offset(f32_bytes(row, heads)),
@@ -313,13 +325,30 @@ impl GdnBody {
             value_heads: heads,
             key_head_dim: HEAD_DIM,
             value_head_dim: HEAD_DIM,
-            output_scale: (1.0 / f64::from(HEAD_DIM).sqrt()) as f32,
+            output_scale,
             record,
-            prompt_singleton: call.prompt_arithmetic == super::quantum::PromptArithmetic::Singleton,
         };
         if let Some(prefix) = prefix {
             list.push(recurrence(0, 1, RecurrenceRecord::NONE));
             list.push(recurrence(1, 1, prefix.recurrent));
+        } else if arithmetic == PromptArithmetic::Singleton {
+            list.push(Op::GdnPromptSingleton(RecurrenceShape {
+                convolved: scratch.convolved,
+                alpha: scratch.alpha,
+                beta: scratch.beta,
+                recurrent_state: self.state.recurrent,
+                output: scratch.core,
+                rows,
+                key_heads: shape.key_heads,
+                value_heads: heads,
+                key_head_dim: HEAD_DIM,
+                value_head_dim: HEAD_DIM,
+                output_scale,
+                record: RecurrenceRecord::NONE,
+                control: DevicePtr::NULL,
+                control_bytes: 0,
+                start_row: 0,
+            }));
         } else {
             list.push(recurrence(0, rows, RecurrenceRecord::NONE));
         }
