@@ -40,6 +40,7 @@ pub enum NodeKind {
     Head,
     /// The router of layer `n`'s MoE block, and the copy of its choice to the host.
     MoeRoute(usize),
+    /// Submits the resident routed and shared experts and their ordered finish.
     MoeDeviceRoute(usize),
     /// The shared expert of layer `n`.
     MoeShared(usize),
@@ -243,7 +244,7 @@ impl DensePlan {
                         ExpertDispatch::Grouped => 2,
                     }
             }
-            MoePlan::Device => 3,
+            MoePlan::Device => 1,
         };
         let ple = if ple_layer.is_some() { PARTS as u64 + 2 } else { 0 };
         let count = (layers as u64).saturating_mul(2 + moe).saturating_add(3 + ple);
@@ -277,10 +278,6 @@ impl DensePlan {
                 MoePlan::Host { width, dispatch } => Self::push_moe(&mut nodes, layer, last, width, dispatch),
                 MoePlan::Device => {
                     nodes.push(Node::new(NodeKind::MoeDeviceRoute(layer), vec![last]));
-                    let route = nodes.len() - 1;
-                    nodes.push(Node::new(NodeKind::MoeShared(layer), vec![last]));
-                    let shared = nodes.len() - 1;
-                    nodes.push(Node::new(NodeKind::MoeFinish(layer), vec![shared, route]));
                     nodes.len() - 1
                 }
             };

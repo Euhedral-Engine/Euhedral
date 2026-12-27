@@ -31,7 +31,7 @@ use super::moe::layer::{MoeLayer, MoeShape, MoeWeights};
 use super::moe::ops::ExpertGeometry;
 use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
-use super::moe::stages::{MoeDeviceRoute, MoeFinish, MoePack, MoePlan, MoeRoute, MoeShared};
+use super::moe::stages::{MoeDeviceSubmission, MoeFinish, MoePack, MoePlan, MoeRoute, MoeShared};
 use super::plan::NodeKind;
 use super::ple::{NgramIds, NgramRows, PARTS, PleApply, PleGatherStage, PleIdsStage, PleShape, PleWeights};
 use super::qsa::{QsaBody, QsaShape, QsaWeights};
@@ -466,7 +466,15 @@ impl NodeStages for FlashStages {
             NodeKind::FinalMix => Arc::clone(&self.final_mix) as Arc<dyn Stage<FlashQuantum>>,
             NodeKind::Head => Arc::clone(&self.head) as Arc<dyn Stage<FlashQuantum>>,
             NodeKind::MoeRoute(layer) => Arc::new(MoeRoute::new(Arc::clone(self.moe(bucket, layer)?))),
-            NodeKind::MoeDeviceRoute(layer) => Arc::new(MoeDeviceRoute(Arc::clone(self.moe(bucket, layer)?))),
+            NodeKind::MoeDeviceRoute(layer) => {
+                if bucket != 1 {
+                    return Err(FlashError::refused(
+                        OP,
+                        "resident submission requires the one-row bucket",
+                    ));
+                }
+                Arc::new(MoeDeviceSubmission::new(self.moe(bucket, layer)?))
+            }
             NodeKind::MoeShared(layer) => Arc::new(MoeShared::new(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoePlan(layer) => Arc::new(MoePlan::new(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoeFetchAll(layer) => Arc::new(MoeFetchAll(Arc::clone(self.moe(bucket, layer)?))),

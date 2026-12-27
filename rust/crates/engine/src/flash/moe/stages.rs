@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use euhedral_graph::{Stage, StageCx, StageError, Submitted};
+use euhedral_graph::{Marker, Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::KernelOps;
 
 use super::host::{MoeHost, MoeWork};
@@ -277,7 +277,49 @@ impl Launch<FlashQuantum> for MoePack {
     }
 }
 
-eager!(MoeRoute, MoeDeviceRoute, MoeShared, MoeFinish, MoePack);
+/// The routed projection, shared projection and finish are one home-lane submission.
+pub(crate) struct MoeDeviceSubmission {
+    route: MoeDeviceRoute,
+    shared: MoeShared,
+    finish: MoeFinish,
+}
+
+impl MoeDeviceSubmission {
+    pub(crate) fn new(layer: &Arc<MoeLayer>) -> Self {
+        Self {
+            route: MoeDeviceRoute(Arc::clone(layer)),
+            shared: MoeShared::new(Arc::clone(layer)),
+            finish: MoeFinish::new(Arc::clone(layer)),
+        }
+    }
+}
+
+impl Launch<FlashQuantum> for MoeDeviceSubmission {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
+        self.route.idle(quantum)
+    }
+
+    fn waits(&self, quantum: &FlashQuantum) -> Vec<Marker> {
+        let mut waits = self.route.waits(quantum);
+        waits.extend(self.shared.waits(quantum));
+        waits.extend(self.finish.waits(quantum));
+        waits
+    }
+
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        if self.idle(quantum) {
+            return Ok(());
+        }
+        if quantum.verifies() {
+            return Err(fatal("verification requires its own expert plan"));
+        }
+        self.route.launch(quantum, kernels)?;
+        self.shared.launch(quantum, kernels)?;
+        self.finish.launch(quantum, kernels)
+    }
+}
+
+eager!(MoeRoute, MoeDeviceSubmission, MoeShared, MoeFinish, MoePack);
 
 #[cfg(test)]
 mod tests;
