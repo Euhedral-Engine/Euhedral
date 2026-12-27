@@ -12,6 +12,7 @@ use euhedral_inference_cuda::KernelOps;
 
 use super::host::{MoeHost, MoeWork};
 use super::layer::MoeLayer;
+use crate::flash::FlashError;
 use crate::flash::quantum::FlashQuantum;
 use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::sequence::{Op, queue_all};
@@ -196,7 +197,28 @@ impl Launch<FlashQuantum> for MoeFinish {
     }
 }
 
-eager!(MoeRoute, MoeDeviceRoute, MoeShared, MoeFinish);
+/// Publishes the layer-wide mixed pack on the same readiness edge as the router.
+#[derive(Debug)]
+pub(in crate::flash) struct MoePack(Arc<MoeLayer>);
+
+impl MoePack {
+    pub(in crate::flash) fn new(layer: Arc<MoeLayer>) -> Result<Self, FlashError> {
+        layer.pack_mixed(layer.max_rows())?;
+        Ok(Self(layer))
+    }
+}
+
+impl Launch<FlashQuantum> for MoePack {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
+        quantum.rows == 0
+    }
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        let launch = self.0.pack_mixed(rows_of(quantum, &self.0)?).map_err(fatal)?;
+        queue_all(&[Op::Launch(launch)], kernels).map_err(fatal)
+    }
+}
+
+eager!(MoeRoute, MoeDeviceRoute, MoeShared, MoeFinish, MoePack);
 
 #[cfg(test)]
 mod tests;

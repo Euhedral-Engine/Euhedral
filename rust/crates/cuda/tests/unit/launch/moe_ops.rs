@@ -328,3 +328,65 @@ fn grouped_experts_refuse_invalid_width_alignment_scale_and_scratch_span() {
     assert!(plan(&records[..2], at(u64::MAX - 2047), [1.0, 1.0]).is_err());
     assert!(plan(&records[..2], at(D), [f32::INFINITY, 1.0]).is_err());
 }
+
+#[test]
+fn the_mixed_pack_sizes_both_planes_from_the_actual_row_count() {
+    let packed_base = 0x200_0000;
+    let geometry = ExpertGeometry::new(2048, 512, 0, 1_179_904).unwrap();
+    for rows in [17, 3940, 4095, 4096] {
+        let capacity = u64::from(rows) * 1152;
+        let pack = |input, packed, bytes, scale| pack_mixed(at(input), at(packed), bytes, rows, geometry, scale);
+        let launch = pack(A, packed_base, capacity, 0.125).unwrap();
+        assert_eq!(launch.grid, [rows, 1, 1]);
+        assert_eq!(launch.symbol, Qwen4Kernel::CalibratedQuantize.symbol());
+        assert_eq!(
+            &launch.args.arguments().words()[..5],
+            &[A, packed_base, u64::from(rows), 2048, u64::from(0.125f32.to_bits())]
+        );
+        assert!(pack(A, B, capacity, 0.125).is_err());
+        assert!(pack(A, packed_base, capacity - 1, 0.125).is_err());
+        assert!(pack(A, packed_base, capacity, 0.0).is_err());
+        assert!(pack(A + 1, B, capacity, 0.125).is_err());
+        assert!(pack(u64::MAX - 1, B, capacity, 0.125).is_err());
+        assert!(pack(A, B + 2, capacity, 0.125).is_err());
+        assert!(pack(A, u64::MAX - 3, capacity, 0.125).is_err());
+    }
+}
+
+#[test]
+fn indexed_gate_up_reads_the_shared_planes_and_keeps_down_expert_local() {
+    for rows in [1, 7, 8, 15, 16, 17, 50, 157, 345] {
+        for allow_mma in [false, true] {
+            let span = CalibratedExpert {
+                gate_up: at(B),
+                down: at(C),
+                scratch: at(D),
+                output: at(E),
+                rows,
+                geometry: ExpertGeometry::new(2048, 512, 0, 1_179_904).unwrap(),
+                scales: [0.125, 0.25],
+                allow_mma,
+            };
+            let [_, old_gate, old_pack, old_down] = span.contiguous(at(A)).unwrap();
+            let [gate, pack, down] = span.indexed(at(0x6000), at(A), 3940).unwrap();
+            let expected = if rows >= 8 && allow_mma {
+                Qwen4Kernel::IndexedMmaGateUp
+            } else {
+                Qwen4Kernel::IndexedGateUp
+            };
+            assert_eq!(gate.symbol, expected.symbol());
+            assert_eq!(gate.grid, old_gate.grid);
+            let args = gate.args.arguments();
+            assert_eq!(args.words()[0], 0x6000);
+            assert_eq!(&args.words()[1..7], &old_gate.args.arguments().words()[1..7]);
+            assert_eq!(&args.words()[7..9], &[A, 3940]);
+            assert_eq!(pack.line(), old_pack.line());
+            assert_eq!(down.line(), old_down.line());
+            for bad in [0, A + 2, u64::MAX - 3] {
+                assert!(span.indexed(at(bad), at(A), 3940).is_err());
+                assert!(span.indexed(at(0x6000), at(bad), 3940).is_err());
+            }
+            assert!(span.indexed(at(0x6000), at(A), 0).is_err());
+        }
+    }
+}

@@ -31,7 +31,7 @@ use super::moe::layer::{MoeLayer, MoeShape, MoeWeights};
 use super::moe::ops::ExpertGeometry;
 use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
-use super::moe::stages::{MoeDeviceRoute, MoeFinish, MoePlan, MoeRoute, MoeShared};
+use super::moe::stages::{MoeDeviceRoute, MoeFinish, MoePack, MoePlan, MoeRoute, MoeShared};
 use super::plan::NodeKind;
 use super::ple::{NgramIds, NgramRows, PARTS, PleApply, PleGatherStage, PleIdsStage, PleShape, PleWeights};
 use super::qsa::{QsaBody, QsaShape, QsaWeights};
@@ -472,6 +472,10 @@ impl NodeStages for FlashStages {
             NodeKind::MoeFetchAll(layer) => Arc::new(MoeFetchAll(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoeGroup(layer) => Arc::new(MoeGroup(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoeFetch(layer, index) => Arc::new(MoeFetch::new(Arc::clone(self.moe(bucket, layer)?), index)),
+            NodeKind::MoePack(layer) => Arc::new(MoePack::new(Arc::clone(self.moe(bucket, layer)?))?),
+            NodeKind::MoeIndexedExpert(layer, index) => {
+                Arc::new(MoeExpert::indexed(Arc::clone(self.moe(bucket, layer)?), index))
+            }
             NodeKind::MoeExpert(layer, index) => Arc::new(MoeExpert::new(Arc::clone(self.moe(bucket, layer)?), index)),
             NodeKind::MoeFinish(layer) => Arc::new(MoeFinish::new(Arc::clone(self.moe(bucket, layer)?))),
         })

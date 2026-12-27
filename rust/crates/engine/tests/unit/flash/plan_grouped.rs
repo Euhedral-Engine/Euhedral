@@ -99,3 +99,78 @@ fn verifier_plan_reuses_middle_storage_and_limits_the_fallback_chain_to_two_rows
     assert!(ordinary.index_of(NodeKind::MoeExpert(0, 127)).is_some());
     assert!(Buckets::new(1, 256, 8).unwrap().verification_plan(&config).is_err());
 }
+
+#[test]
+fn each_indexed_reader_waits_for_the_mixed_pack_and_its_own_fetch() {
+    use crate::flash::step::Buckets;
+    use euhedral_inference_edrl::Qwen4MoeStorage;
+    let mut config = tiny_config();
+    config.text.hidden_size = 2048;
+    config.moe.intermediate_size = 512;
+    config.moe.num_experts = 256;
+    config.moe.experts_per_token = 8;
+    use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
+    let bare = Buckets::new(4096, 256, 8).unwrap();
+    let buckets = bare.with_prefill_kernels(|_| true);
+    let ordinary = |plan: DensePlan| {
+        assert!(
+            plan.nodes()
+                .iter()
+                .all(|node| !matches!(node.kind, NodeKind::MoePack(_) | NodeKind::MoeIndexedExpert(..)))
+        )
+    };
+    ordinary(buckets.plan(&config, 4096).unwrap());
+    config.qwen4_moe = Some(Qwen4MoeStorage {
+        draft_bf16: false,
+        source_revision: "fixture".into(),
+        activation_scale_bits: vec![[1.0f32.to_bits(); 2]; config.text.num_layers as usize],
+        ple_scale_bits: 1.0f32.to_bits(),
+    });
+    let gather = DensePlan::with_moe(&config, 256).unwrap();
+    assert_eq!(bare.plan(&config, 4096).unwrap(), gather);
+    for missing in [Qwen4Kernel::IndexedGateUp, Qwen4Kernel::IndexedMmaGateUp] {
+        let partial = bare.with_prefill_kernels(|kernel| kernel != missing);
+        assert_eq!(partial.plan(&config, 4096).unwrap(), gather);
+        assert_eq!(partial.plan(&config, 1).unwrap(), buckets.plan(&config, 1).unwrap());
+        assert_eq!(
+            partial.verification_plan(&config).unwrap(),
+            buckets.verification_plan(&config).unwrap()
+        );
+    }
+    for rows in [1, 2, 16] {
+        ordinary(buckets.plan(&config, buckets.bucket_for(rows).unwrap()).unwrap());
+    }
+    ordinary(buckets.verification_plan(&config).unwrap().1);
+    ordinary(DensePlan::with_device_routing(&config).unwrap());
+    ordinary(
+        Buckets::new(2048, 256, 8)
+            .unwrap()
+            .with_prefill_kernels(|_| true)
+            .plan(&config, 2048)
+            .unwrap(),
+    );
+    let plan = buckets.plan(&config, 4096).unwrap();
+    assert!(
+        plan.nodes()
+            .iter()
+            .all(|node| !matches!(node.kind, NodeKind::MoeExpert(..) | NodeKind::MoeGroup(_)))
+    );
+    let at = |kind| plan.index_of(kind).unwrap();
+    let nodes = plan.nodes();
+    for layer in 0..config.text.num_layers as usize {
+        let pack = at(NodeKind::MoePack(layer));
+        let planning = at(NodeKind::MoePlan(layer));
+        let finish = at(NodeKind::MoeFinish(layer));
+        assert_eq!(nodes[pack].after, [at(NodeKind::Block(layer))]);
+        assert_eq!(nodes[planning].completed, [at(NodeKind::MoeRoute(layer))]);
+        for index in 0..256 {
+            let reader = at(NodeKind::MoeIndexedExpert(layer, index));
+            let fetch = at(NodeKind::MoeFetch(layer, index));
+            assert_eq!(nodes[reader].after, [fetch, planning, pack]);
+            assert!(nodes[reader].completed.is_empty());
+            assert!(nodes[finish].after.contains(&reader));
+        }
+    }
+    config.moe.intermediate_size = 1024;
+    ordinary(buckets.plan(&config, 4096).unwrap());
+}

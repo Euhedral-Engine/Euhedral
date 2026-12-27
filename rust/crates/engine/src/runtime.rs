@@ -24,6 +24,7 @@ use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
 use euhedral_graph::{
     Clock, DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, LanePool, RetryCounts, StageGraph, StageGraphSpec,
 };
+use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
 use euhedral_inference_cuda::launch::load::{KernelTable, ModuleSet, load};
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
 use euhedral_inference_edrl::ModelFamily;
@@ -417,10 +418,12 @@ impl Core {
             .map_err(|_| EngineError::Runtime("the lanes were opened twice".into()))
     }
 
-    pub(crate) fn static_route_supported(&self) -> bool {
+    pub(crate) fn qwen4_kernel_resolved(&self, kernel: Qwen4Kernel) -> bool {
         use euhedral_inference_cuda::launch::catalog::lookup;
-        use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
+        lookup(kernel.symbol()).is_some_and(|id| self.kernels.resolved(id).is_some())
+    }
 
+    pub(crate) fn static_route_supported(&self) -> bool {
         self.library.device().compute_capability == (12, 0)
             && [
                 Qwen4Kernel::CheckedRoute,
@@ -429,7 +432,7 @@ impl Core {
                 Qwen4Kernel::GroupedCalibratedQuantize,
             ]
             .into_iter()
-            .all(|kernel| lookup(kernel.symbol()).is_some_and(|id| self.kernels.resolved(id).is_some()))
+            .all(|kernel| self.qwen4_kernel_resolved(kernel))
     }
 
     pub(crate) fn fence_static_route(&self) -> Option<euhedral_graph::Marker> {

@@ -227,7 +227,8 @@ impl DeviceStepper {
             .map_err(|_| FlashError::refused(OP, format!("a context of {} tokens", model.plan.max_context_tokens)))?;
         let max_rows = u32::try_from(model.plan.prefill_chunk_tokens)
             .map_err(|_| FlashError::refused(OP, format!("a chunk of {} tokens", model.plan.prefill_chunk_tokens)))?;
-        let buckets = Buckets::new(max_rows, config.moe.num_experts, config.moe.experts_per_token)?;
+        let buckets = Buckets::new(max_rows, config.moe.num_experts, config.moe.experts_per_token)?
+            .with_prefill_kernels(|kernel| core.qwen4_kernel_resolved(kernel));
         let source: Arc<dyn ExpertSource> = model
             .shared_cache()
             .ok_or_else(|| FlashError::refused(OP, "the model has no expert cache"))?;

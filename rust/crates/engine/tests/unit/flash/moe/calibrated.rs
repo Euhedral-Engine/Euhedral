@@ -31,7 +31,7 @@ fn a_calibrated_stage_uses_its_pair_span_and_fences_the_record_lease() {
     assert_eq!((host.word(4), host.word(5)), (0, 0));
     assert_eq!(
         host.log.lines(),
-        ["queue Calibrated { record: DevicePtr(40960), first_pair: 3, rows: 3, pairs: 6 } after [3]"]
+        ["queue Calibrated { input: Gather, record: DevicePtr(40960), first_pair: 3, rows: 3, pairs: 6 } after [3]"]
     );
     assert_eq!(log.lines(), ["fence 0xa000 behind 9", "close 0xa000"]);
 }
@@ -76,4 +76,48 @@ fn exact_calibrated_stages_use_scalar_projections_on_a_tensor_core_device() {
     for step in [0, 1, 3, 5] {
         assert_eq!(relaxed[step].line(), exact[step].line());
     }
+}
+
+#[test]
+fn indexed_spans_share_the_gather_region_and_keep_their_original_pair_weights() {
+    let layer = calibrated_layer(true);
+    let pack = layer.pack_mixed(4).unwrap();
+    let control = layer.calibrated_launches(at(0xa000), 0, 2, 6, false).unwrap();
+    let shared = pack.args.arguments().words()[1];
+    assert_eq!(shared, control[0].args.arguments().words()[2]);
+    for (first, rows) in [(0, 2), (2, 4)] {
+        let indexed = layer.indexed_launches(at(0xc000), first, rows, 6, 4, false).unwrap();
+        let old = layer.calibrated_launches(at(0xc000), first, rows, 6, false).unwrap();
+        let gate = indexed[0].args.arguments();
+        assert_eq!(gate.words()[0], shared);
+        assert_eq!(gate.words()[7], old[0].args.arguments().words()[0]);
+        assert_eq!(gate.words()[8], 4);
+        for step in 1..4 {
+            assert_eq!(indexed[step].line(), old[step + 2].line());
+        }
+    }
+    assert!(layer.pack_mixed(5).is_err());
+    assert!(layer.indexed_launches(at(0xc000), 2, 4, 6, 2, false).is_err());
+    assert!(layer.indexed_launches(at(0xc000), 2, 4, 6, 5, false).is_err());
+    assert!(layer.indexed_launches(at(0xc000), 3, 4, 6, 4, false).is_err());
+}
+
+#[test]
+fn a_failed_indexed_projection_keeps_its_lease_until_retirement() {
+    let stage = MoeExpert::indexed(Arc::new(calibrated_layer(false)), 2);
+    let (lanes, _) = FakeTimeline::pool(&["lane"]);
+    let harness = StageHarness::new(lanes).on_lane(LaneId(0)).unwrap();
+    let log = Log::default();
+    let plan = block();
+    plan.hold(2, Lease::boxed(0xa000, Some(marker(3)), &log));
+    let host = Host::new(plan).answering(Err(fatal("projection failed")));
+    assert!(matches!(
+        harness.run(&stage as &dyn Stage<Host>, &host).result,
+        Err(StageError::Fatal(_))
+    ));
+    assert!(host.log.lines()[0].contains("input: Indexed"));
+    harness.abandoned(&stage as &dyn Stage<Host>, &host, LaneId(0)).unwrap();
+    assert!(log.lines().is_empty());
+    <MoeExpert as Stage<Host>>::retired(&stage, &host, false);
+    assert_eq!(log.lines(), ["close 0xa000"]);
 }

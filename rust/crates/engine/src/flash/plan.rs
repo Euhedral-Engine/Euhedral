@@ -51,6 +51,9 @@ pub enum NodeKind {
     MoeGroup(usize),
     /// The kernels of the `i`-th expert of layer `n`'s block.
     MoeExpert(usize, u32),
+    /// Publishes a single pack of mixed rows to all the indexed experts in the layer.
+    MoePack(usize),
+    MoeIndexedExpert(usize, u32),
     /// The sum of layer `n`'s experts, with the shared expert's gated output.
     MoeFinish(usize),
 }
@@ -82,7 +85,8 @@ impl NodeKind {
             NodeKind::MoeFetchAll(_) => "flash moe fetch ready",
             NodeKind::MoeGroup(_) => "flash moe group",
             NodeKind::MoeFetch(..) => "flash moe fetch",
-            NodeKind::MoeExpert(..) => "flash moe expert",
+            NodeKind::MoeExpert(..) | NodeKind::MoeIndexedExpert(..) => "flash moe expert",
+            NodeKind::MoePack(_) => "flash moe pack",
             NodeKind::MoeFinish(_) => "flash moe finish",
         }
     }
@@ -114,9 +118,16 @@ pub struct DensePlan {
     nodes: Vec<Node>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpertDispatch {
+    Individual,
+    Grouped,
+    Indexed,
+}
+
 enum MoePlan {
     Dense,
-    Host { width: u32, grouped: bool },
+    Host { width: u32, dispatch: ExpertDispatch },
     Device,
 }
 
@@ -131,7 +142,13 @@ impl DensePlan {
         if width == 0 {
             return Err(FlashError::refused("dense plan", "a MoE block of 0 experts".to_owned()));
         }
-        Self::build(config, MoePlan::Host { width, grouped: false })
+        Self::build(
+            config,
+            MoePlan::Host {
+                width,
+                dispatch: ExpertDispatch::Individual,
+            },
+        )
     }
 
     pub(super) fn with_grouped_moe(config: &FlashConfig, width: u32) -> Result<Self, FlashError> {
@@ -141,7 +158,13 @@ impl DensePlan {
                 format!("invalid grouped MoE width {width}"),
             ));
         }
-        Self::build(config, MoePlan::Host { width, grouped: true })
+        Self::build(
+            config,
+            MoePlan::Host {
+                width,
+                dispatch: ExpertDispatch::Grouped,
+            },
+        )
     }
 
     pub(super) fn with_verification_moe(config: &FlashConfig, width: u32) -> Result<Self, FlashError> {
@@ -151,7 +174,23 @@ impl DensePlan {
                 format!("invalid verifier expert width {width}"),
             ));
         }
-        Self::build(config, MoePlan::Host { width, grouped: true })
+        Self::build(
+            config,
+            MoePlan::Host {
+                width,
+                dispatch: ExpertDispatch::Grouped,
+            },
+        )
+    }
+
+    pub(super) fn with_indexed_moe(config: &FlashConfig, width: u32) -> Result<Self, FlashError> {
+        Self::build(
+            config,
+            MoePlan::Host {
+                width,
+                dispatch: ExpertDispatch::Indexed,
+            },
+        )
     }
 
     pub(super) fn with_device_routing(config: &FlashConfig) -> Result<Self, FlashError> {
@@ -183,7 +222,14 @@ impl DensePlan {
         // The embedding, the final mix and the head; per layer a block and an end injection, and the MoE nodes.
         let moe = match routing {
             MoePlan::Dense => 0,
-            MoePlan::Host { width, grouped } => 4 + 2 * u64::from(width) + 2 * u64::from(grouped),
+            MoePlan::Host { width, dispatch } => {
+                4 + 2 * u64::from(width)
+                    + match dispatch {
+                        ExpertDispatch::Individual => 0,
+                        ExpertDispatch::Indexed => 1,
+                        ExpertDispatch::Grouped => 2,
+                    }
+            }
             MoePlan::Device => 3,
         };
         let ple = if ple_layer.is_some() { PARTS as u64 + 2 } else { 0 };
@@ -215,7 +261,7 @@ impl DensePlan {
             last = nodes.len() - 1;
             last = match routing {
                 MoePlan::Dense => last,
-                MoePlan::Host { width, grouped } => Self::push_moe(&mut nodes, layer, last, width, grouped),
+                MoePlan::Host { width, dispatch } => Self::push_moe(&mut nodes, layer, last, width, dispatch),
                 MoePlan::Device => {
                     nodes.push(Node::new(NodeKind::MoeDeviceRoute(layer), vec![last]));
                     let route = nodes.len() - 1;
@@ -234,12 +280,13 @@ impl DensePlan {
     }
 
     /// Adds layer `layer`'s MoE nodes after node `block`, and returns the index of the finish.
-    fn push_moe(nodes: &mut Vec<Node>, layer: usize, block: usize, width: u32, grouped: bool) -> usize {
+    fn push_moe(nodes: &mut Vec<Node>, layer: usize, block: usize, width: u32, dispatch: ExpertDispatch) -> usize {
         let mut add = |node: Node| {
             nodes.push(node);
             nodes.len() - 1
         };
         let route = add(Node::new(NodeKind::MoeRoute(layer), vec![block]));
+        let pack = (dispatch == ExpertDispatch::Indexed).then(|| add(Node::new(NodeKind::MoePack(layer), vec![block])));
         let shared = add(Node::new(NodeKind::MoeShared(layer), vec![block]));
         let plan = add(Node {
             kind: NodeKind::MoePlan(layer),
@@ -247,7 +294,7 @@ impl DensePlan {
             completed: vec![route],
         });
         let mut finish_after = vec![shared];
-        let fetch_after = if grouped {
+        let fetch_after = if dispatch == ExpertDispatch::Grouped {
             let fetch_all = add(Node::new(NodeKind::MoeFetchAll(layer), vec![plan]));
             let group = add(Node::new(NodeKind::MoeGroup(layer), vec![fetch_all, plan]));
             finish_after.push(group);
@@ -258,7 +305,11 @@ impl DensePlan {
         for index in 0..width {
             let fetch = add(Node::new(NodeKind::MoeFetch(layer, index), vec![fetch_after]));
             // The expert's lane may differ from the plan's, so it waits for the plan's copy of the description itself.
-            finish_after.push(add(Node::new(NodeKind::MoeExpert(layer, index), vec![fetch, plan])));
+            let expert = match pack {
+                Some(published) => Node::new(NodeKind::MoeIndexedExpert(layer, index), vec![fetch, plan, published]),
+                None => Node::new(NodeKind::MoeExpert(layer, index), vec![fetch, plan]),
+            };
+            finish_after.push(add(expert));
         }
         add(Node::new(NodeKind::MoeFinish(layer), finish_after))
     }
@@ -291,7 +342,9 @@ impl DensePlan {
                     name: node.kind.name(),
                     lanes: match node.kind {
                         kind if kind.host() => vec![],
-                        NodeKind::MoeExpert(..) if !expert_lanes.is_empty() => expert_lanes.to_vec(),
+                        NodeKind::MoeExpert(..) | NodeKind::MoeIndexedExpert(..) if !expert_lanes.is_empty() => {
+                            expert_lanes.to_vec()
+                        }
                         _ => vec![home],
                     },
                 })

@@ -19,6 +19,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use euhedral_graph::{EdgeKind, ExternalEdge, GraphError, LaneId, QuantumOutcome, Stage, StageGraph, StageId};
+use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
 use euhedral_inference_edrl::FlashConfig;
 use smallvec::SmallVec;
 use thiserror::Error;
@@ -44,6 +45,7 @@ pub struct Buckets {
     max_rows: u32,
     experts: u32,
     experts_per_token: u32,
+    indexed_prefill: bool,
 }
 
 impl Buckets {
@@ -69,7 +71,17 @@ impl Buckets {
             max_rows,
             experts,
             experts_per_token,
+            indexed_prefill: false,
         })
+    }
+
+    /// Both projections must resolve before graph assembly. A narrow expert still needs the
+    /// scalar kernel while other experts in the same block use the shared pack with MMA.
+    pub(super) fn with_prefill_kernels(mut self, resolved: impl Fn(Qwen4Kernel) -> bool) -> Self {
+        self.indexed_prefill = [Qwen4Kernel::IndexedGateUp, Qwen4Kernel::IndexedMmaGateUp]
+            .into_iter()
+            .all(resolved);
+        self
     }
 
     /// The bucket of a step of `rows` rows. A step of no rows, or of more than the largest bucket, is refused with
@@ -128,6 +140,18 @@ impl Buckets {
         let width = self.expert_width(bucket);
         if bucket == 1 && config.qwen4_moe.is_some() && (2..=8).contains(&width) {
             return DensePlan::with_grouped_moe(config, width);
+        }
+        if self.indexed_prefill
+            && bucket == 4096
+            && self.experts == 256
+            && self.experts_per_token == 8
+            && config.qwen4_moe.is_some()
+            && config.text.hidden_size == 2048
+            && config.moe.num_experts == 256
+            && config.moe.experts_per_token == 8
+            && config.moe.intermediate_size == 512
+        {
+            return DensePlan::with_indexed_moe(config, width);
         }
         DensePlan::with_moe(config, width)
     }

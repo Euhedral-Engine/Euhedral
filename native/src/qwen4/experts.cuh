@@ -20,12 +20,6 @@ struct ExpertItem {
     int expert, begin, count, unused;
 };
 
-// A pair: the token's row in the activation matrix and its BF16 routing weight (low 16 bits).
-struct ExpertPair {
-    int token;
-    unsigned int weight;
-};
-
 static __device__ __forceinline__ void load_pair_table(unsigned int* table) {
     for (unsigned int i = threadIdx.x; i < 256u; i += blockDim.x) {
         const __nv_bfloat162 v = __floats2bfloat162_rn(nvfp4::e2m1_value(i & 15u), nvfp4::e2m1_value(i >> 4));
