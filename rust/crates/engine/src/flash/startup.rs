@@ -19,8 +19,8 @@ use std::mem::{self, ManuallyDrop};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::FrameBox;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PooledPinned};
@@ -28,7 +28,7 @@ use euhedral_inference_edrl::{
     DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig, FlashHeader, ModelFamily, ReadPlan,
     TokenizerFooter, TokenizerSection, content_end, shard_name,
 };
-use euhedral_inference_settings::{KvFormat, Settings};
+use euhedral_inference_settings::{KvFormat, Qwen4ExpertRouting, Settings};
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
@@ -36,6 +36,8 @@ use super::FlashError;
 use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_launches, padding};
 use super::ple::{FileShard, NgramRows, ShardBytes};
 use super::start::{check_settings, family_of};
+use super::static_bank::populate::{self, PublishedBank};
+use super::static_bank::{StaticBankPlan, StaticChoice, UPLOAD_BYTES};
 use crate::error::EngineError;
 use crate::frames::{Kind, transition};
 use crate::residency::expert_cache::{
@@ -97,6 +99,7 @@ impl PaddedDown {
 /// What the model holds on the device and the host, freed together by [`FlashModel::shutdown`]. Fields drop in
 /// declaration order: the cache, whose slots and staging the others back, goes first.
 struct Held {
+    static_bank: Option<PublishedBank>,
     cache: Option<Arc<ExpertCache>>,
     expert_memory: DeviceBuffer,
     pad: Option<DeviceBuffer>,
@@ -129,6 +132,15 @@ impl fmt::Debug for FlashModel {
 }
 
 impl FlashModel {
+    pub(super) fn static_bank_view(&self) -> Option<super::static_bank::BankView> {
+        self.held.static_bank.as_ref().map(PublishedBank::view)
+    }
+
+    /// The admitted immutable device bank, when installed.
+    pub fn static_bank_plan(&self) -> Option<&StaticBankPlan> {
+        self.held.static_bank.as_ref().map(|bank| &bank.plan)
+    }
+
     /// The routed-expert cache.
     pub fn cache(&self) -> Option<&ExpertCache> {
         self.held.cache.as_deref()
@@ -172,29 +184,84 @@ impl FlashModel {
     ///
     /// [`FlashEngine::close`]: super::engine::FlashEngine::close
     pub fn shutdown_closing(
-        self,
+        mut self,
         owner: RuntimeOwner,
         close_engine: impl FnOnce(Duration) -> bool,
         closing: Closing,
     ) -> Result<(), EngineError> {
         // A graceful close decides before the lattice closes: the cache's loads end on it.
         let before = match closing {
-            Closing::Within(_) => Ok(Release::decide(close_engine(closing.left()), || {
-                self.cache_ended(closing.left())
-            })),
+            Closing::Within(_) => {
+                let ended = close_engine(closing.left());
+                Ok(Release::decide(ended, || {
+                    let static_bank = self.held.static_bank.is_some();
+                    if !self.retire_static_bank(closing.left()) || !self.cache_ended(closing.left()) {
+                        return false;
+                    }
+                    if static_bank {
+                        let forced = self.cache().map_or(0, |cache| cache.stats().forced_leases);
+                        if forced != 0 {
+                            log::error!("the device expert bank closed with {forced} forced leases");
+                            return false;
+                        }
+                        log::info!("device expert bank drained with zero forced leases");
+                    }
+                    true
+                }))
+            }
             Closing::Forced => Err(close_engine),
         };
         let allocated = self.core.teardown.device_bytes.load(Ordering::Acquire);
         let teardown = Arc::clone(&self.core.teardown);
         let result = owner.shutdown_with(closing, move || {
             let decided = before.unwrap_or_else(|close_engine| {
-                Release::decide(close_engine(Duration::ZERO), || self.cache_ended(Duration::ZERO))
+                let ended = close_engine(Duration::ZERO);
+                if self.held.static_bank.is_some() {
+                    return Release::Keep("forced shutdown cannot confirm the device expert bank's final reader");
+                }
+                Release::decide(ended, || self.cache_ended(Duration::ZERO))
             });
             let decided = decided.after_teardown(|| self.held.cache.as_deref().is_none_or(ExpertCache::writes_retired));
             conclude(decided, allocated, self, FlashModel::release, mem::forget)
         });
         counted(&result, &teardown.device_bytes, allocated);
         result
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the engine owner waits for confirmed device retirement during shutdown"
+    )]
+    fn retire_static_bank(&mut self, bound: Duration) -> bool {
+        if self.held.static_bank.is_none() {
+            return true;
+        }
+        let Some(marker) = self.core.fence_static_route() else {
+            return false;
+        };
+        let done = euhedral_inference_runtime::Handoff::new();
+        let notify = Arc::clone(&done);
+        let tasks = Arc::clone(&self.core.tasks);
+        let confirm = Arc::clone(&tasks);
+        let offered = tasks.after(
+            marker,
+            transition(
+                Kind::Startup,
+                0,
+                (),
+                move |_| confirm.confirmed(marker),
+                move |(), confirmed| {
+                    notify.send(confirmed == Some(true));
+                },
+            ),
+        );
+        if !offered || done.wait(bound) != Ok(true) {
+            return false;
+        }
+        if let Some(bank) = self.held.static_bank.take() {
+            drop(bank.release_leases(Some(marker)));
+        }
+        true
     }
 
     /// Whether the expert cache's loads ended within `bound` (no cache: they did).
@@ -600,6 +667,7 @@ struct Planned {
     layout: FixedLayout,
     experts: Arc<ExpertLayout>,
     piece: DiskReadPiece,
+    static_plan: Option<StaticBankPlan>,
 }
 
 /// Step 3a, in a task of the engine's pool: refuses what the start cannot serve, opens the lanes (their rings take device
@@ -646,7 +714,33 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 DiskReadPiece::from_setting(core.settings.memory.disk_read_piece).map_err(EngineError::Runtime)?;
             check_cache(&plan, &experts, streaming.read_split, streaming.concurrent_reads)?;
             check_ngram(opened.artifact.config(), |name| layout.home(name))?;
-            let reservation = core.account.admit_flash(&plan)?;
+            let routing = StaticBankPlan::choose(
+                streaming.qwen4_expert_routing,
+                core.static_route_supported(),
+                opened.artifact.config(),
+                tables.banks(),
+                &plan,
+                &core.host_budget,
+                streaming.concurrent_reads as usize,
+            );
+            let (reservation, static_plan) = match routing {
+                StaticChoice::Host(reason) => {
+                    if opened.artifact.config().qwen4_moe.is_some()
+                        || streaming.qwen4_expert_routing == Qwen4ExpertRouting::DeviceIfResident
+                    {
+                        log::info!("Qwen4 expert routing uses host: {reason:?}");
+                    }
+                    (core.account.admit_flash(&plan)?, None)
+                }
+                StaticChoice::Device(static_plan) => {
+                    let charge = static_plan.charge();
+                    (
+                        core.account
+                            .admit_flash_with(&plan, charge.device, charge.pinned + charge.host)?,
+                        Some(static_plan),
+                    )
+                }
+            };
             let admitted = reservation.admitted();
             log::info!(
                 "memory admitted: {} bytes on the device, {} bytes of pinned host memory, {:?} KV cache",
@@ -654,9 +748,9 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 admitted.host,
                 plan.kv_format
             );
-            Ok((dimensions, plan, layout, experts, piece, reservation))
+            Ok((dimensions, plan, layout, experts, piece, reservation, static_plan))
         },
-        |mut boot, opened, (dimensions, plan, layout, experts, piece, reservation)| {
+        |mut boot, opened, (dimensions, plan, layout, experts, piece, reservation, static_plan)| {
             boot.reservation = Some(reservation);
             allocate(
                 boot,
@@ -667,6 +761,7 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                     layout,
                     experts,
                     piece,
+                    static_plan,
                 },
             );
         },
@@ -960,6 +1055,7 @@ fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
             };
             let weights = planned.layout.resolve(arena.ptr(), host_base).map_err(flash_failed)?;
             let held = Held {
+                static_bank: None,
                 cache: None,
                 expert_memory: kept.expert_memory,
                 pad: None,
@@ -1113,6 +1209,11 @@ fn build_tables(
         let port: Arc<dyn PartPort> = Arc::new(FilePartPort::new(Arc::clone(&core.io), Arc::new(file), piece));
         let split = core.settings.memory.weight_streaming.read_split as usize;
         let source = FileRecordSource::new(Arc::clone(&layout), port, split).map_err(expert_failed)?;
+        let source = if planned.static_plan.is_some() {
+            source.verify_records()
+        } else {
+            source
+        };
         let (memory, shards) = match plan.expert_store {
             ExpertStoreMode::RamCached => {
                 let (memory, shards) = RamTier::new(Arc::clone(&layout), plan.host.expert_ram_slots, 1)
@@ -1153,6 +1254,8 @@ fn build_tables(
                 opened,
                 dimensions,
                 plan,
+                experts,
+                static_plan,
                 ..
             } = planned;
             let reservation = boot.reservation.take();
@@ -1167,9 +1270,10 @@ fn build_tables(
                 held: ManuallyDrop::new(held),
                 reservation,
             };
-            if let Some(ready) = boot.ready.take() {
-                // A start abandoned by now has no taker: the model is released here, on the pool's worker.
-                ready.deliver(Ok(model), release_abandoned);
+            if let Some(static_plan) = static_plan {
+                populate_static_model(boot, model, experts, static_plan);
+            } else {
+                deliver_model(boot, model);
             }
         }
         Err(error) => {
@@ -1179,11 +1283,121 @@ fn build_tables(
     }
 }
 
+fn deliver_model(mut boot: Boot, model: FlashModel) {
+    if let Some(ready) = boot.ready.take() {
+        ready.deliver(Ok(model), release_abandoned);
+    }
+}
+
+fn populate_static_model(boot: Boot, mut model: FlashModel, layout: Arc<ExpertLayout>, plan: StaticBankPlan) {
+    let charge = plan.charge();
+    let Some(cache) = model.held.cache.clone() else {
+        boot.fail(EngineError::Runtime("static expert bank has no cache owner".into()));
+        return;
+    };
+    let prepared = (|| -> Result<_, EngineError> {
+        let reservation = model
+            .reservation
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("static expert bank has no admitted reservation".into()))?;
+        model
+            .held
+            .claims
+            .push(reservation.claim(Consumer::Scratch, charge.device)?);
+        model
+            .held
+            .claims
+            .push(reservation.claim(Consumer::HostWeights, charge.pinned + charge.host)?);
+        let table = DeviceBuffer::alloc(&boot.core.library, charge.device as usize)?;
+        let staging = PinnedBuffer::alloc(&boot.core.library, UPLOAD_BYTES)?;
+        Ok((table, staging))
+    })();
+    let (table, staging) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            close_unstarted_static_model(model, move || boot.fail(error));
+            return;
+        }
+    };
+    let ready = boot.ready.clone();
+    let started = Instant::now();
+    log::info!(
+        "populating {} calibrated device expert records",
+        super::static_bank::RECORDS
+    );
+    let start = populate::Start {
+        core: Arc::clone(&boot.core),
+        cache,
+        layout,
+        plan,
+        arena: model.held.expert_memory.ptr().get(),
+        arena_bytes: model.held.expert_memory.bytes() as u64,
+        table,
+        staging,
+        cancel: Arc::new(AtomicBool::new(false)),
+        abandoned: Arc::new(move || ready.as_ref().is_none_or(|ready| ready.is_abandoned())),
+    };
+    populate::populate(
+        start,
+        Box::new(move |outcome| match outcome {
+            Ok(bank) => {
+                log::info!("Qwen4 device expert bank published in {:?}", started.elapsed());
+                model.held.static_bank = Some(bank);
+                model
+                    .core
+                    .teardown
+                    .device_bytes
+                    .fetch_add(charge.device, Ordering::AcqRel);
+                deliver_model(boot, model);
+            }
+            Err(failure) => {
+                let error = EngineError::Runtime(failure.error);
+                if failure.uncertain {
+                    log::error!("static bank startup could not establish device retirement");
+                    mem::forget(model);
+                    boot.fail(error);
+                } else {
+                    close_unstarted_static_model(model, move || boot.fail(error));
+                }
+            }
+        }),
+    );
+}
+
 /// An arrival nobody took: frees the model it carries.
 fn release_abandoned(arrival: Result<FlashModel, EngineError>) {
     if let Ok(model) = arrival {
-        model.release();
+        if model.held.static_bank.is_some() {
+            close_unstarted_static_model(model, || ());
+        } else {
+            model.release();
+        }
     }
+}
+
+fn close_unstarted_static_model(mut model: FlashModel, done: impl FnOnce() + Send + 'static) {
+    let table = model.held.static_bank.take().map(|bank| bank.release_leases(None));
+    let teardown = Arc::clone(&model.core.teardown);
+    let Some(cache) = model.held.cache.clone() else {
+        teardown.defer_failed_startup_release(move || {
+            drop(table);
+            model.release();
+        });
+        done();
+        return;
+    };
+    cache.close_then(move |confirmed| {
+        if confirmed && model.cache().is_some_and(ExpertCache::writes_retired) {
+            teardown.defer_failed_startup_release(move || {
+                drop(table);
+                model.release();
+            });
+        } else {
+            log::error!("the static startup cache did not confirm close; keeping its model allocations");
+            mem::forget((table, model));
+        }
+        done();
+    });
 }
 
 fn expert_failed(error: ExpertError) -> EngineError {

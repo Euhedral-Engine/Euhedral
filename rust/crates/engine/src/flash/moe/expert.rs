@@ -18,7 +18,7 @@ use euhedral_graph::{Stage, StageCx, StageError, Submitted, Timeline};
 use euhedral_inference_cuda::DevicePtr;
 
 use super::block::BlockPlan;
-use super::host::{MoeHost, MoeWork};
+use super::host::{ExpertInput, MoeHost, MoeWork};
 use super::layer::MoeLayer;
 use super::source::HeldExpert;
 use crate::stages::fatal;
@@ -83,11 +83,24 @@ impl Drop for Unsettled<'_> {
 pub struct MoeExpert {
     layer: Arc<MoeLayer>,
     index: u32,
+    input: ExpertInput,
 }
 
 impl MoeExpert {
     pub fn new(layer: Arc<MoeLayer>, index: u32) -> Self {
-        Self { layer, index }
+        Self {
+            layer,
+            index,
+            input: ExpertInput::Gather,
+        }
+    }
+
+    pub(in crate::flash) fn indexed(layer: Arc<MoeLayer>, index: u32) -> Self {
+        Self {
+            layer,
+            index,
+            input: ExpertInput::Indexed,
+        }
     }
 }
 
@@ -117,6 +130,7 @@ impl<Q: MoeHost> Stage<Q> for MoeExpert {
                 // SAFETY: the lease owns this device slot until the submission is fenced or retired.
                 let record = unsafe { DevicePtr::from_raw(lease.device_address()) };
                 MoeWork::Calibrated {
+                    input: self.input,
                     record,
                     first_pair,
                     rows,

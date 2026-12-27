@@ -6,6 +6,7 @@
 //! model is ready, or with the error that stopped it. The calling thread waits for the latch and for nothing else.
 
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::fmt;
 use std::iter;
 use std::mem::{self, ManuallyDrop};
@@ -23,6 +24,7 @@ use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
 use euhedral_graph::{
     Clock, DEFAULT_RETRY_BACKSTOP, GraphRuntime, LaneId, LanePool, RetryCounts, StageGraph, StageGraphSpec,
 };
+use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
 use euhedral_inference_cuda::launch::load::{KernelTable, ModuleSet, load};
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
 use euhedral_inference_edrl::ModelFamily;
@@ -416,6 +418,33 @@ impl Core {
             .map_err(|_| EngineError::Runtime("the lanes were opened twice".into()))
     }
 
+    pub(crate) fn qwen4_kernel_resolved(&self, kernel: Qwen4Kernel) -> bool {
+        use euhedral_inference_cuda::launch::catalog::lookup;
+        lookup(kernel.symbol()).is_some_and(|id| self.kernels.resolved(id).is_some())
+    }
+
+    pub(crate) fn static_route_supported(&self) -> bool {
+        self.library.device().compute_capability == (12, 0)
+            && [
+                Qwen4Kernel::CheckedRoute,
+                Qwen4Kernel::IndirectGateUp,
+                Qwen4Kernel::IndirectDown,
+                Qwen4Kernel::GroupedCalibratedQuantize,
+            ]
+            .into_iter()
+            .all(|kernel| self.qwen4_kernel_resolved(kernel))
+    }
+
+    pub(crate) fn fence_static_route(&self) -> Option<euhedral_graph::Marker> {
+        if self.gpu.poisoned().is_some() {
+            return None;
+        }
+        self.lane_table()
+            .submit_ops(self.lane(LaneId(0)), false, |_| Ok::<_, Infallible>(()))
+            .ok()
+            .map(|(_, marker)| marker)
+    }
+
     /// The owner's lane: the sequence's reservations and its quanta's input records.
     pub(crate) fn owner_lane(&self) -> &Arc<CudaQueue> {
         self.lane(LaneId(self.compute_lanes() as u16))
@@ -608,6 +637,7 @@ pub struct Teardown {
     /// The disk reader, until the close takes it: reads are stopped first, while the lattice still runs the frames that
     /// end them.
     disk: Handoff<DiskReader>,
+    failed_startup_release: Handoff<Box<dyn FnOnce() + Send>>,
     /// The reader did not end its reads in time: nothing it reads into may be freed.
     disk_stuck: AtomicBool,
     close_state: Arc<AtomicU8>,
@@ -639,6 +669,7 @@ impl Teardown {
             leaked_bytes: AtomicU64::new(NOT_CHECKED),
             cancel_bound,
             disk: Handoff::empty(),
+            failed_startup_release: Handoff::empty(),
             disk_stuck: AtomicBool::new(false),
             close_state: Arc::new(AtomicU8::new(CloseState::Open as u8)),
             closing_layers: OnceLock::new(),
@@ -666,6 +697,18 @@ impl Teardown {
                 log::error!("a layer of the engine could not be registered with the teardown");
                 refused.drain();
             }
+        }
+    }
+
+    /// Hands retired startup allocations to the runtime owner, which can free them after the worker frames return.
+    pub(crate) fn defer_failed_startup_release(&self, release: impl FnOnce() + Send + 'static) {
+        self.failed_startup_release.send(Box::new(release));
+    }
+
+    fn release_failed_startup(&self) {
+        if let Some(release) = self.failed_startup_release.take() {
+            release();
+            self.device_bytes.store(0, Ordering::Release);
         }
     }
 
@@ -915,6 +958,7 @@ impl RuntimeOwner {
         let teardown = self.teardown.take();
         if let Some(teardown) = &teardown {
             teardown.close_by(closing);
+            teardown.release_failed_startup();
         }
         let freed = free();
         if let Some(teardown) = &teardown {
@@ -1074,6 +1118,7 @@ impl Drop for RuntimeOwner {
     fn drop(&mut self) {
         if let Some(teardown) = self.teardown.take() {
             teardown.close();
+            teardown.release_failed_startup();
             teardown.log_leak();
         }
     }

@@ -231,3 +231,199 @@ fn a_failed_ready_packet_waits_for_every_answer_and_releases_its_claimed_leases_
     <MoeGroup as Stage<Host>>::retired(&group, &host, false);
     assert_eq!(log.lines(), ["close 0x2000"]);
 }
+
+#[test]
+fn mixed_ready_pair_packets_respect_sorted_pair_spans_and_retire_every_lease() {
+    let (stage, harness, _, log, marker) = rig();
+    let layout = DescriptorLayout::new(16, 4, 3).unwrap();
+    let mut routing = Routing::new(layout);
+    routing.plan(2, |i| [0, 1, 3, 5, 0, 2, 3, 6][i], |_| 0x3f80).unwrap();
+    let plan = Arc::new(BlockPlan::new(layout.max_active()));
+    plan.publish(&routing).unwrap();
+    let ready = 0b11_1011;
+    let groups = pair_runs(&plan, ready).unwrap();
+    assert_eq!(
+        groups.as_slice(),
+        [
+            PairRun {
+                first: 0,
+                rows: 3,
+                slots: 0b000011
+            },
+            PairRun {
+                first: 4,
+                rows: 4,
+                slots: 0b111000
+            },
+        ]
+    );
+    let records = array::from_fn(|slot| {
+        // SAFETY: Graph fakes inspect addresses without dereferencing them.
+        unsafe { DevicePtr::from_raw((slot as u64 + 1) * 0x1000) }
+    });
+    let packet = pair_records(&plan, &records, groups[1]).unwrap();
+    assert_eq!(&packet[..4], &[records[3], records[3], records[4], records[5]]);
+    assert!(pair_records(&plan, &records, PairRun { first: 3, ..groups[1] }).is_err());
+    for i in 0..6 {
+        if ready & (1 << i) != 0 {
+            plan.hold(i, Lease::boxed(records[i as usize].get(), None, &log));
+        }
+    }
+    let host = Host::new(plan.clone())
+        .picking(&[], 2)
+        .answering(Ok(Submitted::marker(marker)));
+    assert!(harness.run(&stage as &dyn Stage<Host>, &host).result.is_ok());
+    assert!((0..6).all(|i| plan.grouped(i) == (ready & (1 << i) != 0)));
+    assert!(!plan.ready(2));
+    assert!(host.log.lines()[0].starts_with("queue CalibratedD2Groups"));
+    <MoeGroup as Stage<Host>>::retired(&stage, &host, false);
+    assert_eq!(log.lines().len(), 10);
+    for i in [0, 1, 3, 4, 5] {
+        assert_eq!(
+            log.lines()
+                .iter()
+                .filter(|event| **event == format!("close {:#x}", records[i].get()))
+                .count(),
+            1
+        );
+    }
+}
+
+struct WideSource {
+    packets: [Handoff<ReadyPacket>; 2],
+    miss: Handoff<(ExpertId, Arrival)>,
+}
+
+impl Default for WideSource {
+    fn default() -> Self {
+        Self {
+            packets: array::from_fn(|_| Handoff::empty()),
+            miss: Handoff::empty(),
+        }
+    }
+}
+
+impl ExpertSource for WideSource {
+    fn fetch(&self, id: ExpertId, scan: bool, _cancel: Arc<AtomicBool>, arrival: Arrival) -> Result<(), String> {
+        assert!(scan);
+        self.miss.send((id, arrival));
+        Ok(())
+    }
+
+    fn claim_ready(&self, experts: ReadyPacket, _cancel: Arc<AtomicBool>) {
+        let index = usize::from(experts[0].as_ref().unwrap().0.expert != 0);
+        self.packets[index].send(experts);
+    }
+}
+
+#[test]
+fn two_ready_packets_publish_once_and_send_cold_experts_through_their_ordinary_gate() {
+    let source = Arc::new(WideSource::default());
+    let (group, harness, _, log, marker) = rig_with(source.clone());
+    let layout = DescriptorLayout::new(32, 8, 2).unwrap();
+    let mut routing = Routing::new(layout);
+    // Closing slot 0 owns two rows. Slots across the ready request boundary have nonzero pair offsets.
+    routing
+        .plan(
+            2,
+            |i| [0, 1, 2, 3, 4, 5, 6, 7, 0, 8, 9, 10, 11, 12, 13, 14][i],
+            |_| 0x3f80,
+        )
+        .unwrap();
+    let plan = Arc::new(BlockPlan::new(layout.max_active()));
+    plan.publish(&routing).unwrap();
+    let host = Host::new(plan.clone())
+        .picking(&[], 2)
+        .answering(Ok(Submitted::marker(marker)));
+    let fetch_all = MoeFetchAll(Arc::clone(&group.0));
+    let gate = harness.pass_gate(&fetch_all as &dyn Stage<Host>, &host);
+    assert!(!gate.open && gate.held);
+    let mut packets = source.packets.each_ref().map(|packet| packet.take().unwrap());
+    assert!(packets[1][7].is_none());
+    for (packet, slots) in packets.iter_mut().enumerate().rev() {
+        for (i, cell) in slots.iter_mut().enumerate().rev() {
+            let Some((expert, callback)) = cell.take() else {
+                continue;
+            };
+            let index = packet * 8 + i;
+            assert_eq!(expert.expert as usize, index);
+            assert!(harness.gate_events().is_empty());
+            let lease = (index != 8).then(|| Arrived::Held(Lease::boxed((index as u64 + 1) * 0x1000, None, &log)));
+            callback(lease);
+        }
+    }
+    assert_eq!(harness.gate_events(), [GateEvent::Released]);
+    assert!(harness.run(&group as &dyn Stage<Host>, &host).result.is_ok());
+    assert!(!plan.grouped(8));
+    let fetch = MoeFetch::new(Arc::clone(&group.0), 8);
+    let gate = harness.pass_gate(&fetch as &dyn Stage<Host>, &host);
+    assert!(gate.held && !gate.open);
+    let (expert, callback) = source.miss.take().unwrap();
+    assert_eq!(expert.expert, 8);
+    callback(Arrived::Held(Lease::boxed(0x9000, None, &log)));
+    let compute = MoeExpert::new(Arc::clone(&group.0), 8);
+    let host = host.answering(Ok(Submitted::marker(marker)));
+    assert!(harness.run(&compute as &dyn Stage<Host>, &host).result.is_ok());
+    <MoeGroup as Stage<Host>>::retired(&group, &host, false);
+    for i in 0..15 {
+        let closing = format!("close {:#x}", (i + 1) * 0x1000);
+        assert_eq!(log.lines().iter().filter(|e| **e == closing).count(), 1);
+    }
+}
+
+#[test]
+fn an_expert_at_the_last_pair_of_a_packet_moves_both_rows_to_the_next_packet() {
+    let layout = DescriptorLayout::new(32, 8, 2).unwrap();
+    let mut routing = Routing::new(layout);
+    routing
+        .plan(
+            2,
+            |i| [0, 1, 2, 3, 4, 5, 6, 7, 0, 6, 8, 9, 10, 11, 12, 13][i],
+            |_| 0x3f80,
+        )
+        .unwrap();
+    let plan = BlockPlan::new(layout.max_active());
+    plan.publish(&routing).unwrap();
+    assert_eq!(plan.expert_pairs(6), Some((7, 2)));
+    let all = (1 << plan.active()) - 1;
+    let groups = pair_runs(&plan, all).unwrap();
+    assert_eq!(
+        groups[0],
+        PairRun {
+            first: 0,
+            rows: 7,
+            slots: 0b11_1111
+        }
+    );
+    assert_eq!(groups[1].first, 7);
+    assert_eq!(groups[1].slots & (1 << 6), 1 << 6);
+    assert_eq!(groups.iter().filter(|packet| packet.slots & (1 << 6) != 0).count(), 1);
+    let records = array::from_fn(|slot| {
+        // SAFETY: Graph fakes inspect addresses without dereferencing them.
+        unsafe { DevicePtr::from_raw((slot as u64 + 1) * 0x1000) }
+    });
+    let packet = pair_records(&plan, &records, groups[1]).unwrap();
+    assert_eq!(&packet[..2], &[records[6], records[6]]);
+    let without_loading = pair_runs(&plan, all & !(1 << 6)).unwrap();
+    assert!(without_loading.iter().all(|packet| packet.slots & (1 << 6) == 0));
+    assert_eq!(without_loading[1].first, 9);
+}
+
+#[test]
+fn wider_rows_and_ordinary_pairs_use_fallback_while_one_row_remains_eligible() {
+    let layout = DescriptorLayout::new(8, 4, 4).unwrap();
+    let mut routing = Routing::new(layout);
+    let plan = Arc::new(BlockPlan::new(layout.max_active()));
+    for (rows, row_exact, expected) in [
+        (1, false, true),
+        (2, false, false),
+        (2, true, true),
+        (3, false, false),
+        (4, false, false),
+    ] {
+        routing.plan(rows, |i| (i % 4) as i32, |_| 0x3f80).unwrap();
+        plan.publish(&routing).unwrap();
+        let host = Host::new(plan.clone()).picking(&[], if row_exact { 2 } else { rows.max(3) as usize });
+        assert_eq!(eligible(&host, &plan), expected);
+    }
+}

@@ -1,4 +1,4 @@
-//! The one-row MoE fast path. One owner turn snapshots the available leases. The device stage submits contiguous
+//! The one-row and verification MoE ready groups. One owner turn snapshots the available leases. The device stage submits contiguous
 //! ready runs without waiting for misses, and the ordinary per-slot stages handle everything else.
 
 use std::array;
@@ -23,7 +23,7 @@ pub struct MoeFetchAll(pub Arc<MoeLayer>);
 struct ReadyBatch {
     remaining: AtomicUsize,
     gate: Handoff<Gate>,
-    arrivals: [Handoff<Arrived>; 8],
+    arrivals: [Handoff<Arrived>; 16],
     plan: Arc<BlockPlan>,
 }
 
@@ -64,10 +64,10 @@ impl<Q: MoeHost> Stage<Q> for MoeFetchAll {
             }
         };
         let count = plan.active() as usize;
-        if plan.rows() != 1 || count == 0 || quantum.stopped() {
+        if !eligible(quantum, plan) || count == 0 || quantum.stopped() {
             return true;
         }
-        if count > 8 {
+        if count > if plan.rows() == 1 { 8 } else { 16 } {
             gate.hold()
                 .fail(fatal(format!("{count} active experts exceed the ready packet")));
             return false;
@@ -79,25 +79,115 @@ impl<Q: MoeHost> Stage<Q> for MoeFetchAll {
             plan: Arc::clone(plan),
         });
         batch.gate.send(gate.hold());
-        let experts = array::from_fn(|index| {
-            let expert = plan.expert(index as u32)?;
-            let batch = Arc::clone(&batch);
-            let arrival: ReadyArrival = Box::new(move |result| batch.arrived(index, result));
-            Some((
-                ExpertId {
-                    bank: self.0.bank(),
-                    expert,
-                },
-                arrival,
-            ))
-        });
-        self.0.source().claim_ready(experts, quantum.cancel_flag());
+        for start in (0..count).step_by(8) {
+            let experts = array::from_fn(|i| {
+                let index = start + i;
+                let expert = plan.expert(index as u32)?;
+                let batch = Arc::clone(&batch);
+                let arrival: ReadyArrival = Box::new(move |result| batch.arrived(index, result));
+                Some((
+                    ExpertId {
+                        bank: self.0.bank(),
+                        expert,
+                    },
+                    arrival,
+                ))
+            });
+            self.0.source().claim_ready(experts, quantum.cancel_flag());
+        }
         false
     }
 
     fn run(&self, _quantum: &Q, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         Ok(Submitted::done())
     }
+}
+
+fn eligible(quantum: &impl MoeHost, plan: &BlockPlan) -> bool {
+    plan.rows() == 1 || (plan.rows() == 2 && quantum.verifies())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PairRun {
+    pub(super) first: u32,
+    pub(super) rows: usize,
+    slots: u16,
+}
+
+/// Largest contiguous ready runs of whole expert spans, within the CUDA packet width.
+pub(super) fn pair_runs(plan: &BlockPlan, ready: u16) -> Option<smallvec::SmallVec<[PairRun; 8]>> {
+    let mut result = smallvec::SmallVec::new();
+    let mut pending = PairRun {
+        first: 0,
+        rows: 0,
+        slots: 0,
+    };
+    let mut next = 0;
+    for index in 0..plan.active() {
+        let (first, rows) = plan.expert_pairs(index)?;
+        if first != next || !(1..=2).contains(&rows) {
+            return None;
+        }
+        next = first.checked_add(rows)?;
+        let bit = 1 << index;
+        let held = ready & bit != 0;
+        if !held || pending.rows + rows as usize > 8 {
+            if pending.slots.count_ones() >= 2 {
+                result.push(pending);
+            }
+            pending = PairRun {
+                first,
+                rows: 0,
+                slots: 0,
+            };
+        }
+        if held {
+            if pending.rows == 0 {
+                pending.first = first;
+            }
+            pending.rows += rows as usize;
+            pending.slots |= bit;
+        }
+    }
+    if pending.slots.count_ones() >= 2 {
+        result.push(pending);
+    }
+    (next == plan.pairs()).then_some(result)
+}
+
+pub(super) fn pair_records(
+    plan: &BlockPlan,
+    records: &[DevicePtr; 16],
+    run: PairRun,
+) -> Result<[DevicePtr; 8], StageError> {
+    if !(2..=8).contains(&run.rows) {
+        return Err(fatal("invalid grouped packet width"));
+    }
+    let mut packet = [DevicePtr::NULL; 8];
+    let mut filled = 0;
+    for (slot, &record) in records.iter().enumerate() {
+        if run.slots & (1 << slot) == 0 {
+            continue;
+        }
+        let (first, rows) = plan
+            .expert_pairs(slot as u32)
+            .ok_or_else(|| fatal("invalid expert span"))?;
+        if first != run.first + filled as u32
+            || !(1..=2).contains(&rows)
+            || filled + rows as usize > run.rows
+            || record.is_null()
+        {
+            return Err(fatal("invalid grouped pair packet"));
+        }
+        for entry in &mut packet[filled..filled + rows as usize] {
+            *entry = record;
+        }
+        filled += rows as usize;
+    }
+    if filled != run.rows {
+        return Err(fatal("incomplete grouped pair packet"));
+    }
+    Ok(packet)
 }
 
 /// The contiguous runs in a mask, with each start and length in ascending ordinal order.
@@ -118,7 +208,7 @@ pub struct MoeGroup(pub Arc<MoeLayer>);
 
 struct GroupLeases<'a> {
     plan: &'a BlockPlan,
-    leases: [Option<Box<dyn HeldExpert>>; 8],
+    leases: [Option<Box<dyn HeldExpert>>; 16],
 }
 
 impl Drop for GroupLeases<'_> {
@@ -135,19 +225,24 @@ impl<Q: MoeHost> Stage<Q> for MoeGroup {
     fn run(&self, quantum: &Q, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         let plan = quantum.block_plan()?;
         let active = plan.active();
-        if quantum.stopped() || plan.rows() != 1 || active > 8 {
+        if quantum.stopped() || !eligible(quantum, plan) || active > if plan.rows() == 1 { 8 } else { 16 } {
             return Ok(Submitted::done());
         }
-        let ready = (0..active).fold(0u8, |mask, index| mask | (u8::from(plan.ready(index)) << index));
-        let mask = runs(ready)
-            .filter(|&(_, width)| width > 1)
-            .fold(0u8, |mask, (start, width)| {
-                mask | ((((1u16 << width) - 1) << start) as u8)
-            });
+        let ready = (0..active).fold(0u16, |mask, index| mask | (u16::from(plan.ready(index)) << index));
+        let mask = if plan.rows() == 1 {
+            if (0..active).any(|index| plan.expert_pairs(index) != Some((index, 1))) {
+                return Ok(Submitted::done());
+            }
+            runs(ready as u8)
+                .filter(|&(_, width)| width > 1)
+                .fold(0u16, |mask, (start, width)| mask | (((1u16 << width) - 1) << start))
+        } else {
+            let Some(groups) = pair_runs(plan, ready) else {
+                return Ok(Submitted::done());
+            };
+            groups.iter().fold(0, |bits, run| bits | run.slots)
+        };
         if mask == 0 {
-            return Ok(Submitted::done());
-        }
-        if (0..active).any(|index| plan.expert_pairs(index) != Some((index, 1))) {
             return Ok(Submitted::done());
         }
         quantum.check_staging(self.0.shape().layout())?;
@@ -162,7 +257,7 @@ impl<Q: MoeHost> Stage<Q> for MoeGroup {
             }),
         };
         let mut waits = smallvec::SmallVec::<[Marker; 8]>::new();
-        let mut records = [DevicePtr::NULL; 8];
+        let mut records = [DevicePtr::NULL; 16];
         for (index, lease) in batch.leases.iter().enumerate() {
             if mask & (1 << index) == 0 {
                 continue;
@@ -176,7 +271,15 @@ impl<Q: MoeHost> Stage<Q> for MoeGroup {
                 waits.push(marker);
             }
         }
-        let result = quantum.queue(cx, &self.0, &waits, MoeWork::CalibratedGroups { records, mask });
+        let work = if plan.rows() == 1 {
+            MoeWork::CalibratedGroups {
+                records: array::from_fn(|slot| records[slot]),
+                mask: mask as u8,
+            }
+        } else {
+            MoeWork::CalibratedD2Groups { records, mask }
+        };
+        let result = quantum.queue(cx, &self.0, &waits, work);
         match result {
             Ok(submitted) => {
                 let marker = submitted

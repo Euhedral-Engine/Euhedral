@@ -504,3 +504,6 @@ fn an_fp8_chunk_appends_and_attends_with_fp8_pages() {
     assert_eq!(count(&names, "euhedral_q4_qsa_kv_append_fp8"), 1);
     assert_eq!(count(&names, "euhedral_q4_qsa_attention_fp8"), 1);
 }
+
+#[path = "../../../tests/unit/flash/qsa_verifier.rs"]
+mod verifier;

@@ -390,15 +390,18 @@ pub fn calibrated_expert_scratch_bytes(rows: u32, geometry: ExpertGeometry) -> R
 
 /// Refuses checkpoint calibration outside the range of the block quantizer.
 pub fn check_calibrated_scales(gate_up_input_scale: f32, down_input_scale: f32) -> Result<(), FlashError> {
-    for (name, scale) in [("gate_up", gate_up_input_scale), ("down", down_input_scale)] {
-        // The least positive E4M3 scale is 1/512. Keep its product normal
-        // even when the approximate global reciprocal rounds down.
-        if scale < 1024.0 * f32::MIN_POSITIVE || !(1.0 / scale).is_normal() {
-            return Err(FlashError::refused(
-                CALIBRATED_OP,
-                format!("{name} input scale {scale} must be positive and keep calibrated reciprocals normal"),
-            ));
-        }
+    check_scale("gate_up", gate_up_input_scale)?;
+    check_scale("down", down_input_scale)
+}
+
+fn check_scale(name: &str, scale: f32) -> Result<(), FlashError> {
+    // The least positive E4M3 scale is 1/512. Keep its product normal
+    // even when the approximate global reciprocal rounds down.
+    if scale < 1024.0 * f32::MIN_POSITIVE || !(1.0 / scale).is_normal() {
+        return Err(FlashError::refused(
+            CALIBRATED_OP,
+            format!("{name} input scale {scale} must be positive and keep calibrated reciprocals normal"),
+        ));
     }
     Ok(())
 }
@@ -447,86 +450,209 @@ pub fn calibrated_expert_for_device(
     down_input_scale: f32,
     allow_mma: bool,
 ) -> Result<[Launch; 4], FlashError> {
-    let (act_offset, scratch_bytes) = calibrated_scratch_layout(rows, geometry)?;
-    aligned(CALIBRATED_OP, 256, &[("gate_up", gate_up), ("down", down)])?;
-    aligned(
-        CALIBRATED_OP,
-        2,
-        &[("input", input), ("output", output), ("scratch", scratch)],
-    )?;
-    check_calibrated_scales(gate_up_input_scale, down_input_scale)?;
-    if scratch.get().checked_add(scratch_bytes).is_none() {
+    CalibratedExpert {
+        gate_up,
+        down,
+        scratch,
+        output,
+        rows,
+        geometry,
+        scales: [gate_up_input_scale, down_input_scale],
+        allow_mma,
+    }
+    .contiguous(input)
+}
+
+fn quantize(source: DevicePtr, packed: DevicePtr, rows: u32, k: u32, scale: f32) -> Launch {
+    Qwen4Kernel::CalibratedQuantize.launch(
+        [rows, 1, 1],
+        [EXPERT_BLOCK, 1, 1],
+        KernelArguments::new()
+            .pointer(source)
+            .pointer(packed)
+            .int32(rows)
+            .int32(k)
+            .float32(scale),
+    )
+}
+
+fn check_pack(packed: DevicePtr, rows: u32, geometry: ExpertGeometry) -> Result<u64, FlashError> {
+    calibrated_scratch_layout(rows, geometry)?;
+    aligned(CALIBRATED_OP, 4, &[("shared pack", packed)])?;
+    let row = u64::from(geometry.hidden);
+    let bytes = u64::from(rows) * (row / 2 + row / 16);
+    if packed.get().checked_add(bytes).is_none() {
+        return Err(FlashError::refused(
+            CALIBRATED_OP,
+            format!("shared pack at {:#x} overflows with {bytes} bytes", packed.get()),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Packs the mixed rows once, with all codes followed by all scales. The packed region remains
+/// read-only until the last indexed gate/up finishes, including during expert cache refills.
+pub fn pack_mixed(
+    input: DevicePtr,
+    packed: DevicePtr,
+    capacity: u64,
+    rows: u32,
+    geometry: ExpertGeometry,
+    scale: f32,
+) -> Result<Launch, FlashError> {
+    let bytes = check_pack(packed, rows, geometry)?;
+    aligned(CALIBRATED_OP, 2, &[("mixed", input)])?;
+    check_scale("gate_up", scale)?;
+    let source_bytes = 2 * u64::from(rows) * u64::from(geometry.hidden);
+    if bytes > capacity || input.get().checked_add(source_bytes).is_none() {
         return Err(FlashError::refused(
             CALIBRATED_OP,
             format!(
-                "scratch at {:#x} exceeds the address space with {scratch_bytes} bytes",
-                scratch.get()
+                "mixed input at {:#x} needs {source_bytes} bytes, pack needs {bytes} of {capacity}",
+                input.get()
             ),
         ));
     }
-    let act = scratch.offset(act_offset);
-    let quantize = |source, k, scale| {
-        Qwen4Kernel::CalibratedQuantize.launch(
-            [rows, 1, 1],
-            [EXPERT_BLOCK, 1, 1],
-            KernelArguments::new()
-                .pointer(source)
-                .pointer(scratch)
-                .int32(rows)
-                .int32(k)
-                .float32(scale),
-        )
-    };
-    let mma = allow_mma && rows >= CALIBRATED_MMA_MIN_ROWS && scratch.get().is_multiple_of(4);
-    let (gate_kernel, down_kernel, columns, row_tiles) = if mma {
-        (
-            Qwen4Kernel::CalibratedMmaGateUp,
-            Qwen4Kernel::CalibratedMmaDown,
-            CALIBRATED_MMA_COLUMNS,
-            rows.div_ceil(CALIBRATED_MMA_ROWS),
-        )
-    } else {
-        (
-            Qwen4Kernel::CalibratedGateUpSwiglu,
-            Qwen4Kernel::CalibratedDown,
-            CALIBRATED_COLUMNS,
+    if input.get() < packed.get() + bytes && packed.get() < input.get() + source_bytes {
+        return Err(FlashError::refused(
+            CALIBRATED_OP,
+            format!(
+                "mixed input at {:#x} overlaps the pack at {:#x}",
+                input.get(),
+                packed.get()
+            ),
+        ));
+    }
+    Ok(quantize(input, packed, rows, geometry.hidden, scale))
+}
+
+/// One contiguous span of an expert's pairs. The caller owns disjoint weights, output and
+/// scratch for this span until its final projection retires.
+#[derive(Clone, Copy, Debug)]
+pub struct CalibratedExpert {
+    pub gate_up: DevicePtr,
+    pub down: DevicePtr,
+    pub scratch: DevicePtr,
+    pub output: DevicePtr,
+    pub rows: u32,
+    pub geometry: ExpertGeometry,
+    pub scales: [f32; 2],
+    pub allow_mma: bool,
+}
+
+enum GateInput {
+    Local,
+    Shared {
+        packed: DevicePtr,
+        pairs: DevicePtr,
+        source_rows: u32,
+    },
+}
+
+impl CalibratedExpert {
+    pub fn contiguous(&self, input: DevicePtr) -> Result<[Launch; 4], FlashError> {
+        aligned(CALIBRATED_OP, 2, &[("input", input)])?;
+        let [gate, pack_down, down] = self.projections(GateInput::Local)?;
+        Ok([
+            quantize(input, self.scratch, self.rows, self.geometry.hidden, self.scales[0]),
+            gate,
+            pack_down,
+            down,
+        ])
+    }
+
+    /// Reads the published mixed rows through a span of (token, weight) pairs. Down packing
+    /// uses this expert's private scratch and retains the contiguous projection order.
+    pub fn indexed(&self, packed: DevicePtr, pairs: DevicePtr, source_rows: u32) -> Result<[Launch; 3], FlashError> {
+        check_pack(packed, source_rows, self.geometry)?;
+        aligned(CALIBRATED_OP, 4, &[("pairs", pairs)])?;
+        if pairs.get().checked_add(8 * u64::from(self.rows)).is_none() {
+            return Err(FlashError::refused(
+                CALIBRATED_OP,
+                format!("pair address {:#x} overflows with {} pairs", pairs.get(), self.rows),
+            ));
+        }
+        self.projections(GateInput::Shared {
+            packed,
+            pairs,
+            source_rows,
+        })
+    }
+
+    fn projections(&self, input: GateInput) -> Result<[Launch; 3], FlashError> {
+        let Self {
+            gate_up,
+            down,
+            scratch,
+            output,
             rows,
-        )
-    };
-    let project = |kernel: Qwen4Kernel, weights, destination, k, n: u32, scale| {
-        kernel.launch(
-            [n / columns, row_tiles, 1],
-            [EXPERT_BLOCK, 1, 1],
+            geometry,
+            scales: [gate_scale, down_scale],
+            allow_mma,
+        } = *self;
+        let (act_offset, scratch_bytes) = calibrated_scratch_layout(rows, geometry)?;
+        aligned(CALIBRATED_OP, 256, &[("gate_up", gate_up), ("down", down)])?;
+        aligned(CALIBRATED_OP, 2, &[("output", output), ("scratch", scratch)])?;
+        check_calibrated_scales(gate_scale, down_scale)?;
+        if scratch.get().checked_add(scratch_bytes).is_none() {
+            return Err(FlashError::refused(
+                CALIBRATED_OP,
+                format!(
+                    "scratch at {:#x} exceeds the address space with {scratch_bytes} bytes",
+                    scratch.get()
+                ),
+            ));
+        }
+        let act = scratch.offset(act_offset);
+        let mma = allow_mma && rows >= CALIBRATED_MMA_MIN_ROWS && scratch.get().is_multiple_of(4);
+        let (local, indexed, down_kernel, columns, row_tiles) = if mma {
+            (
+                Qwen4Kernel::CalibratedMmaGateUp,
+                Qwen4Kernel::IndexedMmaGateUp,
+                Qwen4Kernel::CalibratedMmaDown,
+                CALIBRATED_MMA_COLUMNS,
+                rows.div_ceil(CALIBRATED_MMA_ROWS),
+            )
+        } else {
+            (
+                Qwen4Kernel::CalibratedGateUpSwiglu,
+                Qwen4Kernel::IndexedGateUp,
+                Qwen4Kernel::CalibratedDown,
+                CALIBRATED_COLUMNS,
+                rows,
+            )
+        };
+        let grid = |n: u32| [n / columns, row_tiles, 1];
+        let block = [EXPERT_BLOCK, 1, 1];
+        let args = |packed, weights, destination, k, n, scale| {
             KernelArguments::new()
-                .pointer(scratch)
+                .pointer(packed)
                 .pointer(weights)
                 .pointer(destination)
                 .int32(rows)
                 .int32(k)
                 .int32(n)
-                .float32(scale),
-        )
-    };
-    Ok([
-        quantize(input, geometry.hidden, gate_up_input_scale),
-        project(
-            gate_kernel,
-            gate_up,
-            act,
-            geometry.hidden,
-            geometry.inter,
-            gate_up_input_scale,
-        ),
-        quantize(act, geometry.inter, down_input_scale),
-        project(
-            down_kernel,
-            down,
-            output,
-            geometry.inter,
-            geometry.hidden,
-            down_input_scale,
-        ),
-    ])
+                .float32(scale)
+        };
+        let gate_args = |packed| args(packed, gate_up, act, geometry.hidden, geometry.inter, gate_scale);
+        let (gate_kernel, gate_args) = match input {
+            GateInput::Local => (local, gate_args(scratch)),
+            GateInput::Shared {
+                packed,
+                pairs,
+                source_rows,
+            } => (indexed, gate_args(packed).pointer(pairs).int32(source_rows)),
+        };
+        Ok([
+            gate_kernel.launch(grid(geometry.inter), block, gate_args),
+            quantize(act, scratch, rows, geometry.inter, down_scale),
+            down_kernel.launch(
+                grid(geometry.hidden),
+                block,
+                args(scratch, down, output, geometry.inter, geometry.hidden, down_scale),
+            ),
+        ])
+    }
 }
 
 /// Gathers the token rows named by the contiguous expert pair span.

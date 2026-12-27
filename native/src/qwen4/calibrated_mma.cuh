@@ -15,32 +15,46 @@ static __device__ __forceinline__ unsigned int calibrated_word(
     return *reinterpret_cast<const unsigned int*>(base + (unsigned long long)row * stride + at);
 }
 
+struct ContiguousRows {
+    unsigned int count;
+    __device__ __forceinline__ unsigned int operator()(unsigned int row) const { return row; }
+};
+
+// An inactive tile lane must not read a pair beyond the expert span.
+struct RoutedRows {
+    unsigned int count, span;
+    const ExpertPair* pairs;
+    __device__ __forceinline__ unsigned int operator()(unsigned int row) const {
+        return row < span ? (unsigned int)pairs[row].token : count;
+    }
+};
+
 // Four independent warps cover an output tile. Each reads one row-major K64 fragment in register layout.
-template <bool kGateUp>
+template <bool kGateUp, class Rows>
 static __device__ __forceinline__ void calibrated_mma(const unsigned char* packed,
         const unsigned char* weights, unsigned short* output, unsigned int rows, unsigned int k,
-        unsigned int n, float input_scale) {
+        unsigned int n, float input_scale, Rows source) {
     const unsigned int lane = threadIdx.x & 31u;
     const unsigned int group = lane >> 2, pair = lane & 3u;
     const unsigned int row = blockIdx.y * kCalibratedMmaRows + group;
-    const unsigned int row_hi = row + 8u;
+    const unsigned int lo = source(row), hi = source(row + 8u);
     const unsigned int column = blockIdx.x * kCalibratedMmaColumns + (threadIdx.x >> 5) * 8u;
     const unsigned int weight_row = column + group;
     const nvfp4::Layout w(weights, k, kGateUp ? 2u * n : n);
     const unsigned int row_bytes = k / 2u, row_scales = k / 16u;
-    const unsigned char* scales = packed + (unsigned long long)rows * row_bytes;
-    const unsigned int scale_row = row + 8u * (pair & 1u);
+    const unsigned char* scales = packed + (unsigned long long)source.count * row_bytes;
+    const unsigned int scale_row = (pair & 1u) ? hi : lo;
     float gate[4] = {}, up[4] = {};
     for (unsigned int step = 0; step < k / 64u; ++step) {
         const unsigned int code = step * 32u + 4u * pair;
         const unsigned int scale = step * 4u;
         const unsigned int a[4] = {
-            row < rows ? calibrated_word(packed, row, row_bytes, code) : 0u,
-            row_hi < rows ? calibrated_word(packed, row_hi, row_bytes, code) : 0u,
-            row < rows ? calibrated_word(packed, row, row_bytes, code + 16u) : 0u,
-            row_hi < rows ? calibrated_word(packed, row_hi, row_bytes, code + 16u) : 0u,
+            lo < source.count ? calibrated_word(packed, lo, row_bytes, code) : 0u,
+            hi < source.count ? calibrated_word(packed, hi, row_bytes, code) : 0u,
+            lo < source.count ? calibrated_word(packed, lo, row_bytes, code + 16u) : 0u,
+            hi < source.count ? calibrated_word(packed, hi, row_bytes, code + 16u) : 0u,
         };
-        const unsigned int sa = scale_row < rows ? calibrated_word(scales, scale_row, row_scales, scale) : 0u;
+        const unsigned int sa = scale_row < source.count ? calibrated_word(scales, scale_row, row_scales, scale) : 0u;
         const unsigned int b0 = calibrated_word(w.codes, weight_row, row_bytes, code);
         const unsigned int b1 = calibrated_word(w.codes, weight_row, row_bytes, code + 16u);
         const unsigned int sb = calibrated_word(w.scales, weight_row, row_scales, scale);
@@ -72,11 +86,19 @@ static __device__ __forceinline__ void calibrated_mma(const unsigned char* packe
 extern "C" __global__ __launch_bounds__(q4::kCalibratedMmaThreads) void euhedral_q4_calibrated_mma_gate_up(
         const unsigned char* packed, const unsigned char* weights, unsigned short* act,
         unsigned int rows, unsigned int hidden, unsigned int inter, float input_scale) {
-    q4::calibrated_mma<true>(packed, weights, act, rows, hidden, inter, input_scale);
+    q4::calibrated_mma<true>(packed, weights, act, rows, hidden, inter, input_scale, q4::ContiguousRows{rows});
 }
 
 extern "C" __global__ __launch_bounds__(q4::kCalibratedMmaThreads) void euhedral_q4_calibrated_mma_down(
         const unsigned char* packed, const unsigned char* weights, unsigned short* output,
         unsigned int rows, unsigned int inter, unsigned int hidden, float input_scale) {
-    q4::calibrated_mma<false>(packed, weights, output, rows, inter, hidden, input_scale);
+    q4::calibrated_mma<false>(packed, weights, output, rows, inter, hidden, input_scale, q4::ContiguousRows{rows});
+}
+
+extern "C" __global__ __launch_bounds__(q4::kCalibratedMmaThreads) void euhedral_q4_indexed_mma_gate_up(
+        const unsigned char* packed, const unsigned char* weights, unsigned short* act,
+        unsigned int rows, unsigned int hidden, unsigned int inter, float input_scale,
+        const q4::ExpertPair* pairs, unsigned int source_rows) {
+    q4::calibrated_mma<true>(packed, weights, act, rows, hidden, inter, input_scale,
+            q4::RoutedRows{source_rows, rows, pairs});
 }

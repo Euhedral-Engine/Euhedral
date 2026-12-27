@@ -242,13 +242,37 @@ impl Tracker {
             ));
         }
         let rows = self.in_flight;
+        self.publish(rows, next_context);
+        Ok(rows)
+    }
+
+    fn check_first_row(&self, next_context: &[i32], committed: u64, submitted: u64) -> Result<(), FlashError> {
+        if self.in_flight != 2
+            || next_context.len() != self.context.len()
+            || committed != u64::from(self.position)
+            || Some(submitted) != committed.checked_add(2)
+        {
+            return Err(FlashError::refused(
+                OP,
+                format!(
+                    "a first-row commit at position {} with {} rows in flight, cache frontiers {committed}/{submitted} and context width {} of {}",
+                    self.position,
+                    self.in_flight,
+                    next_context.len(),
+                    self.context.len(),
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, rows: u32, next_context: &[i32]) {
         self.position += rows;
         self.in_flight = 0;
         self.context.copy_from_slice(next_context);
         for state in &mut self.qsa {
             state.commit();
         }
-        Ok(rows)
     }
 
     /// Drops the chunk in flight, which failed: the position and the context stay. With none in flight it does nothing.
@@ -383,6 +407,15 @@ impl SequenceState {
         let rows = self.tracker.commit(next_context)?;
         self.kv.commit_submitted();
         Ok(rows)
+    }
+
+    /// Publishes the first of two submitted verification rows after its device histories have been repaired.
+    pub fn commit_repaired_first_row(&mut self, next_context: &[i32]) -> Result<(), FlashError> {
+        self.tracker
+            .check_first_row(next_context, self.kv.committed(), self.kv.submitted())?;
+        self.kv.commit_prefix(1)?;
+        self.tracker.publish(1, next_context);
+        Ok(())
     }
 
     /// Drops the chunk in flight (a failed quantum's), cache rows included.

@@ -520,3 +520,6 @@ fn flash_build_requests_only_flash_source_modules() {
     );
     assert!(matches!(result, Err(EngineError::Runtime(message)) if message == "build observed"));
 }
+
+#[path = "runtime/failed_startup_release.rs"]
+mod failed_startup_release;

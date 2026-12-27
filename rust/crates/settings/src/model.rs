@@ -340,6 +340,14 @@ impl Default for MemorySettings {
     }
 }
 
+/// Where calibrated single-row Qwen4 expert routing runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Qwen4ExpertRouting {
+    #[default]
+    Host,
+    DeviceIfResident,
+}
+
 /// Streaming of weights from disk (`memory.weight-streaming`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WeightStreamingSettings {
@@ -351,6 +359,8 @@ pub struct WeightStreamingSettings {
     pub copy_streams: u32,
     /// GPU streams a step runs on.
     pub gpu_streams: u32,
+    /// Opt-in to device routing when the complete calibrated bank can stay resident.
+    pub qwen4_expert_routing: Qwen4ExpertRouting,
 }
 
 impl Default for WeightStreamingSettings {
@@ -360,6 +370,7 @@ impl Default for WeightStreamingSettings {
             read_split: 1,
             copy_streams: 4,
             gpu_streams: 2,
+            qwen4_expert_routing: Qwen4ExpertRouting::Host,
         }
     }
 }

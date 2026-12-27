@@ -55,12 +55,18 @@ impl Inbox {
 
     /// Posts `message` for the owner and returns: it is applied by the next turn.
     pub(crate) fn post(&self, message: Message) {
-        if self.records.offer(message).is_err() {
+        if !self.offer(message) {
             log::error!("the expert cache owner's inbox refused a record");
-            return;
+        }
+    }
+
+    fn offer(&self, message: Message) -> bool {
+        if self.records.offer(message).is_err() {
+            return false;
         }
         // The offer is published before the flag is set: see the module documentation.
         self.pending.store(true, Ordering::SeqCst);
+        true
     }
 
     fn waits(&self) -> bool {
@@ -159,6 +165,10 @@ impl OwnerSource {
     /// Posts `message` for the owner.
     pub(crate) fn post(&self, message: Message) {
         self.inbox.post(message);
+    }
+
+    pub(super) fn offer_close(&self, message: Message) -> bool {
+        self.inbox.offer(message)
     }
 
     /// A reply for `listener` that posts here if it is dropped untold.

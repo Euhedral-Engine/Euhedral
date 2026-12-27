@@ -144,3 +144,42 @@ fn a_tracker_of_no_positions_or_over_states_of_another_length_is_refused() {
     assert!(Tracker::new(0, Box::new([]), layout.attention().collect()).is_err());
     assert!(Tracker::new(32, Box::new([]), layout.attention().collect()).is_err());
 }
+
+#[test]
+fn the_repaired_first_row_publishes_its_context_and_flips_the_tail_once() {
+    let mut tracker = tracker(64);
+    let initial = tracker.begin(14).unwrap();
+    tracker.commit(&[1, 2, 3]).unwrap();
+    let attempt = tracker.begin(2).unwrap();
+    assert_eq!(attempt.start, 14);
+    assert_ne!(attempt.tail_slot, initial.tail_slot);
+
+    tracker.check_first_row(&[4, 5, 6], 14, 16).unwrap();
+    tracker.publish(1, &[4, 5, 6]);
+    assert_eq!(tracker.context(), &[4, 5, 6]);
+    let next = tracker.begin(1).unwrap();
+    assert_eq!(next.start, 15);
+    assert_eq!(next.tail_slot, initial.tail_slot);
+}
+
+#[test]
+fn a_refused_repair_leaves_the_frontier_context_and_tail_available_for_discard() {
+    let mut tracker = tracker(64);
+    tracker.begin(14).unwrap();
+    tracker.commit(&[1, 2, 3]).unwrap();
+    let attempt = tracker.begin(2).unwrap();
+    for (context, committed, submitted) in [
+        (&[4, 5][..], 14, 16),
+        (&[4, 5, 6][..], 13, 15),
+        (&[4, 5, 6][..], 14, 15),
+        (&[4, 5, 6][..], 14, 17),
+    ] {
+        assert!(tracker.check_first_row(context, committed, submitted).is_err());
+        assert_eq!(tracker.position(), 14);
+        assert_eq!(tracker.context(), &[1, 2, 3]);
+        assert!(tracker.in_flight());
+    }
+    tracker.discard();
+    assert!(tracker.check_first_row(&[4, 5, 6], 14, 16).is_err());
+    assert_eq!(tracker.begin(2).unwrap(), attempt);
+}

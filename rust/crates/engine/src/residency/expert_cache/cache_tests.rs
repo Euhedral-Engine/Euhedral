@@ -1386,3 +1386,6 @@ mod destination_settlement;
 
 #[path = "../../../tests/unit/residency/expert_cache_ready.rs"]
 mod ready_tests;
+
+#[path = "../../../tests/unit/residency/static_cache_close.rs"]
+mod static_cache_close;

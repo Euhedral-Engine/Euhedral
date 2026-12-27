@@ -136,7 +136,7 @@ impl ExpectedInventory {
                 ngram_objects(&mut b, &format!("{prefix}/ple"), config, hidden, width)?;
             }
         }
-        if !b.qwen4_moe {
+        if !b.qwen4_moe || config.qwen4_moe.as_ref().is_some_and(|storage| storage.draft_bf16) {
             for (layer, kind) in config.mtp.layer_types.iter().enumerate() {
                 let prefix = format!("mtp/layers/{layer}");
                 layer_objects(
@@ -156,6 +156,8 @@ impl ExpectedInventory {
                 b.add("mtp/pre_fc_norm_hidden".into(), ComponentGroup::Mtp, &[width]);
                 hyper_connection_mixer(&mut b, "mtp/hyper_connection_mixer", config, ComponentGroup::Mtp)?;
             }
+        }
+        if !b.qwen4_moe {
             vision_objects(&mut b, config)?;
         }
         Ok(ExpectedInventory {
@@ -463,16 +465,30 @@ fn layer_objects(
         shared_size,
     );
     b.add(format!("{prefix}/moe/shared_expert_gate"), shared, &[1, hidden]);
-    b.banks.push(ExpectedBank {
-        name: format!("{prefix}/moe/experts"),
-        group: expert_group,
-        layer: i32::try_from(layer).map_err(|_| EdrlError::invalid("layer index is out of range"))?,
-        experts: m.num_experts as usize,
-        projections: vec![
-            ("gate_up".into(), vec![mul(2, intermediate)?, hidden]),
-            ("down".into(), vec![hidden, intermediate]),
-        ],
-    });
+    if b.qwen4_moe && expert_group == ComponentGroup::Mtp {
+        let experts = u64::from(m.num_experts);
+        b.add(
+            format!("{prefix}/moe/experts/gate_up"),
+            ComponentGroup::Mtp,
+            &[experts, mul(2, intermediate)?, hidden],
+        );
+        b.add(
+            format!("{prefix}/moe/experts/down"),
+            ComponentGroup::Mtp,
+            &[experts, hidden, intermediate],
+        );
+    } else {
+        b.banks.push(ExpectedBank {
+            name: format!("{prefix}/moe/experts"),
+            group: expert_group,
+            layer: i32::try_from(layer).map_err(|_| EdrlError::invalid("layer index is out of range"))?,
+            experts: m.num_experts as usize,
+            projections: vec![
+                ("gate_up".into(), vec![mul(2, intermediate)?, hidden]),
+                ("down".into(), vec![hidden, intermediate]),
+            ],
+        });
+    }
     Ok(())
 }
 

@@ -11,9 +11,9 @@
 
 use euhedral_inference_edrl::tiny_flash::{TinyFlash, tiny_config};
 use euhedral_inference_edrl::{
-    ComponentGroup, DETECT_BYTES, EdrlError, ExpectedInventory, FLASH_HEADER_BYTES, FlashMetadata, FlashTensor,
-    InventoryProblem, MetadataValue, ModelFamily, NgramLayout, Qwen4MoeStorage, TensorDataType, WeightFormat,
-    WeightLayout,
+    ComponentGroup, DETECT_BYTES, EdrlError, ExpectedInventory, FLASH_HEADER_BYTES, FlashLayerType, FlashMetadata,
+    FlashTensor, InventoryProblem, MetadataValue, ModelFamily, NgramLayout, Qwen4MoeStorage, TensorDataType,
+    WeightFormat, WeightLayout,
 };
 
 const MAGIC: u32 = 0x5157_454E;
@@ -393,6 +393,7 @@ fn a_file_longer_than_its_content_without_a_section_is_refused() {
 fn tiny_qwen4_moe() -> TinyFlash {
     let mut config = tiny_config();
     config.qwen4_moe = Some(Qwen4MoeStorage {
+        draft_bf16: false,
         source_revision: "00b1f612ea8c24739c2fc38d010d92ce54349e22".into(),
         activation_scale_bits: vec![[0x3f80_0001, 0x4000_0001], [0x4000_0002, 0x4000_0003]],
         ple_scale_bits: 0x3e80_0001,
@@ -450,4 +451,109 @@ fn qwen4_moe_refuses_input_scales_with_subnormal_calibration() {
     );
     tiny.layout();
     assert!(invalid(tiny.image().open().unwrap_err()).contains("keep calibrated reciprocals normal"));
+}
+
+fn tiny_qwen4_draft() -> TinyFlash {
+    let mut config = tiny_qwen4_moe().config;
+    config.qwen4_moe.as_mut().unwrap().draft_bf16 = true;
+    config.mtp.layer_types = vec![FlashLayerType::SparseAttention];
+    TinyFlash::new(config)
+}
+
+#[test]
+fn qwen4_declares_optional_bf16_draft_tensors_without_an_expert_bank() {
+    let draft = tiny_qwen4_draft();
+    let artifact = draft.image().open().unwrap();
+    let target = tiny_qwen4_moe().image().open().unwrap();
+    assert!(artifact.config().qwen4_moe.as_ref().unwrap().draft_bf16);
+    assert_eq!(target.config().mtp.num_layers, 1);
+    assert!(!target.config().qwen4_moe.as_ref().unwrap().draft_bf16);
+    assert_eq!(artifact.report().banks, target.report().banks);
+    assert_eq!(artifact.report().expert_records, target.report().expert_records);
+    let tensors: Vec<_> = artifact
+        .tables()
+        .tensors()
+        .iter()
+        .filter(|t| t.group == ComponentGroup::Mtp)
+        .collect();
+    assert_eq!(tensors.len(), 31);
+    for tensor in tensors {
+        assert_eq!(
+            (tensor.dtype, tensor.format, tensor.layout),
+            (TensorDataType::Bf16, WeightFormat::Bf16, WeightLayout::ContiguousLeV1)
+        );
+        assert_eq!(tensor.bytes, 2 * tensor.shape.iter().product::<u64>());
+    }
+    let config = artifact.config();
+    let experts = u64::from(config.moe.num_experts);
+    let hidden = u64::from(config.text.hidden_size);
+    let intermediate = u64::from(config.moe.intermediate_size);
+    assert_eq!(
+        artifact
+            .tables()
+            .tensor("mtp/layers/0/moe/experts/gate_up")
+            .unwrap()
+            .shape,
+        [experts, 2 * intermediate, hidden]
+    );
+    assert_eq!(
+        artifact.tables().tensor("mtp/layers/0/moe/experts/down").unwrap().shape,
+        [experts, hidden, intermediate]
+    );
+}
+
+#[test]
+fn a_partial_or_unmarked_qwen4_draft_is_refused() {
+    let mut missing = tiny_qwen4_draft();
+    missing.tensors.retain(|tensor| tensor.name != "mtp/fc_hidden");
+    missing.layout();
+    assert!(
+        problems(missing.image().open().unwrap_err())
+            .iter()
+            .any(|problem| matches!(problem,
+        InventoryProblem::Missing { name } if name == "mtp/fc_hidden"))
+    );
+
+    let mut unmarked = tiny_qwen4_draft();
+    unmarked.config.qwen4_moe.as_mut().unwrap().draft_bf16 = false;
+    unmarked.metadata = unmarked.config.to_metadata();
+    unmarked.layout();
+    assert!(
+        problems(unmarked.image().open().unwrap_err())
+            .iter()
+            .any(|problem| matches!(problem,
+        InventoryProblem::Extra { name } if name == "mtp/fc_hidden"))
+    );
+}
+
+#[test]
+fn qwen4_draft_refuses_a_wrong_shape_dtype_or_byte_extent() {
+    let find = |draft: &mut TinyFlash| draft.tensors.iter().position(|t| t.name == "mtp/fc_hidden").unwrap();
+    let mut wrong_shape = tiny_qwen4_draft();
+    let index = find(&mut wrong_shape);
+    wrong_shape.tensors[index].shape[0] /= 2;
+    wrong_shape.layout();
+    assert!(
+        problems(wrong_shape.image().open().unwrap_err())
+            .iter()
+            .any(|problem| matches!(problem,
+        InventoryProblem::Shape { name, .. } if name == "mtp/fc_hidden"))
+    );
+
+    let mut wrong_dtype = tiny_qwen4_draft();
+    let index = find(&mut wrong_dtype);
+    wrong_dtype.tensors[index].dtype = TensorDataType::Fp8E4m3;
+    assert!(
+        wrong_dtype
+            .image()
+            .open()
+            .unwrap_err()
+            .to_string()
+            .contains("mtp/fc_hidden")
+    );
+
+    let mut short = tiny_qwen4_draft();
+    let index = find(&mut short);
+    short.tensors[index].bytes -= 2;
+    assert!(short.image().open().unwrap_err().to_string().contains("mtp/fc_hidden"));
 }

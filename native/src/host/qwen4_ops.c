@@ -54,6 +54,11 @@ static const char* const kernels[] = {
     "euhedral_q4_grouped_calibrated_quantize",
     "euhedral_q4_grouped_calibrated_gate_up",
     "euhedral_q4_grouped_calibrated_down",
+    "euhedral_q4_checked_route",
+    "euhedral_q4_indirect_gate_up",
+    "euhedral_q4_indirect_down",
+    "euhedral_q4_indexed_gate_up",
+    "euhedral_q4_indexed_mma_gate_up",
 };
 
 #define KERNEL_COUNT ((int)(sizeof(kernels) / sizeof(kernels[0])))

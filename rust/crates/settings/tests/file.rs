@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use euhedral_inference_settings::{
-    Auto, ByteSize, CpuList, GdnPromptRecurrence, HostLayerCompute, KvFormat, ModelSettings, ProjectionKind, Settings,
-    SettingsErrors, SpeculationMode, load_file, load_for_tool,
+    Auto, ByteSize, CpuList, GdnPromptRecurrence, HostLayerCompute, KvFormat, ModelSettings, ProjectionKind,
+    Qwen4ExpertRouting, Settings, SettingsErrors, SpeculationMode, load_file, load_for_tool,
 };
 
 const MODEL: &str = "model:\n  artifact: /m/a.edrl\n  name: q\n";
@@ -51,6 +51,28 @@ fn problems(yaml: &str) -> Vec<String> {
 #[test]
 fn minimal_file_gives_defaults() {
     assert_eq!(load(MODEL), Ok(Settings::with_model(model())));
+}
+
+#[test]
+fn qwen4_expert_routing_is_host_by_default_and_accepts_the_explicit_device_opt_in() {
+    let yaml = |value| format!("{MODEL}memory:\n  weight-streaming:\n    qwen4-expert-routing: {value}\n");
+    assert_eq!(
+        load(MODEL).unwrap().memory.weight_streaming.qwen4_expert_routing,
+        Qwen4ExpertRouting::Host
+    );
+    assert_eq!(
+        load(&yaml("device-if-resident"))
+            .unwrap()
+            .memory
+            .weight_streaming
+            .qwen4_expert_routing,
+        Qwen4ExpertRouting::DeviceIfResident
+    );
+    assert!(
+        problems(&yaml("device"))
+            .iter()
+            .any(|message| message.contains("must be host or device-if-resident"))
+    );
 }
 
 #[test]

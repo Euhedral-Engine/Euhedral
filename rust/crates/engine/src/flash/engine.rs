@@ -46,7 +46,7 @@ impl FlashEngine {
     pub fn new(model: &FlashModel) -> Result<FlashEngine, FlashError> {
         let queue = MpscQueue::<Message>::new(INBOX);
         let address = OwnerAddress::new();
-        let (stepper, limits) = DeviceStepper::new(model, &address)?;
+        let (stepper, limits) = DeviceStepper::new(model, &address, None)?;
         let owner = FlashOwner::new(stepper, queue.consumer(), limits);
         let mailbox = Arc::new(Mailbox::new(owner, queue.producer(), Generation::spawner(model.core())));
         address.set(&mailbox);
@@ -117,9 +117,14 @@ impl<S: Stepper> FlashEngine<S> {
     /// graph's memory is not freed under it) and this says so and returns `false`. At most `bound` is waited for the
     /// claim. Drop the engine's stages (the model's) after this, before shutting the model down.
     pub fn close(self, bound: Duration) -> bool {
-        if let Some(owner) = self.mailbox.close_within(bound) {
-            drop(owner);
-            return true;
+        if let Some(mut owner) = self.mailbox.close_within(bound) {
+            if owner.drain_external_at_shutdown() {
+                return true;
+            }
+            log::error!("Flash owner-lane work did not drain at shutdown; sequence stays allocated");
+            mem::forget(owner);
+            mem::forget(self);
+            return false;
         }
         log::error!("a generation is running at shutdown: the sequence's device memory stays allocated");
         mem::forget(self);

@@ -370,6 +370,15 @@ impl<'a> MetadataReader<'a> {
         }
     }
 
+    /// Reads a string when the metadata declares the key.
+    pub fn optional_string(&mut self, key: &str) -> Result<Option<String>, EdrlError> {
+        if self.metadata.entries.contains_key(key) {
+            self.string(key).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn string(&mut self, key: &str) -> Result<String, EdrlError> {
         match self.take(key)? {
             MetadataValue::Text(text) => Ok(text.clone()),

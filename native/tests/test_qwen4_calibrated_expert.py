@@ -201,6 +201,28 @@ class CalibratedExpertTest(unittest.TestCase):
             reference_act = swiglu((dense_x @ weight_up.T) * alpha)
             actual_act = project(MMA_GATE_UP if tensor_core else GATE_UP, wu, act, hidden, inter, gate_up[3])
             assert_projection(actual_act, reference_act)
+
+            # The layer packs its own row count. Expert pairs can revisit a row and arrive out of order.
+            source_rows = rows + 3
+            mixed = np.concatenate([np.zeros((3, hidden), dtype=np.float32), x])
+            shared = alloc(source_rows * hidden * 9 // 16)
+            planes = self.capture_quantized(alloc(bf16_bits(mixed).tobytes()), shared, source_rows, hidden, gate_up[3])
+            for plane, contiguous in zip(planes, packed_x):
+                np.testing.assert_array_equal(plane[3:], contiguous)
+            order = np.arange(rows - 1, -1, -1, dtype="<i4")
+            if rows > 2:
+                order[-1] = order[0]
+            pairs = np.column_stack((order + 3, np.full(rows, 0x3F80, dtype="<i4")))
+            indexed = alloc(2 * rows * inter + 16)
+            name = "euhedral_q4_indexed_mma_gate_up" if tensor_core else "euhedral_q4_indexed_gate_up"
+            grid = (inter // 32, (rows + 15) // 16) if tensor_core else (inter // 4, rows)
+            self.gpu.launch(name, grid, [
+                C.c_uint64(shared), C.c_uint64(wu), C.c_uint64(indexed), C.c_uint(rows), C.c_uint(hidden),
+                C.c_uint(inter), C.c_float(gate_up[3]), C.c_uint64(alloc(pairs.tobytes())), C.c_uint(source_rows),
+            ], block=128)
+            contiguous_bits = np.frombuffer(self.gpu.download(act, 2 * rows * inter), dtype="<u2").reshape(rows, inter)
+            self.assertEqual(self.gpu.download(indexed, 2 * rows * inter + 16),
+                             contiguous_bits[order].tobytes() + bytes([0xA5]) * 16)
             w4a16 = swiglu((x @ weight_up.T) * gate_up[2])
             dynamic_x = np.concatenate([
                 expand(*quantize(row[None, :], global_scale)) * global_scale
@@ -245,7 +267,7 @@ class CalibratedExpertTest(unittest.TestCase):
                       architecture=architecture)
         try:
             self.gpu = mma_gpu
-            for rows in (1, 7, 15, 16, 17, 33):
+            for rows in (1, 7, 8, 15, 16, 17, 33, 50, 157, 345):
                 with self.subTest(rows=rows):
                     self.expert(synthetic_expert(), rows, tensor_core=True)
             shard = os.environ.get("EUHEDRAL_TEST_QWEN4_EXPERT_SHARD")

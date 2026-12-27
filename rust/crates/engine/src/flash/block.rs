@@ -14,6 +14,7 @@ use euhedral_inference_model::flash::chunk::ChunkAt;
 
 use super::FlashError;
 use super::hyper::{HyperScratch, HyperShape, HyperWeights};
+use super::prefix::GdnPrefix;
 use crate::flash::quantum::FlashQuantum;
 use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::buffers::Expansion;
@@ -41,6 +42,11 @@ pub struct BlockCall {
 pub trait BlockBody: Send + Sync + Debug {
     /// The operations of the block for `call`, in the order they are queued.
     fn ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError>;
+
+    /// The exact operator sequence for the two rows of a verifier.
+    fn verify_ops(&self, call: &BlockCall, _prefix: Option<GdnPrefix>) -> Result<OpList<'static>, FlashError> {
+        self.ops(call)
+    }
 
     /// The bytes of layer scratch the block takes for `rows` rows.
     fn scratch_bytes(&self, rows: u32) -> u64;
@@ -88,6 +94,7 @@ pub struct BlockStage {
     regions: FlashRegions,
     /// The layer's place among the layers of the sequence's cache, when its body reads one.
     kv_layer: Option<usize>,
+    layer: usize,
 }
 
 impl BlockStage {
@@ -122,7 +129,13 @@ impl BlockStage {
             body,
             regions,
             kv_layer: None,
+            layer: 0,
         })
+    }
+
+    pub(super) fn with_layer(mut self, layer: usize) -> Self {
+        self.layer = layer;
+        self
     }
 
     /// The stage of a layer whose block reads the page tables of layer `layer` of the quantum's cache.
@@ -139,6 +152,16 @@ impl BlockStage {
 
     /// The operations for `rows` rows at `chunk`.
     pub fn ops_at(&self, rows: u32, exact: bool, chunk: ChunkAt) -> Result<OpList<'static>, FlashError> {
+        self.build_ops(rows, exact, chunk, |body, call| body.ops(call))
+    }
+
+    fn build_ops(
+        &self,
+        rows: u32,
+        exact: bool,
+        chunk: ChunkAt,
+        body_ops: impl FnOnce(&dyn BlockBody, &BlockCall) -> Result<OpList<'static>, FlashError>,
+    ) -> Result<OpList<'static>, FlashError> {
         let regions = &self.regions;
         let scratch = self.hyper.scratch(regions.hyper_scratch, rows);
         let mut list = self.hyper.mix(
@@ -149,15 +172,18 @@ impl BlockStage {
             rows,
             exact,
         )?;
-        list.extend(self.body.ops(&BlockCall {
-            input: regions.mixed,
-            output: regions.block_output,
-            rows,
-            exact,
-            scratch: regions.layer_scratch,
-            expansion: regions.expansion_scratch(),
-            chunk,
-        })?);
+        list.extend(body_ops(
+            self.body.as_ref(),
+            &BlockCall {
+                input: regions.mixed,
+                output: regions.block_output,
+                rows,
+                exact,
+                scratch: regions.layer_scratch,
+                expansion: regions.expansion_scratch(),
+                chunk,
+            },
+        )?);
         list.push(
             self.hyper
                 .inject(regions.state, regions.block_output, &scratch, regions.state, rows)?,
@@ -178,7 +204,15 @@ impl Launch<FlashQuantum> for BlockStage {
     fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.regions)?;
         let chunk = self.chunk_of(quantum)?;
-        let ops = self.ops_at(rows, kernels.exact_numerics(), chunk).map_err(fatal)?;
+        let exact = kernels.exact_numerics();
+        let ops = if let Some(checkpoint) = quantum.checkpoint() {
+            self.build_ops(rows, exact, chunk, |body, call| {
+                body.verify_ops(call, checkpoint.gdn(self.layer))
+            })
+        } else {
+            self.ops_at(rows, exact, chunk)
+        }
+        .map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
     }
 }
@@ -260,8 +294,12 @@ impl FinalMix {
                 "a final mix takes at least one row, got 0".to_owned(),
             ));
         }
+        self.ops_for_row(rows - 1, exact)
+    }
+
+    pub(super) fn ops_for_row(&self, row: u32, exact: bool) -> Result<OpList<'static>, FlashError> {
         let width = u64::from(self.hyper.state_width());
-        let last = self.regions.state.offset(u64::from(rows - 1) * width * 2);
+        let last = self.regions.state.offset(u64::from(row) * width * 2);
         let scratch: HyperScratch = self.hyper.scratch(self.regions.hyper_scratch, 1);
         self.hyper
             .mix(&self.site, last, &scratch, self.regions.final_mixed, 1, exact)
@@ -270,10 +308,13 @@ impl FinalMix {
 
 impl Launch<FlashQuantum> for FinalMix {
     fn idle(&self, quantum: &FlashQuantum) -> bool {
-        quantum.rows == 0
+        quantum.rows == 0 || quantum.verifies()
     }
 
     fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        if self.idle(quantum) {
+            return Ok(());
+        }
         let rows = rows_of(quantum, &self.regions)?;
         let ops = self.ops(rows, kernels.exact_numerics()).map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)

@@ -15,7 +15,7 @@ use serde_yaml_ng::{Mapping, Value};
 
 use crate::model::{
     Auto, ChunkedWarps, CpuList, FusedVerifyFrom, GdnPromptRecurrence, HostLayerCompute, KvFormat,
-    MIN_TENSOR_CORE_ROWS, ModelSettings, Settings, SpeculationMode,
+    MIN_TENSOR_CORE_ROWS, ModelSettings, Qwen4ExpertRouting, Settings, SpeculationMode,
 };
 use crate::retired;
 use crate::single_term::SingleTermMask;
@@ -425,6 +425,14 @@ fn speculation_mode(text: &str) -> Result<SpeculationMode, String> {
     }
 }
 
+fn qwen4_expert_routing(text: &str) -> Result<Qwen4ExpertRouting, String> {
+    match text.to_ascii_lowercase().as_str() {
+        "host" => Ok(Qwen4ExpertRouting::Host),
+        "device-if-resident" => Ok(Qwen4ExpertRouting::DeviceIfResident),
+        _ => Err(format!("must be host or device-if-resident: {text}")),
+    }
+}
+
 fn host_layer_compute(text: &str) -> Result<HostLayerCompute, String> {
     match text.to_ascii_lowercase().as_str() {
         "cpu" => Ok(HostLayerCompute::Cpu),
@@ -591,6 +599,9 @@ fn leaves() -> Vec<Leaf> {
         }),
         fixed("memory.weight-streaming.gpu-streams", |s, t| {
             assign!(s.memory.weight_streaming.gpu_streams, int(t, 1, COUNT_MAX))
+        }),
+        fixed("memory.weight-streaming.qwen4-expert-routing", |s, t| {
+            assign!(s.memory.weight_streaming.qwen4_expert_routing, qwen4_expert_routing(t))
         }),
         optional("memory.host-layers.compute", |s, t| {
             assign!(s.memory.host_layers.compute, auto_or(t, host_layer_compute))

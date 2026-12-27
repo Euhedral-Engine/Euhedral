@@ -121,6 +121,24 @@ impl MemoryAccount {
         self.admit_consumers(plan.consumers(), None, plan.device.free)
     }
 
+    /// Admits a Flash plan and additional startup-owned resources in the same reservation.
+    /// The caller checks these charges against the plan's available host and device capacity.
+    pub fn admit_flash_with(&self, plan: &FlashPlan, device: u64, host: u64) -> Result<PlanReservation, PlanError> {
+        let mut consumers = plan.consumers();
+        for consumer in &mut consumers {
+            let extra = match (consumer.consumer, consumer.host) {
+                (Consumer::Scratch, false) => device,
+                (Consumer::HostWeights, true) => host,
+                _ => 0,
+            };
+            consumer.bytes = consumer
+                .bytes
+                .checked_add(extra)
+                .ok_or_else(|| PlanError::Unsupported("Flash startup memory charge overflows".into()))?;
+        }
+        self.admit_consumers(consumers, None, plan.device.free)
+    }
+
     fn admit_consumers(
         &self,
         consumers: Vec<ConsumerBytes>,
