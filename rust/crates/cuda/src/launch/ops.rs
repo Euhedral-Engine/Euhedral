@@ -35,6 +35,7 @@ use crate::launch::elementwise::{
     plan_rms_norm_unit_offset_sliced, plan_selected_token, plan_swiglu,
 };
 use crate::launch::embedding::{EmbedShape, plan_embed_bf16, plan_embed_q3, plan_embed_q3_p2e2};
+use crate::launch::flash_kernels::Qwen4Kernel;
 use crate::launch::gdn::{
     ConvolutionShape, GatedRmsNormShape, ProjectControlShape, RecurrenceShape, plan_convolution, plan_gated_rms_norm,
     plan_project_control, plan_recurrence,
@@ -427,6 +428,19 @@ where
             shared_bytes,
         };
         let target = self.table.architecture_target();
+        let (kernel, geometry) = if kernel == Qwen4Kernel::LinearTcRows.index()
+            && !self.modes.exact_numerics
+            && !self.began_row_exact
+            && let Some(shared) = shared_bf16_geometry(geometry, words, sizes)
+            && self
+                .table
+                .resolved(crate::kernel!("euhedral_q4_linear_tc_rows_shared_bf16"))
+                .is_some_and(super::load::Resolved::is_sm120)
+        {
+            (Qwen4Kernel::LinearTcRowsShared.index(), shared)
+        } else {
+            (kernel, geometry)
+        };
         self.planned("euhedral_cuda_qwen4_launch", |sink| {
             plan_qwen4_launch(kernel, geometry, words, sizes, target, &mut |launch| sink(launch))
         })
@@ -1556,6 +1570,32 @@ where
         // SAFETY: the caller keeps the arena alive and unread until the copy has retired.
         unsafe { self.download(whole, offset, source, bytes, ARENA) }
     }
+}
+
+/// Adjusts the CTA shape for the wide Flash projections qualified on SM120.
+fn shared_bf16_geometry(geometry: Geometry, words: &[u64], sizes: &[u8]) -> Option<Geometry> {
+    let &[input, weights, output, 7936, k, n] = words else {
+        return None;
+    };
+    if !matches!((k, n), (2048, 8192) | (2048, 4096) | (4096, 2048))
+        || sizes != [8, 8, 8, 4, 4, 4]
+        || geometry.block != [128, 1, 1]
+        || geometry.grid != [(n / 32) as u32, 124, 1]
+        || geometry.shared_bytes != 0
+        || input == 0
+        || weights == 0
+        || output == 0
+        || !input.is_multiple_of(16)
+        || !weights.is_multiple_of(16)
+        || !output.is_multiple_of(4)
+    {
+        return None;
+    }
+    Some(Geometry {
+        grid: [(n / 64) as u32, 124, 1],
+        block: [256, 1, 1],
+        shared_bytes: 0,
+    })
 }
 
 #[cfg(test)]
