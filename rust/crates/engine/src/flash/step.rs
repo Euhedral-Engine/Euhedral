@@ -9,7 +9,7 @@
 //! the last node, whose marker covers the quantum's device work) of the quantum before it ([`dependencies`]). The
 //! host roots of the n-gram embedding touch only the quantum's own state and need no such edge.
 //!
-//! The step is not captured into a CUDA graph. It has host stages (the
+//! Resident GDN layers can replay individually. The full step stays a stage graph. It has host stages (the
 //! expert fetches, the plan that reads the route's copy), a device-completion edge, kernel arguments the host
 //! decides from the route (an expert's pair range, the finish's pair count) and the position as a kernel argument in
 //! the sparse attention, so no one body holds for every quantum of a key.
@@ -30,6 +30,7 @@ use thiserror::Error;
 use crate::runtime::{Drains, GraphSeat};
 
 use super::FlashError;
+use super::assembly::StaticStages;
 use super::plan::{DensePlan, NodeKind};
 use crate::flash::quantum::FlashQuantum;
 use crate::quantum::{Dependency, Predecessor, Started, external_edges, no_slot_readers};
@@ -390,10 +391,10 @@ impl FlashStep {
         config: &FlashConfig,
         seat: &GraphSeat,
         home: LaneId,
-        source: &dyn NodeStages,
+        source: &StaticStages<'_>,
         retire: impl Fn(FlashQuantum, QuantumOutcome) + Send + Sync + 'static,
     ) -> Result<(), StepError> {
-        let plan = DensePlan::with_device_routing(config)?;
+        let plan = DensePlan::with_device_routing(config, source.replay)?;
         self.static_route = Some(Self::build_graph(&plan, 1, seat, home, source, Arc::new(retire))?);
         Ok(())
     }

@@ -26,7 +26,7 @@ use euhedral_graph::{LaneId, Marker, QuantumOutcome};
 use euhedral_inference_cuda::{DeviceBuffer, PooledPinned, SubmitMode};
 
 use super::FlashError;
-use super::assembly::{Blueprint, Ingredients, ngram_ids, sequence_spec};
+use super::assembly::{Blueprint, Ingredients, StaticStages, ngram_ids, sequence_spec};
 use super::generate::{FlashOwner, Limits, Message, Retired, Score, Step, Stepper};
 use super::moe::block::{MoeBlock, MoeStaging};
 use super::moe::routing::DescriptorLayout;
@@ -34,6 +34,7 @@ use super::moe::source::ExpertSource;
 use super::ple::PleRows;
 use super::prefix::{Checkpoint, Choices, Progress, Repaired, Settled, Verified};
 use super::quantum::{FlashQuantum, Scoring};
+use super::replay::{Layers, Recordings};
 use super::startup::FlashModel;
 use super::step::{Buckets, FlashStep};
 use crate::frames::{Kind, transition};
@@ -186,6 +187,7 @@ impl Debug for VerificationSeat {
 pub struct DeviceStepper {
     core: Arc<Core>,
     step: FlashStep,
+    recordings: Option<Arc<Recordings>>,
     static_route: Option<super::static_bank::BankView>,
     qwen4: bool,
     state: SequenceState,
@@ -327,9 +329,19 @@ impl DeviceStepper {
             retiring.post_from_frame(Message::Retired(retired(&quantum, &outcome)));
         })
         .map_err(refuse("the step"))?;
-        if static_route.is_some() {
+        let mut recordings = None;
+        if let Some(bank) = static_route {
+            let replay = model
+                .static_bank_plan()
+                .filter(|_| verification.is_none())
+                .map_or_else(Layers::default, |plan| plan.replay);
+            recordings = Recordings::new(replay, &core.gpu, bank, &workspace);
+            let source = StaticStages {
+                stages: &stages,
+                replay,
+            };
             let retiring = Arc::clone(address);
-            step.install_static_route(config, &seat, LaneId(0), &stages, move |quantum, outcome| {
+            step.install_static_route(config, &seat, LaneId(0), &source, move |quantum, outcome| {
                 retiring.post_from_frame(Message::Retired(retired(&quantum, &outcome)));
             })
             .map_err(refuse("the device routing graph"))?;
@@ -370,6 +382,7 @@ impl DeviceStepper {
         let stepper = Self {
             core,
             step,
+            recordings,
             static_route,
             qwen4: config.qwen4_moe.is_some(),
             state,
@@ -479,6 +492,9 @@ impl DeviceStepper {
                 prepared = Some(quantum);
                 let quantum = prepared.as_mut().ok_or("missing prepared Flash quantum")?;
                 quantum.static_route = static_route;
+                if static_route.is_some() {
+                    quantum.replay = self.recordings.as_ref().map(Recordings::begin);
+                }
                 quantum.bank_prefill = bank_prefill;
                 quantum.prompt_arithmetic =
                     super::quantum::PromptArithmetic::for_step(qwen4, step.prefill, rows, verifies);

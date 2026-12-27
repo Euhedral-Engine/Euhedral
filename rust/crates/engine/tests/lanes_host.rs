@@ -25,6 +25,7 @@ use euhedral_gpu::{
     Args, CompileOptions, Enqueue, GraphHold, LaneEnqueue, Launch, Module, Ran, SharedGraphCache, StreamOptions,
     open_shared_lanes,
 };
+use euhedral_graph::testing::StepClock;
 use euhedral_graph::{
     Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneId, QuantumOutcome, Stage, StageCx, StageError,
     StageGraph, StageGraphSpec, StageSpec, Submitted,
@@ -728,4 +729,243 @@ fn a_panicking_graph_body_leaves_its_hold_in_the_store() {
     assert_eq!(Arc::strong_count(&kept), 2, "the quantum's drop releases it");
     drop(launches);
     assert_eq!(Arc::strong_count(&kept), 1);
+}
+
+/// Each execution increments the same state word. A fallback that executed twice would be observable.
+struct Recurrent {
+    kernel: FakeKernel,
+    state: u64,
+    kept: Arc<()>,
+}
+
+impl Launches<FakeGpu> for Recurrent {
+    fn launch<E: Enqueue<Kernel = FakeKernel>>(&mut self, enq: &mut E) -> Result<(), StageError> {
+        enq.keep(Box::new(Arc::clone(&self.kept)));
+        combine(enq, &self.kernel, [self.state; 3], 2)
+    }
+}
+
+#[test]
+fn a_refused_recording_applies_the_recurrence_once_and_next_records_the_same_key() {
+    for before in [true, false] {
+        let gpu = gpu();
+        let lanes = open_shared_lanes(&gpu, &[("home", StreamOptions::default())]).unwrap();
+        let lane = lanes.pool.lane(LaneId(0)).unwrap();
+        let site = Site {
+            gpu: &*gpu,
+            lane: &**lane,
+            waits: &[],
+        };
+        let cache = SharedGraphCache::<FakeGpu, usize>::with_capacity(1);
+        cache.set_replay_as_recorded(true);
+        let mut body = Recurrent {
+            kernel: kernel(&gpu),
+            state: gpu.alloc(4),
+            kept: Arc::new(()),
+        };
+        for (index, expected) in [Ran::Direct, Ran::Direct, Ran::Recorded, Ran::Replayed]
+            .into_iter()
+            .enumerate()
+        {
+            if index == 1 {
+                if before {
+                    gpu.fail_next_recording_before_the_body()
+                } else {
+                    gpu.fail_next_recording()
+                }
+            }
+            let hold = OnceLock::new();
+            assert_eq!(run_held(&site, &cache, 0, &mut body, &hold).unwrap().0, expected);
+            assert!(!hold.get().unwrap().is_empty());
+            gpu.run_until_idle();
+            assert_eq!(word(&gpu, body.state), index as u32 + 1);
+        }
+        assert_eq!(cache.stats().failed_records, 1);
+    }
+}
+
+#[test]
+fn busy_replay_can_retry_but_a_rejected_wait_cannot_rerun_the_recurrence() {
+    let gpu = gpu();
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[(
+            "home",
+            StreamOptions {
+                markers: 2,
+                ..Default::default()
+            },
+        )],
+    )
+    .unwrap();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let site = Site {
+        gpu: &*gpu,
+        lane: &**lane,
+        waits: &[],
+    };
+    let cache = SharedGraphCache::<FakeGpu, usize>::with_capacity(1);
+    cache.set_replay_as_recorded(true);
+    let mut body = Recurrent {
+        kernel: kernel(&gpu),
+        state: gpu.alloc(4),
+        kept: Arc::new(()),
+    };
+    for expected in [Ran::Direct, Ran::Recorded] {
+        let hold = OnceLock::new();
+        assert_eq!(run_held(&site, &cache, 0, &mut body, &hold).unwrap().0, expected);
+        gpu.run_until_idle();
+    }
+    let marker = submit_on(&**lane, [], &nothing(), |_| Ok(())).unwrap();
+    submit_on(&**lane, [], &nothing(), |_| Ok(())).unwrap();
+    let hold = OnceLock::new();
+    assert!(matches!(
+        run_held(&site, &cache, 0, &mut body, &hold),
+        Err(StageError::Retry)
+    ));
+    assert!(hold.get().is_none());
+    gpu.run_until_idle();
+    assert_eq!(run_held(&site, &cache, 0, &mut body, &hold).unwrap().0, Ran::Replayed);
+    gpu.run_until_idle();
+    assert_eq!(word(&gpu, body.state), 3);
+
+    let mut unknown = marker;
+    unknown.value = u64::MAX;
+    let invalid = Site {
+        waits: &[unknown],
+        ..site
+    };
+    let failed = OnceLock::new();
+    assert!(matches!(
+        run_held(&invalid, &cache, 0, &mut body, &failed),
+        Err(StageError::Fatal(_))
+    ));
+    assert!(failed.get().is_some());
+    gpu.run_until_idle();
+    assert_eq!(word(&gpu, body.state), 3);
+    assert_eq!(cache.stats().replays, 1);
+}
+
+/// A recorded layer and its successor share one home lane. A cancel after the layer's submission
+/// must retain the replay, even if the cache drops the instance before the device executes it.
+struct RecordedLayer {
+    gpu: Arc<FakeGpu>,
+    cache: Arc<SharedGraphCache<FakeGpu, usize>>,
+    state: u64,
+    kernel: FakeKernel,
+    kept: Arc<()>,
+}
+
+impl Stage<OnceLock<GraphHold>, FakeQueue> for RecordedLayer {
+    fn run(&self, hold: &OnceLock<GraphHold>, cx: &StageCx<'_, FakeQueue>) -> Result<Submitted, StageError> {
+        let lane = cx.lane_handle().unwrap();
+        let site = Site {
+            gpu: &*self.gpu,
+            lane: &**lane,
+            waits: &[],
+        };
+        let mut body = Recurrent {
+            kernel: self.kernel.clone(),
+            state: self.state,
+            kept: Arc::clone(&self.kept),
+        };
+        let (ran, marker) = run_held(&site, &self.cache, 0, &mut body, hold)?;
+        assert_eq!(ran, Ran::Replayed);
+        Ok(Submitted::marker(marker))
+    }
+}
+
+#[test]
+fn cancellation_retires_the_recorded_layer_before_releasing_its_buffers() {
+    let gpu = gpu();
+    let lanes = open_shared_lanes(&gpu, &[("home", StreamOptions::default())]).unwrap();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let cache = Arc::new(SharedGraphCache::<FakeGpu, usize>::with_capacity(1));
+    cache.set_replay_as_recorded(true);
+    let kept = Arc::new(());
+    let state = gpu.alloc(4);
+    let kernel = kernel(&gpu);
+    for expected in [Ran::Direct, Ran::Recorded] {
+        let site = Site {
+            gpu: &*gpu,
+            lane: &**lane,
+            waits: &[],
+        };
+        let mut body = Recurrent {
+            kernel: kernel.clone(),
+            state,
+            kept: Arc::clone(&kept),
+        };
+        let hold = OnceLock::new();
+        assert_eq!(run_held(&site, &cache, 0, &mut body, &hold).unwrap().0, expected);
+        gpu.run_until_idle();
+    }
+    let stage = Arc::new(RecordedLayer {
+        gpu: Arc::clone(&gpu),
+        cache: Arc::clone(&cache),
+        state,
+        kernel,
+        kept: Arc::clone(&kept),
+    });
+    let mut spec = StageGraphSpec::new();
+    let first = spec.stage(StageSpec {
+        name: "recorded",
+        lanes: vec![LaneId(0)],
+    });
+    let next = spec.stage(StageSpec {
+        name: "unreached",
+        lanes: vec![LaneId(0)],
+    });
+    spec.edge(first, next, EdgeKind::Submission).unwrap();
+    let retired = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&retired);
+    let graph = StageGraph::new_unattached(
+        spec,
+        vec![stage.clone(), stage],
+        GraphRuntime {
+            lanes: Arc::clone(&lanes.pool),
+            clock: Clock::stepped(StepClock::new()),
+            retries: Arc::default(),
+            retry_backstop: DEFAULT_RETRY_BACKSTOP,
+        },
+        move |hold: OnceLock<GraphHold>, outcome| {
+            assert!(matches!(outcome, QuantumOutcome::Killed));
+            assert!(!hold.get().unwrap().is_empty());
+            observed.store(true, Ordering::Release);
+        },
+    )
+    .unwrap();
+    let source = graph.source().unwrap();
+    let queue = MpmcQueue::<FrameBox>::bounded(32);
+    let frames = queue.consumer();
+    Arc::clone(&source).add_downstream(Arc::new(Collect(queue.producer())));
+    let cancel = Arc::new(AtomicBool::new(false));
+    drop(
+        graph
+            .start_with_kill_switch(OnceLock::new(), [], None, Arc::clone(&cancel))
+            .unwrap(),
+    );
+    let take = || refill(&*source).or_else(|| frames.poll());
+    run_frame(take().expect("the layer is ready"));
+    assert_eq!(cache.stats().replays, 1);
+    cancel.store(true, Ordering::Release);
+    cache.retain(|_| false);
+    while let Some(frame) = take() {
+        run_frame(frame);
+    }
+    assert!(!retired.load(Ordering::Acquire));
+    assert_eq!(word(&gpu, state), 2);
+    assert_eq!(Arc::strong_count(&kept), 3);
+    // The graph can arm another notification as it settles its abandoned successor.
+    while gpu.run_until_idle() != 0 {
+        while let Some(frame) = take() {
+            run_frame(frame);
+        }
+    }
+    assert!(
+        retired.load(Ordering::Acquire),
+        "canceled replay outlived the drained lane"
+    );
+    assert_eq!(word(&gpu, state), 3);
+    assert_eq!(Arc::strong_count(&kept), 2);
 }

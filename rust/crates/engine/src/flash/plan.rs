@@ -14,6 +14,7 @@ use euhedral_inference_edrl::FlashConfig;
 
 use super::FlashError;
 use super::ple::PARTS;
+use super::replay::Layers;
 
 /// The most nodes a plan may have: the stages a RustEE graph holds, whose ids are 16 bits. This limit is RustEE's, not
 /// the engine's, and goes once RustEE lifts it.
@@ -132,7 +133,7 @@ enum ExpertDispatch {
 enum MoePlan {
     Dense,
     Host { width: u32, dispatch: ExpertDispatch },
-    Device,
+    Device(Layers),
 }
 
 impl DensePlan {
@@ -207,8 +208,8 @@ impl DensePlan {
         )
     }
 
-    pub(super) fn with_device_routing(config: &FlashConfig) -> Result<Self, FlashError> {
-        Self::build(config, MoePlan::Device)
+    pub(super) fn with_device_routing(config: &FlashConfig, replay: Layers) -> Result<Self, FlashError> {
+        Self::build(config, MoePlan::Device(replay))
     }
 
     fn build(config: &FlashConfig, routing: MoePlan) -> Result<Self, FlashError> {
@@ -244,7 +245,7 @@ impl DensePlan {
                         ExpertDispatch::Grouped => 2,
                     }
             }
-            MoePlan::Device => 1,
+            MoePlan::Device(_) => 1,
         };
         let ple = if ple_layer.is_some() { PARTS as u64 + 2 } else { 0 };
         let count = (layers as u64).saturating_mul(2 + moe).saturating_add(3 + ple);
@@ -273,10 +274,14 @@ impl DensePlan {
             }
             nodes.push(Node::new(NodeKind::Block(layer), vec![last]));
             last = nodes.len() - 1;
+            // The static stage for this block also submits its experts and end injection.
+            if matches!(routing, MoePlan::Device(replay) if replay.contains(layer)) {
+                continue;
+            }
             last = match routing {
                 MoePlan::Dense => last,
                 MoePlan::Host { width, dispatch } => Self::push_moe(&mut nodes, layer, last, width, dispatch),
-                MoePlan::Device => {
+                MoePlan::Device(_) => {
                     nodes.push(Node::new(NodeKind::MoeDeviceRoute(layer), vec![last]));
                     nodes.len() - 1
                 }

@@ -35,6 +35,7 @@ use super::moe::stages::{MoeDeviceSubmission, MoeFinish, MoePack, MoePlan, MoeRo
 use super::plan::NodeKind;
 use super::ple::{NgramIds, NgramRows, PARTS, PleApply, PleGatherStage, PleIdsStage, PleShape, PleWeights};
 use super::qsa::{QsaBody, QsaShape, QsaWeights};
+use super::replay::{Layers, ResidentLayer};
 use super::startup::PaddedDown;
 use super::step::{Buckets, NodeStages};
 use crate::flash::quantum::FlashQuantum;
@@ -444,6 +445,31 @@ impl FlashStages {
             .find(|(rows, _)| *rows == bucket)
             .and_then(|(_, layers)| layers.get(layer))
             .ok_or_else(|| FlashError::refused(OP, format!("no MoE block for layer {layer} at {bucket} rows")))
+    }
+}
+
+/// Only the device decode graph replaces a GDN block and its two successors with one submission.
+pub(super) struct StaticStages<'a> {
+    pub stages: &'a FlashStages,
+    pub replay: Layers,
+}
+
+impl NodeStages for StaticStages<'_> {
+    fn stage(&self, bucket: u32, kind: NodeKind) -> Result<Arc<dyn Stage<FlashQuantum>>, FlashError> {
+        if let NodeKind::Block(layer) = kind
+            && self.replay.contains(layer)
+        {
+            if bucket != 1 {
+                return Err(FlashError::refused(OP, "resident decode requires the one-row bucket"));
+            }
+            return Ok(Arc::new(ResidentLayer {
+                index: layer,
+                block: Arc::clone(&self.stages.blocks[layer]),
+                experts: MoeDeviceSubmission::new(self.stages.moe(bucket, layer)?),
+                end: Arc::clone(&self.stages.ends[layer]),
+            }));
+        }
+        self.stages.stage(bucket, kind)
     }
 }
 

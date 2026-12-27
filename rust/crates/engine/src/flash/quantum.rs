@@ -18,6 +18,7 @@ use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
 use super::moe::block::MoeBlock;
 use super::ple::PleRows;
 use super::prefix::Checkpoint;
+use super::replay::Run;
 use crate::generation::CancelHandle;
 use crate::quantum::{PrepareError, encode_input_record};
 use crate::stages::sampling::{RowReadback, Selection};
@@ -142,7 +143,8 @@ pub struct FlashQuantum {
     pub(super) bank_prefill: Option<super::static_bank::BankView>,
     id: u64,
     pub(crate) rows: usize,
-    workspace: Arc<Workspace>,
+    pub(super) replay: Option<Run>,
+    pub(super) workspace: Arc<Workspace>,
     mode: SubmitMode,
     checkpoint: Option<Arc<Checkpoint>>,
     lanes: LaneTable,
@@ -211,6 +213,7 @@ impl FlashQuantum {
         Ok(Self {
             prompt_arithmetic: PromptArithmetic::Ordinary,
             static_route: None,
+            replay: None,
             bank_prefill: None,
             id: next_quantum_id(),
             rows,
