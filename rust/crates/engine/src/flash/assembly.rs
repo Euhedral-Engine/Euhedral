@@ -466,7 +466,7 @@ impl NodeStages for FlashStages {
             NodeKind::FinalMix => Arc::clone(&self.final_mix) as Arc<dyn Stage<FlashQuantum>>,
             NodeKind::Head => Arc::clone(&self.head) as Arc<dyn Stage<FlashQuantum>>,
             NodeKind::MoeRoute(layer) => Arc::new(MoeRoute::new(Arc::clone(self.moe(bucket, layer)?))),
-            NodeKind::MoeDeviceSubmission(layer) => {
+            NodeKind::MoeDeviceRoute(layer) => {
                 if bucket != 1 {
                     return Err(FlashError::refused(
                         OP,

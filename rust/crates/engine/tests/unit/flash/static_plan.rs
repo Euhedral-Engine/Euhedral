@@ -8,7 +8,7 @@ fn the_device_graph_submits_resident_experts_between_the_block_and_injection() {
     for layer in 0..config.text.num_layers as usize {
         let at = |kind| plan.index_of(kind).expect("graph stage");
         let block = at(NodeKind::Block(layer));
-        let experts = at(NodeKind::MoeDeviceSubmission(layer));
+        let experts = at(NodeKind::MoeDeviceRoute(layer));
         assert_eq!(plan.nodes()[experts].after, [block]);
         assert!(plan.nodes()[experts].completed.is_empty());
         assert_eq!(plan.nodes()[at(NodeKind::End(layer))].after, [experts]);

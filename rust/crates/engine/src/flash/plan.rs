@@ -41,7 +41,7 @@ pub enum NodeKind {
     /// The router of layer `n`'s MoE block, and the copy of its choice to the host.
     MoeRoute(usize),
     /// Submits the resident routed and shared experts and their ordered finish.
-    MoeDeviceSubmission(usize),
+    MoeDeviceRoute(usize),
     /// The shared expert of layer `n`.
     MoeShared(usize),
     /// The grouping of layer `n`'s pairs by expert and the copy of the description to the device (host work, then a copy).
@@ -82,7 +82,7 @@ impl NodeKind {
             NodeKind::FinalMix => "flash final mix",
             NodeKind::Head => "flash head",
             NodeKind::MoeRoute(_) => "flash moe route",
-            NodeKind::MoeDeviceSubmission(_) => "flash moe device submission",
+            NodeKind::MoeDeviceRoute(_) => "flash moe device route",
             NodeKind::MoeShared(_) => "flash moe shared",
             NodeKind::MoePlan(_) => "flash moe plan",
             NodeKind::MoeFetchAll(_) => "flash moe fetch ready",
@@ -266,7 +266,7 @@ impl DensePlan {
                 MoePlan::Dense => last,
                 MoePlan::Host { width, dispatch } => Self::push_moe(&mut nodes, layer, last, width, dispatch),
                 MoePlan::Device => {
-                    nodes.push(Node::new(NodeKind::MoeDeviceSubmission(layer), vec![last]));
+                    nodes.push(Node::new(NodeKind::MoeDeviceRoute(layer), vec![last]));
                     nodes.len() - 1
                 }
             };
