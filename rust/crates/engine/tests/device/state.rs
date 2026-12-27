@@ -143,8 +143,8 @@ fn a_reservation_allocates_pages_and_a_table_that_names_them() {
     }
     assert!(released.is_empty(), "the first table replaces nothing");
     assert_eq!(retained.staging.len(), 2);
-    // The lane has run the upload (the run waited for it), so the staging may go back to the pool.
-    retained.staging.clear();
+    // The run confirmed the first upload. Its source and its hold on the destination can both go.
+    drop(retained);
 
     // Frontiers: the writes were queued, then the quantum retired.
     cache.appended(300).unwrap();
@@ -184,7 +184,7 @@ fn a_reservation_allocates_pages_and_a_table_that_names_them() {
         cache.value_table(0).unwrap().get(),
         cache.key_table(0).unwrap().get() + 4 * 8
     );
-    retained.staging.clear();
+    drop(retained);
     // The outgrown tables are freed in stream order on a lane.
     let (freed, _) = run(&lane, |ops| {
         let mut freed = 0;
@@ -413,19 +413,19 @@ fn primed_staging_means_a_reservation_allocates_nothing() {
     cache.prime_staging(&pool, 2).unwrap();
     let primed = pool.allocated_bytes();
     assert!(primed > 0);
-    // Reserve page by page up to the planned rows, so the table doubles through every size it can have.
-    let mut retained = KvRetained::default();
-    run(&lane, |ops| {
-        for page in 0..32u64 {
-            cache.reserve(ops, &pool, page * 256, 256, &mut retained)?;
-            cache.appended(256)?;
-            // The caller retires the staging behind the lane's marker; here the sets in flight are the two primed.
-            if retained.staging.len() >= 4 {
-                retained.staging.clear();
+    // Queue two reservations for the two primed loan sets. Both sets stay held until the run confirms their uploads.
+    for first in (0..32u64).step_by(2) {
+        let mut retained = KvRetained::default();
+        run(&lane, |ops| {
+            for page in first..first + 2 {
+                cache.reserve(ops, &pool, page * 256, 256, &mut retained)?;
+                cache.appended(256)?;
             }
-        }
-        Ok::<(), KvError>(())
-    });
+            Ok::<(), KvError>(())
+        });
+        assert_eq!(retained.staging.len(), 4);
+        drop(retained);
+    }
     assert_eq!(pool.allocated_bytes(), primed, "no reservation allocated pinned memory");
     assert_eq!(cache.reserved(), 8192);
 }

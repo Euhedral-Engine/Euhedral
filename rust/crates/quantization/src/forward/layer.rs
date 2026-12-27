@@ -83,11 +83,11 @@ impl Debug for Slot {
 }
 
 impl Slot {
-    /// Publishes the attention rows the finished work appended and drops the staging its table uploads read: as
+    /// Publishes the attention rows the finished work appended and drops the table upload holds: as
     /// [`LayerForward::retire`], for one slot.
     pub fn retire(&mut self) {
         self.cache.commit_submitted();
-        self.retained.staging.clear();
+        self.retained = KvRetained::default();
     }
 }
 
