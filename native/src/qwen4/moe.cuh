@@ -7,6 +7,7 @@
 //   p = softmax(float(logits)), the k largest p (descending; equal values: the LOWER expert first, a deterministic
 //   rule where torch.topk's tie order is unspecified), renormalized by their sum in FP32 and rounded to BF16.
 // ids[r][t] is the t-th expert of row r and weights[r][t] its BF16 weight bits.
+// A row with no valid softmax denominator publishes invalid IDs (-1) and zero weights.
 //   grid rows, block 256; experts <= 1024.
 extern "C" __global__ __launch_bounds__(256) void euhedral_q4_router_bf16(
         const unsigned short* __restrict__ logits, int* __restrict__ ids, unsigned short* __restrict__ weights,
@@ -18,7 +19,7 @@ extern "C" __global__ __launch_bounds__(256) void euhedral_q4_router_bf16(
     const unsigned int row = blockIdx.x;
     if (row >= rows || experts > 1024u) return;
     const unsigned short* in = logits + (unsigned long long)row * experts;
-    float maximum = -3.0e38f;
+    float maximum = -__int_as_float(0x7f800000);
     for (unsigned int i = threadIdx.x; i < experts; i += blockDim.x) maximum = fmaxf(maximum, q4::bf(in[i]));
     // Block maximum through the warp tree and the scratch.
     for (int offset = 16; offset > 0; offset >>= 1) maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
@@ -34,6 +35,14 @@ extern "C" __global__ __launch_bounds__(256) void euhedral_q4_router_bf16(
         sum += e;
     }
     sum = q4::block_sum(sum, scratch);
+    if (!isfinite(sum) || sum <= 0.0f) {
+        const unsigned long long base = (unsigned long long)row * k;
+        for (unsigned int t = threadIdx.x; t < k; t += blockDim.x) {
+            ids[base + t] = -1;
+            weights[base + t] = 0;
+        }
+        return;
+    }
     for (unsigned int i = threadIdx.x; i < experts; i += blockDim.x) probability[i] = probability[i] / sum;
     __syncthreads();
     float selected[16];

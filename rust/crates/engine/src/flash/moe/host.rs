@@ -49,7 +49,7 @@ pub enum MoeWork {
         records: [DevicePtr; 8],
         mask: u8,
     },
-    /// The copy of the whole description to the device.
+    /// Uploads the description, excluding the slot table reserved for status on resident prefill.
     Description,
     CalibratedD2Groups {
         records: [DevicePtr; 16],
@@ -59,6 +59,10 @@ pub enum MoeWork {
 
 /// What the plan, fetch and expert stages read of the quantum they run for.
 pub trait MoeHost: Send + Sync {
+    /// Whether the published bank supplies every expert in this prefill.
+    fn resident_prefill(&self) -> bool {
+        false
+    }
     /// Whether this work is an explicitly admitted verifier quantum.
     fn verifies(&self) -> bool;
     /// The experts the quantum's current block names and the leases of those that arrived.
@@ -191,19 +195,29 @@ impl Launch<FlashQuantum> for Queued<'_> {
                 }
                 queue_all(&ops, kernels)
             }
-            MoeWork::Description => Op::Upload {
-                destination: self.layer.descriptor(),
-                source: descriptor,
-                offset: 0,
-                bytes: layout.bytes(),
+            MoeWork::Description => {
+                let offset = if quantum.resident_prefill() {
+                    layout.items_offset()
+                } else {
+                    0
+                };
+                Op::Upload {
+                    destination: self.layer.descriptor().offset(offset as u64),
+                    source: descriptor,
+                    offset,
+                    bytes: layout.bytes() - offset,
+                }
+                .queue(kernels)
             }
-            .queue(kernels),
         }
         .map_err(fatal)
     }
 }
 
 impl MoeHost for FlashQuantum {
+    fn resident_prefill(&self) -> bool {
+        self.bank_prefill.is_some()
+    }
     fn verifies(&self) -> bool {
         FlashQuantum::verifies(self)
     }

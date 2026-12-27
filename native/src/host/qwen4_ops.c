@@ -60,6 +60,12 @@ static const char* const kernels[] = {
     "euhedral_q4_indexed_gate_up",
     "euhedral_q4_indexed_mma_gate_up",
     "euhedral_q4_linear_tc_rows_shared_bf16",
+    "euhedral_q4_bank_check",
+    "euhedral_q4_bank_gate_mma",
+    "euhedral_q4_bank_gate_scalar",
+    "euhedral_q4_bank_pack_down",
+    "euhedral_q4_bank_down_mma",
+    "euhedral_q4_bank_down_scalar",
 };
 
 #define KERNEL_COUNT ((int)(sizeof(kernels) / sizeof(kernels[0])))

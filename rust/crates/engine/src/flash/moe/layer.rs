@@ -16,6 +16,7 @@ use crate::flash::FlashError;
 use crate::flash::load::FixedLinear;
 use crate::flash::ops::{Bf16Rows, linear_bf16_for_rows};
 use crate::flash::static_bank::BankView;
+use crate::flash::step::{MAX_INDEXED_PREFILL_CHUNK_TOKENS, MIDDLE_BUCKET};
 use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes};
@@ -775,5 +776,147 @@ impl MoeLayer {
             Op::Launch(project(K::IndirectDown, s.experts, 512, down)),
             Op::Launch(ops::expert_weight(pairs, s.experts, 8, g)?),
         ])
+    }
+}
+
+impl MoeLayer {
+    /// Validates resident addresses before either projection, then weights and combines the compact pairs once.
+    pub(super) fn bank_ops(
+        &self,
+        bank: BankView,
+        plan: &super::block::BlockPlan,
+        rows: u32,
+    ) -> Result<OpList<'static>, FlashError> {
+        use crate::flash::static_bank::{
+            ADDRESS_BYTES, EXPERTS, LAYERS, RECORD_BYTES, RECORDS, STATUS_BYTES, UPLOAD_BYTES,
+        };
+        use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel as K;
+        use euhedral_inference_cuda::shapes::KernelArguments as Args;
+
+        let Some(calibrated) = self.shape.calibrated else {
+            return Err(FlashError::refused(LAYER, "no calibrated layout"));
+        };
+        let geometry = self.shape.geometry;
+        let layout = self.shape.layout;
+        let scratch = &self.scratch;
+        let pairs = plan.pairs();
+        let (mma, short) = super::bank::split(plan);
+        let total = mma + short;
+        if !self.device.supports_native()
+            || geometry.hidden() != 2048
+            || geometry.inter() != 512
+            || geometry.gate_up_offset() != 0
+            || geometry.down_offset() != 1179904
+            || self.index() as usize >= LAYERS
+            || layout.experts() != 256
+            || layout.top_k() != 8
+            || layout.items_offset() < STATUS_BYTES
+            || rows <= MIDDLE_BUCKET
+            || rows != plan.rows()
+            || rows > layout.max_rows()
+            || u64::from(layout.max_rows()) > MAX_INDEXED_PREFILL_CHUNK_TOKENS
+            || pairs > rows * 8
+            || total as usize > (layout.pairs_offset() - layout.items_offset()) / 16
+            || (pairs == 0) != (total == 0)
+            || calibrated.scratch_per_pair != 2176
+            || bank.arena == 0
+            || !bank.arena.is_multiple_of(256)
+            || bank.arena.checked_add(RECORD_BYTES * RECORDS as u64).is_none()
+            || bank
+                .table
+                .get()
+                .checked_add((UPLOAD_BYTES + STATUS_BYTES) as u64)
+                .is_none()
+            || [
+                scratch.calibrated,
+                scratch.gathered,
+                scratch.experts,
+                scratch.descriptor,
+                bank.table,
+            ]
+            .iter()
+            .any(|p| p.is_null() || !p.get().is_multiple_of(16))
+        {
+            return Err(FlashError::refused(
+                LAYER,
+                format!(
+                    "incompatible resident expert bank at layer {} with {rows} rows, {} planned, {} maximum, {pairs} pairs and {total} tiles",
+                    self.index(),
+                    plan.rows(),
+                    layout.max_rows()
+                ),
+            ));
+        }
+        let addresses = bank.table.offset(u64::from(self.index()) * EXPERTS as u64 * 8);
+        let status = bank.table.offset(UPLOAD_BYTES as u64 + 4 * u64::from(self.index()));
+        let tiles = scratch.descriptor.offset(layout.items_offset() as u64);
+        let pair_rows = scratch.descriptor.offset(layout.pairs_offset() as u64);
+        let [gate, down] = calibrated.scale_bits.map(f32::from_bits);
+        let mut list = OpList::new();
+        list.push(Op::Launch(
+            K::BankCheck.launch(
+                [1, 1, 1],
+                [256, 1, 1],
+                Args::new()
+                    .pointer(addresses)
+                    .pointer(bank.table.offset(ADDRESS_BYTES as u64))
+                    .int64(bank.arena)
+                    .int32(self.index())
+                    .pointer(tiles)
+                    .int32(mma)
+                    .int32(total)
+                    .int32(pairs)
+                    .pointer(status),
+            ),
+        ));
+        let finish = self.indexed_finish_ops(rows, pairs)?;
+        if pairs == 0 {
+            list.extend(finish);
+            return Ok(list);
+        }
+        let project = |kernel: K, scale: f32, n: u32, tensor: bool| {
+            let (width, count, depth, start) = if tensor { (32, mma, 1, 0) } else { (4, short, 8, mma) };
+            Op::Launch(
+                kernel.launch(
+                    [n / width, count, depth],
+                    [128, 1, 1],
+                    Args::new()
+                        .pointer(scratch.gathered)
+                        .pointer(scratch.calibrated)
+                        .pointer(addresses)
+                        .pointer(tiles.offset(16 * u64::from(start)))
+                        .pointer(scratch.experts)
+                        .pointer(pair_rows)
+                        .int32(rows)
+                        .float32(scale)
+                        .pointer(status),
+                ),
+            )
+        };
+        if mma != 0 {
+            list.push(project(K::BankGateMma, gate, 512, true));
+        }
+        if short != 0 {
+            list.push(project(K::BankGateScalar, gate, 512, false));
+        }
+        list.push(Op::Launch(
+            K::BankPackDown.launch(
+                [16, total, 1],
+                [128, 1, 1],
+                Args::new()
+                    .pointer(scratch.calibrated)
+                    .pointer(tiles)
+                    .float32(down)
+                    .pointer(status),
+            ),
+        ));
+        if mma != 0 {
+            list.push(project(K::BankDownMma, down, 2048, true));
+        }
+        if short != 0 {
+            list.push(project(K::BankDownScalar, down, 2048, false));
+        }
+        list.extend(finish);
+        Ok(list)
     }
 }

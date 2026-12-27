@@ -7,13 +7,14 @@
 
 use std::sync::Arc;
 
-use euhedral_graph::{Stage, StageCx, StageError, Submitted};
+use euhedral_graph::{Marker, Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::KernelOps;
 
 use super::host::{MoeHost, MoeWork};
 use super::layer::MoeLayer;
 use crate::flash::FlashError;
 use crate::flash::quantum::FlashQuantum;
+use crate::flash::static_bank::{LAYERS, STATUS_BYTES, UPLOAD_BYTES};
 use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::sequence::{Op, queue_all};
 
@@ -172,6 +173,12 @@ impl<Q: MoeHost> Stage<Q> for MoePlan {
             return Err(fatal(format!("layer {}: {error}", self.layer.index())));
         }
         routing.fill(&mut |word, value| quantum.put_word(word, value));
+        if quantum.resident_prefill()
+            && let Err(error) = super::bank::write_tiles(&routing, |word, value| quantum.put_word(word, value))
+        {
+            quantum.give_back(routing);
+            return Err(fatal(error));
+        }
         let published = plan.publish(&routing);
         quantum.give_back(routing);
         published.map_err(|error| fatal(format!("layer {}: {error}", self.layer.index())))?;
@@ -204,6 +211,33 @@ impl Launch<FlashQuantum> for MoeFinish {
     fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
         let plan = quantum.moe_block().plan();
+        if let Some(bank) = quantum.bank_prefill {
+            if !self.indexed
+                || quantum.static_route.is_some()
+                || quantum.verifies()
+                || kernels.exact_numerics()
+                || kernels.row_exact()
+            {
+                return Err(fatal("incompatible resident prefill launch"));
+            }
+            if quantum.stopped() {
+                return Ok(());
+            }
+            let ops = self.layer.bank_ops(bank, plan, rows).map_err(fatal)?;
+            queue_all(&ops, kernels).map_err(fatal)?;
+            // Ordered after the descriptor upload. Retire the status copy even on chunks that skip the head.
+            if self.layer.index() as usize + 1 == LAYERS {
+                Op::Readback {
+                    destination: quantum.moe_block().staging().descriptor(),
+                    offset: 0,
+                    source: bank.table.offset(UPLOAD_BYTES as u64),
+                    bytes: STATUS_BYTES,
+                }
+                .queue(kernels)
+                .map_err(fatal)?;
+            }
+            return Ok(());
+        }
         let ops = if self.indexed {
             if quantum.static_route.is_some() || quantum.verifies() || rows != plan.rows() {
                 return Err(fatal("incompatible indexed expert finish plan"));
@@ -243,7 +277,70 @@ impl Launch<FlashQuantum> for MoePack {
     }
 }
 
-eager!(MoeRoute, MoeDeviceRoute, MoeShared, MoeFinish, MoePack);
+/// The routed projection, shared projection and finish are one home-lane submission.
+pub(crate) struct MoeDeviceSubmission {
+    route: MoeDeviceRoute,
+    shared: MoeShared,
+    finish: MoeFinish,
+}
+
+impl MoeDeviceSubmission {
+    pub(crate) fn new(layer: &Arc<MoeLayer>) -> Self {
+        Self {
+            route: MoeDeviceRoute(Arc::clone(layer)),
+            shared: MoeShared::new(Arc::clone(layer)),
+            finish: MoeFinish::new(Arc::clone(layer)),
+        }
+    }
+
+    /// Each projection group and the finish share one submission. After a refusal only the accepted prefix can retire.
+    #[inline]
+    fn submit<Q: ?Sized>(
+        &self,
+        queue: &mut Q,
+        route: impl FnOnce(&MoeDeviceRoute, &mut Q) -> Result<(), StageError>,
+        shared: impl FnOnce(&MoeShared, &mut Q) -> Result<(), StageError>,
+        finish: impl FnOnce(&MoeFinish, &mut Q) -> Result<(), StageError>,
+    ) -> Result<(), StageError> {
+        route(&self.route, queue)?;
+        shared(&self.shared, queue)?;
+        finish(&self.finish, queue)
+    }
+}
+
+impl Launch<FlashQuantum> for MoeDeviceSubmission {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
+        self.route.idle(quantum)
+    }
+
+    fn waits(&self, quantum: &FlashQuantum) -> Vec<Marker> {
+        let mut waits = self.route.waits(quantum);
+        waits.extend(self.shared.waits(quantum));
+        waits.extend(self.finish.waits(quantum));
+        waits
+    }
+
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        if self.idle(quantum) {
+            return Ok(());
+        }
+        if quantum.verifies() {
+            return Err(fatal("verification requires its own expert plan"));
+        }
+        self.submit(
+            kernels,
+            |route, queue| route.launch(quantum, queue),
+            |shared, queue| shared.launch(quantum, queue),
+            |finish, queue| finish.launch(quantum, queue),
+        )
+    }
+}
+
+eager!(MoeRoute, MoeDeviceSubmission, MoeShared, MoeFinish, MoePack);
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/flash/moe/submission.rs"]
+mod submission_tests;

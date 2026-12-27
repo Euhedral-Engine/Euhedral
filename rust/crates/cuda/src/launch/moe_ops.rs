@@ -361,7 +361,8 @@ const CALIBRATED_OP: &str = "calibrated expert";
 /// The row-pair limit of a calibrated expert launch and its workspace.
 pub const CALIBRATED_MAX_ROWS: u32 = 65_535;
 const CALIBRATED_COLUMNS: u32 = EXPERT_BLOCK / 32;
-const CALIBRATED_MMA_MIN_ROWS: u32 = 8;
+/// Smallest calibrated expert span eligible for the native matrix product.
+pub const CALIBRATED_MMA_MIN_ROWS: u32 = 8;
 const CALIBRATED_MMA_ROWS: u32 = 16;
 const CALIBRATED_MMA_COLUMNS: u32 = 32;
 

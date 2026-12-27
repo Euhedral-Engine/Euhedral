@@ -146,6 +146,61 @@ fn router_picks_the_top_experts_and_reads_them_back() {
 
 #[test]
 #[ignore = "needs a GPU and the native library"]
+fn router_marks_invalid_rows_and_keeps_routing_finite_work() {
+    let _card = common::card();
+    let Some(rig) = rig() else { return };
+    let (rows, experts, k) = (5usize, 512usize, 4usize);
+    let mut logits = vec![0.0; rows * experts];
+    logits[experts - 1] = f32::NAN;
+    logits[2 * experts - 1] = f32::INFINITY;
+    logits[2 * experts..4 * experts].fill(f32::NEG_INFINITY);
+    logits[3 * experts + 3] = 0.0;
+    logits[4 * experts - 1] = 0.0;
+    // The lowest finite BF16 value is below the router's previous maximum seed.
+    logits[4 * experts..].fill(f32::from_bits(0xff7f_0000));
+
+    let ids = upload(&rig.library, &[0x5a; 5 * 4 * 4]);
+    let weights = upload(&rig.library, &[0x5a; 5 * 4 * 2]);
+    let run = |logits: &[f32]| {
+        let input = on_device(&rig, logits);
+        let rows = logits.len() / experts;
+        let launch = router(
+            input.ptr(),
+            ids.ptr(),
+            weights.ptr(),
+            rows as u32,
+            experts as u32,
+            k as u32,
+        )
+        .unwrap();
+        launches(&rig, vec![launch]);
+        let mut bytes = vec![0; rows * k * 4];
+        ids.copy_to_host(0, &mut bytes).unwrap();
+        let ids: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(i32::from_le_bytes)
+            .collect();
+        (ids, read(&weights, rows * k))
+    };
+    let (found_ids, found_weights) = run(&logits);
+    assert_eq!(&found_ids[..3 * k], &[-1; 12]);
+    assert_eq!(&found_weights[..3 * k], &[0.0; 12]);
+    assert_eq!(&found_ids[3 * k..4 * k], &[3, 511, 0, 1]);
+    assert_eq!(&found_weights[3 * k..4 * k], &[0.5, 0.5, 0.0, 0.0]);
+    assert_eq!(&found_ids[4 * k..], &[0, 1, 2, 3]);
+    assert_eq!(&found_weights[4 * k..], &[0.25; 4]);
+
+    // The same lane and output storage can route the next finite request.
+    let (next_ids, next_weights) = run(&[0.0; 512]);
+    assert_eq!(next_ids, [0, 1, 2, 3]);
+    assert_eq!(next_weights, [0.25; 4]);
+}
+
+#[test]
+#[ignore = "needs a GPU and the native library"]
 fn expert_stages_over_a_planned_description_match_the_host_reference() {
     let _card = common::card();
     let Some(rig) = rig() else { return };

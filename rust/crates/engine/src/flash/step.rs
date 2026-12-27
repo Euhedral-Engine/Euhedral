@@ -71,6 +71,7 @@ pub struct Buckets {
     experts: u32,
     experts_per_token: u32,
     indexed_prefill: bool,
+    resident_prefill: bool,
 }
 
 impl Buckets {
@@ -97,6 +98,7 @@ impl Buckets {
             experts,
             experts_per_token,
             indexed_prefill: false,
+            resident_prefill: false,
         })
     }
 
@@ -104,6 +106,55 @@ impl Buckets {
     pub(super) fn with_prefill_kernels(mut self, resolved: impl Fn(Qwen4Kernel) -> bool) -> Self {
         self.indexed_prefill = indexed_prefill_kernels(resolved);
         self
+    }
+
+    /// A published bank replaces the largest indexed graph. Smaller buckets and verification keep their graphs.
+    pub(super) fn with_resident_prefill(
+        mut self,
+        config: &FlashConfig,
+        published: bool,
+        native: bool,
+        exact: bool,
+        resolved: impl Fn(Qwen4Kernel) -> bool,
+    ) -> Self {
+        use Qwen4Kernel::*;
+        self.resident_prefill = published
+            && native
+            && !exact
+            && self.indexed(config, self.max_rows)
+            && [
+                BankCheck,
+                BankGateMma,
+                BankGateScalar,
+                BankPackDown,
+                BankDownMma,
+                BankDownScalar,
+            ]
+            .into_iter()
+            .all(resolved);
+        self
+    }
+
+    fn indexed(&self, config: &FlashConfig, bucket: u32) -> bool {
+        let rows = u64::from(bucket);
+        self.indexed_prefill
+            && (LARGEST_PREFILL_CHUNK_TOKENS..=MAX_INDEXED_PREFILL_CHUNK_TOKENS).contains(&rows)
+            && rows.is_multiple_of(PAGE_TOKENS)
+            && self.experts == INDEXED_EXPERTS
+            && self.experts_per_token == INDEXED_TOP_K
+            && indexed_prefill_shape(config)
+    }
+
+    /// Only prompt chunks can exceed the middle bucket. Decode takes one row and verification takes two.
+    pub(super) fn uses_bank(&self, rows: u32, prefill: bool, verification: bool) -> Result<bool, FlashError> {
+        let resident = self.resident_prefill && rows > MIDDLE_BUCKET;
+        if resident && (!prefill || verification) {
+            return Err(FlashError::refused(
+                OP,
+                format!("{rows} rows exceed the {MIDDLE_BUCKET}-row non-prompt bucket on a resident graph"),
+            ));
+        }
+        Ok(resident)
     }
 
     /// The bucket of a step of `rows` rows. A step of no rows, or of more than the largest bucket, is refused with
@@ -163,14 +214,10 @@ impl Buckets {
         if bucket == 1 && config.qwen4_moe.is_some() && (2..=8).contains(&width) {
             return DensePlan::with_grouped_moe(config, width);
         }
-        let rows = u64::from(bucket);
-        if self.indexed_prefill
-            && (LARGEST_PREFILL_CHUNK_TOKENS..=MAX_INDEXED_PREFILL_CHUNK_TOKENS).contains(&rows)
-            && rows.is_multiple_of(PAGE_TOKENS)
-            && self.experts == INDEXED_EXPERTS
-            && self.experts_per_token == INDEXED_TOP_K
-            && indexed_prefill_shape(config)
-        {
+        if self.indexed(config, bucket) {
+            if self.resident_prefill {
+                return DensePlan::with_resident_prefill(config);
+            }
             return DensePlan::with_indexed_moe(config, width);
         }
         DensePlan::with_moe(config, width)

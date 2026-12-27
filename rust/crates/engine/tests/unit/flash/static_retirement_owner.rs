@@ -85,3 +85,27 @@ fn a_cancelled_prefill_publishes_no_output_and_the_next_request_starts_at_zero()
         );
     }
 }
+
+#[test]
+fn an_unscored_prefill_failure_stops_before_the_next_prompt_chunk() {
+    let mut rig = rig(7936, 8192);
+    let prompt = vec![1; 8176];
+    rig.start(request(&rig, &prompt, 1, &[]));
+    let first = &rig.begun()[0];
+    assert_eq!(first.score, Score::None);
+    assert!(first.prefill && first.tokens.len() > 16);
+    let error = "device expert routing refused layer 39 with status 1";
+    rig.fail(error);
+    assert_eq!(rig.begun().len(), 1);
+    assert_eq!(rig.told(), [format!("finished Failed({error:?}) 0")]);
+    let device = rig.device.lock().unwrap();
+    assert!(device.committed.is_empty());
+    assert_eq!(device.discarded, 1);
+    drop(device);
+
+    rig.start(request(&rig, &[2], 1, &[]));
+    assert!(rig.begun()[1].fresh);
+    rig.select(3);
+    rig.retire(&[2]);
+    assert_eq!(rig.device.lock().unwrap().committed, [vec![2]]);
+}

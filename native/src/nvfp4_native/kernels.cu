@@ -1,5 +1,6 @@
 #include "native.cuh"
 #include "qwen4/calibrated_mma.cuh"
+#include "qwen4/bank_tiles.cuh"
 
 // Activation quantization: one CTA per row; two NVFP4 planes, the quantized value and its quantized
 // residual (nvfp4n::ActivationLayout, docs/kernels/NVFP4_NATIVE.md).
