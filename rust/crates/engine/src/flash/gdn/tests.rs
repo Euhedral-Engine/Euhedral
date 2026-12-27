@@ -64,6 +64,7 @@ fn call(rows: u32) -> BlockCall {
         output: at(0x210000),
         rows,
         exact: false,
+        prompt_arithmetic: Default::default(),
         scratch: at(0x400000),
         expansion: Expansion {
             address: at(0x800000),

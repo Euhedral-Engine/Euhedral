@@ -101,9 +101,43 @@ pub(crate) fn check_upload(uploaded: bool, recorded: bool) -> Result<(), StageEr
     Ok(())
 }
 
+/// Arithmetic for Qwen4 prompt rows carried by a Flash quantum.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PromptArithmetic {
+    #[default]
+    Ordinary,
+    Singleton,
+}
+
+impl PromptArithmetic {
+    pub(super) fn for_step(qwen4: bool, prefill: bool, rows: u32, verification: bool) -> Self {
+        if qwen4 && prefill && rows == 1 && !verification {
+            Self::Singleton
+        } else {
+            Self::Ordinary
+        }
+    }
+
+    pub(super) fn for_lane(self, kernels: &dyn KernelOps) -> Self {
+        if kernels.exact_numerics() || kernels.row_exact() {
+            Self::Ordinary
+        } else {
+            self
+        }
+    }
+
+    pub(super) fn projection(self) -> super::ops::Bf16Rows {
+        match self {
+            Self::Singleton => super::ops::Bf16Rows::PromptSingleton,
+            Self::Ordinary => super::ops::Bf16Rows::Ordinary,
+        }
+    }
+}
+
 /// One chunk of a Flash-Next sequence, as its stages see it.
 #[derive(Debug)]
 pub struct FlashQuantum {
+    pub(super) prompt_arithmetic: PromptArithmetic,
     pub(super) static_route: Option<super::static_bank::BankView>,
     id: u64,
     pub(crate) rows: usize,
@@ -174,6 +208,7 @@ impl FlashQuantum {
             Scoring::Host(readback) => (None, Some(readback), None),
         };
         Ok(Self {
+            prompt_arithmetic: PromptArithmetic::Ordinary,
             static_route: None,
             id: next_quantum_id(),
             rows,

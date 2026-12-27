@@ -384,6 +384,13 @@ pub trait KernelOps {
         kernel_size: u32,
         record: ConvolutionRecord,
     ) -> Result<(), CudaError>;
+    /// Runs one prompt row with the aligned GDN recurrence used for longer prompts.
+    fn gdn_prompt_singleton_c8(&mut self, _shape: &crate::launch::gdn::RecurrenceShape) -> Result<(), CudaError> {
+        Err(CudaError::Argument(
+            "singleton GDN recurrence is unavailable on this queue".into(),
+        ))
+    }
+
     fn gdn_recurrence_bf16(
         &mut self,
         convolved: DevicePtr,

@@ -46,6 +46,7 @@ pub enum Op<'a> {
         key_head_dim: u32,
         value_head_dim: u32,
         output_scale: f32,
+        prompt_singleton: bool,
         record: RecurrenceRecord,
     },
     /// `output = residual + delta` (`ExecutionGpu.residualAddBf16`).
@@ -146,21 +147,43 @@ impl Op<'_> {
                 value_head_dim,
                 output_scale,
                 record,
-            } => kernels.gdn_recurrence_recording_bf16(
-                convolved,
-                alpha,
-                beta,
-                recurrent_state,
-                output,
-                rows,
-                key_heads,
-                value_heads,
-                key_head_dim,
-                value_head_dim,
-                output_scale,
-                record,
-                ChunkControl::NONE,
-            ),
+                prompt_singleton,
+            } => {
+                if prompt_singleton {
+                    return kernels.gdn_prompt_singleton_c8(&euhedral_inference_cuda::launch::gdn::RecurrenceShape {
+                        convolved,
+                        alpha,
+                        beta,
+                        recurrent_state,
+                        output,
+                        rows,
+                        key_heads,
+                        value_heads,
+                        key_head_dim,
+                        value_head_dim,
+                        output_scale,
+                        record,
+                        control: DevicePtr::NULL,
+                        control_bytes: 0,
+                        start_row: 0,
+                    });
+                }
+                kernels.gdn_recurrence_recording_bf16(
+                    convolved,
+                    alpha,
+                    beta,
+                    recurrent_state,
+                    output,
+                    rows,
+                    key_heads,
+                    value_heads,
+                    key_head_dim,
+                    value_head_dim,
+                    output_scale,
+                    record,
+                    ChunkControl::NONE,
+                )
+            }
             Op::ResidualAdd {
                 residual,
                 delta,
@@ -231,7 +254,7 @@ impl Op<'_> {
                 key_head_dim,
                 value_head_dim,
                 output_scale,
-                record: _,
+                ..
             } => format!(
                 "gdn_recurrence {},{},{},{},{},i{rows},i{key_heads},i{value_heads},i{key_head_dim},i{value_head_dim},i{}",
                 address(convolved),

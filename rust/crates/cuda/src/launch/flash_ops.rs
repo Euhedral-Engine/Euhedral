@@ -62,6 +62,31 @@ pub fn linear_bf16(
     n: u32,
     exact: bool,
 ) -> Result<Launch, FlashError> {
+    linear_bf16_for_rows(input, weights, output, rows, k, n, exact, Bf16Rows::Ordinary)
+}
+
+/// The row geometry used to choose a projection's arithmetic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Bf16Rows {
+    #[default]
+    Ordinary,
+    PromptSingleton,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the operands and row geometry of one projection"
+)]
+pub fn linear_bf16_for_rows(
+    input: DevicePtr,
+    weights: DevicePtr,
+    output: DevicePtr,
+    rows: u32,
+    k: u32,
+    n: u32,
+    exact: bool,
+    geometry: Bf16Rows,
+) -> Result<Launch, FlashError> {
     const OP: &str = "linear_bf16";
     positive(OP, &[("rows", rows), ("k", k), ("n", n)])?;
     if !k.is_multiple_of(8) {
@@ -78,9 +103,21 @@ pub fn linear_bf16(
         .int32(rows)
         .int32(k)
         .int32(n);
-    if rows >= TC_MIN_ROWS && !exact && k.is_multiple_of(32) && n.is_multiple_of(8) && output.get() & 3 == 0 {
+    if geometry == Bf16Rows::PromptSingleton && rows != 1 {
+        return Err(FlashError::refused(
+            OP,
+            format!("singleton prompt geometry with {rows} rows"),
+        ));
+    }
+    let prompt_singleton = geometry == Bf16Rows::PromptSingleton;
+    if (rows >= TC_MIN_ROWS || prompt_singleton)
+        && !exact
+        && k.is_multiple_of(32)
+        && n.is_multiple_of(8)
+        && output.get() & 3 == 0
+    {
         let split = n <= 1536 || !n.is_multiple_of(32);
-        let tiles = rows > 16;
+        let tiles = rows > 16 || prompt_singleton;
         let kernel = match (split, tiles) {
             (true, true) => Qwen4Kernel::LinearTcRowsSplit,
             (true, false) => Qwen4Kernel::LinearTcSplit,

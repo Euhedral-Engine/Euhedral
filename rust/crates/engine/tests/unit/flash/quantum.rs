@@ -73,3 +73,19 @@ fn an_uploaded_input_record_needs_the_marker_of_its_upload() {
         "an upload with no marker was admitted"
     );
 }
+
+#[test]
+fn singleton_prompt_arithmetic_is_reserved_for_one_qwen4_prefill_row() {
+    use super::PromptArithmetic;
+
+    for (qwen4, prefill, rows, verifies, expected) in [
+        (true, true, 1, false, PromptArithmetic::Singleton),
+        (true, false, 1, false, PromptArithmetic::Ordinary),
+        (true, true, 1, true, PromptArithmetic::Ordinary),
+        (true, true, 0, false, PromptArithmetic::Ordinary),
+        (true, true, 2, false, PromptArithmetic::Ordinary),
+        (false, true, 1, false, PromptArithmetic::Ordinary),
+    ] {
+        assert_eq!(PromptArithmetic::for_step(qwen4, prefill, rows, verifies), expected);
+    }
+}

@@ -1012,6 +1012,14 @@ where
         })
     }
 
+    fn gdn_prompt_singleton_c8(&mut self, shape: &RecurrenceShape) -> Result<(), CudaError> {
+        let modes = self.modes;
+        let dispatch = *self.table.dispatch();
+        self.planned("euhedral_cuda_gdn_prompt_singleton_c8", |sink| {
+            super::gdn::plan_prompt_singleton_c8(shape, modes, &dispatch, &mut |launch| sink(launch))
+        })
+    }
+
     fn gdn_recurrence_bf16(
         &mut self,
         convolved: DevicePtr,

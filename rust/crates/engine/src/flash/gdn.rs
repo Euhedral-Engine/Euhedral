@@ -231,12 +231,22 @@ impl GdnBody {
         let scratch = shape.carve(&mut Carver::new(call.scratch), rows);
         let (channels, value_width, heads) = (shape.channels(), shape.value_width(), shape.value_heads);
         let linear = |input, weight: FixedLinear, output, k, n| {
-            weight.project(&self.device, input, output, rows, k, n, call.expansion, exact)
+            weight.project_for_rows(
+                &self.device,
+                input,
+                output,
+                rows,
+                k,
+                n,
+                call.expansion,
+                exact,
+                call.prompt_arithmetic.projection(),
+            )
         };
         let mut list = OpList::new();
         list.push(linear(call.input, weights.qkv, scratch.qkv, shape.hidden, channels)?);
         list.push(linear(call.input, weights.z, scratch.z, shape.hidden, value_width)?);
-        list.push(Op::Launch(ops::linear_bf16(
+        list.push(Op::Launch(ops::linear_bf16_for_rows(
             call.input,
             weights.a.address,
             scratch.a,
@@ -244,8 +254,9 @@ impl GdnBody {
             shape.hidden,
             heads,
             exact,
+            call.prompt_arithmetic.projection(),
         )?));
-        list.push(Op::Launch(ops::linear_bf16(
+        list.push(Op::Launch(ops::linear_bf16_for_rows(
             call.input,
             weights.b.address,
             scratch.b,
@@ -253,6 +264,7 @@ impl GdnBody {
             shape.hidden,
             heads,
             exact,
+            call.prompt_arithmetic.projection(),
         )?));
         list.push(Op::Launch(ops::gdn_conv(
             scratch.qkv,
@@ -303,6 +315,7 @@ impl GdnBody {
             value_head_dim: HEAD_DIM,
             output_scale: (1.0 / f64::from(HEAD_DIM).sqrt()) as f32,
             record,
+            prompt_singleton: call.prompt_arithmetic == super::quantum::PromptArithmetic::Singleton,
         };
         if let Some(prefix) = prefix {
             list.push(recurrence(0, 1, RecurrenceRecord::NONE));

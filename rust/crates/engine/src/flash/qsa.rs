@@ -433,7 +433,7 @@ impl QsaBody {
         } else {
             self.attend_rows(0..rows, format, &chunk, &scratch, selecting, &mut list)?;
         }
-        list.push(self.weights.output.project(
+        list.push(self.weights.output.project_for_rows(
             &self.device,
             scratch.gated,
             call.output,
@@ -442,6 +442,7 @@ impl QsaBody {
             shape.hidden,
             call.expansion,
             call.exact,
+            call.prompt_arithmetic.projection(),
         )?);
         Ok(list)
     }
@@ -452,7 +453,7 @@ impl QsaBody {
     fn project(&self, call: &BlockCall, scratch: &QsaScratch, list: &mut OpList<'static>) -> Result<(), FlashError> {
         let (shape, weights, rows) = (&self.shape, &self.weights, call.rows);
         let mut linear = |weight: FixedLinear, output, n| -> Result<(), FlashError> {
-            list.push(weight.project(
+            list.push(weight.project_for_rows(
                 &self.device,
                 call.input,
                 output,
@@ -461,13 +462,14 @@ impl QsaBody {
                 n,
                 call.expansion,
                 call.exact,
+                call.prompt_arithmetic.projection(),
             )?);
             Ok(())
         };
         linear(weights.query, scratch.query, 2 * shape.query_width())?;
         linear(weights.key, scratch.key, shape.key_value_width())?;
         linear(weights.value, scratch.value, shape.key_value_width())?;
-        list.push(Op::Launch(super::ops::linear_bf16(
+        list.push(Op::Launch(super::ops::linear_bf16_for_rows(
             call.input,
             weights.index.address,
             scratch.index,
@@ -475,6 +477,7 @@ impl QsaBody {
             shape.hidden,
             shape.index_projection_width(),
             call.exact,
+            call.prompt_arithmetic.projection(),
         )?));
         Ok(())
     }

@@ -60,7 +60,11 @@ impl Launch<FlashQuantum> for MoeRoute {
         let pairs = rows as usize * top_k;
         let [logits, router] = self
             .layer
-            .route_launches(rows, kernels.exact_numerics())
+            .route_launches_for_rows(
+                rows,
+                kernels.exact_numerics(),
+                quantum.prompt_arithmetic.for_lane(kernels).projection(),
+            )
             .map_err(fatal)?;
         let ops = [
             Op::Launch(logits),
@@ -124,7 +128,14 @@ impl Launch<FlashQuantum> for MoeShared {
 
     fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
-        let ops = self.layer.shared_ops(rows, kernels.exact_numerics()).map_err(fatal)?;
+        let ops = self
+            .layer
+            .shared_ops_for_rows(
+                rows,
+                kernels.exact_numerics(),
+                quantum.prompt_arithmetic.for_lane(kernels).projection(),
+            )
+            .map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
     }
 }

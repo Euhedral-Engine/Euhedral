@@ -14,7 +14,7 @@ use super::routing::DescriptorLayout;
 use super::source::ExpertSource;
 use crate::flash::FlashError;
 use crate::flash::load::FixedLinear;
-use crate::flash::ops::linear_bf16;
+use crate::flash::ops::{Bf16Rows, linear_bf16_for_rows};
 use crate::flash::static_bank::BankView;
 use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_model::flash::buffers::Weight;
@@ -311,9 +311,18 @@ impl MoeLayer {
 
     /// The router's linear and the router itself, for `rows` rows of the block input.
     pub fn route_launches(&self, rows: u32, exact: bool) -> Result<[Launch; 2], FlashError> {
+        self.route_launches_for_rows(rows, exact, Bf16Rows::Ordinary)
+    }
+
+    pub(in crate::flash) fn route_launches_for_rows(
+        &self,
+        rows: u32,
+        exact: bool,
+        geometry: Bf16Rows,
+    ) -> Result<[Launch; 2], FlashError> {
         let (layout, scratch) = (&self.shape.layout, &self.scratch);
         Ok([
-            linear_bf16(
+            linear_bf16_for_rows(
                 self.regions.mixed,
                 self.weights.router.address,
                 scratch.logits,
@@ -321,6 +330,7 @@ impl MoeLayer {
                 self.shape.hidden(),
                 layout.experts(),
                 exact,
+                geometry,
             )?,
             ops::router(
                 scratch.logits,
@@ -335,11 +345,20 @@ impl MoeLayer {
 
     /// The shared expert and its gate for `rows` rows.
     pub fn shared_ops(&self, rows: u32, exact: bool) -> Result<OpList<'static>, FlashError> {
+        self.shared_ops_for_rows(rows, exact, Bf16Rows::Ordinary)
+    }
+
+    pub(in crate::flash) fn shared_ops_for_rows(
+        &self,
+        rows: u32,
+        exact: bool,
+        geometry: Bf16Rows,
+    ) -> Result<OpList<'static>, FlashError> {
         let (shape, weights, scratch) = (&self.shape, &self.weights, &self.scratch);
         let (hidden, inter) = (shape.hidden(), shape.shared_inter);
         let (input, expansion) = (self.regions.mixed, self.regions.expansion_scratch());
         let mut list: OpList<'static> = smallvec![
-            weights.shared_gate.project(
+            weights.shared_gate.project_for_rows(
                 &self.device,
                 input,
                 scratch.shared_gate,
@@ -347,9 +366,10 @@ impl MoeLayer {
                 hidden,
                 inter,
                 expansion,
-                exact
+                exact,
+                geometry,
             )?,
-            weights.shared_up.project(
+            weights.shared_up.project_for_rows(
                 &self.device,
                 input,
                 scratch.shared_up,
@@ -357,7 +377,8 @@ impl MoeLayer {
                 hidden,
                 inter,
                 expansion,
-                exact
+                exact,
+                geometry,
             )?,
         ];
         match weights.shared_down_padded.filter(|_| rows > PREFILL_ROWS) {
@@ -371,7 +392,7 @@ impl MoeLayer {
                     inter,
                     width,
                 )?));
-                list.push(padded.project(
+                list.push(padded.project_for_rows(
                     &self.device,
                     scratch.shared_act,
                     scratch.shared,
@@ -380,6 +401,7 @@ impl MoeLayer {
                     hidden,
                     expansion,
                     exact,
+                    geometry,
                 )?);
             }
             None => {
@@ -389,7 +411,7 @@ impl MoeLayer {
                     scratch.shared_act,
                     rows * inter,
                 )?));
-                list.push(weights.shared_down.project(
+                list.push(weights.shared_down.project_for_rows(
                     &self.device,
                     scratch.shared_act,
                     scratch.shared,
@@ -398,10 +420,11 @@ impl MoeLayer {
                     hidden,
                     expansion,
                     exact,
+                    geometry,
                 )?);
             }
         }
-        list.push(Op::Launch(linear_bf16(
+        list.push(Op::Launch(linear_bf16_for_rows(
             input,
             weights.shared_expert_gate.address,
             scratch.gate_raw,
@@ -409,6 +432,7 @@ impl MoeLayer {
             hidden,
             1,
             exact,
+            geometry,
         )?));
         Ok(list)
     }

@@ -205,3 +205,21 @@ fn fp8_ngram_expansion_refuses_extents_addresses_and_scales_the_kernel_cannot_us
         assert!(error(records, output, 1, 128, scale).contains(&format!("scale {scale}")));
     }
 }
+
+#[test]
+fn singleton_prompt_projection_preserves_real_rows_and_matches_tiled_arithmetic() {
+    for (k, n) in [(8192, 256), (256, 8192), (2048, 32), (2048, 4096)] {
+        let prompt = linear_bf16_for_rows(at(A), at(B), at(C), 1, k, n, false, Bf16Rows::PromptSingleton).unwrap();
+        let wide = linear(33, k, n, false);
+        let decode = linear(1, k, n, false);
+        assert_eq!(prompt.symbol, wide.symbol);
+        assert_eq!(prompt.grid, wide.grid);
+        assert_eq!(prompt.args, decode.args);
+        assert_ne!(prompt.symbol, decode.symbol);
+        let exact = linear_bf16_for_rows(at(A), at(B), at(C), 1, k, n, true, Bf16Rows::PromptSingleton).unwrap();
+        assert_eq!(exact, linear(1, k, n, true));
+    }
+    let narrow = linear_bf16_for_rows(at(A), at(B), at(C), 1, 8192, 4, false, Bf16Rows::PromptSingleton).unwrap();
+    assert_eq!(narrow, linear(1, 8192, 4, false));
+    assert!(linear_bf16_for_rows(at(A), at(B), at(C), 2, 8192, 256, false, Bf16Rows::PromptSingleton).is_err());
+}
