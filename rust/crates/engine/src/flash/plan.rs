@@ -40,7 +40,8 @@ pub enum NodeKind {
     Head,
     /// The router of layer `n`'s MoE block, and the copy of its choice to the host.
     MoeRoute(usize),
-    MoeDeviceRoute(usize),
+    /// Submits the resident routed and shared experts and their ordered finish.
+    MoeDeviceSubmission(usize),
     /// The shared expert of layer `n`.
     MoeShared(usize),
     /// The grouping of layer `n`'s pairs by expert and the copy of the description to the device (host work, then a copy).
@@ -81,7 +82,7 @@ impl NodeKind {
             NodeKind::FinalMix => "flash final mix",
             NodeKind::Head => "flash head",
             NodeKind::MoeRoute(_) => "flash moe route",
-            NodeKind::MoeDeviceRoute(_) => "flash moe device route",
+            NodeKind::MoeDeviceSubmission(_) => "flash moe device submission",
             NodeKind::MoeShared(_) => "flash moe shared",
             NodeKind::MoePlan(_) => "flash moe plan",
             NodeKind::MoeFetchAll(_) => "flash moe fetch ready",
@@ -232,7 +233,7 @@ impl DensePlan {
                         ExpertDispatch::Grouped => 2,
                     }
             }
-            MoePlan::Device => 3,
+            MoePlan::Device => 1,
         };
         let ple = if ple_layer.is_some() { PARTS as u64 + 2 } else { 0 };
         let count = (layers as u64).saturating_mul(2 + moe).saturating_add(3 + ple);
@@ -265,11 +266,7 @@ impl DensePlan {
                 MoePlan::Dense => last,
                 MoePlan::Host { width, dispatch } => Self::push_moe(&mut nodes, layer, last, width, dispatch),
                 MoePlan::Device => {
-                    nodes.push(Node::new(NodeKind::MoeDeviceRoute(layer), vec![last]));
-                    let route = nodes.len() - 1;
-                    nodes.push(Node::new(NodeKind::MoeShared(layer), vec![last]));
-                    let shared = nodes.len() - 1;
-                    nodes.push(Node::new(NodeKind::MoeFinish(layer), vec![shared, route]));
+                    nodes.push(Node::new(NodeKind::MoeDeviceSubmission(layer), vec![last]));
                     nodes.len() - 1
                 }
             };
