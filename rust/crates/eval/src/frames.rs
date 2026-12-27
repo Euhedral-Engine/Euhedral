@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use euhedral_core::frames::{FrameBox, FrameHeader};
+use euhedral_core::frames::FrameBox;
 use euhedral_hashing::hasher_api;
 use euhedral_inference_runtime::OnceFrame;
 
@@ -29,10 +29,4 @@ pub(crate) fn frame(kind: Kind, step: usize, work: impl FnOnce() + Send + 'stati
         },
     )
     .into_box()
-}
-
-pub(crate) fn resolve_header() -> FrameHeader {
-    let mut header = FrameHeader::new(Kind::Resolve as u64);
-    header.randomize_hash(SEEDS.fetch_add(1, Ordering::Relaxed));
-    header
 }

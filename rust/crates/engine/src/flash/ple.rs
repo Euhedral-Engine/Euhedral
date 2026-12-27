@@ -21,6 +21,7 @@ use euhedral_graph::{Gate, GateRef, Stage, StageCx, StageError, Submitted};
 use euhedral_inference_cuda::{DevicePtr, KernelOps, PinnedPool, PooledPinned};
 
 pub use self::file_shard::FileShard;
+use self::ngram::GatherReads;
 pub use self::ngram::{
     GatherDone, MemoryShard, NgramEncoding, NgramIds, NgramRows, PARTS, PartSlots, PublishError, RowRead, ShardBytes,
     part_count, part_range,
@@ -33,7 +34,7 @@ use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes, StreamShape, bf16_bytes};
 use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
-use euhedral_inference_model::flash_config::PREFILL_CHUNK_TOKENS;
+use euhedral_inference_model::flash_config::{LARGEST_PREFILL_CHUNK_TOKENS, PREFILL_CHUNK_TOKENS};
 use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 use euhedral_inference_runtime::Handoff;
 
@@ -161,8 +162,9 @@ impl Stage<FlashQuantum> for PleGatherStage {
             return Ok(Submitted::done());
         }
         let rows = &quantum.ple;
+        let reads = wide_prefill_reads(quantum.rows, self.table.encoding());
         run_part(cx, self.part, rows.ids(), &rows.parts, |end| {
-            self.start(Arc::clone(rows), end)
+            self.start_reads(Arc::clone(rows), end, reads)
         })
     }
 
@@ -173,6 +175,13 @@ impl Stage<FlashQuantum> for PleGatherStage {
         }
         start_held(gate.hold(), |end| self.start(Arc::clone(&quantum.ple), end));
         false
+    }
+}
+
+fn wide_prefill_reads(rows: usize, encoding: NgramEncoding) -> GatherReads {
+    match encoding {
+        NgramEncoding::Fp8 { .. } if rows as u64 > LARGEST_PREFILL_CHUNK_TOKENS => GatherReads::Distinct,
+        _ => GatherReads::Direct,
     }
 }
 
@@ -219,6 +228,10 @@ impl PleGatherStage {
     /// the part is published (a part of no rows ends at once, in this call), or with what failed. Refuses a start before
     /// the ids and a part published twice, starting nothing: `end` is then dropped unrun.
     pub fn start(&self, rows: Arc<PleRows>, end: GatherEnd) -> Result<(), StageError> {
+        self.start_reads(rows, end, GatherReads::Direct)
+    }
+
+    fn start_reads(&self, rows: Arc<PleRows>, end: GatherEnd, reads: GatherReads) -> Result<(), StageError> {
         let ids = rows
             .ids()
             .ok_or_else(|| fatal(format!("part {} ran before the n-gram ids", self.part)))?;
@@ -248,7 +261,7 @@ impl PleGatherStage {
             end(result);
         });
         // The ids were read above, and `gather` takes the places it needs from them before it returns.
-        self.table.gather(ids, range, done).map_err(fatal)
+        self.table.gather_with_reads(ids, range, done, reads).map_err(fatal)
     }
 }
 
