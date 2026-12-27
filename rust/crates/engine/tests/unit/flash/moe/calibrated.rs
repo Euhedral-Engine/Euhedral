@@ -79,7 +79,7 @@ fn exact_calibrated_stages_use_scalar_projections_on_a_tensor_core_device() {
 }
 
 #[test]
-fn indexed_spans_share_the_gather_region_and_keep_their_original_pair_weights() {
+fn indexed_projections_share_the_gather_region_and_leave_weighting_to_the_finish() {
     let layer = calibrated_layer(true);
     let pack = layer.pack_mixed(4).unwrap();
     let control = layer.calibrated_launches(at(0xa000), 0, 2, 6, false).unwrap();
@@ -92,7 +92,7 @@ fn indexed_spans_share_the_gather_region_and_keep_their_original_pair_weights() 
         assert_eq!(gate.words()[0], shared);
         assert_eq!(gate.words()[7], old[0].args.arguments().words()[0]);
         assert_eq!(gate.words()[8], 4);
-        for step in 1..4 {
+        for step in 1..3 {
             assert_eq!(indexed[step].line(), old[step + 2].line());
         }
     }
@@ -120,4 +120,195 @@ fn a_failed_indexed_projection_keeps_its_lease_until_retirement() {
     assert!(log.lines().is_empty());
     <MoeExpert as Stage<Host>>::retired(&stage, &host, false);
     assert_eq!(log.lines(), ["close 0xa000"]);
+}
+
+#[test]
+fn indexed_finish_weights_each_routed_pair_before_the_ordered_sum() {
+    use crate::flash::moe::layer::MoeShape;
+    use crate::flash::moe::routing::DescriptorLayout;
+    use euhedral_inference_cuda::launch::moe_ops::ExpertGeometry;
+    use euhedral_inference_model::flash::sequence::Op;
+
+    let rows = 7936;
+    let pairs = rows * 8;
+    let layout = DescriptorLayout::new(256, 8, rows).unwrap();
+    let geometry = ExpertGeometry::new(2048, 512, 0, 0x120000).unwrap();
+    let shape = MoeShape::new(layout, geometry, 512)
+        .unwrap()
+        .with_calibrated_experts([0.125f32.to_bits(), 0.25f32.to_bits()])
+        .unwrap();
+    let device = Nvfp4Device::with_native_route(true, 8);
+    let weights = weights(false);
+    let regions = FlashRegions::over(
+        at(0x1000_0000),
+        rows,
+        StreamShape::new(2048, 2).unwrap(),
+        MoeLayer::scratch_sizes(&shape, &weights, &device),
+    )
+    .unwrap();
+    let layer = MoeLayer::new(3, 5, shape, weights, regions, device, Arc::new(Source::default())).unwrap();
+    let finish = layer.indexed_finish_ops(rows, pairs).unwrap();
+    let [Op::Launch(weight), Op::Launch(combine), Op::Launch(shared)] = finish.as_slice() else {
+        panic!("expected routing weights, ordered combine, and shared output");
+    };
+    assert_eq!(weight.symbol, "euhedral_q4_expert_weight_bf16");
+    assert_eq!(weight.grid, [63488, 1, 1]);
+    assert_eq!(combine.symbol, "euhedral_q4_expert_combine_bf16");
+    assert_eq!(shared.symbol, "euhedral_q4_moe_finish_bf16");
+
+    let pointer = |launch: &Launch, index| launch.args.arguments().words()[index];
+    let base_pair = layer.descriptor().get() + layout.pairs_offset() as u64;
+    assert_eq!(pointer(weight, 0), base_pair);
+    assert_eq!(pointer(weight, 1), pointer(combine, 0));
+    for (first, count) in [(0, 7), (7, 8), (15, 17), (32, 63456)] {
+        let [_, _, down] = layer
+            .indexed_launches(at(0x200000), first, count, pairs, rows, false)
+            .unwrap();
+        let previous = layer
+            .calibrated_launches(at(0x200000), first, count, pairs, false)
+            .unwrap();
+        assert_eq!(pointer(&previous[5], 0), base_pair + 8 * u64::from(first));
+        assert_eq!(pointer(&down, 2), pointer(weight, 1) + 4096 * u64::from(first));
+    }
+
+    assert!(matches!(
+        layer.indexed_finish_ops(3, 0).unwrap().as_slice(),
+        [Op::Zero { .. }, Op::Launch(_)]
+    ));
+    assert!(matches!(
+        layer.indexed_finish_ops(3, 11).unwrap().as_slice(),
+        [Op::Launch(weight), ..] if weight.grid == [11, 1, 1]
+    ));
+    assert!(layer.indexed_finish_ops(rows, pairs + 1).is_err());
+    assert!(layer.indexed_finish_ops(rows + 1, pairs).is_err());
+    assert!(layer.indexed_finish_ops(3, 25).is_err());
+}
+
+#[test]
+fn a_cancelled_indexed_join_retires_partial_weighting_before_scratch_is_reused() {
+    use crate::stages::{Unmarked, submit_on};
+    use euhedral_gpu::fake::{FakeGpu, FakeKernel, FakeModule, FakeOp};
+    use euhedral_gpu::{Args, CompileOptions, LaneEnqueue, Launch as Grid, Module, StreamOptions, open_shared_lanes};
+    use euhedral_graph::Timeline;
+    use euhedral_inference_model::flash::sequence::Op;
+
+    let layer = Arc::new(calibrated_layer(false));
+    let producer = MoeExpert::indexed(Arc::clone(&layer), 0);
+    let skipped = MoeExpert::indexed(Arc::clone(&layer), 1);
+    let gpu = FakeGpu::new();
+    let scratch = gpu.alloc(1);
+    let [_, _, down] = layer.indexed_launches(at(0xa000), 0, 2, 6, 3, false).unwrap();
+    let finish = layer.indexed_finish_ops(3, 6).unwrap();
+    let [Op::Launch(weight), Op::Launch(combine), Op::Launch(_)] = finish.as_slice() else {
+        panic!("the join must weight, combine, then add the shared result");
+    };
+
+    assert_eq!(weight.symbol, "euhedral_q4_expert_weight_bf16");
+    assert_eq!(combine.symbol, "euhedral_q4_expert_combine_bf16");
+
+    // Represent one produced pair and its reuse on a distinct fake lane. The expected value at each
+    // command makes the waits observable rather than relying on the fake scheduler's lane order.
+    let transition = |name: &'static str, before, after| {
+        gpu.define(name, move |memory, _, args| {
+            let address = args.read::<u64>(0).unwrap();
+            let bytes = memory.bytes_mut(address, 1)?;
+            assert_eq!(bytes[0], before, "{name} ran before its input was ready");
+            bytes[0] = after;
+            Ok(())
+        });
+        FakeModule::from_source(&gpu, name, &CompileOptions::default())
+            .unwrap()
+            .kernel(name)
+            .unwrap()
+    };
+    let down = transition(down.symbol, 0, 1);
+    let weight = transition(weight.symbol, 1, 2);
+    let reuse = transition("fresh_scratch", 2, 3);
+    fn queue<E: LaneEnqueue<Kernel = FakeKernel>>(
+        lane: &mut E,
+        kernel: &FakeKernel,
+        scratch: u64,
+    ) -> Result<(), StageError> {
+        // SAFETY: The fake allocation stays live until both lanes retire.
+        unsafe { lane.launch(kernel, Grid::linear(1, 1), &Args::new().device(scratch)) }.map_err(fatal)
+    }
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[("join", StreamOptions::default()), ("expert", StreamOptions::default())],
+    )
+    .unwrap();
+    let home = lanes.pool.lane(LaneId(0)).unwrap();
+    let expert = lanes.pool.lane(LaneId(1)).unwrap();
+    let unmarked = Unmarked::new(2);
+    let produced = submit_on(&**expert, [], &unmarked, |lane| queue(lane, &down, scratch)).unwrap();
+
+    let leases = Log::default();
+    let plan = block();
+    plan.hold(0, Lease::boxed(0xa000, None, &leases));
+    plan.hold(1, Lease::boxed(0xb000, None, &leases));
+    let host = Host::new(plan).answering(Ok(Submitted::marker(produced)));
+    let harness = StageHarness::new(Arc::clone(&lanes.queues)).on_lane(LaneId(1)).unwrap();
+    let first = harness.run(&producer as &dyn Stage<Host>, &host);
+    assert!(first.contract_breach().is_none());
+    assert_eq!(first.result.unwrap().marker, Some(produced));
+    host.cancel.store(true, Ordering::Release);
+    assert!(
+        harness
+            .run(&skipped as &dyn Stage<Host>, &host)
+            .result
+            .unwrap()
+            .marker
+            .is_none()
+    );
+    assert_eq!(
+        host.log.lines().len(),
+        1,
+        "only the indexed producer reached the submission queue"
+    );
+    assert!(host.log.lines()[0].contains("input: Indexed"));
+    assert_eq!(
+        leases.lines(),
+        [
+            format!("fence 0xa000 behind {}", produced.value),
+            "close 0xa000".into(),
+            "close 0xb000".into()
+        ]
+    );
+
+    // The first join command was accepted while its ordered combine was refused. A retry of the
+    // whole join would weight the same row twice, so the failure must publish a retirement marker.
+    let failed = submit_on(&**home, [produced], &unmarked, |lane| {
+        queue(lane, &weight, scratch)?;
+        Err(fatal(combine.symbol))
+    });
+    assert!(matches!(failed, Err(StageError::Fatal(message)) if message == combine.symbol));
+    let partial_finish = unmarked.latest(LaneId(0)).unwrap();
+    assert_eq!(gpu.read(scratch, 1), [0]);
+    assert!(
+        unmarked
+            .await_on(&**expert, |lane| lanes.pool.lane(lane).ok().map(|lane| lane.id()))
+            .is_empty()
+    );
+    assert_eq!(unmarked.latest(LaneId(0)), None);
+    submit_on(&**expert, [], &unmarked, |lane| queue(lane, &reuse, scratch)).unwrap();
+    gpu.run_until_idle();
+    assert_eq!(gpu.read(scratch, 1), [3]);
+    let awaits: Vec<_> = gpu
+        .log()
+        .into_iter()
+        .filter(|op| matches!(op, FakeOp::Await { .. }))
+        .collect();
+    assert_eq!(
+        awaits,
+        [
+            FakeOp::Await {
+                lane: 0,
+                value: produced.value
+            },
+            FakeOp::Await {
+                lane: 1,
+                value: partial_finish
+            },
+        ]
+    );
 }

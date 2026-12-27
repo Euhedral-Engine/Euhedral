@@ -28,6 +28,7 @@ use super::FlashError;
 use super::block::{BlockBody, BlockCall};
 use super::load::FixedLinear;
 use super::prefix::GdnPrefix;
+use super::quantum::PromptArithmetic;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{ALIGNMENT, Carver, bf16_bytes};
 use euhedral_inference_model::flash::chunk::ChunkAt;
@@ -369,16 +370,25 @@ impl BlockBody for QsaBody {
     }
 
     fn ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {
-        self.chunk_ops(call, false)
+        self.chunk_ops(call, false, PromptArithmetic::Ordinary)
+    }
+
+    fn singleton_prompt_ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {
+        self.chunk_ops(call, false, PromptArithmetic::Singleton)
     }
 
     fn verify_ops(&self, call: &BlockCall, _prefix: Option<GdnPrefix>) -> Result<OpList<'static>, FlashError> {
-        self.chunk_ops(call, true)
+        self.chunk_ops(call, true, PromptArithmetic::Ordinary)
     }
 }
 
 impl QsaBody {
-    fn chunk_ops(&self, call: &BlockCall, verifies: bool) -> Result<OpList<'static>, FlashError> {
+    fn chunk_ops(
+        &self,
+        call: &BlockCall,
+        verifies: bool,
+        arithmetic: PromptArithmetic,
+    ) -> Result<OpList<'static>, FlashError> {
         let shape = &self.shape;
         let (rows, start, chunk) = (call.rows, call.chunk.start, call.chunk);
         self.check_chunk(rows, &chunk)?;
@@ -389,7 +399,7 @@ impl QsaBody {
         };
         let scratch = shape.carve(&mut Carver::new(call.scratch), rows);
         let mut list = OpList::new();
-        self.project(call, &scratch, &mut list)?;
+        self.project(call, &scratch, &mut list, arithmetic)?;
         self.norm_and_rope(rows, start, &scratch, &mut list)?;
         list.push(Op::Launch(ops::kv_append(
             format,
@@ -433,7 +443,7 @@ impl QsaBody {
         } else {
             self.attend_rows(0..rows, format, &chunk, &scratch, selecting, &mut list)?;
         }
-        list.push(self.weights.output.project(
+        list.push(self.weights.output.project_for_rows(
             &self.device,
             scratch.gated,
             call.output,
@@ -442,6 +452,7 @@ impl QsaBody {
             shape.hidden,
             call.expansion,
             call.exact,
+            arithmetic.projection(),
         )?);
         Ok(list)
     }
@@ -449,10 +460,16 @@ impl QsaBody {
 
 impl QsaBody {
     /// The query/gate, key and value projections and the indexer projection of `rows` rows.
-    fn project(&self, call: &BlockCall, scratch: &QsaScratch, list: &mut OpList<'static>) -> Result<(), FlashError> {
+    fn project(
+        &self,
+        call: &BlockCall,
+        scratch: &QsaScratch,
+        list: &mut OpList<'static>,
+        arithmetic: PromptArithmetic,
+    ) -> Result<(), FlashError> {
         let (shape, weights, rows) = (&self.shape, &self.weights, call.rows);
         let mut linear = |weight: FixedLinear, output, n| -> Result<(), FlashError> {
-            list.push(weight.project(
+            list.push(weight.project_for_rows(
                 &self.device,
                 call.input,
                 output,
@@ -461,13 +478,14 @@ impl QsaBody {
                 n,
                 call.expansion,
                 call.exact,
+                arithmetic.projection(),
             )?);
             Ok(())
         };
         linear(weights.query, scratch.query, 2 * shape.query_width())?;
         linear(weights.key, scratch.key, shape.key_value_width())?;
         linear(weights.value, scratch.value, shape.key_value_width())?;
-        list.push(Op::Launch(super::ops::linear_bf16(
+        list.push(Op::Launch(super::ops::linear_bf16_for_rows(
             call.input,
             weights.index.address,
             scratch.index,
@@ -475,6 +493,7 @@ impl QsaBody {
             shape.hidden,
             shape.index_projection_width(),
             call.exact,
+            arithmetic.projection(),
         )?));
         Ok(())
     }

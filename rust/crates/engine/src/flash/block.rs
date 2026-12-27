@@ -15,6 +15,7 @@ use euhedral_inference_model::flash::chunk::ChunkAt;
 use super::FlashError;
 use super::hyper::{HyperScratch, HyperShape, HyperWeights};
 use super::prefix::GdnPrefix;
+use super::quantum::PromptArithmetic;
 use crate::flash::quantum::FlashQuantum;
 use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::buffers::Expansion;
@@ -42,6 +43,11 @@ pub struct BlockCall {
 pub trait BlockBody: Send + Sync + Debug {
     /// The operations of the block for `call`, in the order they are queued.
     fn ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError>;
+
+    /// The operations for a one-row prompt.
+    fn singleton_prompt_ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {
+        self.ops(call)
+    }
 
     /// The exact operator sequence for the two rows of a verifier.
     fn verify_ops(&self, call: &BlockCall, _prefix: Option<GdnPrefix>) -> Result<OpList<'static>, FlashError> {
@@ -152,7 +158,9 @@ impl BlockStage {
 
     /// The operations for `rows` rows at `chunk`.
     pub fn ops_at(&self, rows: u32, exact: bool, chunk: ChunkAt) -> Result<OpList<'static>, FlashError> {
-        self.build_ops(rows, exact, chunk, |body, call| body.ops(call))
+        self.build_ops(rows, exact, chunk, PromptArithmetic::Ordinary, |body, call| {
+            body.ops(call)
+        })
     }
 
     fn build_ops(
@@ -160,17 +168,19 @@ impl BlockStage {
         rows: u32,
         exact: bool,
         chunk: ChunkAt,
+        arithmetic: PromptArithmetic,
         body_ops: impl FnOnce(&dyn BlockBody, &BlockCall) -> Result<OpList<'static>, FlashError>,
     ) -> Result<OpList<'static>, FlashError> {
         let regions = &self.regions;
         let scratch = self.hyper.scratch(regions.hyper_scratch, rows);
-        let mut list = self.hyper.mix(
+        let mut list = self.hyper.mix_for_rows(
             &self.attention_site,
             regions.state,
             &scratch,
             regions.mixed,
             rows,
             exact,
+            arithmetic.projection(),
         )?;
         list.extend(body_ops(
             self.body.as_ref(),
@@ -188,10 +198,15 @@ impl BlockStage {
             self.hyper
                 .inject(regions.state, regions.block_output, &scratch, regions.state, rows)?,
         );
-        list.extend(
-            self.hyper
-                .mix(&self.moe_site, regions.state, &scratch, regions.mixed, rows, exact)?,
-        );
+        list.extend(self.hyper.mix_for_rows(
+            &self.moe_site,
+            regions.state,
+            &scratch,
+            regions.mixed,
+            rows,
+            exact,
+            arithmetic.projection(),
+        )?);
         Ok(list)
     }
 }
@@ -206,8 +221,12 @@ impl Launch<FlashQuantum> for BlockStage {
         let chunk = self.chunk_of(quantum)?;
         let exact = kernels.exact_numerics();
         let ops = if let Some(checkpoint) = quantum.checkpoint() {
-            self.build_ops(rows, exact, chunk, |body, call| {
+            self.build_ops(rows, exact, chunk, PromptArithmetic::Ordinary, |body, call| {
                 body.verify_ops(call, checkpoint.gdn(self.layer))
+            })
+        } else if quantum.prompt_arithmetic.for_lane(kernels) == PromptArithmetic::Singleton {
+            self.build_ops(rows, exact, chunk, PromptArithmetic::Singleton, |body, call| {
+                body.singleton_prompt_ops(call)
             })
         } else {
             self.ops_at(rows, exact, chunk)

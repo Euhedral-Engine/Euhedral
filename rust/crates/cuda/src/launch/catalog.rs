@@ -230,7 +230,7 @@ pub static KERNELS: [KernelSpec; SPECS.len()] = SPECS;
 /// The number of entries of the shared linear table.
 const LINEAR_TABLE_LEN: usize = 11;
 /// The number of entries of the Flash-Next table.
-const QWEN4_TABLE_LEN: usize = 54;
+const QWEN4_TABLE_LEN: usize = 55;
 
 /// The dynamic shared memory of `euhedral_dflash_attention_tc_bf16`: the expression of the kernel's
 /// shared size, whose terms are the kernel's `attentionShared` layout (`dflash/kernels.cu`): 32
@@ -239,7 +239,7 @@ const QWEN4_TABLE_LEN: usize = 54;
 /// reads each entry's size as one word.
 const DFLASH_ATTENTION_SHARED_BYTES: u32 = 32 * 276 * 4 + 2 * 32 * 280 * 2 + 16 * 136 * 2 + 64 * 4;
 
-const SPECS: [KernelSpec; 264] = [
+const SPECS: [KernelSpec; 265] = [
     spec(
         Family::LinearTable,
         "euhedral_trellis_prepass",
@@ -596,6 +596,13 @@ const SPECS: [KernelSpec; 264] = [
         Family::Qwen4Table,
         "euhedral_q4_indexed_mma_gate_up",
         Module::Nvfp4Native,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_linear_tc_rows_shared_bf16",
+        Module::Qwen4,
         0,
         false,
     ),

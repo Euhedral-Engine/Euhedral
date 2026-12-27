@@ -478,6 +478,7 @@ impl NodeStages for FlashStages {
             }
             NodeKind::MoeExpert(layer, index) => Arc::new(MoeExpert::new(Arc::clone(self.moe(bucket, layer)?), index)),
             NodeKind::MoeFinish(layer) => Arc::new(MoeFinish::new(Arc::clone(self.moe(bucket, layer)?))),
+            NodeKind::MoeIndexedFinish(layer) => Arc::new(MoeFinish::indexed(Arc::clone(self.moe(bucket, layer)?))),
         })
     }
 }

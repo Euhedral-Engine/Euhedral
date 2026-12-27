@@ -292,8 +292,37 @@ impl FixedLinear {
         expansion: Expansion,
         exact: bool,
     ) -> Result<Op<'static>, FlashError> {
+        self.project_for_rows(
+            device,
+            input,
+            output,
+            rows,
+            k,
+            n,
+            expansion,
+            exact,
+            ops::Bf16Rows::Ordinary,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the operands and row geometry of one projection"
+    )]
+    pub(super) fn project_for_rows(
+        self,
+        device: &Nvfp4Device,
+        input: DevicePtr,
+        output: DevicePtr,
+        rows: u32,
+        k: u32,
+        n: u32,
+        expansion: Expansion,
+        exact: bool,
+        geometry: ops::Bf16Rows,
+    ) -> Result<Op<'static>, FlashError> {
         match self {
-            Self::Bf16(weight) => Ok(Op::Launch(ops::linear_bf16(
+            Self::Bf16(weight) => Ok(Op::Launch(ops::linear_bf16_for_rows(
                 input,
                 weight.address,
                 output,
@@ -301,6 +330,7 @@ impl FixedLinear {
                 k,
                 n,
                 exact,
+                geometry,
             )?)),
             Self::Nvfp4(weight) => device.linear(input, weight, output, rows, k, n, expansion),
         }

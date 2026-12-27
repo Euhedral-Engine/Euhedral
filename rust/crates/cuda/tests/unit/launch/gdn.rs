@@ -1007,3 +1007,53 @@ fn under_rows_the_launches_are_the_same_whatever_the_control_fields_hold() {
         );
     }
 }
+
+#[test]
+fn prompt_singleton_recurrence_reuses_c8_with_one_live_row() {
+    let shape = recurrence(1);
+    let modes = Modes::default();
+    let mut dispatch = Dispatch::measured(70);
+    dispatch.gdn_prompt_recurrence = GdnPromptRecurrence::Chunked { warps: 4 };
+    let mut launches = Vec::new();
+    plan_prompt_singleton_c8(&shape, modes, &dispatch, &mut |launch| launches.push(launch)).unwrap();
+    plan_recurrence(&recurrence(33), modes, &dispatch, &mut |launch| launches.push(launch)).unwrap();
+    plan_recurrence(&shape, modes, &dispatch, &mut |launch| launches.push(launch)).unwrap();
+    assert_eq!(launches[0].kernel.name(), "euhedral_gdn_recurrence_c8_bf16");
+    assert_eq!(launches[0].kernel, launches[1].kernel);
+    assert_eq!(launches[0].args, launches[2].args);
+    assert_eq!(launches[0].args.words()[5], 1);
+    assert_eq!(launches[2].kernel.name(), "euhedral_gdn_recurrence_bf16");
+
+    for (shape, modes) in [
+        (recurrence(2), modes),
+        (
+            RecurrenceShape {
+                recurrent_state: shape.recurrent_state.offset(4),
+                ..shape
+            },
+            modes,
+        ),
+        (shape, Modes { prompt: true, ..modes }),
+        (
+            shape,
+            Modes {
+                row_exact: true,
+                ..modes
+            },
+        ),
+        (
+            shape,
+            Modes {
+                exact_numerics: true,
+                ..modes
+            },
+        ),
+    ] {
+        assert!(
+            plan_prompt_singleton_c8(&shape, modes, &dispatch, &mut |_| {
+                panic!("an incompatible state produced a C8 launch")
+            })
+            .is_err()
+        );
+    }
+}

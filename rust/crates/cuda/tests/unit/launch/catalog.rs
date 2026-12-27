@@ -235,7 +235,8 @@ fn the_qwen4_table_entries_are_the_native_table_in_order() {
         "indexed_mma_gate_up",
     ];
     let table: Vec<String> = qwen4_table().iter().map(|kernel| kernel.name.to_string()).collect();
-    let expected: Vec<String> = names.iter().map(|name| format!("euhedral_q4_{name}")).collect();
+    let mut expected: Vec<String> = names.iter().map(|name| format!("euhedral_q4_{name}")).collect();
+    expected.push("euhedral_q4_linear_tc_rows_shared_bf16".to_owned());
     assert_eq!(table, expected);
     for kernel in qwen4_table() {
         assert_eq!(kernel.family, Family::Qwen4Table);

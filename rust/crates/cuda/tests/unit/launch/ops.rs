@@ -476,3 +476,56 @@ fn the_chunked_route_refuses_an_off_grid_start_row_and_the_row_route_does_not() 
     let error = recurrence(&mut ops, 17).expect_err("no kernel is loaded").to_string();
     assert!(error.contains("euhedral_gdn_recurrence_c8_bf16"), "{error}");
 }
+
+#[test]
+fn qualified_wide_bf16_projections_share_input_rows_across_eight_warps() {
+    let sizes = [8, 8, 8, 4, 4, 4];
+    for (k, n) in [(2048, 8192), (2048, 4096), (4096, 2048)] {
+        let words = [0x1000, 0x2000, 0x3000, 7936, k, n];
+        let launch = super::Geometry {
+            grid: [(n / 32) as u32, 124, 1],
+            block: [128, 1, 1],
+            shared_bytes: 0,
+        };
+        let shared = shared_bf16_geometry(launch, &words, &sizes).unwrap();
+        assert_eq!(shared.grid, [(n / 64) as u32, 124, 1]);
+        assert_eq!(shared.block, [256, 1, 1]);
+        assert_eq!(shared.shared_bytes, 0);
+    }
+}
+
+#[test]
+fn shared_input_projection_preserves_the_old_launch_for_unqualified_shapes() {
+    let sizes = [8, 8, 8, 4, 4, 4];
+    let launch = super::Geometry {
+        grid: [128, 124, 1],
+        block: [128, 1, 1],
+        shared_bytes: 0,
+    };
+    let words = [0x1000, 0x2000, 0x3000, 7936, 2048, 4096];
+    for (index, value) in [
+        (0, 0),
+        (0, 0x1008),
+        (1, 0x2008),
+        (2, 0x3002),
+        (3, 3936),
+        (4, 512),
+        (5, 512),
+    ] {
+        let mut changed = words;
+        changed[index] = value;
+        assert!(shared_bf16_geometry(launch, &changed, &sizes).is_none());
+    }
+    assert!(shared_bf16_geometry(launch, &words, &[8, 8, 8, 8, 4, 4]).is_none());
+    assert!(
+        shared_bf16_geometry(
+            super::Geometry {
+                shared_bytes: 16,
+                ..launch
+            },
+            &words,
+            &sizes
+        )
+        .is_none()
+    );
+}

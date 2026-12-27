@@ -8,6 +8,7 @@ use euhedral_inference_cuda::{CudaError, DevicePtr, KernelOps, PinnedBuffer};
 use smallvec::SmallVec;
 
 use super::buffers::Expansion;
+use euhedral_inference_cuda::launch::gdn::RecurrenceShape;
 use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_cuda::sys::EUHEDRAL_CUDA_ROUTE_UNAVAILABLE;
 use euhedral_inference_cuda::types::{ChunkControl, RecurrenceRecord};
@@ -48,6 +49,8 @@ pub enum Op<'a> {
         output_scale: f32,
         record: RecurrenceRecord,
     },
+    /// A one-row prompt uses the aligned multi-row GDN arithmetic.
+    GdnPromptSingleton(RecurrenceShape),
     /// `output = residual + delta` (`ExecutionGpu.residualAddBf16`).
     ResidualAdd {
         residual: DevicePtr,
@@ -161,6 +164,7 @@ impl Op<'_> {
                 record,
                 ChunkControl::NONE,
             ),
+            Op::GdnPromptSingleton(ref shape) => kernels.gdn_prompt_singleton_c8(shape),
             Op::ResidualAdd {
                 residual,
                 delta,
@@ -231,7 +235,7 @@ impl Op<'_> {
                 key_head_dim,
                 value_head_dim,
                 output_scale,
-                record: _,
+                ..
             } => format!(
                 "gdn_recurrence {},{},{},{},{},i{rows},i{key_heads},i{value_heads},i{key_head_dim},i{value_head_dim},i{}",
                 address(convolved),
@@ -240,6 +244,11 @@ impl Op<'_> {
                 address(recurrent_state),
                 address(output),
                 output_scale.to_bits()
+            ),
+            Op::GdnPromptSingleton(shape) => format!(
+                "gdn_prompt_singleton {},i{}",
+                address(shape.recurrent_state),
+                shape.rows
             ),
             Op::ResidualAdd {
                 residual,

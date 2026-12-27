@@ -84,6 +84,11 @@ impl Resolved {
         &self.kernel
     }
 
+    /// Whether the kernel is loaded on the device the shared-input projection was tuned for.
+    pub(super) fn is_sm120(&self) -> bool {
+        self.gpu.arch() == (12, 0)
+    }
+
     /// The size in bytes of each parameter the compiled kernel declares; `None` when the driver does not report them.
     pub fn parameter_sizes(&self) -> Option<&[u32]> {
         self.kernel.parameter_sizes()

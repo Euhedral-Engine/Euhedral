@@ -54,6 +54,8 @@ pub enum NodeKind {
     /// Publishes a single pack of mixed rows to all the indexed experts in the layer.
     MoePack(usize),
     MoeIndexedExpert(usize, u32),
+    /// Applies the compact pair weights and finishes the indexed layer after every expert.
+    MoeIndexedFinish(usize),
     /// The sum of layer `n`'s experts, with the shared expert's gated output.
     MoeFinish(usize),
 }
@@ -87,7 +89,7 @@ impl NodeKind {
             NodeKind::MoeFetch(..) => "flash moe fetch",
             NodeKind::MoeExpert(..) | NodeKind::MoeIndexedExpert(..) => "flash moe expert",
             NodeKind::MoePack(_) => "flash moe pack",
-            NodeKind::MoeFinish(_) => "flash moe finish",
+            NodeKind::MoeFinish(_) | NodeKind::MoeIndexedFinish(_) => "flash moe finish",
         }
     }
 }
@@ -311,7 +313,12 @@ impl DensePlan {
             };
             finish_after.push(add(expert));
         }
-        add(Node::new(NodeKind::MoeFinish(layer), finish_after))
+        let finish = if dispatch == ExpertDispatch::Indexed {
+            NodeKind::MoeIndexedFinish(layer)
+        } else {
+            NodeKind::MoeFinish(layer)
+        };
+        add(Node::new(finish, finish_after))
     }
 
     /// The nodes, each after the nodes it lists.

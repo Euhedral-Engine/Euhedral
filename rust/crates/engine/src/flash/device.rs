@@ -187,6 +187,7 @@ pub struct DeviceStepper {
     core: Arc<Core>,
     step: FlashStep,
     static_route: Option<super::static_bank::BankView>,
+    qwen4: bool,
     state: SequenceState,
     workspace: Arc<Workspace>,
     config: Arc<ModelConfig>,
@@ -363,6 +364,7 @@ impl DeviceStepper {
             core,
             step,
             static_route,
+            qwen4: config.qwen4_moe.is_some(),
             state,
             workspace,
             config: carrier,
@@ -414,8 +416,10 @@ impl DeviceStepper {
         let block = Arc::new(MoeBlock::new(staging, &layout).map_err(|error| error.to_string())?);
         let mut retained = KvRetained::default();
         let core = &self.core;
+        let qwen4 = self.qwen4;
         let (state, fresh_context) = (&mut self.state, &self.fresh_context);
         let (workspace, config) = (&self.workspace, &self.config);
+        let verifies = verification.is_some();
         let (selection, readback) = (&self.selection, &self.readback);
         let mut prepared = None;
         let mut entered = false;
@@ -456,6 +460,8 @@ impl DeviceStepper {
                 prepared = Some(quantum);
                 let quantum = prepared.as_mut().ok_or("missing prepared Flash quantum")?;
                 quantum.static_route = static_route;
+                quantum.prompt_arithmetic =
+                    super::quantum::PromptArithmetic::for_step(qwen4, step.prefill, rows, verifies);
                 if static_route.is_some() {
                     for word in 0..super::static_bank::LAYERS {
                         quantum

@@ -209,6 +209,38 @@ pub fn plan_recurrence(
     dispatch: &Dispatch,
     sink: &mut impl FnMut(Launch),
 ) -> Result<(), PlanError> {
+    plan_recurrence_route(shape, modes, dispatch, false, sink)
+}
+
+/// Selects the existing aligned C8 recurrence for one real prompt row.
+pub fn plan_prompt_singleton_c8(
+    shape: &RecurrenceShape,
+    modes: Modes,
+    dispatch: &Dispatch,
+    sink: &mut impl FnMut(Launch),
+) -> Result<(), PlanError> {
+    plan_recurrence_route(shape, modes, dispatch, true, sink)
+}
+
+fn plan_recurrence_route(
+    shape: &RecurrenceShape,
+    modes: Modes,
+    dispatch: &Dispatch,
+    prompt_singleton_c8: bool,
+    sink: &mut impl FnMut(Launch),
+) -> Result<(), PlanError> {
+    let aligned = (shape.convolved.get() | shape.recurrent_state.get() | shape.record.state.get()) & 15 == 0;
+    if prompt_singleton_c8
+        && (shape.rows != 1
+            || modes.prompt
+            || modes.row_exact
+            || modes.exact_numerics
+            || !aligned
+            || shape.record != RecurrenceRecord::NONE
+            || !shape.control.is_null())
+    {
+        return Err(PlanError::InvalidArgument);
+    }
     let s = shape;
     if s.convolved.is_null()
         || s.alpha.is_null()
@@ -253,8 +285,11 @@ pub fn plan_recurrence(
         .pointer(s.record.state)
         .pointer(s.record.alpha)
         .pointer(s.record.beta);
-    let aligned = (s.convolved.get() | s.recurrent_state.get() | s.record.state.get()) & 15 == 0;
-    let kernel = if !modes.exact_numerics && aligned && (s.rows > 1 || modes.prompt) && !modes.row_exact {
+    let kernel = if !modes.exact_numerics
+        && aligned
+        && (s.rows > 1 || modes.prompt || prompt_singleton_c8)
+        && !modes.row_exact
+    {
         RECURRENCE_C8
     } else {
         RECURRENCE

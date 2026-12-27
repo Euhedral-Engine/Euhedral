@@ -98,6 +98,20 @@ impl HyperShape {
         rows: u32,
         exact: bool,
     ) -> Result<OpList<'static>, FlashError> {
+        self.mix_for_rows(weights, state, scratch, mixed, rows, exact, ops::Bf16Rows::Ordinary)
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "the operands and row geometry of one mix")]
+    pub(super) fn mix_for_rows(
+        &self,
+        weights: &HyperWeights,
+        state: DevicePtr,
+        scratch: &HyperScratch,
+        mixed: DevicePtr,
+        rows: u32,
+        exact: bool,
+        geometry: ops::Bf16Rows,
+    ) -> Result<OpList<'static>, FlashError> {
         let width = self.state_width();
         let activations = rows.checked_mul(self.lowrank).ok_or_else(|| {
             FlashError::refused("hyper-connection mix", format!("{rows} rows at rank {}", self.lowrank))
@@ -112,7 +126,7 @@ impl HyperShape {
             self.hidden,
             self.epsilon,
         )?));
-        list.push(Op::Launch(ops::linear_bf16(
+        list.push(Op::Launch(ops::linear_bf16_for_rows(
             scratch.normed,
             weights.down.address,
             scratch.down,
@@ -120,6 +134,7 @@ impl HyperShape {
             width,
             self.lowrank,
             exact,
+            geometry,
         )?));
         list.push(Op::Launch(ops::scaled_silu(
             scratch.down,
@@ -127,7 +142,7 @@ impl HyperShape {
             activations,
             self.streams as f32,
         )?));
-        list.push(Op::Launch(ops::linear_bf16(
+        list.push(Op::Launch(ops::linear_bf16_for_rows(
             scratch.activated,
             weights.up.address,
             scratch.up,
@@ -135,6 +150,7 @@ impl HyperShape {
             self.lowrank,
             width,
             exact,
+            geometry,
         )?));
         list.push(Op::Launch(ops::hc_mix(
             scratch.normed,
@@ -145,7 +161,7 @@ impl HyperShape {
             self.hidden,
         )?));
         if let Some(inject) = weights.inject {
-            list.push(Op::Launch(ops::linear_bf16(
+            list.push(Op::Launch(ops::linear_bf16_for_rows(
                 scratch.normed,
                 inject.address,
                 scratch.raw_injection,
@@ -153,6 +169,7 @@ impl HyperShape {
                 width,
                 self.streams,
                 exact,
+                geometry,
             )?));
         }
         Ok(list)

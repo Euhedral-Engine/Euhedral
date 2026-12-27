@@ -395,13 +395,14 @@ impl PleApply {
 
     /// The operations after the records are on the device, ending with the add into the streams.
     pub fn ops(&self, rows: u32, exact: bool) -> Result<OpList<'static>, FlashError> {
-        self.ops_with_prefix(rows, exact, None)
+        self.ops_with_prefix(rows, exact, ops::Bf16Rows::Ordinary, None)
     }
 
     fn ops_with_prefix(
         &self,
         rows: u32,
         exact: bool,
+        geometry: ops::Bf16Rows,
         prefix: Option<DevicePtr>,
     ) -> Result<OpList<'static>, FlashError> {
         let shape = &self.shape;
@@ -411,7 +412,7 @@ impl PleApply {
         let streams = self.regions.state;
         let expansion = self.regions.expansion_scratch();
         let linear = |weight: FixedLinear, output, n| {
-            weight.project(
+            weight.project_for_rows(
                 &self.device,
                 scratch.embedding,
                 output,
@@ -420,6 +421,7 @@ impl PleApply {
                 n,
                 expansion,
                 exact,
+                geometry,
             )
         };
         let mut list = OpList::new();
@@ -590,7 +592,12 @@ impl Launch<FlashQuantum> for PleApply {
         queue_all(&self.uploads(rows, &parts), kernels).map_err(fatal)?;
         let prefix = quantum.checkpoint().map(|checkpoint| checkpoint.ple());
         let ops = self
-            .ops_with_prefix(rows, kernels.exact_numerics(), prefix)
+            .ops_with_prefix(
+                rows,
+                kernels.exact_numerics(),
+                quantum.prompt_arithmetic.for_lane(kernels).projection(),
+                prefix,
+            )
             .map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
     }

@@ -13,3 +13,5 @@
 #include "qwen4/experts.cuh"
 #include "qwen4/calibrated_experts.cuh"
 #include "qwen4/static_route.cuh"
+
+#include "qwen4/shared_input.cuh"

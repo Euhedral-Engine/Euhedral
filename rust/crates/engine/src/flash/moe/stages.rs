@@ -60,7 +60,11 @@ impl Launch<FlashQuantum> for MoeRoute {
         let pairs = rows as usize * top_k;
         let [logits, router] = self
             .layer
-            .route_launches(rows, kernels.exact_numerics())
+            .route_launches_for_rows(
+                rows,
+                kernels.exact_numerics(),
+                quantum.prompt_arithmetic.for_lane(kernels).projection(),
+            )
             .map_err(fatal)?;
         let ops = [
             Op::Launch(logits),
@@ -124,7 +128,14 @@ impl Launch<FlashQuantum> for MoeShared {
 
     fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
-        let ops = self.layer.shared_ops(rows, kernels.exact_numerics()).map_err(fatal)?;
+        let ops = self
+            .layer
+            .shared_ops_for_rows(
+                rows,
+                kernels.exact_numerics(),
+                quantum.prompt_arithmetic.for_lane(kernels).projection(),
+            )
+            .map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
     }
 }
@@ -172,11 +183,16 @@ impl<Q: MoeHost> Stage<Q> for MoePlan {
 #[derive(Debug)]
 pub struct MoeFinish {
     layer: Arc<MoeLayer>,
+    indexed: bool,
 }
 
 impl MoeFinish {
     pub fn new(layer: Arc<MoeLayer>) -> Self {
-        Self { layer }
+        Self { layer, indexed: false }
+    }
+
+    pub(in crate::flash) fn indexed(layer: Arc<MoeLayer>) -> Self {
+        Self { layer, indexed: true }
     }
 }
 
@@ -187,12 +203,21 @@ impl Launch<FlashQuantum> for MoeFinish {
 
     fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
-        let pairs = if quantum.static_route.is_some() {
-            8
+        let plan = quantum.moe_block().plan();
+        let ops = if self.indexed {
+            if quantum.static_route.is_some() || quantum.verifies() || rows != plan.rows() {
+                return Err(fatal("incompatible indexed expert finish plan"));
+            }
+            self.layer.indexed_finish_ops(rows, plan.pairs())
         } else {
-            quantum.moe_block().plan().pairs()
-        };
-        let ops = self.layer.finish_ops(rows, pairs).map_err(fatal)?;
+            let pairs = if quantum.static_route.is_some() {
+                8
+            } else {
+                plan.pairs()
+            };
+            self.layer.finish_ops(rows, pairs)
+        }
+        .map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
     }
 }
