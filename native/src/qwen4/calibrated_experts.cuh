@@ -20,8 +20,37 @@ static __device__ __forceinline__ unsigned long long calibrated_scale_offset(uns
     return (unsigned long long)rows * (k / 2u);
 }
 
+// Expand four E2M1 codes to signed bytes at twice their values.
+static __device__ __forceinline__ unsigned int signed_e2m1_bytes(unsigned int codes) {
+    // A sign selector makes PRMT repeat the selected byte's sign bit. The table is nonnegative,
+    // so negative codes select zero and positive codes select twice the magnitude.
+    unsigned int positive;
+    asm("prmt.b32 %0, 0x06040200, 0x18100c08, %1;" : "=r"(positive) : "r"(codes));
+    const unsigned int magnitude = __byte_perm(0x03020100u, 0x0c080604u, codes & 0x7777u);
+    // Bias each byte before subtraction so borrows cannot cross lanes.
+    return ((positive | 0x80808080u) - magnitude) ^ 0x80808080u;
+}
+
+static __device__ __forceinline__ int accumulate_e2m1_four(unsigned int input, unsigned int weights, int sum) {
+    int result;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(result)
+            : "r"(signed_e2m1_bytes(input)), "r"(signed_e2m1_bytes(weights)), "r"(sum));
+    return result;
+}
+
+static __device__ __forceinline__ float e2m1_block_dot(uint2 input, uint2 weights) {
+    int sum = accumulate_e2m1_four(input.x, weights.x, 0);
+    sum = accumulate_e2m1_four(input.x >> 16, weights.x >> 16, sum);
+    sum = accumulate_e2m1_four(input.y, weights.y, sum);
+    sum = accumulate_e2m1_four(input.y >> 16, weights.y >> 16, sum);
+    // The scalar products are exact multiples of one quarter. Even sixteen maximal products sum to only 2,304
+    // in the integer unit, so converting and scaling recovers the original FP32 block sum exactly.
+    return static_cast<float>(sum) * 0.25f;
+}
+
 // A warp owns one row and output column. It expands only the codes it consumes
 // and applies each pair of block scales before the fixed FP32 reduction.
+template <bool kIntegerDot>
 static __device__ __forceinline__ float packed_dot(const unsigned char* activation_codes,
         const unsigned char* activation_scales, const nvfp4::Layout& weights, unsigned int column) {
     const unsigned char* codes = weights.codes + (unsigned long long)column * weights.row_bytes;
@@ -30,18 +59,24 @@ static __device__ __forceinline__ float packed_dot(const unsigned char* activati
     for (unsigned int block = threadIdx.x & 31u; block < weights.row_scales; block += 32u) {
         const float scale = nvfp4::e4m3_to_float(activation_scales[block]) * nvfp4::e4m3_to_float(scales[block]);
         float dot = 0.0f;
+        if (kIntegerDot) {
+            // The resident indirect layouts align the two eight-byte code blocks.
+            dot = e2m1_block_dot(reinterpret_cast<const uint2*>(activation_codes)[block],
+                    reinterpret_cast<const uint2*>(codes)[block]);
+        } else {
 #pragma unroll
-        for (unsigned int pair = 0; pair < 8u; ++pair) {
-            const unsigned int a = activation_codes[block * 8u + pair], b = codes[block * 8u + pair];
-            dot += nvfp4::e2m1_value(a & 15u) * nvfp4::e2m1_value(b & 15u);
-            dot += nvfp4::e2m1_value(a >> 4) * nvfp4::e2m1_value(b >> 4);
+            for (unsigned int pair = 0; pair < 8u; ++pair) {
+                const unsigned int a = activation_codes[block * 8u + pair], b = codes[block * 8u + pair];
+                dot += nvfp4::e2m1_value(a & 15u) * nvfp4::e2m1_value(b & 15u);
+                dot += nvfp4::e2m1_value(a >> 4) * nvfp4::e2m1_value(b >> 4);
+            }
         }
         sum = fmaf(dot, scale, sum);
     }
     return warp_sum(sum);
 }
 
-template <bool kGateUp>
+template <bool kGateUp, bool kIntegerDot = false>
 static __device__ __forceinline__ void calibrated_projection(const unsigned char* packed,
         const unsigned char* weights, unsigned short* output, unsigned int rows, unsigned int k,
         unsigned int n, float input_scale, unsigned int row, unsigned int output_row) {
@@ -50,19 +85,19 @@ static __device__ __forceinline__ void calibrated_projection(const unsigned char
     const unsigned char* codes = packed + (unsigned long long)row * (k / 2u);
     const unsigned char* scales = packed + calibrated_scale_offset(rows, k) + (unsigned long long)row * (k / 16u);
     const float alpha = input_scale * w.global;
-    float value = packed_dot(codes, scales, w, column) * alpha;
+    float value = packed_dot<kIntegerDot>(codes, scales, w, column) * alpha;
     if (kGateUp) {
-        const float up = packed_dot(codes, scales, w, column + n) * alpha;
+        const float up = packed_dot<kIntegerDot>(codes, scales, w, column + n) * alpha;
         value = round_bf(silu(round_bf(value))) * round_bf(up);
     }
     if ((threadIdx.x & 31u) == 0u) output[(unsigned long long)output_row * n + column] = bfr(value);
 }
 
-template <bool kGateUp>
+template <bool kGateUp, bool kIntegerDot = false>
 static __device__ __forceinline__ void calibrated_projection(const unsigned char* packed,
         const unsigned char* weights, unsigned short* output, unsigned int rows, unsigned int k,
         unsigned int n, float input_scale, unsigned int row) {
-    calibrated_projection<kGateUp>(packed, weights, output, rows, k, n, input_scale, row, row);
+    calibrated_projection<kGateUp, kIntegerDot>(packed, weights, output, rows, k, n, input_scale, row, row);
 }
 
 // Quantizes one finite BF16 row with its shared checkpoint scale.
