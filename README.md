@@ -11,7 +11,7 @@ All five formats were tested with contexts up to **128K tokens**. See the [bench
 ## Quick start
 
 You need a Blackwell GPU with a current NVIDIA driver and a Qwen4 35B-A3B NVFP4 model in
-Euhedral's `.edrl` format. See the [artifact tools](tools/README.md#layout) for the Qwen4 converter.
+Euhedral's `.edrl` format. Follow the [Qwen4 conversion instructions](docs/flash-next/FLASH_NEXT_ARTIFACT.md#qwen4-moe-text-artifacts) to build the artifact.
 
 **1. Build the server.** [Build requirements](docs/development/BUILDING.md) are listed separately.
 

@@ -179,7 +179,7 @@ the native library with the pinned toolchains, so it needs network access and ta
 ```bash
 docker build -f rust/Dockerfile -t euhedral-rust .
 docker run --rm --gpus all --security-opt seccomp=unconfined -p 1738:1738 \
-    -v /path/to/model.edrl:/models/model.edrl:ro -e EUHEDRAL_MODEL_NAME=qwen --stop-timeout 45 euhedral-rust
+    -v /path/to/qwen4-35b-a3b-nvfp4.edrl:/models/model.edrl:ro --stop-timeout 45 euhedral-rust
 ```
 
 The engine reads model files through io_uring, and Docker's default seccomp profile blocks the io_uring system

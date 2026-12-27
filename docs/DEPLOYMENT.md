@@ -1,6 +1,7 @@
 # Docker deployment
 
-Run deployment from a clean, committed `main` checkout. Pass one host YAML or Docker-format `.env` file:
+Run deployment from a clean, committed `main` checkout. Each invocation accepts one file, either host YAML or a
+Docker-format env file.
 
 ```bash
 mise deploy euhedral.yaml
@@ -44,8 +45,8 @@ Deploy mounts the YAML read-only at `/etc/euhedral/custom.yaml` and the model at
 passes `--config /etc/euhedral/custom.yaml` to the server. It overrides the artifact path inside the container
 without editing your YAML. `model.name` supplies the public model ID used to verify the deployment.
 `server.port` selects the listening, published, and health-check port (default `1738`). All other engine settings
-come from the mounted YAML; the Rust server refuses an unknown key and names it. A variable in an `.env` file
-overrides the same key of the YAML, and the server refuses a retired variable at startup.
+come from the mounted YAML. Environment variables set in the container can override YAML settings. The server
+refuses unknown YAML keys and retired environment variables at startup.
 
 The engine reads the model through io_uring, which Docker's default seccomp profile blocks, so deploy runs the
 container with `--security-opt seccomp=unconfined`. Docker cannot add system calls to its default profile from the
@@ -80,6 +81,10 @@ in `.env`. Deploy mounts those libraries and passes the NVIDIA device nodes inst
 
 ## Cutover and rollback
 
+When replacing a running deployment, use a separate candidate configuration file. Keep the previous artifact
+and any YAML mounted by the running container unchanged at their original paths while that container is
+the rollback target.
+
 The existing service stays up while the image builds. Deploy switches the `euhedral-inference-serve` container
 only after the build succeeds, then checks Docker health, `/health` (`200` with `"status":"up"` and
 `"engine":"ready"`), `/v1/models`, and a chat completion that generates text.
@@ -89,6 +94,9 @@ service's advertised model ID. Keep the same published port during cutover so de
 
 Deploy removes the old Euhedral containers and images after a successful cutover. Keep the previous artifact and
 its YAML or env file. To serve that artifact again, run `mise deploy <previous-config>` from a clean `main`
-checkout. This uses the current server build with the previous model settings.
+checkout. This uses the current server build with the previous model settings. If the previous configuration
+is a dense-model env file from before the Qwen4 defaults, use a copy that explicitly sets the
+[KV, speculation, and host-limit overrides](#environment-file) shown above, or preserves the corresponding
+values if they were already set.
 
 The [operations guide](OPERATIONS.md) covers environment overrides, health checks, metrics, and shutdown.
