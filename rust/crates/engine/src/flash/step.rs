@@ -19,6 +19,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use euhedral_graph::{EdgeKind, ExternalEdge, GraphError, LaneId, QuantumOutcome, Stage, StageGraph, StageId};
+use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
 use euhedral_inference_edrl::FlashConfig;
 use smallvec::SmallVec;
 use thiserror::Error;
@@ -44,6 +45,7 @@ pub struct Buckets {
     max_rows: u32,
     experts: u32,
     experts_per_token: u32,
+    indexed_prefill: bool,
 }
 
 impl Buckets {
@@ -69,7 +71,17 @@ impl Buckets {
             max_rows,
             experts,
             experts_per_token,
+            indexed_prefill: false,
         })
+    }
+
+    /// Both projections must resolve before graph assembly. A narrow expert still needs the
+    /// scalar kernel while other experts in the same block use the shared pack with MMA.
+    pub(super) fn with_prefill_kernels(mut self, resolved: impl Fn(Qwen4Kernel) -> bool) -> Self {
+        self.indexed_prefill = [Qwen4Kernel::IndexedGateUp, Qwen4Kernel::IndexedMmaGateUp]
+            .into_iter()
+            .all(resolved);
+        self
     }
 
     /// The bucket of a step of `rows` rows. A step of no rows, or of more than the largest bucket, is refused with
@@ -129,7 +141,36 @@ impl Buckets {
         if bucket == 1 && config.qwen4_moe.is_some() && (2..=8).contains(&width) {
             return DensePlan::with_grouped_moe(config, width);
         }
+        if self.indexed_prefill
+            && bucket == 4096
+            && self.experts == 256
+            && self.experts_per_token == 8
+            && config.qwen4_moe.is_some()
+            && config.text.hidden_size == 2048
+            && config.moe.num_experts == 256
+            && config.moe.experts_per_token == 8
+            && config.moe.intermediate_size == 512
+        {
+            return DensePlan::with_indexed_moe(config, width);
+        }
         DensePlan::with_moe(config, width)
+    }
+
+    /// The verifier has its own graph with at most two tokens' experts. Its stages reuse the middle bucket's
+    /// workspace and descriptor capacity.
+    pub(super) fn verification_plan(&self, config: &FlashConfig) -> Result<(u32, DensePlan), FlashError> {
+        let bucket = self.bucket_for(2)?;
+        let width = self.expert_width(2);
+        if config.qwen4_moe.is_none() || !(2..=8).contains(&self.experts_per_token) {
+            return Err(FlashError::refused(
+                OP,
+                format!(
+                    "Flash verification needs calibrated Qwen4 MoE with at most eight experts per token, got {}",
+                    self.experts_per_token,
+                ),
+            ));
+        }
+        Ok((bucket, DensePlan::with_verification_moe(config, width)?))
     }
 
     /// The stage whose marker covers the device work of a step of `bucket` rows: what a [`Started`] names as its sink,
@@ -137,6 +178,27 @@ impl Buckets {
     pub fn sink(&self, config: &FlashConfig, bucket: u32) -> Result<StageId, FlashError> {
         sink_of(&self.plan(config, bucket)?)
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GraphIndex {
+    Ordinary(usize),
+    Verification,
+    Static,
+}
+
+fn graph_index(buckets: &Buckets, rows: usize, verification: bool) -> Result<GraphIndex, FlashError> {
+    if verification {
+        if rows != 2 {
+            return Err(FlashError::refused(
+                OP,
+                format!("Flash verification takes two rows, got {rows}"),
+            ));
+        }
+        buckets.bucket_for(2)?;
+        return Ok(GraphIndex::Verification);
+    }
+    Ok(GraphIndex::Ordinary(buckets.index_for(rows)?))
 }
 
 /// The edges a quantum starts with behind the quantum before it on the workspace (`after` is that quantum, or empty
@@ -193,6 +255,8 @@ struct BucketGraph {
 pub struct FlashStep {
     buckets: Buckets,
     graphs: Vec<BucketGraph>,
+    verifier: Option<BucketGraph>,
+    static_route: Option<BucketGraph>,
 }
 
 impl fmt::Debug for BucketGraph {
@@ -220,44 +284,117 @@ impl FlashStep {
         let mut graphs = Vec::new();
         for bucket in buckets.sizes() {
             let plan = buckets.plan(config, bucket)?;
-            let mut spec = plan.spec(home)?;
-            // The graph's one compute lane is `home`, where every stage runs.
-            seat.fit(&mut spec, usize::from(home.0)..usize::from(home.0) + 1);
-            let stages = stages_of(&plan, bucket, source)?;
-            let again = Arc::clone(&retire);
-            let graph = StageGraph::new(
-                spec,
-                stages,
-                seat.runtime.clone(),
-                &seat.lattice,
-                seat.partitions,
-                move |quantum, outcome| again(quantum, outcome),
-            )?;
-            graphs.push(BucketGraph {
+            graphs.push(Self::build_graph(
+                &plan,
                 bucket,
-                graph,
-                sink: buckets.sink(config, bucket)?,
-            });
+                seat,
+                home,
+                source,
+                Arc::clone(&retire),
+            )?);
         }
-        Ok(Self { buckets, graphs })
+        Ok(Self {
+            buckets,
+            graphs,
+            verifier: None,
+            static_route: None,
+        })
+    }
+
+    /// Installs the dedicated graph before an owner has admitted any verification work.
+    pub fn install_verifier(
+        &mut self,
+        config: &FlashConfig,
+        seat: &GraphSeat,
+        home: LaneId,
+        source: &dyn NodeStages,
+        retire: impl Fn(FlashQuantum, QuantumOutcome) + Send + Sync + 'static,
+    ) -> Result<(), StepError> {
+        if self.verifier.is_some() {
+            return Err(FlashError::refused(OP, "the Flash verification graph is already installed").into());
+        }
+        let (bucket, plan) = self.buckets.verification_plan(config)?;
+        self.verifier = Some(Self::build_graph(&plan, bucket, seat, home, source, Arc::new(retire))?);
+        Ok(())
+    }
+
+    pub(super) fn install_static_route(
+        &mut self,
+        config: &FlashConfig,
+        seat: &GraphSeat,
+        home: LaneId,
+        source: &dyn NodeStages,
+        retire: impl Fn(FlashQuantum, QuantumOutcome) + Send + Sync + 'static,
+    ) -> Result<(), StepError> {
+        let plan = DensePlan::with_device_routing(config)?;
+        self.static_route = Some(Self::build_graph(&plan, 1, seat, home, source, Arc::new(retire))?);
+        Ok(())
+    }
+
+    fn build_graph(
+        plan: &DensePlan,
+        bucket: u32,
+        seat: &GraphSeat,
+        home: LaneId,
+        source: &dyn NodeStages,
+        retire: Arc<dyn Fn(FlashQuantum, QuantumOutcome) + Send + Sync>,
+    ) -> Result<BucketGraph, StepError> {
+        let mut spec = plan.spec(home)?;
+        seat.fit(&mut spec, usize::from(home.0)..usize::from(home.0) + 1);
+        let graph = StageGraph::new(
+            spec,
+            stages_of(plan, bucket, source)?,
+            seat.runtime.clone(),
+            &seat.lattice,
+            seat.partitions,
+            move |quantum, outcome| retire(quantum, outcome),
+        )?;
+        Ok(BucketGraph {
+            bucket,
+            graph,
+            sink: sink_of(plan)?,
+        })
     }
 
     /// Every stage graph of the step, to be drained by the teardown.
     pub(crate) fn layers(&self) -> Vec<Arc<dyn Drains>> {
         self.graphs
             .iter()
+            .chain(self.verifier.iter())
+            .chain(self.static_route.iter())
             .map(|entry| Arc::clone(&entry.graph) as Arc<dyn Drains>)
             .collect()
     }
 
     /// Starts `quantum`, whose input record the owner has prepared, on the graph of its bucket, behind `after` (the
     /// quantum before it on the workspace, until it retires).
-    pub fn start(&self, quantum: FlashQuantum, after: &[&Started]) -> Result<Started, StepError> {
-        let index = self.buckets.index_for(quantum.rows())?;
-        let entry = self
-            .graphs
-            .get(index)
-            .ok_or_else(|| FlashError::refused(OP, format!("no graph for the bucket of {} rows", quantum.rows())))?;
+    pub fn start(&self, quantum: FlashQuantum, after: &[&Started]) -> Result<Started, (StepError, Box<FlashQuantum>)> {
+        let index = if quantum.static_route.is_some() && quantum.rows() == 1 && !quantum.verifies() {
+            Ok(GraphIndex::Static)
+        } else {
+            graph_index(&self.buckets, quantum.rows(), quantum.verifies())
+        };
+        let entry = index.and_then(|index| {
+            match index {
+                GraphIndex::Ordinary(index) => self.graphs.get(index),
+                GraphIndex::Verification => self.verifier.as_ref(),
+                GraphIndex::Static => self.static_route.as_ref(),
+            }
+            .ok_or_else(|| {
+                FlashError::refused(
+                    OP,
+                    format!(
+                        "no Flash graph for {} rows with verification={}",
+                        quantum.rows(),
+                        quantum.verifies(),
+                    ),
+                )
+            })
+        });
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return Err((error.into(), Box::new(quantum))),
+        };
         let serial = quantum.id();
         let predecessors: SmallVec<[Predecessor<'_>; 4]> = after
             .iter()
@@ -277,7 +414,7 @@ impl FlashStep {
         let reference = entry
             .graph
             .start(quantum, external, None)
-            .map_err(|refused| refused.error)?;
+            .map_err(|refused| (refused.error.into(), Box::new(refused.quantum)))?;
         Ok(Started {
             serial,
             reference,
@@ -290,3 +427,7 @@ impl FlashStep {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/step_verifier.rs"]
+mod verifier_tests;

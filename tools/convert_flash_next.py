@@ -8,7 +8,7 @@ interleaved with their scales. Qwen4 MoE text imports preserve BF16 fixed tensor
 shared scale, and fuse routed gate/up rows only after validating their scale equality. The Qwen4 tokenizer data is
 written beside the artifact in ARTIFACT.edrl.tokenizer. See docs/flash-next/FLASH_NEXT_ARTIFACT.md.
 
-    convert_flash_next.py convert CHECKPOINT_DIR ARTIFACT.edrl [--jobs N] [--force]
+    convert_flash_next.py convert CHECKPOINT_DIR ARTIFACT.edrl [--jobs N] [--force] [--include-draft]
     convert_flash_next.py verify  ARTIFACT.edrl [--checkpoint CHECKPOINT_DIR] [--jobs N]
 
 `convert` is restartable (ARTIFACT.edrl.partial and ARTIFACT.edrl.progress hold the work done so far), writes the
@@ -38,6 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     convert_parser.add_argument("artifact", type=Path)
     convert_parser.add_argument("--jobs", type=int, default=4)
     convert_parser.add_argument("--force", action="store_true")
+    convert_parser.add_argument("--include-draft", action="store_true", help="include the optional Qwen4 BF16 draft")
     verify_parser = commands.add_parser("verify")
     verify_parser.add_argument("artifact", type=Path)
     verify_parser.add_argument("--checkpoint", type=Path)
@@ -45,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "convert":
-            result = convert(args.checkpoint, args.artifact, args.jobs, args.force)
+            result = convert(args.checkpoint, args.artifact, args.jobs, args.force, include_draft=args.include_draft)
         else:
             result = verify(args.artifact, args.checkpoint, args.jobs)
     except (OSError, ValueError) as error:

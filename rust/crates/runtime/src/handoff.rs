@@ -142,6 +142,11 @@ impl<T> Handoff<T> {
         }
     }
 
+    /// Whether the receiver gave up and a later delivery will release its value.
+    pub fn is_abandoned(&self) -> bool {
+        self.value.load(Ordering::Acquire) == Self::abandoned_mark()
+    }
+
     /// Whether a value waits to be taken.
     pub fn is_set(&self) -> bool {
         let current = self.value.load(Ordering::Acquire);

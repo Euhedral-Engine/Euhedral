@@ -12,6 +12,7 @@ use euhedral_inference_cuda::KernelOps;
 
 use super::host::{MoeHost, MoeWork};
 use super::layer::MoeLayer;
+use crate::flash::FlashError;
 use crate::flash::quantum::FlashQuantum;
 use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::sequence::{Op, queue_all};
@@ -78,6 +79,29 @@ impl Launch<FlashQuantum> for MoeRoute {
             },
         ];
         queue_all(&ops, kernels).map_err(fatal)
+    }
+}
+
+/// Routes and applies the immutable calibrated bank without publishing a host route.
+#[derive(Debug)]
+pub(crate) struct MoeDeviceRoute(pub Arc<MoeLayer>);
+
+impl Launch<FlashQuantum> for MoeDeviceRoute {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
+        quantum.rows == 0
+    }
+
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        if rows_of(quantum, &self.0)? != 1 {
+            return Err(fatal("device expert routing requires one row"));
+        }
+        let bank = quantum
+            .static_route
+            .ok_or_else(|| fatal("missing device expert bank"))?;
+        let [logits, router] = self.0.route_launches(1, kernels.exact_numerics()).map_err(fatal)?;
+        let route = self.0.static_ops(bank).map_err(fatal)?;
+        queue_all(&[Op::Launch(logits), Op::Launch(router)], kernels).map_err(fatal)?;
+        queue_all(&route, kernels).map_err(fatal)
     }
 }
 
@@ -163,13 +187,38 @@ impl Launch<FlashQuantum> for MoeFinish {
 
     fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
         let rows = rows_of(quantum, &self.layer)?;
-        let pairs = quantum.moe_block().plan().pairs();
+        let pairs = if quantum.static_route.is_some() {
+            8
+        } else {
+            quantum.moe_block().plan().pairs()
+        };
         let ops = self.layer.finish_ops(rows, pairs).map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
     }
 }
 
-eager!(MoeRoute, MoeShared, MoeFinish);
+/// Publishes the layer-wide mixed pack on the same readiness edge as the router.
+#[derive(Debug)]
+pub(in crate::flash) struct MoePack(Arc<MoeLayer>);
+
+impl MoePack {
+    pub(in crate::flash) fn new(layer: Arc<MoeLayer>) -> Result<Self, FlashError> {
+        layer.pack_mixed(layer.max_rows())?;
+        Ok(Self(layer))
+    }
+}
+
+impl Launch<FlashQuantum> for MoePack {
+    fn idle(&self, quantum: &FlashQuantum) -> bool {
+        quantum.rows == 0
+    }
+    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        let launch = self.0.pack_mixed(rows_of(quantum, &self.0)?).map_err(fatal)?;
+        queue_all(&[Op::Launch(launch)], kernels).map_err(fatal)
+    }
+}
+
+eager!(MoeRoute, MoeDeviceRoute, MoeShared, MoeFinish, MoePack);
 
 #[cfg(test)]
 mod tests;

@@ -86,6 +86,7 @@ fn the_exported_qwen4_artifact_binds_fixed_projections_and_file_backed_fp8_ple()
     let file = Arc::new(Arc::try_unwrap(opened).unwrap().into_inner().unwrap().unwrap());
     let experts = Arc::new(ExpertLayout::new(artifact.tables().banks(), length).unwrap());
     let planned = Planned {
+        static_plan: None,
         opened: Opened {
             file,
             length,

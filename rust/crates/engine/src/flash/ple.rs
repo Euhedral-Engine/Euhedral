@@ -26,6 +26,7 @@ pub use self::ngram::{
     part_count, part_range,
 };
 use super::load::FixedLinear;
+use super::prefix::retain_history;
 use super::{FlashError, ops};
 use crate::flash::quantum::FlashQuantum;
 use crate::stages::{Launch, fatal};
@@ -55,6 +56,7 @@ pub struct GatheredPart {
 pub struct PleRows {
     context: Box<[i32]>,
     hashed: OnceLock<Hashed>,
+    first_context: OnceLock<Box<[i32]>>,
     parts: PartSlots<GatheredPart>,
 }
 
@@ -64,6 +66,7 @@ impl PleRows {
         Self {
             context,
             hashed: OnceLock::new(),
+            first_context: OnceLock::new(),
             parts: PartSlots::new(PARTS),
         }
     }
@@ -71,6 +74,10 @@ impl PleRows {
     /// The context after the quantum's tokens, once the ids stage has run.
     pub fn next_context(&self) -> Option<&[i32]> {
         self.hashed.get().map(|hashed| &*hashed.next_context)
+    }
+
+    pub fn first_context(&self) -> Option<&[i32]> {
+        self.first_context.get().map(AsRef::as_ref)
     }
 
     fn ids(&self) -> Option<&[u64]> {
@@ -108,6 +115,17 @@ impl PleIdsStage {
 impl Stage<FlashQuantum> for PleIdsStage {
     fn run(&self, quantum: &FlashQuantum, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
         self.hash(&quantum.ple, &quantum.tokens, quantum.rows)?;
+        if quantum.verifies() {
+            let (_, first_context) = self
+                .ids
+                .compute(&quantum.ple.context, &quantum.tokens[..1])
+                .map_err(fatal)?;
+            quantum
+                .ple
+                .first_context
+                .set(first_context)
+                .map_err(|_| fatal("the first-row context was computed twice"))?;
+        }
         Ok(Submitted::done())
     }
 }
@@ -377,6 +395,15 @@ impl PleApply {
 
     /// The operations after the records are on the device, ending with the add into the streams.
     pub fn ops(&self, rows: u32, exact: bool) -> Result<OpList<'static>, FlashError> {
+        self.ops_with_prefix(rows, exact, None)
+    }
+
+    fn ops_with_prefix(
+        &self,
+        rows: u32,
+        exact: bool,
+        prefix: Option<DevicePtr>,
+    ) -> Result<OpList<'static>, FlashError> {
         let shape = &self.shape;
         let weights = &self.weights;
         let scratch = shape.carve(&mut Carver::new(self.regions.layer_scratch), rows);
@@ -462,6 +489,16 @@ impl PleApply {
             shape.taps,
             shape.dilation,
         )?));
+        if let Some(prefix) = prefix {
+            retain_history(
+                &mut list,
+                self.history,
+                scratch.gated_normed,
+                prefix,
+                width,
+                shape.history_rows(),
+            );
+        }
         list.push(Op::Launch(ops::conv_history(
             scratch.gated_normed,
             self.history,
@@ -551,7 +588,10 @@ impl Launch<FlashQuantum> for PleApply {
         let rows = quantum.rows_u32()?;
         let parts = self.parts(rows, &quantum.ple)?;
         queue_all(&self.uploads(rows, &parts), kernels).map_err(fatal)?;
-        let ops = self.ops(rows, kernels.exact_numerics()).map_err(fatal)?;
+        let prefix = quantum.checkpoint().map(|checkpoint| checkpoint.ple());
+        let ops = self
+            .ops_with_prefix(rows, kernels.exact_numerics(), prefix)
+            .map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
     }
 }

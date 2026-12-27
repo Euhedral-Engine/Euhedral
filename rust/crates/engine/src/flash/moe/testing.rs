@@ -271,6 +271,9 @@ impl Host {
 }
 
 impl MoeHost for Host {
+    fn verifies(&self) -> bool {
+        self.rows == 2
+    }
     fn block_plan(&self) -> Result<&Arc<BlockPlan>, StageError> {
         self.plan
             .as_ref()

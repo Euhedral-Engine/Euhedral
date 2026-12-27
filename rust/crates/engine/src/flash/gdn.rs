@@ -6,6 +6,7 @@
 //! addresses.
 
 use euhedral_inference_cuda::DevicePtr;
+use euhedral_inference_cuda::types::RecurrenceRecord;
 use euhedral_inference_edrl::GdnConfig;
 use euhedral_inference_model::flash::gdn_state::FlashGdnState;
 
@@ -13,6 +14,7 @@ use super::FlashError;
 use super::block::{BlockBody, BlockCall};
 use super::load::FixedLinear;
 use super::ops;
+use super::prefix::{GdnPrefix, retain_history};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, bf16_bytes, f32_bytes};
 use euhedral_inference_model::flash::sequence::{Op, OpList};
@@ -212,6 +214,17 @@ impl BlockBody for GdnBody {
     }
 
     fn ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {
+        self.ops_with_prefix(call, None)
+    }
+
+    fn verify_ops(&self, call: &BlockCall, prefix: Option<GdnPrefix>) -> Result<OpList<'static>, FlashError> {
+        let prefix = prefix.ok_or_else(|| FlashError::refused("GDN verification", "missing prefix checkpoint"))?;
+        self.ops_with_prefix(call, Some(prefix))
+    }
+}
+
+impl GdnBody {
+    fn ops_with_prefix(&self, call: &BlockCall, prefix: Option<GdnPrefix>) -> Result<OpList<'static>, FlashError> {
         let shape = &self.shape;
         let weights = &self.weights;
         let (rows, exact) = (call.rows, call.exact);
@@ -250,6 +263,16 @@ impl BlockBody for GdnBody {
             channels,
             shape.taps,
         )?));
+        if let Some(prefix) = prefix {
+            retain_history(
+                &mut list,
+                self.state.conv_history,
+                scratch.qkv,
+                prefix.history,
+                channels,
+                shape.history_rows(),
+            );
+        }
         list.push(Op::Launch(ops::conv_history(
             scratch.qkv,
             self.state.conv_history,
@@ -267,19 +290,26 @@ impl BlockBody for GdnBody {
             rows,
             heads,
         )?));
-        list.push(Op::GdnRecurrence {
-            convolved: scratch.convolved,
-            alpha: scratch.alpha,
-            beta: scratch.beta,
+        let recurrence = |row: u32, rows, record| Op::GdnRecurrence {
+            convolved: scratch.convolved.offset(bf16_bytes(row, channels)),
+            alpha: scratch.alpha.offset(f32_bytes(row, heads)),
+            beta: scratch.beta.offset(f32_bytes(row, heads)),
             recurrent_state: self.state.recurrent,
-            output: scratch.core,
+            output: scratch.core.offset(bf16_bytes(row, value_width)),
             rows,
             key_heads: shape.key_heads,
             value_heads: heads,
             key_head_dim: HEAD_DIM,
             value_head_dim: HEAD_DIM,
             output_scale: (1.0 / f64::from(HEAD_DIM).sqrt()) as f32,
-        });
+            record,
+        };
+        if let Some(prefix) = prefix {
+            list.push(recurrence(0, 1, RecurrenceRecord::NONE));
+            list.push(recurrence(1, 1, prefix.recurrent));
+        } else {
+            list.push(recurrence(0, rows, RecurrenceRecord::NONE));
+        }
         list.push(Op::Launch(ops::gdn_gated_norm(
             scratch.core,
             scratch.z,

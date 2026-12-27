@@ -195,3 +195,6 @@ fn a_plan_is_admitted_up_to_the_stages_a_graph_holds_and_refused_one_node_pair_p
 
 #[path = "../../../tests/unit/flash/plan_grouped.rs"]
 mod grouped_tests;
+
+#[path = "../../../tests/unit/flash/static_plan.rs"]
+mod static_plan;

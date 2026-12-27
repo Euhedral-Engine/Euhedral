@@ -58,11 +58,16 @@ pub enum Qwen4Kernel {
     GroupedCalibratedQuantize = 46,
     GroupedCalibratedGateUp = 47,
     GroupedCalibratedDown = 48,
+    CheckedRoute = 49,
+    IndirectGateUp = 50,
+    IndirectDown = 51,
+    IndexedGateUp = 52,
+    IndexedMmaGateUp = 53,
 }
 
 impl Qwen4Kernel {
     /// Every kernel the engine launches from the table.
-    pub const ALL: [Qwen4Kernel; 49] = [
+    pub const ALL: [Qwen4Kernel; 54] = [
         Qwen4Kernel::LinearBf16,
         Qwen4Kernel::GroupedRmsNorm,
         Qwen4Kernel::ScaledSilu,
@@ -112,6 +117,11 @@ impl Qwen4Kernel {
         Qwen4Kernel::GroupedCalibratedQuantize,
         Qwen4Kernel::GroupedCalibratedGateUp,
         Qwen4Kernel::GroupedCalibratedDown,
+        Qwen4Kernel::CheckedRoute,
+        Qwen4Kernel::IndirectGateUp,
+        Qwen4Kernel::IndirectDown,
+        Qwen4Kernel::IndexedGateUp,
+        Qwen4Kernel::IndexedMmaGateUp,
     ];
 
     /// The kernel's index in the table.
@@ -171,6 +181,11 @@ impl Qwen4Kernel {
             Qwen4Kernel::GroupedCalibratedQuantize => "euhedral_q4_grouped_calibrated_quantize",
             Qwen4Kernel::GroupedCalibratedGateUp => "euhedral_q4_grouped_calibrated_gate_up",
             Qwen4Kernel::GroupedCalibratedDown => "euhedral_q4_grouped_calibrated_down",
+            Qwen4Kernel::CheckedRoute => "euhedral_q4_checked_route",
+            Qwen4Kernel::IndirectGateUp => "euhedral_q4_indirect_gate_up",
+            Qwen4Kernel::IndirectDown => "euhedral_q4_indirect_down",
+            Qwen4Kernel::IndexedGateUp => "euhedral_q4_indexed_gate_up",
+            Qwen4Kernel::IndexedMmaGateUp => "euhedral_q4_indexed_mma_gate_up",
         }
     }
 

@@ -31,7 +31,7 @@ use super::moe::layer::{MoeLayer, MoeShape, MoeWeights};
 use super::moe::ops::ExpertGeometry;
 use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
-use super::moe::stages::{MoeFinish, MoePlan, MoeRoute, MoeShared};
+use super::moe::stages::{MoeDeviceRoute, MoeFinish, MoePack, MoePlan, MoeRoute, MoeShared};
 use super::plan::NodeKind;
 use super::ple::{NgramIds, NgramRows, PARTS, PleApply, PleGatherStage, PleIdsStage, PleShape, PleWeights};
 use super::qsa::{QsaBody, QsaShape, QsaWeights};
@@ -359,14 +359,15 @@ impl Blueprint {
         )?);
         let mut blocks = Vec::with_capacity(self.blocks.len());
         let mut ends = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
+        for (layer, block) in self.blocks.iter().enumerate() {
             let mut stage = BlockStage::new(
                 self.hyper,
                 block.attention_site,
                 block.moe_site,
                 Arc::clone(&block.body),
                 regions,
-            )?;
+            )?
+            .with_layer(layer);
             if let Some(place) = block.kv_layer {
                 stage = stage.with_kv_layer(place);
             }
@@ -374,7 +375,9 @@ impl Blueprint {
             ends.push(Arc::new(EndInject::new(self.hyper, regions)?));
         }
         let final_mix = Arc::new(FinalMix::new(self.hyper, self.final_site, regions)?);
-        let head = Arc::new(HeadStage::new(self.head, logits, &regions, hidden, vocabulary)?);
+        let head = Arc::new(
+            HeadStage::new(self.head, logits, &regions, hidden, vocabulary)?.with_verifier_mix(Arc::clone(&final_mix)),
+        );
         let mut layers = Vec::with_capacity(self.buckets.sizes().len());
         for bucket in self.buckets.sizes() {
             let mut of_bucket = Vec::with_capacity(self.moe.len());
@@ -463,11 +466,16 @@ impl NodeStages for FlashStages {
             NodeKind::FinalMix => Arc::clone(&self.final_mix) as Arc<dyn Stage<FlashQuantum>>,
             NodeKind::Head => Arc::clone(&self.head) as Arc<dyn Stage<FlashQuantum>>,
             NodeKind::MoeRoute(layer) => Arc::new(MoeRoute::new(Arc::clone(self.moe(bucket, layer)?))),
+            NodeKind::MoeDeviceRoute(layer) => Arc::new(MoeDeviceRoute(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoeShared(layer) => Arc::new(MoeShared::new(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoePlan(layer) => Arc::new(MoePlan::new(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoeFetchAll(layer) => Arc::new(MoeFetchAll(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoeGroup(layer) => Arc::new(MoeGroup(Arc::clone(self.moe(bucket, layer)?))),
             NodeKind::MoeFetch(layer, index) => Arc::new(MoeFetch::new(Arc::clone(self.moe(bucket, layer)?), index)),
+            NodeKind::MoePack(layer) => Arc::new(MoePack::new(Arc::clone(self.moe(bucket, layer)?))?),
+            NodeKind::MoeIndexedExpert(layer, index) => {
+                Arc::new(MoeExpert::indexed(Arc::clone(self.moe(bucket, layer)?), index))
+            }
             NodeKind::MoeExpert(layer, index) => Arc::new(MoeExpert::new(Arc::clone(self.moe(bucket, layer)?), index)),
             NodeKind::MoeFinish(layer) => Arc::new(MoeFinish::new(Arc::clone(self.moe(bucket, layer)?))),
         })

@@ -4,6 +4,12 @@
 // ops is a chain of roundings, reproduced here step by step (docs/flash-next/FLASH_NEXT_EXECUTION.md).
 namespace q4 {
 
+// A pair: the token's row in the activation matrix and its BF16 routing weight (low 16 bits).
+struct ExpertPair {
+    int token;
+    unsigned int weight;
+};
+
 static __device__ __forceinline__ float bf(unsigned short value) {
     return __uint_as_float((unsigned int)value << 16);
 }

@@ -17,6 +17,7 @@ use euhedral_inference_model::workspace_layout::{BufferSlot, WorkspaceRows};
 
 use super::moe::block::MoeBlock;
 use super::ple::PleRows;
+use super::prefix::Checkpoint;
 use crate::generation::CancelHandle;
 use crate::quantum::{PrepareError, encode_input_record};
 use crate::stages::sampling::{RowReadback, Selection};
@@ -29,6 +30,11 @@ pub enum Scoring {
     None,
     /// The row's argmax is selected on the device, into these words.
     Device(Arc<Selection>),
+    /// Selects both verification rows in order after their serial head projections.
+    Verification {
+        selection: Arc<Selection>,
+        checkpoint: Arc<Checkpoint>,
+    },
     /// The row's logits are copied to the host, which selects.
     Host(Arc<RowReadback>),
 }
@@ -37,7 +43,7 @@ impl Scoring {
     fn kind(&self) -> ScoringKind {
         match self {
             Scoring::None => ScoringKind::None,
-            Scoring::Device(_) => ScoringKind::Device,
+            Scoring::Device(_) | Scoring::Verification { .. } => ScoringKind::Device,
             Scoring::Host(_) => ScoringKind::Host,
         }
     }
@@ -98,10 +104,12 @@ pub(crate) fn check_upload(uploaded: bool, recorded: bool) -> Result<(), StageEr
 /// One chunk of a Flash-Next sequence, as its stages see it.
 #[derive(Debug)]
 pub struct FlashQuantum {
+    pub(super) static_route: Option<super::static_bank::BankView>,
     id: u64,
     pub(crate) rows: usize,
     workspace: Arc<Workspace>,
     mode: SubmitMode,
+    checkpoint: Option<Arc<Checkpoint>>,
     lanes: LaneTable,
     unmarked: Unmarked,
     pub(crate) tokens: Vec<u32>,
@@ -109,7 +117,7 @@ pub struct FlashQuantum {
     pub(crate) logits_rows: usize,
     selection: Option<Arc<Selection>>,
     row_readback: Option<Arc<RowReadback>>,
-    /// The pinned copy of the input record, held until the quantum is dropped: its upload reads it.
+    /// The pinned input record, retained here until the owner takes it after preparation.
     staging: Option<PooledPinned>,
     uploaded: bool,
     /// The marker of the work that uploaded the input record: the quantum's first stage waits for it on the device.
@@ -143,17 +151,35 @@ impl FlashQuantum {
         cancel: CancelHandle,
     ) -> Result<Self, QuantumError> {
         let rows = tokens.len();
+        let verification = matches!(&scoring, Scoring::Verification { .. });
+        if let Scoring::Verification { selection, .. } = &scoring
+            && (rows != 2 || selection.capacity() < 2)
+        {
+            return Err(QuantumError::FlashVerification {
+                rows,
+                selections: selection.capacity(),
+            });
+        }
+        let mut mode = mode;
+        if verification {
+            mode.row_exact = true;
+            mode.prompt = false;
+            mode.pdl = false;
+        }
         let logits_rows = admit(&tokens, scoring.kind(), workspace.rows(), config.vocab_size)?;
-        let (selection, row_readback) = match scoring {
-            Scoring::None => (None, None),
-            Scoring::Device(selection) => (Some(selection), None),
-            Scoring::Host(readback) => (None, Some(readback)),
+        let (selection, row_readback, checkpoint) = match scoring {
+            Scoring::None => (None, None, None),
+            Scoring::Device(selection) => (Some(selection), None, None),
+            Scoring::Verification { selection, checkpoint } => (Some(selection), None, Some(checkpoint)),
+            Scoring::Host(readback) => (None, Some(readback), None),
         };
         Ok(Self {
+            static_route: None,
             id: next_quantum_id(),
             rows,
             workspace,
             mode,
+            checkpoint,
             unmarked: Unmarked::new(lanes.len()),
             lanes,
             tokens,
@@ -180,9 +206,27 @@ impl FlashQuantum {
         self.rows
     }
 
+    /// Whether the owner explicitly requested two-row verification.
+    pub fn verifies(&self) -> bool {
+        self.checkpoint.is_some()
+    }
+
+    pub fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.checkpoint.as_deref()
+    }
+
     /// The words and readback the quantum's argmax fills, if it selects on the device.
     pub fn selection(&self) -> Option<&Arc<Selection>> {
         self.selection.as_ref()
+    }
+
+    /// The two greedy selections in input order, after a successful verifier retirement.
+    pub fn verification_tokens(&self) -> Option<[Option<u32>; 2]> {
+        if !self.verifies() {
+            return None;
+        }
+        let keys = self.selection()?;
+        Some([keys.token(0), keys.token(1)])
     }
 
     /// The readback the quantum's logits row is copied to, if the host selects.
@@ -219,20 +263,26 @@ impl FlashQuantum {
     }
 
     /// Writes the quantum's input record (its token ids, then its start position) into pinned memory from `pool`, and
-    /// queues its upload to the workspace's input slot through `kernels`. The pinned copy is held until the quantum is
-    /// dropped. Record the marker of the submission that carried it with [`FlashQuantum::prepared_after`]: the
+    /// queues its upload to the workspace's input slot through `kernels`. Keep the pinned copy through owner-lane
+    /// retirement. Record the marker of the submission that carried it with [`FlashQuantum::prepared_after`]: the
     /// quantum's first stage waits for it on the device.
     pub fn prepare(&mut self, pool: &Arc<PinnedPool>, kernels: &mut dyn KernelOps) -> Result<(), PrepareError> {
         let record = encode_input_record(&self.tokens, u64::from(self.placement.start()));
         let mut loan = pool.acquire(record.len())?;
         loan.buffer_mut().as_mut_slice()[..record.len()].copy_from_slice(&record);
-        // SAFETY: the loan is held by the quantum, which is dropped only after its device work retired, and nothing
-        // writes it again.
-        unsafe { kernels.copy_upload_to_device(self.slot(BufferSlot::TokenIds), loan.buffer(), 0, record.len()) }?;
-        self.staging = Some(loan);
+        let destination = self.slot(BufferSlot::TokenIds);
+        // Keep the source even when the upload reports an error after enqueueing.
+        let loan = self.staging.insert(loan);
+        // SAFETY: the quantum retains the source through its preparation fence and nothing writes it again.
+        unsafe { kernels.copy_upload_to_device(destination, loan.buffer(), 0, record.len()) }?;
         self.uploaded = true;
         self.prepared = None;
         Ok(())
+    }
+
+    /// Transfers the upload source to the owner that also retains the cache-table upload sources.
+    pub(super) fn take_input_staging(&mut self) -> Option<PooledPinned> {
+        self.staging.take()
     }
 
     /// The marker of the work that uploaded the input record ([`FlashQuantum::prepare`]).

@@ -602,6 +602,11 @@ pub(crate) fn conclude(outcome: &QuantumOutcome, cancelled: bool) -> Outcome {
 /// Why a quantum was refused.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum QuantumError {
+    #[error(
+        "Flash verification requires two token rows and two selection slots, got {rows} rows and {selections} slots"
+    )]
+    FlashVerification { rows: usize, selections: usize },
+
     #[error(transparent)]
     Workspace(#[from] WorkspaceError),
     #[error("a {kind:?} quantum runs row-exact: {expected}, not {given}")]

@@ -139,3 +139,93 @@ fn a_discard_drops_what_was_submitted_and_a_truncate_waits_for_the_append_to_end
     cache.truncate(2).unwrap();
     assert_eq!((cache.submitted(), cache.committed()), (2, 2));
 }
+
+#[test]
+fn a_failed_second_layer_growth_preserves_both_published_key_and_value_tables_for_retry() {
+    use std::collections::BTreeMap;
+
+    const PLANE: u64 = 0x100;
+    fn address(raw: u64) -> DevicePtr {
+        // SAFETY: The fake lane decodes these addresses without dereferencing them.
+        unsafe { DevicePtr::from_raw(raw) }
+    }
+    fn key(layer: usize, page: u64) -> u64 {
+        0x10000 + (layer as u64) * 0x1000 + page * 2 * PLANE
+    }
+
+    let mut cache = cache(4);
+    let mut tables = Arc::new([DevicePtr::NULL; 2]);
+    let mut device = BTreeMap::new();
+    let mut pending = Vec::new();
+    let reserve = |cache: &mut KvCache,
+                   tables: &mut Arc<[DevicePtr; 2]>,
+                   pending: &mut Vec<_>,
+                   slots,
+                   fail_layer: Option<usize>| {
+        publish_reservation(
+            tables,
+            &mut cache.table_slots,
+            &mut cache.reserved,
+            slots,
+            slots,
+            |candidate| {
+                for (layer, published) in candidate.iter_mut().enumerate() {
+                    if fail_layer == Some(layer) {
+                        return Err(KvError::AppendInFlight);
+                    }
+                    let target = address(0x20000 + slots * 0x100 + layer as u64 * 0x1000);
+                    let mut bytes = vec![0; slots as usize * 16];
+                    write_tables(&mut bytes, slots, slots, PLANE, |page| address(key(layer, page)));
+                    pending.push((target, bytes));
+                    *published = target;
+                }
+                Ok(())
+            },
+        )
+    };
+    let mut retire = |pending: &mut Vec<(DevicePtr, Vec<u8>)>| {
+        for (target, bytes) in pending.drain(..) {
+            for (index, entry) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                device.insert(target.get() + index as u64 * 8, u64::from_ne_bytes(*entry));
+            }
+        }
+        device.clone()
+    };
+    let check = |cache: &KvCache, tables: &[DevicePtr; 2], contents: &BTreeMap<u64, u64>, slots: u64| {
+        assert_eq!((cache.table_slots, cache.reserved()), (slots, slots * PAGE_TOKENS));
+        for (layer, &base) in tables.iter().enumerate() {
+            assert_eq!(base.get(), 0x20000 + slots * 0x100 + layer as u64 * 0x1000);
+            let values = value_table_address(base, cache.table_slots);
+            assert_eq!(values.get(), base.get() + slots * 8);
+            for page in 0..slots {
+                assert_eq!(contents[&(base.get() + page * 8)], key(layer, page));
+                assert_eq!(contents[&(values.get() + page * 8)], key(layer, page) + PLANE);
+            }
+        }
+    };
+
+    reserve(&mut cache, &mut tables, &mut pending, 1, None).unwrap();
+    let initial = retire(&mut pending);
+    check(&cache, &tables, &initial, 1);
+    cache.appended(PAGE_TOKENS).unwrap();
+    cache.commit_submitted();
+
+    assert_eq!(cache.pages_to_reserve(PAGE_TOKENS, 1).unwrap(), Some(2));
+    assert!(reserve(&mut cache, &mut tables, &mut pending, 2, Some(1)).is_err());
+    assert_eq!(pending.len(), 1);
+    check(&cache, &tables, &initial, 1);
+
+    // The first layer's failed attempt was uploaded before reset, but its new table never became visible.
+    let after_failure = retire(&mut pending);
+    cache.discard();
+    cache.truncate(0).unwrap();
+    assert_eq!(cache.pages_to_reserve(0, 1).unwrap(), None);
+    check(&cache, &tables, &after_failure, 1);
+    cache.appended(1).unwrap();
+    cache.commit_submitted();
+
+    assert_eq!(cache.pages_to_reserve(1, PAGE_TOKENS).unwrap(), Some(2));
+    reserve(&mut cache, &mut tables, &mut pending, 2, None).unwrap();
+    let after_retry = retire(&mut pending);
+    check(&cache, &tables, &after_retry, 2);
+}

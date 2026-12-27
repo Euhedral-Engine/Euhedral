@@ -14,6 +14,8 @@
 
 pub use euhedral_inference_cuda::launch::qsa_ops as ops;
 
+use std::ops::Range;
+
 use euhedral_inference_cuda::DevicePtr;
 use euhedral_inference_edrl::{AttentionConfig, QsaConfig};
 use euhedral_inference_settings::KvFormat;
@@ -25,6 +27,7 @@ use self::ops::{
 use super::FlashError;
 use super::block::{BlockBody, BlockCall};
 use super::load::FixedLinear;
+use super::prefix::GdnPrefix;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{ALIGNMENT, Carver, bf16_bytes};
 use euhedral_inference_model::flash::chunk::ChunkAt;
@@ -366,6 +369,16 @@ impl BlockBody for QsaBody {
     }
 
     fn ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {
+        self.chunk_ops(call, false)
+    }
+
+    fn verify_ops(&self, call: &BlockCall, _prefix: Option<GdnPrefix>) -> Result<OpList<'static>, FlashError> {
+        self.chunk_ops(call, true)
+    }
+}
+
+impl QsaBody {
+    fn chunk_ops(&self, call: &BlockCall, verifies: bool) -> Result<OpList<'static>, FlashError> {
         let shape = &self.shape;
         let (rows, start, chunk) = (call.rows, call.chunk.start, call.chunk);
         self.check_chunk(rows, &chunk)?;
@@ -391,8 +404,35 @@ impl BlockBody for QsaBody {
             start,
         )?));
         self.index_keys(rows, &chunk, &scratch, &mut list)?;
+        if verifies && start % BLOCK_TOKENS == BLOCK_TOKENS - 2 {
+            // Both rows complete the block, leaving the alternate tail free for the retained first row.
+            let raw = scratch.index.offset(u64::from(INDEX_HEADS * INDEX_WIDTH) * 2);
+            let input = self
+                .buffers
+                .tails
+                .offset(u64::from(chunk.tail_slot) * QsaBuffers::TAIL_BYTES);
+            let output = self
+                .buffers
+                .tails
+                .offset(u64::from(chunk.tail_slot ^ 1) * QsaBuffers::TAIL_BYTES);
+            list.push(Op::Launch(ops::tail(
+                raw,
+                input,
+                output,
+                1,
+                start,
+                shape.index_projection_width(),
+            )?));
+        }
         let selecting = self.select(rows, start, &scratch, &mut list)?;
-        self.attend(rows, format, &chunk, &scratch, selecting, &mut list)?;
+        if verifies {
+            // The endpoint of a pair can choose another reduction partition for the first row.
+            for row in 0..rows {
+                self.attend_rows(row..row + 1, format, &chunk, &scratch, selecting, &mut list)?;
+            }
+        } else {
+            self.attend_rows(0..rows, format, &chunk, &scratch, selecting, &mut list)?;
+        }
         list.push(self.weights.output.project(
             &self.device,
             scratch.gated,
@@ -613,10 +653,10 @@ impl QsaBody {
         Ok(true)
     }
 
-    /// The attention of every row over its selected blocks and tail, with the sigmoid gate, into `gated`.
-    fn attend(
+    /// Attention and sigmoid gating for the row range, using its own reduction geometry.
+    fn attend_rows(
         &self,
-        rows: u32,
+        range: Range<u32>,
         format: QsaCacheFormat,
         chunk: &ChunkAt,
         scratch: &QsaScratch,
@@ -624,22 +664,29 @@ impl QsaBody {
         list: &mut OpList<'static>,
     ) -> Result<(), FlashError> {
         let shape = &self.shape;
-        let start = chunk.start;
+        let row = range.start;
+        let rows = range.end - row;
+        let start = chunk.start + row;
         let query_row = 2 * shape.query_width();
         let query_head = 2 * HEAD_DIM;
         let max_keys = (shape.budget_tokens + BLOCK_TOKENS - 1).min(start + rows);
         let splits = shape.splits_for(rows, max_keys);
-        let gate = scratch.query.offset(u64::from(HEAD_DIM) * 2);
+        let queries = scratch.query.offset(u64::from(row * query_row) * 2);
+        let gate = queries.offset(u64::from(HEAD_DIM) * 2);
+        let gated = scratch.gated.offset(u64::from(row * shape.query_width()) * 2);
         let partial = if splits > 1 { scratch.partial } else { DevicePtr::NULL };
         let (ids, counts) = if selecting {
-            (scratch.ids, scratch.counts)
+            (
+                scratch.ids.offset(u64::from(row * shape.budget_blocks()) * 4),
+                scratch.counts.offset(u64::from(row) * 4),
+            )
         } else {
             (DevicePtr::NULL, DevicePtr::NULL)
         };
         list.push(Op::Launch(
             Attention {
                 format,
-                queries: scratch.query,
+                queries,
                 gate,
                 key_pages: chunk.key_table,
                 value_pages: chunk.value_table,
@@ -647,7 +694,7 @@ impl QsaBody {
                 counts,
                 partial,
                 core: DevicePtr::NULL,
-                gated: scratch.gated,
+                gated,
                 rows,
                 query_heads: shape.query_heads,
                 key_heads: shape.key_heads,
@@ -666,7 +713,7 @@ impl QsaBody {
                 scratch.partial,
                 gate,
                 DevicePtr::NULL,
-                scratch.gated,
+                gated,
                 rows,
                 shape.query_heads,
                 splits,

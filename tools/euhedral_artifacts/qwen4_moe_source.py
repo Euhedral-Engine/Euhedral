@@ -17,6 +17,7 @@ from euhedral_artifacts.qwen4_source import (
 SOURCE_REVISION = "00b1f612ea8c24739c2fc38d010d92ce54349e22"
 FIXTURE_REVISION = "synthetic-fixture"
 ARCHITECTURE = "qwen4_moe"
+DRAFT_STORAGE = "bf16-fixed-v1"
 # Digests from the pinned NVIDIA repository. Validate the bytes independently of local manifests.
 SOURCE_SHA256 = {
     "config.json": "1066b73057d266cc59c722ba2c0372f79c9928e9a0b95d15c91bdf78e9ad4e79",
@@ -249,7 +250,91 @@ def _fixed_shapes(text: dict, ple_layer: int) -> dict[str, tuple[int, ...]]:
     return shapes
 
 
-def build_moe_plan(source: SourceCheckpoint, *, fixture: bool = False) -> Plan:
+def _draft_shapes(text: dict) -> dict[str, tuple[int, ...]]:
+    mtp = text["mtp"]
+    if (type(text["mtp_num_hidden_layers"]) is not int or text["mtp_num_hidden_layers"] != 1
+            or mtp["layer_types"] != ["full_attention"]
+            or mtp["hybrid"] is not True or text["mtp_use_dedicated_embeddings"] is not False
+            or mtp["mtp_use_hidden_state_from_layer"] is not None):
+        fail("Qwen4 BF16 draft requires one hybrid indexed-attention layer with shared embeddings and the final hidden state")
+    hidden = text["hidden_size"]
+    width = hidden * text["hc_count"]
+    inter = text["moe_intermediate_size"]
+    experts = text["num_experts"]
+    layer = "mtp/layers/0"
+    shapes = {
+        name.replace("text/", "mtp/", 1): shape
+        for name, shape in _fixed_shapes({**text, "layer_types": ["full_attention"]}, -1).items()
+        if name not in ("text/token_embedding", "text/output_head")
+    }
+    shapes.update({
+        "mtp/fc_embedding": (hidden, hidden),
+        "mtp/fc_hidden": (hidden, hidden),
+        "mtp/pre_fc_norm_embedding": (hidden,),
+        "mtp/pre_fc_norm_hidden": (width,),
+        f"{layer}/moe/experts/gate_up": (experts, 2 * inter, hidden),
+        f"{layer}/moe/experts/down": (experts, hidden, inter),
+    })
+    return shapes
+
+
+def draft_shapes_from_metadata(metadata: dict) -> dict[str, tuple[int, ...]]:
+    """The BF16 draft dimensions described by an EDRL metadata region."""
+    keys = {
+        "hidden_size": "text.hidden_size", "vocab_size": "text.vocab_size",
+        "hc_count": "hc.count", "hc_lowrank": "hc.lowrank",
+        "num_experts": "moe.num_experts", "moe_intermediate_size": "moe.intermediate_size",
+        "shared_expert_intermediate_size": "moe.shared_expert_intermediate_size",
+        "head_dim": "attention.head_dim", "num_attention_heads": "attention.num_heads",
+        "num_key_value_heads": "attention.num_kv_heads", "indexer_head_dim": "qsa.head_dim",
+        "indexer_n_heads": "qsa.num_heads", "indexer_kv_heads": "qsa.kv_heads",
+    }
+    text = {}
+    for name, key in keys.items():
+        value = metadata.get(key)
+        if type(value) is not int or not 0 < value < 1 << 31:
+            fail(f"invalid Qwen4 draft dimension {key}")
+        text[name] = value
+    if metadata.get("mtp.use_hidden_state_from_layer") != -1:
+        fail("Qwen4 BF16 draft requires the final hidden state")
+    text.update({
+        "mtp_num_hidden_layers": metadata.get("mtp.num_layers"),
+        "mtp_use_dedicated_embeddings": metadata.get("mtp.use_dedicated_embeddings"),
+        "mtp": {"hybrid": metadata.get("mtp.hybrid"), "layer_types": metadata.get("mtp.layer_types"),
+                "mtp_use_hidden_state_from_layer": None},
+    })
+    return _draft_shapes(text)
+
+
+def draft_tensors(source: SourceCheckpoint) -> dict[str, TensorPlan]:
+    """Validates and maps the complete BF16 draft without reading tensor payloads."""
+    expected = _draft_shapes(source.config["text_config"])
+    tensors = {}
+    for name, tensor in source.tensors.items():
+        if not name.startswith("mtp."):
+            continue
+        item = map_stem(name, False) or map_stem(name.removesuffix(".weight"), False)
+        if item is None or (name.startswith("mtp.layers.") and not name.startswith("mtp.layers.0.")):
+            fail(f"unrecognized Qwen4 draft tensor {name}")
+        if item.kind == "expert":
+            target = f"{item.name}/{item.detail.removesuffix('_proj')}"
+        elif item.kind == "direct" and name.endswith(".weight"):
+            target = item.name
+        else:
+            fail(f"unrecognized Qwen4 draft tensor {name}")
+        shape = expected.get(target)
+        if shape is None or target in tensors:
+            fail(f"unexpected or duplicate Qwen4 draft tensor {name}")
+        if (tensor.dtype, tensor.shape, tensor.size) != ("BF16", shape, 2 * math.prod(shape)):
+            fail(f"{name} must be BF16 {shape} with {2 * math.prod(shape)} bytes")
+        tensors[target] = TensorPlan(target, "mtp", "direct", shape, "BF16", "BF16",
+                                     CONTIGUOUS_LAYOUT, tensor.size, {"raw": name})
+    if expected.keys() != tensors.keys():
+        fail(f"incomplete Qwen4 BF16 draft inventory: missing {min(expected.keys() - tensors.keys())}")
+    return tensors
+
+
+def build_moe_plan(source: SourceCheckpoint, *, fixture: bool = False, include_draft: bool = False) -> Plan:
     config = source.config
     text = config["text_config"]
     if (config.get("model_type") != ARCHITECTURE or text.get("model_type") != "qwen4_moe_text"
@@ -357,4 +442,7 @@ def build_moe_plan(source: SourceCheckpoint, *, fixture: bool = False) -> Plan:
     metadata.update(architecture=ARCHITECTURE)
     metadata.update({"source.revision": FIXTURE_REVISION if fixture else SOURCE_REVISION, "moe.activation_scale_bits": activation,
                      "ple.fp8_scale_bits": ple_scale})
+    if include_draft:
+        tensors.update(draft_tensors(source))
+        metadata["mtp.storage"] = DRAFT_STORAGE
     return Plan(metadata, sorted(tensors.values(), key=lambda tensor: tensor.name), banks)

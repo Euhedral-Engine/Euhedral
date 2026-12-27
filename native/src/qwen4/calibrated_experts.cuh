@@ -44,7 +44,7 @@ static __device__ __forceinline__ float packed_dot(const unsigned char* activati
 template <bool kGateUp>
 static __device__ __forceinline__ void calibrated_projection(const unsigned char* packed,
         const unsigned char* weights, unsigned short* output, unsigned int rows, unsigned int k,
-        unsigned int n, float input_scale, unsigned int row) {
+        unsigned int n, float input_scale, unsigned int row, unsigned int output_row) {
     const unsigned int column = blockIdx.x * (kCalibratedThreads / 32u) + (threadIdx.x >> 5);
     const nvfp4::Layout w(weights, k, kGateUp ? 2u * n : n);
     const unsigned char* codes = packed + (unsigned long long)row * (k / 2u);
@@ -55,7 +55,14 @@ static __device__ __forceinline__ void calibrated_projection(const unsigned char
         const float up = packed_dot(codes, scales, w, column + n) * alpha;
         value = round_bf(silu(round_bf(value))) * round_bf(up);
     }
-    if ((threadIdx.x & 31u) == 0u) output[(unsigned long long)row * n + column] = bfr(value);
+    if ((threadIdx.x & 31u) == 0u) output[(unsigned long long)output_row * n + column] = bfr(value);
+}
+
+template <bool kGateUp>
+static __device__ __forceinline__ void calibrated_projection(const unsigned char* packed,
+        const unsigned char* weights, unsigned short* output, unsigned int rows, unsigned int k,
+        unsigned int n, float input_scale, unsigned int row) {
+    calibrated_projection<kGateUp>(packed, weights, output, rows, k, n, input_scale, row, row);
 }
 
 // Quantizes one finite BF16 row with its shared checkpoint scale.
@@ -133,3 +140,14 @@ extern "C" __global__ __launch_bounds__(q4::kCalibratedThreads) void name( \
 EUHEDRAL_Q4_GROUPED_CALIBRATED(euhedral_q4_grouped_calibrated_gate_up, true)
 EUHEDRAL_Q4_GROUPED_CALIBRATED(euhedral_q4_grouped_calibrated_down, false)
 #undef EUHEDRAL_Q4_GROUPED_CALIBRATED
+
+extern "C" __global__ __launch_bounds__(q4::kCalibratedThreads) void euhedral_q4_indexed_gate_up(
+        const unsigned char* packed, const unsigned char* weights, unsigned short* act,
+        unsigned int rows, unsigned int hidden, unsigned int inter, float input_scale,
+        const q4::ExpertPair* pairs, unsigned int source_rows) {
+    const unsigned int row = blockIdx.y;
+    if (row >= rows) return;
+    const unsigned int source = (unsigned int)pairs[row].token;
+    if (source >= source_rows) return;
+    q4::calibrated_projection<true>(packed, weights, act, source_rows, hidden, inter, input_scale, source, row);
+}

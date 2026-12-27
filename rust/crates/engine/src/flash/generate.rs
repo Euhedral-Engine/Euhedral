@@ -45,6 +45,7 @@ pub enum Score {
 pub struct Step {
     pub tokens: Vec<u32>,
     pub score: Score,
+    pub prefill: bool,
     /// The first quantum of a request: the sequence returns to position 0 before it.
     pub fresh: bool,
 }
@@ -63,6 +64,10 @@ pub trait Stepper: Send + 'static {
     fn commit(&mut self, next_context: &[i32]) -> Result<(), String>;
     /// Drops what a failed or cancelled quantum reserved.
     fn discard(&mut self);
+    /// Proves outstanding external submissions have stopped before shutdown releases their memory.
+    fn drain_external_at_shutdown(&mut self) -> bool {
+        true
+    }
 }
 
 /// What the owner is told about a quantum.
@@ -175,6 +180,10 @@ pub struct FlashOwner<S: Stepper> {
 }
 
 impl<S: Stepper> FlashOwner<S> {
+    pub(super) fn drain_external_at_shutdown(&mut self) -> bool {
+        self.stepper.drain_external_at_shutdown()
+    }
+
     pub fn new(stepper: S, inbox: Consumer<Message, Single>, limits: Limits) -> Self {
         Self {
             stepper,
@@ -316,7 +325,12 @@ impl<S: Stepper> FlashOwner<S> {
             return self.fail(format!("the constraint could not prepare the next selection: {error}"));
         }
         let rows = tokens.len() as u32;
-        let step = Step { tokens, score, fresh };
+        let step = Step {
+            tokens,
+            score,
+            fresh,
+            prefill,
+        };
         run.flight = Some(Flight {
             rows,
             start,

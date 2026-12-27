@@ -32,9 +32,9 @@ pub use loader::{SettingsError, SettingsErrors, known_keys};
 pub use model::{
     Auto, BatchingSettings, ChunkedWarps, ContextSettings, CpuList, FUSED_VERIFY_ROWS, FusedVerifyFrom,
     GdnPromptRecurrence, GraphKernelSettings, HostLayerCompute, HostLayersSettings, HostSettings, KernelSettings,
-    KvFormat, MIN_TENSOR_CORE_ROWS, MemorySettings, ModelSettings, PrefixCacheSettings, RequestSettings,
-    SamplingSettings, ServerSettings, Settings, SpeculationMode, SpeculationSettings, TrellisKernelSettings,
-    WeightStreamingSettings,
+    KvFormat, MIN_TENSOR_CORE_ROWS, MemorySettings, ModelSettings, PrefixCacheSettings, Qwen4ExpertRouting,
+    RequestSettings, SamplingSettings, ServerSettings, Settings, SpeculationMode, SpeculationSettings,
+    TrellisKernelSettings, WeightStreamingSettings,
 };
 pub use retired::{key_message as retired_key_message, message as retired_message};
 pub use single_term::{ProjectionKind, SingleTermMask};

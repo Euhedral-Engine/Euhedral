@@ -228,13 +228,20 @@ fn the_qwen4_table_entries_are_the_native_table_in_order() {
         "grouped_calibrated_quantize",
         "grouped_calibrated_gate_up",
         "grouped_calibrated_down",
+        "checked_route",
+        "indirect_gate_up",
+        "indirect_down",
+        "indexed_gate_up",
+        "indexed_mma_gate_up",
     ];
     let table: Vec<String> = qwen4_table().iter().map(|kernel| kernel.name.to_string()).collect();
     let expected: Vec<String> = names.iter().map(|name| format!("euhedral_q4_{name}")).collect();
     assert_eq!(table, expected);
     for kernel in qwen4_table() {
         assert_eq!(kernel.family, Family::Qwen4Table);
-        let expected_module = if kernel.name.starts_with("euhedral_q4_calibrated_mma_") {
+        let expected_module = if kernel.name.starts_with("euhedral_q4_calibrated_mma_")
+            || kernel.name == "euhedral_q4_indexed_mma_gate_up"
+        {
             Module::Nvfp4Native
         } else {
             Module::Qwen4

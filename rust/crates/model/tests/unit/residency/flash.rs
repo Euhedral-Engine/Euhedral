@@ -700,3 +700,20 @@ fn fp8_reserves_whole_pages_at_the_fp8_row_width() {
         2 * 256 * 2 * 272 * config.kv_heads * config.sparse_attention_layers
     );
 }
+
+#[test]
+fn bf16_draft_experts_stay_deferred_with_the_same_target_expert_geometry_in_text_mode() {
+    let mut tensors = immovable();
+    let free = reserved(&config(), 700, 256) + 2 * MIB + 50 * MIB;
+    let inputs = inputs(free, 256);
+    let baseline = plan(&tensors, &memory(700), inputs).unwrap();
+    tensors.push(tensor("mtp/layers/0/moe/experts/gate_up", ComponentGroup::Mtp, 1024));
+    tensors.push(tensor("mtp/layers/0/moe/experts/down", ComponentGroup::Mtp, 512));
+    let loaded = plan(&tensors, &memory(700), inputs).unwrap();
+    assert_eq!(loaded.device, baseline.device);
+    assert_eq!(loaded.expert_cache, baseline.expert_cache);
+    assert_eq!(loaded.host.deferred_mtp - baseline.host.deferred_mtp, 1536 * MIB);
+    for name in ["mtp/layers/0/moe/experts/gate_up", "mtp/layers/0/moe/experts/down"] {
+        assert_eq!(storage_of(&loaded, name), Some(StorageClass::Deferred));
+    }
+}
