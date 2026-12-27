@@ -201,9 +201,11 @@ impl Unsubmitted {
     }
 }
 
+pub(crate) type CloseCallback = Handoff<Box<dyn FnOnce(bool) + Send>>;
+
 pub(crate) enum CloseNotice {
     Handoff(Arc<Handoff<()>>),
-    Callback(Box<dyn FnOnce() + Send>),
+    Callback(Arc<CloseCallback>),
 }
 
 /// An outcome to tell, or the end of a shutdown.
@@ -218,7 +220,11 @@ impl Finished {
         match self {
             Finished::Told(reply, outcome) => reply.tell(outcome),
             Finished::Idle(CloseNotice::Handoff(closed)) => closed.send(()),
-            Finished::Idle(CloseNotice::Callback(closed)) => closed(),
+            Finished::Idle(CloseNotice::Callback(closed)) => {
+                if let Some(closed) = closed.take() {
+                    closed(true);
+                }
+            }
         }
     }
 }

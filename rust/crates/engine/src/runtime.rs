@@ -637,6 +637,7 @@ pub struct Teardown {
     /// The disk reader, until the close takes it: reads are stopped first, while the lattice still runs the frames that
     /// end them.
     disk: Handoff<DiskReader>,
+    failed_startup_release: Handoff<Box<dyn FnOnce() + Send>>,
     /// The reader did not end its reads in time: nothing it reads into may be freed.
     disk_stuck: AtomicBool,
     close_state: Arc<AtomicU8>,
@@ -668,6 +669,7 @@ impl Teardown {
             leaked_bytes: AtomicU64::new(NOT_CHECKED),
             cancel_bound,
             disk: Handoff::empty(),
+            failed_startup_release: Handoff::empty(),
             disk_stuck: AtomicBool::new(false),
             close_state: Arc::new(AtomicU8::new(CloseState::Open as u8)),
             closing_layers: OnceLock::new(),
@@ -695,6 +697,18 @@ impl Teardown {
                 log::error!("a layer of the engine could not be registered with the teardown");
                 refused.drain();
             }
+        }
+    }
+
+    /// Hands retired startup allocations to the runtime owner, which can free them after the worker frames return.
+    pub(crate) fn defer_failed_startup_release(&self, release: impl FnOnce() + Send + 'static) {
+        self.failed_startup_release.send(Box::new(release));
+    }
+
+    fn release_failed_startup(&self) {
+        if let Some(release) = self.failed_startup_release.take() {
+            release();
+            self.device_bytes.store(0, Ordering::Release);
         }
     }
 
@@ -944,6 +958,7 @@ impl RuntimeOwner {
         let teardown = self.teardown.take();
         if let Some(teardown) = &teardown {
             teardown.close_by(closing);
+            teardown.release_failed_startup();
         }
         let freed = free();
         if let Some(teardown) = &teardown {
@@ -1103,6 +1118,7 @@ impl Drop for RuntimeOwner {
     fn drop(&mut self) {
         if let Some(teardown) = self.teardown.take() {
             teardown.close();
+            teardown.release_failed_startup();
             teardown.log_leak();
         }
     }

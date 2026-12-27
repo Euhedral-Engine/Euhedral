@@ -13,7 +13,7 @@ use euhedral_memory::SlotArena;
 
 use super::CacheError;
 use super::host::{CopyLane, DeviceSlots, Frames};
-use super::owner::{CloseNotice, Listener, Message, Outcome, Owner, Parts, Reply, Request};
+use super::owner::{CloseCallback, CloseNotice, Listener, Message, Outcome, Owner, Parts, Reply, Request};
 use super::source::{Inbox, OwnerSource, TurnPool, TurnSpec};
 use super::stats::{CacheSnapshot, CacheStats};
 use crate::residency::experts::{ExpertError, ExpertId, ExpertStore, RamTierShard};
@@ -223,12 +223,33 @@ impl ExpertCache {
         done
     }
 
-    /// Runs cleanup outside the cache owner after closing and settling its loads.
-    pub(crate) fn close_then(&self, done: impl FnOnce() + Send + 'static) {
+    /// Runs cleanup outside the cache owner. Only the owner can confirm that its close completed.
+    pub(crate) fn close_then(&self, done: impl FnOnce(bool) + Send + 'static) {
+        let callback = CloseCallback::new();
+        callback.send(Box::new(done));
         if self.source.is_complete() {
-            done();
+            Self::refuse_close(&callback);
         } else {
-            self.source.post(Message::Close(CloseNotice::Callback(Box::new(done))));
+            self.send_close(callback);
+        }
+    }
+
+    pub(super) fn send_close(&self, done: Arc<CloseCallback>) {
+        if self
+            .source
+            .offer_close(Message::Close(CloseNotice::Callback(Arc::clone(&done))))
+        {
+            fence(Ordering::SeqCst);
+            if !self.source.is_complete() {
+                return;
+            }
+        }
+        Self::refuse_close(&done);
+    }
+
+    fn refuse_close(done: &CloseCallback) {
+        if let Some(done) = done.take() {
+            done(false);
         }
     }
 

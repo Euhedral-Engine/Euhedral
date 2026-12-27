@@ -20,7 +20,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::FrameBox;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PooledPinned};
@@ -28,7 +28,7 @@ use euhedral_inference_edrl::{
     DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig, FlashHeader, ModelFamily, ReadPlan,
     TokenizerFooter, TokenizerSection, content_end, shard_name,
 };
-use euhedral_inference_settings::{KvFormat, Settings};
+use euhedral_inference_settings::{KvFormat, Qwen4ExpertRouting, Settings};
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
@@ -194,7 +194,19 @@ impl FlashModel {
             Closing::Within(_) => {
                 let ended = close_engine(closing.left());
                 Ok(Release::decide(ended, || {
-                    self.retire_static_bank(closing.left()) && self.cache_ended(closing.left())
+                    let static_bank = self.held.static_bank.is_some();
+                    if !self.retire_static_bank(closing.left()) || !self.cache_ended(closing.left()) {
+                        return false;
+                    }
+                    if static_bank {
+                        let forced = self.cache().map_or(0, |cache| cache.stats().forced_leases);
+                        if forced != 0 {
+                            log::error!("the device expert bank closed with {forced} forced leases");
+                            return false;
+                        }
+                        log::info!("device expert bank drained with zero forced leases");
+                    }
+                    true
                 }))
             }
             Closing::Forced => Err(close_engine),
@@ -713,7 +725,11 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             );
             let (reservation, static_plan) = match routing {
                 StaticChoice::Host(reason) => {
-                    log::info!("Qwen4 expert routing uses host: {reason:?}");
+                    if opened.artifact.config().qwen4_moe.is_some()
+                        || streaming.qwen4_expert_routing == Qwen4ExpertRouting::DeviceIfResident
+                    {
+                        log::info!("Qwen4 expert routing uses host: {reason:?}");
+                    }
                     (core.account.admit_flash(&plan)?, None)
                 }
                 StaticChoice::Device(static_plan) => {
@@ -1304,6 +1320,11 @@ fn populate_static_model(boot: Boot, mut model: FlashModel, layout: Arc<ExpertLa
         }
     };
     let ready = boot.ready.clone();
+    let started = Instant::now();
+    log::info!(
+        "populating {} calibrated device expert records",
+        super::static_bank::RECORDS
+    );
     let start = populate::Start {
         core: Arc::clone(&boot.core),
         cache,
@@ -1320,6 +1341,7 @@ fn populate_static_model(boot: Boot, mut model: FlashModel, layout: Arc<ExpertLa
         start,
         Box::new(move |outcome| match outcome {
             Ok(bank) => {
+                log::info!("Qwen4 device expert bank published in {:?}", started.elapsed());
                 model.held.static_bank = Some(bank);
                 model
                     .core
@@ -1354,20 +1376,25 @@ fn release_abandoned(arrival: Result<FlashModel, EngineError>) {
 }
 
 fn close_unstarted_static_model(mut model: FlashModel, done: impl FnOnce() + Send + 'static) {
-    if let Some(bank) = model.held.static_bank.take() {
-        drop(bank.release_leases(None));
-    }
+    let table = model.held.static_bank.take().map(|bank| bank.release_leases(None));
+    let teardown = Arc::clone(&model.core.teardown);
     let Some(cache) = model.held.cache.clone() else {
-        model.release();
+        teardown.defer_failed_startup_release(move || {
+            drop(table);
+            model.release();
+        });
         done();
         return;
     };
-    let cache_after = Arc::clone(&cache);
-    cache.close_then(move || {
-        if cache_after.writes_retired() {
-            model.release();
+    cache.close_then(move |confirmed| {
+        if confirmed && model.cache().is_some_and(ExpertCache::writes_retired) {
+            teardown.defer_failed_startup_release(move || {
+                drop(table);
+                model.release();
+            });
         } else {
-            mem::forget(model);
+            log::error!("the static startup cache did not confirm close; keeping its model allocations");
+            mem::forget((table, model));
         }
         done();
     });

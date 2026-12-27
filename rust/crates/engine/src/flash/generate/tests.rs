@@ -642,3 +642,6 @@ fn an_abandoned_turn_fails_the_request_and_frees_the_owner() {
     assert!(rig.log.lock().unwrap().last().unwrap().starts_with("finished Failed"));
     assert!(rig.owner.idle());
 }
+
+#[path = "../../../tests/unit/flash/static_retirement_owner.rs"]
+mod static_retirement_owner;
