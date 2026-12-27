@@ -522,7 +522,7 @@ impl MoeLayer {
         pairs: u32,
         source_rows: u32,
         exact: bool,
-    ) -> Result<[Launch; 4], FlashError> {
+    ) -> Result<[Launch; 3], FlashError> {
         let layout = self.shape.layout;
         if source_rows > layout.max_rows() || pairs > source_rows * layout.top_k() {
             return Err(FlashError::refused(
@@ -535,13 +535,7 @@ impl MoeLayer {
             ));
         }
         let (pair_rows, span) = self.calibrated_span(record, first_pair, rows, pairs, exact)?;
-        let [gate_up, pack_down, down] = span.indexed(self.scratch.gathered, pair_rows, source_rows)?;
-        Ok([
-            gate_up,
-            pack_down,
-            down,
-            ops::expert_weight(pair_rows, span.output, rows, span.geometry)?,
-        ])
+        span.indexed(self.scratch.gathered, pair_rows, source_rows)
     }
 
     fn calibrated_span(
@@ -634,6 +628,25 @@ impl MoeLayer {
             geometry,
             calibrated.scale_bits.map(f32::from_bits),
         )
+    }
+
+    /// Applies the compact pair weights after the indexed experts have submitted their down projections.
+    pub(super) fn indexed_finish_ops(&self, rows: u32, pairs: u32) -> Result<OpList<'static>, FlashError> {
+        let (layout, scratch, geometry) = (&self.shape.layout, &self.scratch, self.shape.geometry);
+        if !self.shape.has_calibrated_experts()
+            || rows == 0
+            || rows > layout.max_rows()
+            || pairs > rows * layout.top_k()
+        {
+            return Err(FlashError::refused(LAYER, "invalid indexed weight extent"));
+        }
+        let mut list = self.finish_ops(rows, pairs)?;
+        if pairs != 0 {
+            let pair_rows = scratch.descriptor.offset(layout.pairs_offset() as u64);
+            let weight = ops::expert_weight(pair_rows, scratch.experts, pairs, geometry)?;
+            list.insert(0, Op::Launch(weight));
+        }
+        Ok(list)
     }
 
     /// The ordered sum of the block's experts' outputs, combined with the shared expert's gated output into the block's

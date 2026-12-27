@@ -113,11 +113,10 @@ fn each_indexed_reader_waits_for_the_mixed_pack_and_its_own_fetch() {
     let bare = Buckets::new(4096, 256, 8).unwrap();
     let buckets = bare.with_prefill_kernels(|_| true);
     let ordinary = |plan: DensePlan| {
-        assert!(
-            plan.nodes()
-                .iter()
-                .all(|node| !matches!(node.kind, NodeKind::MoePack(_) | NodeKind::MoeIndexedExpert(..)))
-        )
+        assert!(plan.nodes().iter().all(|node| !matches!(
+            node.kind,
+            NodeKind::MoePack(_) | NodeKind::MoeIndexedExpert(..) | NodeKind::MoeIndexedFinish(_)
+        )))
     };
     ordinary(buckets.plan(&config, 4096).unwrap());
     config.qwen4_moe = Some(Qwen4MoeStorage {
@@ -160,7 +159,7 @@ fn each_indexed_reader_waits_for_the_mixed_pack_and_its_own_fetch() {
     for layer in 0..config.text.num_layers as usize {
         let pack = at(NodeKind::MoePack(layer));
         let planning = at(NodeKind::MoePlan(layer));
-        let finish = at(NodeKind::MoeFinish(layer));
+        let finish = at(NodeKind::MoeIndexedFinish(layer));
         assert_eq!(nodes[pack].after, [at(NodeKind::Block(layer))]);
         assert_eq!(nodes[planning].completed, [at(NodeKind::MoeRoute(layer))]);
         for index in 0..256 {

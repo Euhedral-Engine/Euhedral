@@ -79,7 +79,7 @@ fn exact_calibrated_stages_use_scalar_projections_on_a_tensor_core_device() {
 }
 
 #[test]
-fn indexed_spans_share_the_gather_region_and_keep_their_original_pair_weights() {
+fn indexed_projections_share_the_gather_region_and_leave_weighting_to_the_finish() {
     let layer = calibrated_layer(true);
     let pack = layer.pack_mixed(4).unwrap();
     let control = layer.calibrated_launches(at(0xa000), 0, 2, 6, false).unwrap();
@@ -92,7 +92,7 @@ fn indexed_spans_share_the_gather_region_and_keep_their_original_pair_weights() 
         assert_eq!(gate.words()[0], shared);
         assert_eq!(gate.words()[7], old[0].args.arguments().words()[0]);
         assert_eq!(gate.words()[8], 4);
-        for step in 1..4 {
+        for step in 1..3 {
             assert_eq!(indexed[step].line(), old[step + 2].line());
         }
     }
@@ -120,4 +120,66 @@ fn a_failed_indexed_projection_keeps_its_lease_until_retirement() {
     assert!(log.lines().is_empty());
     <MoeExpert as Stage<Host>>::retired(&stage, &host, false);
     assert_eq!(log.lines(), ["close 0xa000"]);
+}
+
+#[test]
+fn indexed_finish_weights_each_routed_pair_before_the_ordered_sum() {
+    use crate::flash::moe::layer::MoeShape;
+    use crate::flash::moe::routing::DescriptorLayout;
+    use euhedral_inference_cuda::launch::moe_ops::ExpertGeometry;
+    use euhedral_inference_model::flash::sequence::Op;
+
+    let rows = 7936;
+    let pairs = rows * 8;
+    let layout = DescriptorLayout::new(256, 8, rows).unwrap();
+    let geometry = ExpertGeometry::new(2048, 512, 0, 0x120000).unwrap();
+    let shape = MoeShape::new(layout, geometry, 512)
+        .unwrap()
+        .with_calibrated_experts([0.125f32.to_bits(), 0.25f32.to_bits()])
+        .unwrap();
+    let device = Nvfp4Device::with_native_route(true, 8);
+    let weights = weights(false);
+    let regions = FlashRegions::over(
+        at(0x1000_0000),
+        rows,
+        StreamShape::new(2048, 2).unwrap(),
+        MoeLayer::scratch_sizes(&shape, &weights, &device),
+    )
+    .unwrap();
+    let layer = MoeLayer::new(3, 5, shape, weights, regions, device, Arc::new(Source::default())).unwrap();
+    let finish = layer.indexed_finish_ops(rows, pairs).unwrap();
+    let [Op::Launch(weight), Op::Launch(combine), Op::Launch(shared)] = finish.as_slice() else {
+        panic!("expected routing weights, ordered combine, and shared output");
+    };
+    assert_eq!(weight.symbol, "euhedral_q4_expert_weight_bf16");
+    assert_eq!(weight.grid, [63488, 1, 1]);
+    assert_eq!(combine.symbol, "euhedral_q4_expert_combine_bf16");
+    assert_eq!(shared.symbol, "euhedral_q4_moe_finish_bf16");
+
+    let pointer = |launch: &Launch, index| launch.args.arguments().words()[index];
+    let base_pair = layer.descriptor().get() + layout.pairs_offset() as u64;
+    assert_eq!(pointer(weight, 0), base_pair);
+    assert_eq!(pointer(weight, 1), pointer(combine, 0));
+    for (first, count) in [(0, 7), (7, 8), (15, 17), (32, 63456)] {
+        let [_, _, down] = layer
+            .indexed_launches(at(0x200000), first, count, pairs, rows, false)
+            .unwrap();
+        let previous = layer
+            .calibrated_launches(at(0x200000), first, count, pairs, false)
+            .unwrap();
+        assert_eq!(pointer(&previous[5], 0), base_pair + 8 * u64::from(first));
+        assert_eq!(pointer(&down, 2), pointer(weight, 1) + 4096 * u64::from(first));
+    }
+
+    assert!(matches!(
+        layer.indexed_finish_ops(3, 0).unwrap().as_slice(),
+        [Op::Zero { .. }, Op::Launch(_)]
+    ));
+    assert!(matches!(
+        layer.indexed_finish_ops(3, 11).unwrap().as_slice(),
+        [Op::Launch(weight), ..] if weight.grid == [11, 1, 1]
+    ));
+    assert!(layer.indexed_finish_ops(rows, pairs + 1).is_err());
+    assert!(layer.indexed_finish_ops(rows + 1, pairs).is_err());
+    assert!(layer.indexed_finish_ops(3, 25).is_err());
 }
