@@ -33,6 +33,7 @@ use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes, StreamShape, bf16_bytes};
 use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
+use euhedral_inference_model::flash_config::PREFILL_CHUNK_TOKENS;
 use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 use euhedral_inference_runtime::Handoff;
 
@@ -148,32 +149,65 @@ impl PleGatherStage {
     }
 }
 
+// The bank is published only for eligible resident prompt quanta. Use the actual row count for a short tail.
+fn gather_in_frame(resident_prompt: bool, rows: usize) -> bool {
+    resident_prompt && rows >= PREFILL_CHUNK_TOKENS as usize
+}
+
 impl Stage<FlashQuantum> for PleGatherStage {
-    fn run(&self, _quantum: &FlashQuantum, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
-        // The part was read and published while the stage held its gate (`pass_gate`); nothing is left to do.
-        Ok(Submitted::done())
+    fn run(&self, quantum: &FlashQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+        if !gather_in_frame(quantum.bank_prefill.is_some(), quantum.rows) {
+            // The gate released after the part was published.
+            return Ok(Submitted::done());
+        }
+        let rows = &quantum.ple;
+        run_part(cx, self.part, rows.ids(), &rows.parts, |end| {
+            self.start(Arc::clone(rows), end)
+        })
     }
 
     fn pass_gate(&self, quantum: &FlashQuantum, gate: GateRef<'_>) -> bool {
-        let rows = Arc::clone(&quantum.ple);
-        // The gate is shared with the end of the read, which spends it, and with this call, which spends it when the
-        // read could not start and so never calls the end.
-        let held: Arc<Handoff<Gate>> = Handoff::new();
-        held.send(gate.hold());
-        let ended = Arc::clone(&held);
-        let end: GatherEnd = Box::new(move |result| {
-            let Some(gate) = ended.take() else { return };
-            match result {
-                Ok(()) => gate.release(),
-                Err(error) => gate.fail(error),
-            }
-        });
-        if let Err(error) = self.start(rows, end)
-            && let Some(gate) = held.take()
-        {
-            gate.fail(error);
+        if gather_in_frame(quantum.bank_prefill.is_some(), quantum.rows) {
+            // Let each part issue its reads on its own frame, outside the ID stage's fan-out.
+            return true;
         }
+        start_held(gate.hold(), |end| self.start(Arc::clone(&quantum.ple), end));
         false
+    }
+}
+
+// A release offers this frame again. Publication precedes release, so only the first run starts a read.
+fn run_part<T>(
+    cx: &StageCx<'_>,
+    part: usize,
+    ids: Option<&[u64]>,
+    parts: &PartSlots<T>,
+    start: impl FnOnce(GatherEnd) -> Result<(), StageError>,
+) -> Result<Submitted, StageError> {
+    let ids = ids.ok_or_else(|| fatal(format!("part {part} ran before the n-gram ids")))?;
+    if parts.get(part).is_some() || part_range(ids.len(), part).is_empty() {
+        return Ok(Submitted::done());
+    }
+    start_held(cx.hold(), start);
+    Err(StageError::Held)
+}
+
+fn start_held(gate: Gate, start: impl FnOnce(GatherEnd) -> Result<(), StageError>) {
+    // A refused start drops the callback unrun. The caller then spends its gate.
+    let held: Arc<Handoff<Gate>> = Handoff::new();
+    held.send(gate);
+    let ended = Arc::clone(&held);
+    let end: GatherEnd = Box::new(move |result| {
+        let Some(gate) = ended.take() else { return };
+        match result {
+            Ok(()) => gate.release(),
+            Err(error) => gate.fail(error),
+        }
+    });
+    if let Err(error) = start(end)
+        && let Some(gate) = held.take()
+    {
+        gate.fail(error);
     }
 }
 

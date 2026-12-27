@@ -311,3 +311,7 @@ fn a_quantum_the_apply_cannot_serve_is_refused_before_any_upload() {
 #[cfg(test)]
 #[path = "../../../tests/unit/flash/ple/fp8_apply.rs"]
 mod fp8_apply;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/flash/ple/gather.rs"]
+mod gather;
