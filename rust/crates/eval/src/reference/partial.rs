@@ -10,13 +10,13 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use euhedral_core::frames::{Frame, FrameError, FrameHeader, TypedFrame};
 use euhedral_inference_runtime::Handoff;
 use euhedral_io::{AsyncIo, OpenSpec};
 
 use super::{MIN_CONTEXT, ReferenceError};
-use crate::frames::{Kind, frame, resolve_header};
+use crate::frames::{Kind, frame};
 use euhedral_inference_quantization::kld::{Reference, encode_head};
 use euhedral_inference_quantization::resume::{ResumeError, ResumeFile, Then};
 
@@ -26,50 +26,45 @@ pub type Done<T> = Box<dyn FnOnce(Result<T, ReferenceError>) + Send>;
 /// The bytes of the count of complete chunks.
 const COUNT_BYTES: usize = 8;
 
-/// Starts a call on a file with a continuation that hands its result to `then` in a frame. A call that cannot start
-/// ends `then` with its error, at once.
+/// Starts a call on a file. The next step waits for both its result and the starter's return, which releases
+/// the starter's file handles before a continuation can seal the file. A refusal ends `then` at once.
 fn on_file<T: Send + 'static>(then: Done<T>, call: impl FnOnce(Then<T>) -> Result<(), ResumeError>) {
-    let cell = Handoff::new();
-    cell.send(then);
-    let waiting = Arc::clone(&cell);
+    let step = Arc::new(FileStep {
+        then: Handoff::empty(),
+        result: Handoff::empty(),
+        first_arrived: AtomicBool::new(false),
+    });
+    step.then.send(then);
+    let reply = Arc::clone(&step);
     let started = call(Box::new(move |result| {
-        TypedFrame::new(
-            resolve_header(),
-            FileReply {
-                waiting,
-                result: Some(result),
-                ready: None,
-            },
-        )
-        .into_box()
+        frame(Kind::Resolve, 0, move || {
+            reply.result.send(result.map_err(ReferenceError::from));
+            reply.arrive();
+        })
     }));
-    if let Err(error) = started
-        && let Some(then) = cell.take()
-    {
-        then(Err(error.into()));
+    match started {
+        Ok(()) => step.arrive(),
+        Err(error) => {
+            if let Some(then) = step.then.take() {
+                then(Err(error.into()));
+            }
+        }
     }
 }
 
-type FileOutcome<T> = (Done<T>, Result<T, ReferenceError>);
-
-struct FileReply<T> {
-    waiting: Arc<Handoff<Done<T>>>,
-    result: Option<Result<T, ResumeError>>,
-    ready: Option<FileOutcome<T>>,
+struct FileStep<T> {
+    then: Handoff<Done<T>>,
+    result: Handoff<Result<T, ReferenceError>>,
+    first_arrived: AtomicBool,
 }
 
-impl<T: Send + 'static> Frame for FileReply<T> {
-    fn execute(&mut self, _: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some(then) = self.waiting.take()
+impl<T> FileStep<T> {
+    /// The second arrival runs the continuation, after the result was published and the starter returned.
+    fn arrive(&self) {
+        if self.first_arrived.swap(true, Ordering::AcqRel)
+            && let Some(then) = self.then.take()
             && let Some(result) = self.result.take()
         {
-            self.ready = Some((then, result.map_err(ReferenceError::from)));
-        }
-        Ok(())
-    }
-
-    fn do_finally(mut frame: TypedFrame<Self>) {
-        if let Some((then, result)) = frame.ready.take() {
             then(result);
         }
     }
@@ -420,7 +415,7 @@ impl Mark {
     }
 
     fn flush(self, then: Done<()>) {
-        let file = self.file.clone();
+        let file = self.file;
         on_file(then, move |done| file.sync(done));
     }
 }
@@ -436,3 +431,7 @@ macro_rules! opaque {
 }
 
 opaque!(Partial, RowFile, Mark);
+
+#[cfg(test)]
+#[path = "../../tests/unit/reference/partial.rs"]
+mod tests;
