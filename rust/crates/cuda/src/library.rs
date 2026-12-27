@@ -24,7 +24,9 @@ pub(crate) const MAX_LANES: usize = 64;
 /// which resolves to the copy already loaded; Windows also resolves a DLL's imports without the library's own
 /// directory, so its runtime and NVRTC load first too. Linux finds them through the library's `$ORIGIN`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const RUNTIME: &[&str] = &["libnvrtc-builtins.so.13.1"];
+pub(crate) const BUILTINS: &str = "libnvrtc-builtins.so.13.1";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const RUNTIME: &[&str] = &[BUILTINS];
 #[cfg(all(windows, target_arch = "x86_64"))]
 const RUNTIME: &[&str] = &["cudart64_13.dll", "nvrtc-builtins64_131.dll", "nvrtc64_130_0.dll"];
 #[cfg(not(any(

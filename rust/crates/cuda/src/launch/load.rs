@@ -33,6 +33,9 @@ use crate::launch::images::{
 };
 use crate::types::Dispatch;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod cache;
+
 /// The stack of the thread that compiles a module, in bytes unless the caller sets another: the native loader's own
 /// (256 MiB), because NVRTC recurses deeply on the largest modules. The engine is to pass `kernels.compile.stack` when it loads its kernels through
 /// RustEE, which it does not do yet.
@@ -729,6 +732,15 @@ fn compile_all(
     images: Option<&KernelImages>,
 ) -> Result<Compilations, LoadError> {
     on_compile_stack(sources.compile_stack, || -> Result<Compilations, LoadError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let cache = cache::FlashCache::open(sources, selection);
+        let load_source = |text: &str, options: &CompileOptions| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(cache) = &cache {
+                return cache.load(gpu, text, options);
+            }
+            CudaModule::from_source(gpu, text, options)
+        };
         let mut modules: Vec<(Module, Compiled)> = Vec::new();
         let mut timings = Vec::new();
         for spec in &KERNELS {
@@ -736,7 +748,15 @@ fn compile_all(
                 continue;
             }
             let started = Instant::now();
-            let compiled = compile(gpu, sources, spec.module, selection, architecture_target, images)?;
+            let compiled = compile(
+                gpu,
+                sources,
+                spec.module,
+                selection,
+                architecture_target,
+                images,
+                load_source,
+            )?;
             if matches!(compiled, Compiled::Module(_)) {
                 timings.push(ModuleTiming {
                     module: spec.module,
@@ -787,6 +807,7 @@ fn compile(
     selection: ModuleSet,
     architecture_target: bool,
     images: Option<&KernelImages>,
+    load_source: impl FnOnce(&str, &CompileOptions) -> Result<CudaModule, GpuError>,
 ) -> Result<Compiled, LoadError> {
     if let Some(reason) = module_gate(module, selection, architecture_target) {
         return Ok(Compiled::Unavailable(reason));
@@ -797,7 +818,7 @@ fn compile(
     }
     let path = sources.share.join(module.root());
     let text = read_to_string(&path).map_err(|source| LoadError::Source { path, source })?;
-    match CudaModule::from_source(gpu, &text, &sources.options(module)) {
+    match load_source(&text, &sources.options(module)) {
         Ok(compiled) => Ok(Compiled::Module(compiled)),
         Err(GpuError::Compile { log }) => Ok(Compiled::Unavailable(Unavailable::Compile {
             module: module.root(),
