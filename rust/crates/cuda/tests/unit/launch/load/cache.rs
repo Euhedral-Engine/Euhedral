@@ -93,6 +93,8 @@ fn automatic_storage_requires_a_private_tree_under_an_absolute_trusted_directory
     let link = path.join("link");
     symlink(&base, &link).unwrap();
     assert!(open(&link).is_none());
+    assert!(open(&link.join("")).is_none());
+    assert!(open(&link.join(".")).is_none());
     assert!(open(&link.join("child")).is_none());
     set_permissions(&base, Permissions::from_mode(0o777)).unwrap();
     assert!(open(&base).is_none());

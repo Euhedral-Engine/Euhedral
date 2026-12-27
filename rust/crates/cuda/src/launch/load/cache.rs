@@ -45,7 +45,9 @@ impl FlashCache {
         if canonicalize(parent).ok()? != parent {
             return None;
         }
-        create(base)?;
+        // A trailing slash or "/." makes Linux follow the last symlink despite O_NOFOLLOW.
+        let base = parent.join(base.file_name()?);
+        create(&base)?;
         // Linux x86-64 open flags. Never follow a link or block on a substituted pipe.
         const O_DIRECTORY: i32 = 0o200000;
         const O_NOFOLLOW: i32 = 0o400000;
