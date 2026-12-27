@@ -408,6 +408,33 @@ fn a_longer_prefill_chunk_takes_at_most_a_tenth_of_the_cache_budget() {
 }
 
 #[test]
+fn a_stated_prefill_width_sizes_the_workspace_and_expert_cache() {
+    let mut config = config();
+    config.max_position_embeddings = 8192;
+    let tensors = immovable();
+    let banks = [bank(
+        "text/layers/0/experts",
+        ComponentGroup::RoutedExpert,
+        1500,
+        8 * MIB,
+    )];
+    let settings = memory(700);
+    let inputs = inputs(4 * GIB, 8192);
+    let automatic = plan_flash(&config, &tensors, &banks, &settings, inputs).unwrap();
+    let stated = plan_flash_with_prefill(&config, &tensors, &banks, &settings, inputs, Some(2048)).unwrap();
+
+    assert_eq!(automatic.prefill_chunk_tokens, 4096);
+    assert_eq!(stated.prefill_chunk_tokens, 2048);
+    let sizes = SequenceState::new(&config);
+    assert_eq!(
+        stated.device.workspace,
+        sizes.workspace_bytes(2048).unwrap() + sizes.shared_down_padding_bytes(2048).unwrap()
+    );
+    assert!(stated.expert_cache.slot_count > automatic.expert_cache.slot_count);
+    assert_eq!(stated.device.planned() + stated.device.slack, inputs.device_free);
+}
+
+#[test]
 fn prefill_grows_to_the_largest_page_that_fits_after_auxiliary_allocations() {
     let mut config = config();
     config.max_position_embeddings = 8192;

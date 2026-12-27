@@ -47,6 +47,23 @@ fn a_flash_next_start_refuses_the_chunked_recurrence_naming_the_setting() {
 }
 
 #[test]
+fn flash_next_accepts_stated_prefill_widths_the_kernels_can_serve() {
+    let mut settings = Settings::with_model(ModelSettings::default());
+    for rows in [1, 2048, 4096, 4352, 7936] {
+        settings.batching.prefill_chunk_tokens = Auto::Value(rows);
+        check_settings(&settings).expect("a supported width");
+    }
+    for rows in [0, 4097, 8192] {
+        settings.batching.prefill_chunk_tokens = Auto::Value(rows);
+        let error = check_settings(&settings).expect_err("an unsupported width").to_string();
+        assert!(
+            error.contains(&format!("batching.prefill-chunk-tokens is {rows}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn each_family_has_its_own_name() {
     assert_eq!(family_name(ModelFamily::DenseV2), "dense");
     assert_eq!(family_name(ModelFamily::FlashNextV3), "flash-next");

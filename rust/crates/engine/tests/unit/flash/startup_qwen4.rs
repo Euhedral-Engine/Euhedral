@@ -32,6 +32,7 @@ fn the_exported_qwen4_artifact_binds_fixed_projections_and_file_backed_fp8_ple()
     use euhedral_core::impls::DefaultExecutor;
     use euhedral_inference_model::flash::seq_state::SequenceLayout;
     use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
+    use euhedral_inference_model::residency::flash::plan_flash;
     use euhedral_inference_settings::MemorySettings;
 
     use crate::flash::assembly::{Blueprint, Ingredients, ngram_ids, sequence_spec};

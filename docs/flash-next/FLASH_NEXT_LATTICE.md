@@ -24,7 +24,10 @@ flowchart TB
 The router's device-completion edge makes its selection safe to read on the host. The plan groups work by expert and submits a copy of its description. On the cache-backed path each active expert has a fetch and a compute stage. An expert can submit as soon as it has its lease and its graph dependencies are satisfied. Its stream waits for any required copy marker and the plan's upload. The combine stage follows the shared and routed expert stages. The order of additions within the combine kernel is independent of the order in which branches supplied their results.
 
 If the previous quantum is still in flight, the embedding waits on its final device marker before writing shared
-workspace. The n-gram ID stage uses quantum-private state. Its parallel gathers join at the per-layer embedding.
+workspace. The n-gram ID stage uses quantum-private state. For resident Qwen4 prompt chunks of at least
+512 rows, each gather part issues its reads on its own host frame. This lets the parts submit reads concurrently.
+Other chunks issue reads when the ID stage opens each gather gate. A part holds its gate until it publishes its
+pinned records or reports a failure. The per-layer embedding uploads the parts in row order after all succeed.
 
 ## Resident Qwen4 prefill
 

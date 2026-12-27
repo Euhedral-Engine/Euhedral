@@ -60,7 +60,7 @@ extern "C" __global__ __launch_bounds__(128) void euhedral_q4_indirect_gate_up(
         if (threadIdx.x < 4) output[expert * 1088 + 4 * blockIdx.x + threadIdx.x] = 0;
         return;
     }
-    q4::calibrated_projection<true>(packed + 2176 * expert,
+    q4::calibrated_projection<true, true>(packed + 2176 * expert,
             reinterpret_cast<const unsigned char*>(slots[expert]), output + 1088 * expert,
             1, 2048, 512, scale, 0);
 }
@@ -74,7 +74,7 @@ extern "C" __global__ __launch_bounds__(128) void euhedral_q4_indirect_down(
         if (threadIdx.x < 4) output[expert * 2048 + 4 * blockIdx.x + threadIdx.x] = 0;
         return;
     }
-    q4::calibrated_projection<false>(packed + 2176 * expert,
+    q4::calibrated_projection<false, true>(packed + 2176 * expert,
             reinterpret_cast<const unsigned char*>(slots[expert] + kDown), output + 2048 * expert,
             1, 512, 2048, scale, 0);
 }
