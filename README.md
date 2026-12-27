@@ -1,18 +1,17 @@
 # Euhedral-Inference
 
-Run **Qwen3.8-27B** and **Swift-1.5** locally on a single NVIDIA Blackwell GPU. Euhedral-Inference
+Run **Qwen4 35B-A3B**, **Qwen3.8-27B**, and **Swift-1.5** locally on a single NVIDIA Blackwell GPU. Euhedral-Inference
 supports OpenAI and Anthropic clients, streaming, reasoning, tool calling, and JSON output.
 
-On a 16 GB RTX 5070 Ti, the main benchmark reaches **147 tokens/s at 4K context**.
+In the Swift-1.5 benchmark on a 16 GB RTX 5070 Ti, generation reaches **147 tokens/s at 4K context**.
 All five formats were tested with contexts up to **128K tokens**. See the [benchmarks](#performance) for results by format and context length.
 
 [Quick start](#quick-start) · [Choose a model](#choosing-an-artifact) · [Performance](#performance) · [Quality](#quality) · [Documentation](docs/README.md)
 
 ## Quick start
 
-You need a Blackwell GPU with a current NVIDIA driver, and a model in Euhedral's `.edrl` format.
-An artifact is a model file ready to serve. To make one from a Hugging Face checkpoint, follow the
-[conversion guide](docs/GETTING_STARTED.md#convert-a-checkpoint).
+You need a Blackwell GPU with a current NVIDIA driver and a Qwen4 35B-A3B NVFP4 model in
+Euhedral's `.edrl` format. See the [artifact tools](tools/README.md#layout) for the Qwen4 converter.
 
 **1. Build the server.** [Build requirements](docs/development/BUILDING.md) are listed separately.
 
@@ -27,8 +26,16 @@ The bundle is `build/bundle/euhedral-server-linux-x64/`. To run in a container i
 
 ```yaml
 model:
-  artifact: /models/qwen-q3.edrl
-  name: qwen
+  artifact: /path/to/qwen4-35b-a3b-nvfp4.edrl
+  name: qwen4-35b-a3b
+context:
+  kv-cache-format: fp8
+speculation:
+  mode: none
+memory:
+  host-limit: 12GiB
+  weight-streaming:
+    qwen4-expert-routing: device-if-resident
 ```
 
 **3. Start the server** (Linux):
@@ -41,7 +48,7 @@ build/bundle/euhedral-server-linux-x64/bin/euhedral-server --config euhedral.yam
 
 ```bash
 curl http://localhost:1738/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "model": "qwen",
+  "model": "qwen4-35b-a3b",
   "messages": [{"role": "user", "content": "Write a haiku about GPUs."}],
   "max_tokens": 128
 }'

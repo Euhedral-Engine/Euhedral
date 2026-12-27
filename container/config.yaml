@@ -1,5 +1,20 @@
-# The container's settings: the artifact's path inside the image (it carries the tokenizer). The model name is
-# required too; give it as EUHEDRAL_MODEL_NAME. Every other key of config/euhedral.example.yaml has a default and is
-# a variable (docker run -e or --env-file), or mount a complete file over this one.
+# Default container profile. Mount the operator's artifact at /models/model.edrl.
+# Override keys with environment variables or supply a complete configuration file.
 model:
   artifact: /models/model.edrl
+  name: qwen4-35b-a3b
+context:
+  kv-cache-format: fp8
+speculation:
+  mode: none
+batching:
+  prefill-chunk-tokens: auto
+memory:
+  host-limit: 12GiB
+  gpu-limit: auto
+  gpu-reserve: 700MiB
+  weight-streaming:
+    qwen4-expert-routing: device-if-resident
+kernels:
+  graphs:
+    captures-per-view: 0

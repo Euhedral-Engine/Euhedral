@@ -1,4 +1,4 @@
-//! `config/euhedral.example.yaml` is the master example: it sets every key, and its values are the defaults.
+//! `config/euhedral.example.yaml` is the master example: it sets every key for the Qwen4 deployment profile.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,7 +11,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use euhedral_inference_settings::{
-    Auto, HostSettings, KernelSettings, MemorySettings, ModelSettings, Settings, known_keys, load_file,
+    Auto, ByteSize, ContextSettings, KvFormat, MemorySettings, ModelSettings, Qwen4ExpertRouting, Settings,
+    SpeculationMode, SpeculationSettings, WeightStreamingSettings, known_keys, load_file,
 };
 
 fn example() -> PathBuf {
@@ -47,8 +48,11 @@ fn keys_in_file() -> BTreeSet<String> {
 #[test]
 fn example_file_parses_every_key() {
     let settings = load_file(&example(), &no_env).expect("the example loads");
-    assert_eq!(settings.model.artifact, PathBuf::from("/models/qwen3_8_27b.edrl"));
-    assert_eq!(settings.model.name, "qwen3.8-27b");
+    assert_eq!(
+        settings.model.artifact,
+        PathBuf::from("/models/qwen4-35b-a3b-nvfp4.edrl")
+    );
+    assert_eq!(settings.model.name, "qwen4-35b-a3b");
     assert_eq!(settings.memory.weight_streaming.copy_streams, 4);
 
     let in_file = keys_in_file();
@@ -58,13 +62,25 @@ fn example_file_parses_every_key() {
 }
 
 #[test]
-fn example_equals_defaults() {
+fn example_loads_the_qwen4_deployment_profile() {
     let settings = load_file(&example(), &no_env).expect("the example loads");
     let expected = Settings {
         model: settings.model.clone(),
-        memory: MemorySettings::default(),
-        host: HostSettings::default(),
-        kernels: KernelSettings::default(),
+        context: ContextSettings {
+            kv_cache_format: Auto::Value(KvFormat::Fp8),
+            ..ContextSettings::default()
+        },
+        speculation: SpeculationSettings {
+            mode: SpeculationMode::None,
+        },
+        memory: MemorySettings {
+            host_limit: Auto::Value(ByteSize::gib(12)),
+            weight_streaming: WeightStreamingSettings {
+                qwen4_expert_routing: Qwen4ExpertRouting::DeviceIfResident,
+                ..WeightStreamingSettings::default()
+            },
+            ..MemorySettings::default()
+        },
         ..Settings::with_model(ModelSettings::default())
     };
     assert_eq!(settings, expected);
