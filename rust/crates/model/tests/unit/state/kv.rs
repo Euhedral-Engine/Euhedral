@@ -229,3 +229,52 @@ fn a_failed_second_layer_growth_preserves_both_published_key_and_value_tables_fo
     let after_retry = retire(&mut pending);
     check(&cache, &tables, &after_retry, 2);
 }
+
+#[test]
+fn a_replaced_table_is_released_after_its_upload_and_last_reader_retire() {
+    for upload_retires_first in [false, true] {
+        let mut cache = cache(2);
+        let table = Arc::new(SharedBuffer {
+            buffer: None,
+            released: Arc::clone(&cache.released),
+        });
+        let original = Arc::downgrade(&table);
+        let mut upload = KvRetained {
+            staging: Vec::new(),
+            tables: vec![Arc::clone(&table)],
+        };
+        Arc::make_mut(&mut cache.store).layers.push(LayerPages {
+            pages: Vec::new(),
+            table: Some(table),
+        });
+        let reader = cache.view();
+        publish_reservation(
+            &mut cache.store,
+            &mut cache.table_slots,
+            &mut cache.reserved,
+            2,
+            2,
+            |candidate| {
+                candidate.layers[0].table = None;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        upload.staging.clear();
+        assert!(
+            !upload.is_empty(),
+            "staging alone does not release the upload destination"
+        );
+        if upload_retires_first {
+            drop(upload);
+            assert!(original.upgrade().is_some(), "the reader owns the replaced table");
+            drop(reader);
+        } else {
+            drop(reader);
+            assert!(original.upgrade().is_some(), "the upload owns the replaced table");
+            drop(upload);
+        }
+        assert!(original.upgrade().is_none());
+    }
+}

@@ -2255,6 +2255,8 @@ fn a_view_keeps_the_page_table_it_read_alive_after_the_cache_grew_a_new_one() {
     let mut retained = KvRetained::default();
     let marker = rig.ops(|lane| cache.reserve(lane, &rig.pinned, 0, 256, &mut retained));
     rig.sync();
+    // Only the cache and then the view own the table after this upload retires.
+    drop(retained);
     let early = cache.view().ready_after(marker);
     assert_eq!(early.ready(), Some(marker));
     let (old_table, generation) = (early.key_table(0).unwrap(), early.table_generation(0).unwrap());
@@ -2302,7 +2304,6 @@ fn a_view_keeps_the_page_table_it_read_alive_after_the_cache_grew_a_new_one() {
     drop(late);
     assert_eq!(rig.released.waiting(), 0, "the cache still holds the new table");
     drop(grown);
-    drop(retained);
 }
 
 #[test]
