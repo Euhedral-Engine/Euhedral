@@ -1,10 +1,10 @@
-# Euhedral Inference settings: every key, with its default.
+# Qwen4 35B-A3B NVFP4 deployment profile with every Euhedral Inference setting.
 #
 # The smallest working file sets the two required keys:
 #
 #   model:
-#     artifact: /models/qwen3_8_27b.edrl
-#     name: qwen3.8-27b
+#     artifact: /models/qwen4-35b-a3b-nvfp4.edrl
+#     name: qwen4-35b-a3b
 #
 # The artifact carries its tokenizer and chat template.
 #
@@ -18,8 +18,8 @@
 # "auto" means the value is chosen at startup from the machine. An unknown key stops the server with the key named.
 
 model:
-  artifact: /models/qwen3_8_27b.edrl          # required: the model artifact file
-  name: qwen3.8-27b                           # required: the model name clients send as "model"
+  artifact: /models/qwen4-35b-a3b-nvfp4.edrl          # required: the model artifact file
+  name: qwen4-35b-a3b                           # required: the model name clients send as "model"
 
 sampling:                                     # used for the fields a request leaves out
   temperature: 1.0                            # optional, default 1.0: 0 is greedy decoding
@@ -39,11 +39,11 @@ server:
 
 context:
   max-tokens: 32768                           # optional, default 32768: longest context of one sequence
-  kv-cache-format: auto                       # optional, default auto: nvfp4 | fp8 | bf16 | auto (Flash-Next accepts nvfp4, fp8 and auto)
+  kv-cache-format: fp8                        # optional, engine default auto: nvfp4 | fp8 | bf16 | auto (Flash-Next accepts nvfp4, fp8 and auto)
   kv-cache-on-gpu-tokens: 65536               # optional, default 65536: tokens of a sequence kept on the GPU before its cache spills to the host
 
 speculation:
-  mode: artifact                              # optional, default artifact, Rust engine only: artifact (draft as the artifact's draft layer allows) | none (never draft: no draft layer, head or state is loaded)
+  mode: none                                  # optional, engine default artifact, Rust engine only: artifact (draft as the artifact's draft layer allows) | none (never draft: no draft layer, head or state is loaded)
 
 prefix-cache:
   size: 4GiB                                  # optional, default 4GiB: host memory for shared prompt prefixes; 0 disables
@@ -58,7 +58,7 @@ batching:
   forced-rows: 0                              # optional, default 0, Rust engine only: rows of one step of a teacher-forced run that takes several rows at a time (0 or 1: one row a step)
 
 memory:
-  host-limit: auto                            # optional, default auto: host memory the engine may use (0: no RAM tier)
+  host-limit: 12GiB                           # optional, engine default auto: host memory the engine may use (0: no RAM tier)
   host-weights-limit: auto                    # optional, default auto: pinned host memory for host-backed weights
   host-margin: auto                           # optional, default auto: host memory kept for the system when the budget is derived from what the machine can spare (auto = the larger of 4GiB and 10% of it; 0 keeps none)
   staging-slots: auto                         # optional, default auto: pinned staging slots for weights that stream through the host (auto = 4)
@@ -74,7 +74,7 @@ memory:
     read-split: 1                             # optional, default 1: parts one record read is split into
     copy-streams: 4                           # optional, default 4: CUDA streams copying expert weights to the GPU
     gpu-streams: 2                            # optional, default 2: GPU streams a step runs on
-    qwen4-expert-routing: host                 # optional, default host: device-if-resident preloads a complete eligible Qwen4 bank at startup
+    qwen4-expert-routing: device-if-resident   # optional, engine default host: device-if-resident preloads a complete eligible Qwen4 bank at startup
   host-layers:                                # layers whose weights stay in host memory
     compute: auto                             # optional, default auto: auto | cpu | stream (cpu reads the weights in place; stream copies them to the GPU)
     gemv-rows: auto                           # optional, default auto: rows of one CPU GEMV chunk (auto = sized from the cache and the row's byte size)

@@ -8,7 +8,7 @@ import anthropic
 
 client = anthropic.Anthropic(base_url="http://localhost:1738", api_key="unused")
 message = client.messages.create(
-    model="qwen", max_tokens=1024,
+    model="qwen4-35b-a3b", max_tokens=1024,
     messages=[{"role": "user", "content": "Explain speculative decoding in two sentences."}],
 )
 print(message.content[0].text)
@@ -46,7 +46,7 @@ client written for this API reads `content[0]` as the answer unless it asked for
 ## Response
 
 ```json
-{"id": "msg_...", "type": "message", "role": "assistant", "model": "qwen",
+{"id": "msg_...", "type": "message", "role": "assistant", "model": "qwen4-35b-a3b",
  "content": [{"type": "thinking", "thinking": "...", "signature": "euhedral-..."},
              {"type": "text", "text": "..."}],
  "stop_reason": "end_turn", "stop_sequence": null,

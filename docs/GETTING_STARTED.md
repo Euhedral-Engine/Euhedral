@@ -27,7 +27,7 @@ For model sizes and measured tradeoffs, see [choosing an artifact](../README.md#
 
 ## Connect a client
 
-The examples below use the model name `qwen`, matching the quick-start configuration.
+The examples below use the model name `qwen4-35b-a3b`, matching the quick-start configuration.
 API keys are not checked; clients that require one can use `unused`.
 
 ### OpenAI
@@ -39,7 +39,7 @@ from openai import OpenAI
 
 client = OpenAI(base_url="http://localhost:1738/v1", api_key="unused")
 reply = client.chat.completions.create(
-    model="qwen",
+    model="qwen4-35b-a3b",
     messages=[{"role": "user", "content": "Explain speculative decoding in two sentences."}],
     stream=True,
 )
@@ -58,7 +58,7 @@ import anthropic
 
 client = anthropic.Anthropic(base_url="http://localhost:1738", api_key="unused")
 message = client.messages.create(
-    model="qwen", max_tokens=512, messages=[{"role": "user", "content": "Name three prime numbers."}]
+    model="qwen4-35b-a3b", max_tokens=512, messages=[{"role": "user", "content": "Name three prime numbers."}]
 )
 print(message.content[-1].text)
 ```

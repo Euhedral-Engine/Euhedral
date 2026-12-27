@@ -8,7 +8,7 @@ differ.
 from openai import OpenAI
 
 client = OpenAI(base_url="http://localhost:1738/v1", api_key="unused")
-response = client.responses.create(model="qwen", input="Explain speculative decoding in two sentences.")
+response = client.responses.create(model="qwen4-35b-a3b", input="Explain speculative decoding in two sentences.")
 print(response.output_text)
 ```
 
