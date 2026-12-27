@@ -30,6 +30,7 @@ same-file.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
@@ -37,7 +38,6 @@ euhedral-inference-edrl = { path = "../edrl", features = ["test-util"] }
 euhedral-inference-quantization = { path = ".", features = ["test-hooks"] }
 euhedral-gpu = { workspace = true, features = ["fake"] }
 euhedral-hardware-utils.workspace = true
-tempfile.workspace = true
 test-support = { path = "../test-support" }
 test-host = { path = "../test-host" }
 

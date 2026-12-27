@@ -498,6 +498,13 @@ fn leaves() -> Vec<Leaf> {
             assign!(s.model.artifact, Ok::<PathBuf, String>(PathBuf::from(t)))
         }),
         required("model.name", |s, t| assign!(s.model.name, name(t))),
+        fixed("model.qwen4-int8-output-head", |s, t| {
+            if t.is_empty() {
+                return Err("must be a path or off".into());
+            }
+            s.qwen4_int8_output_head = (t != "off").then(|| PathBuf::from(t));
+            Ok(())
+        }),
         fixed("sampling.temperature", |s, t| {
             assign!(s.sampling.temperature, temperature(t))
         }),

@@ -20,7 +20,7 @@ use super::engine::FlashEngine;
 use super::start::family_name;
 use super::startup::FlashModel;
 use crate::error::EngineError;
-use crate::generation::{AdmissionError, CancelHandle, GenerationRequest};
+use crate::generation::{AdmissionError, CancelHandle, GenerationRequest, Speculation};
 use crate::runtime::{Closing, RuntimeOwner};
 
 const MIB: u64 = 1 << 20;
@@ -59,6 +59,9 @@ impl FlashRuntime {
 
     /// Starts `request` on the one sequence; see [`FlashEngine::generate`].
     pub fn generate(&self, request: GenerationRequest, cancel: CancelHandle) -> Result<(), AdmissionError> {
+        if self.model.has_int8_head() && request.speculation != Speculation::Off {
+            return Err(AdmissionError::SpeculationUnavailable);
+        }
         self.engine.generate(request, cancel)
     }
 

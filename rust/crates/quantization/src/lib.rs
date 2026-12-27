@@ -42,6 +42,7 @@ pub mod corpus;
 pub mod exl3;
 pub mod forward;
 pub mod gptq;
+pub mod head_pack;
 pub mod kernels;
 pub mod kld;
 pub mod memory;

@@ -14,6 +14,7 @@ test-oracles = ["euhedral-inference-cuda/test-oracles"]
 
 [dependencies]
 crc32fast.workspace = true
+sha2.workspace = true
 euhedral-core.workspace = true
 euhedral-data-structures.workspace = true
 euhedral-gpu = { workspace = true, features = ["cuda"] }
@@ -38,7 +39,6 @@ euhedral-inference-cuda = { path = "../cuda", features = ["test-oracles"] }
 euhedral-inference-edrl = { path = "../edrl", features = ["test-util"] }
 euhedral-inference-model = { path = "../model", features = ["test-oracles"] }
 euhedral-inference-tokenizer = { path = "../tokenizer" }
-sha2.workspace = true
 tempfile.workspace = true
 test-support = { path = "../test-support" }
 test-host = { path = "../test-host" }

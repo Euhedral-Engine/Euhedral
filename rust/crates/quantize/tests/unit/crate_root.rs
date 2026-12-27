@@ -44,3 +44,27 @@ fn a_dropped_command_is_known_but_not_listed() {
         assert!(!usage().lines().any(|line| line.trim_start().starts_with(name)));
     }
 }
+
+#[test]
+fn export_int8_head_lists_its_cpu_only_arguments_and_refuses_invalid_requests() {
+    let help = run_words(&["export-int8-head", "--help"]);
+    assert_eq!(help.code, EXIT_OK);
+    assert!(help.message.contains("--artifact ARTIFACT --out PACK"));
+    assert_eq!(
+        run_words(&["export-int8-head", "--artifact", "missing"]).code,
+        EXIT_USAGE
+    );
+    assert_eq!(
+        run_words(&["export-int8-head", "--artifact=a", "--out=b", "--out=c"]).code,
+        EXIT_USAGE
+    );
+    let outcome = run_words(&[
+        "export-int8-head",
+        "--artifact",
+        "nonexistent-head.edrl",
+        "--out",
+        "nonexistent-pack.int8",
+    ]);
+    assert_eq!(outcome.code, EXIT_RUN_FAILED);
+    assert!(outcome.message.contains("nonexistent-head.edrl"));
+}

@@ -11,6 +11,7 @@ mod assemble;
 mod calibrate;
 mod cost;
 mod export_drafter;
+mod export_int8_head;
 mod flags_common;
 mod generate;
 mod package;
@@ -47,7 +48,7 @@ pub struct Command {
 }
 
 /// Every command, in the order the usage lists them.
-pub const COMMANDS: [Command; 13] = [
+pub const COMMANDS: [Command; 14] = [
     Command {
         name: "calibrate",
         availability: Availability::Wired,
@@ -72,6 +73,11 @@ pub const COMMANDS: [Command; 13] = [
         name: "export-drafter",
         availability: Availability::Wired,
         usage: "--model CHECKPOINT --artifact BASE_ARTIFACT --out ARTIFACT [--parameters PARAMETERS.bin] [--config YAML]",
+    },
+    Command {
+        name: "export-int8-head",
+        availability: Availability::Wired,
+        usage: export_int8_head::FLAGS,
     },
     Command {
         name: "train-blocks",
@@ -158,6 +164,7 @@ pub fn run(args: &[String]) -> Outcome {
             "calibrate" => calibrate::run(&args[1..]),
             "cost" => cost::run(&args[1..]),
             "export-drafter" => export_drafter::run(&args[1..]),
+            "export-int8-head" => export_int8_head::run(&args[1..]),
             "generate" => generate::run(&args[1..]),
             "package-tokenizer" => package::run(&args[1..]),
             "reference" => reference::run(&args[1..]),

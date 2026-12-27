@@ -355,6 +355,38 @@ pub fn plan_flash_with_prefill(
     inputs: FlashPlanInputs,
     prefill: Option<u64>,
 ) -> Result<FlashPlan, PlanError> {
+    plan_flash_with_head(config, tensors, banks, memory, inputs, prefill, false)
+}
+
+/// Scratch planner seam. The alternate head is validated as a distinct binding by the Flash loader.
+pub const INT8_HEAD_BYTES: u64 = 248_320 * (2048 + 4);
+
+pub fn plan_flash_with_head(
+    config: &FlashModelConfig,
+    tensors: &[FlashTensor],
+    banks: &[ExpertBank],
+    memory: &MemorySettings,
+    inputs: FlashPlanInputs,
+    prefill: Option<u64>,
+    int8_head: bool,
+) -> Result<FlashPlan, PlanError> {
+    if int8_head {
+        let original = tensors.iter().find(|tensor| tensor.name == "text/output_head");
+        if !original.is_some_and(|tensor| {
+            tensor.group == ComponentGroup::OutputHead
+                && tensor.shape == [248_320, 2048]
+                && tensor.bytes == 1_017_118_720
+                && tensor.format == euhedral_inference_edrl::WeightFormat::Bf16
+                && tensor.layout == euhedral_inference_edrl::WeightLayout::ContiguousLeV1
+                && tensor.crc32 == 2_238_813_732
+        }) || inputs.mode.mtp
+            || inputs.mode.vision
+        {
+            return Err(PlanError::Unsupported(
+                "incompatible source for the INT8 output head".into(),
+            ));
+        }
+    }
     if let Some(stated) = prefill
         && !(1..=LARGEST_PREFILL_CHUNK_TOKENS).contains(&stated)
     {
@@ -408,7 +440,11 @@ pub fn plan_flash_with_prefill(
         .map(|tensor| ObjectPlacement {
             name: tensor.name.clone(),
             group: tensor.group,
-            bytes: tensor.bytes,
+            bytes: if int8_head && tensor.name == "text/output_head" {
+                INT8_HEAD_BYTES
+            } else {
+                tensor.bytes
+            },
             storage: StorageClass::DeviceResident,
         })
         .collect();

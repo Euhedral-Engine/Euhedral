@@ -56,6 +56,8 @@ impl<T> Auto<T> {
 pub struct Settings {
     /// The model to serve.
     pub model: ModelSettings,
+    /// Companion for the supported Qwen4 INT8 output head (`model.qwen4-int8-output-head`).
+    pub qwen4_int8_output_head: Option<PathBuf>,
     /// Sampling for the fields a request leaves out.
     pub sampling: SamplingSettings,
     /// The HTTP server.
@@ -81,6 +83,7 @@ impl Settings {
     pub fn with_model(model: ModelSettings) -> Self {
         Self {
             model,
+            qwen4_int8_output_head: None,
             sampling: SamplingSettings::default(),
             server: ServerSettings::default(),
             context: ContextSettings::default(),

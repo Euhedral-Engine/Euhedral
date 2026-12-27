@@ -24,7 +24,7 @@ use euhedral_inference_model::flash::buffers::{Expansion, Weight};
 use euhedral_inference_model::flash::sequence::Op;
 use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
 use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
-use euhedral_inference_model::residency::flash::{FlashPlan, StorageClass};
+use euhedral_inference_model::residency::flash::{FlashPlan, INT8_HEAD_BYTES, StorageClass};
 use euhedral_inference_model::residency::placement::{ARENA_ALIGNMENT, Placement, PlacementSource, Tier};
 
 const OP: &str = "flash weights";
@@ -47,6 +47,7 @@ pub struct FixedLayout {
     homes: Vec<Home>,
     device_bytes: u64,
     host_bytes: u64,
+    int8_head: Option<u64>,
 }
 
 impl FixedLayout {
@@ -55,6 +56,11 @@ impl FixedLayout {
     /// tensors, and an object the upload does not serve: staged through a ring, cached, or an n-gram table that is
     /// not read from the file. An object the plan defers has no home.
     pub fn of(plan: &FlashPlan, tensors: &[FlashTensor]) -> Result<FixedLayout, FlashError> {
+        Self::with_head(plan, tensors, false)
+    }
+
+    /// Layout over the unchanged artifact table plus the separately validated planar INT8 sidecar.
+    pub fn with_head(plan: &FlashPlan, tensors: &[FlashTensor], int8_head: bool) -> Result<Self, FlashError> {
         if plan.objects.len() != tensors.len() {
             return Err(FlashError::refused(
                 OP,
@@ -67,7 +73,31 @@ impl FixedLayout {
         }
         let (mut placements, mut homes) = (Vec::new(), Vec::new());
         let (mut device_bytes, mut host_bytes) = (0u64, 0u64);
+        let mut head_offset = None;
         for (index, (object, tensor)) in plan.objects.iter().zip(tensors).enumerate() {
+            if int8_head && tensor.name == "text/output_head" {
+                if head_offset.is_some()
+                    || object.name != tensor.name
+                    || object.bytes != INT8_HEAD_BYTES
+                    || object.storage != StorageClass::DeviceResident
+                    || tensor.group != ComponentGroup::OutputHead
+                    || tensor.shape != [248_320, 2048]
+                    || tensor.bytes != 1_017_118_720
+                    || tensor.format != WeightFormat::Bf16
+                    || tensor.layout != WeightLayout::ContiguousLeV1
+                    || tensor.crc32 != 2_238_813_732
+                {
+                    return Err(FlashError::refused(
+                        OP,
+                        "invalid INT8 head binding or nonresident placement",
+                    ));
+                }
+                head_offset = Some(device_bytes);
+                device_bytes = device_bytes
+                    .checked_add(INT8_HEAD_BYTES)
+                    .ok_or_else(|| FlashError::refused(OP, "INT8 head arena overflow"))?;
+                continue;
+            }
             if object.name != tensor.name || object.bytes != tensor.bytes {
                 return Err(FlashError::refused(
                     OP,
@@ -122,11 +152,15 @@ impl FixedLayout {
                 tier,
             });
         }
+        if int8_head && head_offset.is_none() {
+            return Err(FlashError::refused(OP, "INT8 head is missing"));
+        }
         Ok(FixedLayout {
             placements,
             homes,
             device_bytes,
             host_bytes,
+            int8_head: head_offset,
         })
     }
 
@@ -157,6 +191,48 @@ impl FixedLayout {
     /// validates, cut to at most `piece_bytes` (at least 1), in file order. The n-gram tables have none.
     pub fn pieces(&self, piece_bytes: u64) -> Vec<Piece> {
         loader::pieces_of(&self.placements, piece_bytes.max(1))
+    }
+
+    /// The raw sidecar binding, deliberately absent from the original artifact's placements.
+    /// Pieces and source-file index for the fixed loader. The optional sidecar is file 1.
+    pub(super) fn upload_pieces(
+        &self,
+        piece_bytes: u64,
+        head: Option<&super::head_sidecar::HeadSidecar>,
+    ) -> Result<(Vec<Piece>, Vec<usize>), FlashError> {
+        let mut pieces = self.pieces(piece_bytes);
+        let Some(base) = self.int8_head else {
+            if head.is_some() {
+                return Err(FlashError::refused(OP, "INT8 head file has no planned placement"));
+            }
+            return Ok((pieces, Vec::new()));
+        };
+        let head = head.ok_or_else(|| FlashError::refused(OP, "planned INT8 head file is missing"))?;
+        let chunk = super::head_sidecar::HEAD_PIECE_BYTES as u64;
+        if piece_bytes < chunk || head.hashes().len() as u64 != INT8_HEAD_BYTES.div_ceil(chunk) {
+            return Err(FlashError::refused(
+                OP,
+                "INT8 head requires its authenticated staging geometry",
+            ));
+        }
+        let placement = self.placements.len();
+        let mut file_of = vec![0; placement];
+        file_of.push(1);
+        let mut offset = 0;
+        for &digest in head.hashes() {
+            let len = (INT8_HEAD_BYTES - offset).min(chunk) as usize;
+            pieces.push(Piece {
+                file_offset: offset,
+                len,
+                placement,
+                target: loader::Target::Device {
+                    arena_offset: base + offset,
+                },
+                check: loader::Check::HeadSha256(digest),
+            });
+            offset += len as u64;
+        }
+        Ok((pieces, file_of))
     }
 
     /// Names every object by where it is once the arenas are loaded: `device` is the start of the device arena and
@@ -200,6 +276,10 @@ impl FixedLayout {
             by_name,
             files,
             formats,
+            int8_head: self.int8_head.map(|offset| Weight {
+                address: device.offset(offset),
+                bytes: INT8_HEAD_BYTES,
+            }),
         })
     }
 }
@@ -217,6 +297,7 @@ pub struct FixedWeights {
     by_name: HashMap<String, Weight>,
     files: HashMap<String, (u64, u64)>,
     formats: HashMap<String, (WeightFormat, WeightLayout)>,
+    int8_head: Option<Weight>,
 }
 
 impl FixedWeights {
@@ -227,6 +308,15 @@ impl FixedWeights {
             by_name: HashMap::new(),
             files: HashMap::new(),
             formats: HashMap::new(),
+            int8_head: None,
+        }
+    }
+
+    pub(super) fn output_head(&self) -> Result<super::head::HeadWeights, FlashError> {
+        use super::head::HeadWeights;
+        match self.int8_head {
+            Some(weight) => Ok(HeadWeights::Int8(weight)),
+            None => self.weight("text/output_head").map(HeadWeights::Bf16),
         }
     }
 

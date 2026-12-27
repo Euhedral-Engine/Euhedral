@@ -54,6 +54,22 @@ fn minimal_file_gives_defaults() {
 }
 
 #[test]
+fn qwen4_int8_output_head_requires_an_explicit_companion_path() {
+    assert_eq!(load(MODEL).unwrap().qwen4_int8_output_head, None);
+    let yaml = |value: &str| format!("{MODEL}  qwen4-int8-output-head: {value}\n");
+    assert_eq!(load(&yaml("off")).unwrap().qwen4_int8_output_head, None);
+    assert_eq!(
+        load(&yaml("/models/head.int8")).unwrap().qwen4_int8_output_head,
+        Some(PathBuf::from("/models/head.int8"))
+    );
+    assert!(
+        problems(&yaml("''"))
+            .iter()
+            .any(|message| message.contains("must be a path or off"))
+    );
+}
+
+#[test]
 fn qwen4_expert_routing_is_host_by_default_and_accepts_the_explicit_device_opt_in() {
     let yaml = |value| format!("{MODEL}memory:\n  weight-streaming:\n    qwen4-expert-routing: {value}\n");
     assert_eq!(
