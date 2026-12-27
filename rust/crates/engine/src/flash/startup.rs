@@ -1376,20 +1376,25 @@ fn release_abandoned(arrival: Result<FlashModel, EngineError>) {
 }
 
 fn close_unstarted_static_model(mut model: FlashModel, done: impl FnOnce() + Send + 'static) {
-    if let Some(bank) = model.held.static_bank.take() {
-        drop(bank.release_leases(None));
-    }
+    let table = model.held.static_bank.take().map(|bank| bank.release_leases(None));
+    let teardown = Arc::clone(&model.core.teardown);
     let Some(cache) = model.held.cache.clone() else {
-        model.release();
+        teardown.defer_failed_startup_release(move || {
+            drop(table);
+            model.release();
+        });
         done();
         return;
     };
-    let cache_after = Arc::clone(&cache);
-    cache.close_then(move || {
-        if cache_after.writes_retired() {
-            model.release();
+    cache.close_then(move |confirmed| {
+        if confirmed && model.cache().is_some_and(ExpertCache::writes_retired) {
+            teardown.defer_failed_startup_release(move || {
+                drop(table);
+                model.release();
+            });
         } else {
-            mem::forget(model);
+            log::error!("the static startup cache did not confirm close; keeping its model allocations");
+            mem::forget((table, model));
         }
         done();
     });
