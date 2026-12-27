@@ -183,3 +183,132 @@ fn indexed_finish_weights_each_routed_pair_before_the_ordered_sum() {
     assert!(layer.indexed_finish_ops(rows + 1, pairs).is_err());
     assert!(layer.indexed_finish_ops(3, 25).is_err());
 }
+
+#[test]
+fn a_cancelled_indexed_join_retires_partial_weighting_before_scratch_is_reused() {
+    use crate::stages::{Unmarked, submit_on};
+    use euhedral_gpu::fake::{FakeGpu, FakeKernel, FakeModule, FakeOp};
+    use euhedral_gpu::{Args, CompileOptions, LaneEnqueue, Launch as Grid, Module, StreamOptions, open_shared_lanes};
+    use euhedral_graph::Timeline;
+    use euhedral_inference_model::flash::sequence::Op;
+
+    let layer = Arc::new(calibrated_layer(false));
+    let producer = MoeExpert::indexed(Arc::clone(&layer), 0);
+    let skipped = MoeExpert::indexed(Arc::clone(&layer), 1);
+    let gpu = FakeGpu::new();
+    let scratch = gpu.alloc(1);
+    let [_, _, down] = layer.indexed_launches(at(0xa000), 0, 2, 6, 3, false).unwrap();
+    let finish = layer.indexed_finish_ops(3, 6).unwrap();
+    let [Op::Launch(weight), Op::Launch(combine), Op::Launch(_)] = finish.as_slice() else {
+        panic!("the join must weight, combine, then add the shared result");
+    };
+
+    assert_eq!(weight.symbol, "euhedral_q4_expert_weight_bf16");
+    assert_eq!(combine.symbol, "euhedral_q4_expert_combine_bf16");
+
+    // Represent one produced pair and its reuse on a distinct fake lane. The expected value at each
+    // command makes the waits observable rather than relying on the fake scheduler's lane order.
+    let transition = |name: &'static str, before, after| {
+        gpu.define(name, move |memory, _, args| {
+            let address = args.read::<u64>(0).unwrap();
+            let bytes = memory.bytes_mut(address, 1)?;
+            assert_eq!(bytes[0], before, "{name} ran before its input was ready");
+            bytes[0] = after;
+            Ok(())
+        });
+        FakeModule::from_source(&gpu, name, &CompileOptions::default())
+            .unwrap()
+            .kernel(name)
+            .unwrap()
+    };
+    let down = transition(down.symbol, 0, 1);
+    let weight = transition(weight.symbol, 1, 2);
+    let reuse = transition("fresh_scratch", 2, 3);
+    fn queue<E: LaneEnqueue<Kernel = FakeKernel>>(
+        lane: &mut E,
+        kernel: &FakeKernel,
+        scratch: u64,
+    ) -> Result<(), StageError> {
+        // SAFETY: The fake allocation stays live until both lanes retire.
+        unsafe { lane.launch(kernel, Grid::linear(1, 1), &Args::new().device(scratch)) }.map_err(fatal)
+    }
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[("join", StreamOptions::default()), ("expert", StreamOptions::default())],
+    )
+    .unwrap();
+    let home = lanes.pool.lane(LaneId(0)).unwrap();
+    let expert = lanes.pool.lane(LaneId(1)).unwrap();
+    let unmarked = Unmarked::new(2);
+    let produced = submit_on(&**expert, [], &unmarked, |lane| queue(lane, &down, scratch)).unwrap();
+
+    let leases = Log::default();
+    let plan = block();
+    plan.hold(0, Lease::boxed(0xa000, None, &leases));
+    plan.hold(1, Lease::boxed(0xb000, None, &leases));
+    let host = Host::new(plan).answering(Ok(Submitted::marker(produced)));
+    let harness = StageHarness::new(Arc::clone(&lanes.queues)).on_lane(LaneId(1)).unwrap();
+    let first = harness.run(&producer as &dyn Stage<Host>, &host);
+    assert!(first.contract_breach().is_none());
+    assert_eq!(first.result.unwrap().marker, Some(produced));
+    host.cancel.store(true, Ordering::Release);
+    assert!(
+        harness
+            .run(&skipped as &dyn Stage<Host>, &host)
+            .result
+            .unwrap()
+            .marker
+            .is_none()
+    );
+    assert_eq!(
+        host.log.lines().len(),
+        1,
+        "only the indexed producer reached the submission queue"
+    );
+    assert!(host.log.lines()[0].contains("input: Indexed"));
+    assert_eq!(
+        leases.lines(),
+        [
+            format!("fence 0xa000 behind {}", produced.value),
+            "close 0xa000".into(),
+            "close 0xb000".into()
+        ]
+    );
+
+    // The first join command was accepted while its ordered combine was refused. A retry of the
+    // whole join would weight the same row twice, so the failure must publish a retirement marker.
+    let failed = submit_on(&**home, [produced], &unmarked, |lane| {
+        queue(lane, &weight, scratch)?;
+        Err(fatal(combine.symbol))
+    });
+    assert!(matches!(failed, Err(StageError::Fatal(message)) if message == combine.symbol));
+    let partial_finish = unmarked.latest(LaneId(0)).unwrap();
+    assert_eq!(gpu.read(scratch, 1), [0]);
+    assert!(
+        unmarked
+            .await_on(&**expert, |lane| lanes.pool.lane(lane).ok().map(|lane| lane.id()))
+            .is_empty()
+    );
+    assert_eq!(unmarked.latest(LaneId(0)), None);
+    submit_on(&**expert, [], &unmarked, |lane| queue(lane, &reuse, scratch)).unwrap();
+    gpu.run_until_idle();
+    assert_eq!(gpu.read(scratch, 1), [3]);
+    let awaits: Vec<_> = gpu
+        .log()
+        .into_iter()
+        .filter(|op| matches!(op, FakeOp::Await { .. }))
+        .collect();
+    assert_eq!(
+        awaits,
+        [
+            FakeOp::Await {
+                lane: 0,
+                value: produced.value
+            },
+            FakeOp::Await {
+                lane: 1,
+                value: partial_finish
+            },
+        ]
+    );
+}
