@@ -43,6 +43,20 @@ ascending expert order. The last layer copies all status words into the unused s
 prompt chunk skips scoring. Retirement checks every layer before publishing the rows. A canceled or failed
 chunk publishes no rows, and its storage stays live until the queued work retires.
 
+## Resident Qwen4 decode
+
+The default `kernels.graphs.captures-per-view: 0` keeps the separate block, expert and injection stages.
+With a positive setting an ordinary one-row decode can submit each GDN block, its resident experts and
+the final injection as one home-lane stage. The sequence owns one graph slot per GDN layer. The first use runs directly, the second
+records, and subsequent uses replay with the same addresses and launch arguments. Each replay reads current
+state and router choices from device memory. Sparse attention keeps its position-dependent stages. The head
+copies status into the current quantum's staging, and retirement checks it before the owner publishes a token.
+
+The device runtime reserve covers the executable pool. Startup admits the host recordings only after the
+bank and prompt workspace fit. With a smaller runtime reserve, insufficient host space, exact numerics or
+verification, the three original stages stay separate. A recording refusal can leave the work running directly.
+The quantum holds each submission's resources through retirement, including after cancellation or failure.
+
 ## Expert loads
 
 A mailbox claim gives the cache owner exclusive access to its device-slot and host-tier bookkeeping. Requests, lease releases, read completions, submissions, and retirements post messages to that owner. A request waits there when its required slot, staging buffer, or read allowance is unavailable. A change to that resource makes the waiting work eligible for another attempt.

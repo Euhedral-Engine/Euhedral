@@ -223,3 +223,37 @@ fn singleton_prompt_projection_preserves_real_rows_and_matches_tiled_arithmetic(
     assert_eq!(narrow, linear(1, 8192, 4, false));
     assert!(linear_bf16_for_rows(at(A), at(B), at(C), 2, 8192, 256, false, Bf16Rows::PromptSingleton).is_err());
 }
+
+#[test]
+fn only_ordinary_resident_single_rows_select_the_specialized_warp_linear() {
+    let ordinary = Modes::default();
+    for (k, n, slot) in [(256, 8192, 0), (2048, 512, 1), (8192, 4, 2)] {
+        let launch = linear(1, k, n, false).planned().unwrap();
+        assert_eq!(launch.args.words(), &[A, B, C, 1, u64::from(k), u64::from(n)]);
+        assert_eq!(launch.block, [256, 1, 1]);
+        assert_eq!(single_row_bf16_slot(&launch, true, ordinary, false), Some(slot));
+        assert_eq!(single_row_bf16_slot(&launch, false, ordinary, false), None);
+        assert_eq!(single_row_bf16_slot(&launch, true, ordinary, true), None);
+        for modes in [
+            Modes {
+                exact_numerics: true,
+                ..ordinary
+            },
+            Modes {
+                row_exact: true,
+                ..ordinary
+            },
+            Modes {
+                prompt: true,
+                ..ordinary
+            },
+        ] {
+            assert_eq!(single_row_bf16_slot(&launch, true, modes, false), None);
+        }
+    }
+
+    for (rows, k, n) in [(2, 2048, 512), (16, 2048, 512), (1, 2048, 8192)] {
+        let launch = linear(rows, k, n, false).planned().unwrap();
+        assert_eq!(single_row_bf16_slot(&launch, true, ordinary, false), None);
+    }
+}

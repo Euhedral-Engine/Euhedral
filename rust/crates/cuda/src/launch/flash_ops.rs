@@ -6,8 +6,48 @@
 
 use crate::DevicePtr;
 use crate::flash_error::FlashError;
+use crate::launch::catalog::Launch as PlannedLaunch;
 use crate::launch::flash_kernels::Qwen4Kernel;
 use crate::shapes::{KernelArguments, Launch};
+use crate::types::Modes;
+
+pub(super) const SINGLE_ROW_BF16_SYMBOLS: [&str; 3] = [
+    "euhedral_q4_linear_one_row_bf16",
+    "euhedral_q4_linear_split4_one_row_bf16",
+    "euhedral_q4_linear_split8_one_row_bf16",
+];
+
+/// Chooses an optional binary-compatible kernel after the ordinary Qwen4 plan is formed.
+pub(super) fn single_row_bf16_slot(
+    launch: &PlannedLaunch,
+    resident_decode: bool,
+    modes: Modes,
+    began_row_exact: bool,
+) -> Option<usize> {
+    if !resident_decode || modes.prompt || modes.exact_numerics || modes.row_exact || began_row_exact {
+        return None;
+    }
+    if launch.args.sizes() != [8, 8, 8, 4, 4, 4]
+        || launch.block != [WARP_BLOCK, 1, 1]
+        || launch.grid[1..] != [1, 1]
+        || launch.shared_bytes != 0
+    {
+        return None;
+    }
+    let [_, _, _, 1, k, n] = launch.args.words() else {
+        return None;
+    };
+    // The wide GDN projection showed no gain from specializing.
+    if (*k, *n) == (2048, 8192) {
+        return None;
+    }
+    match launch.kernel.name() {
+        "euhedral_q4_linear_bf16" => Some(0),
+        "euhedral_q4_linear_split4_bf16" => Some(1),
+        "euhedral_q4_linear_split8_bf16" => Some(2),
+        _ => None,
+    }
+}
 
 const WARP_BLOCK: u32 = 256;
 const TC_BLOCK: u32 = 128;

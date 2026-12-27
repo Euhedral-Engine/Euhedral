@@ -200,6 +200,7 @@ impl TensorMapCache {
 #[derive(Debug)]
 pub struct KernelTable {
     slots: Vec<Slot>,
+    pub(super) single_row_bf16: [Option<CudaKernel>; 3],
     timings: Vec<ModuleTiming>,
     architecture_target: bool,
     maps: TensorMapCache,
@@ -235,6 +236,7 @@ impl KernelTable {
                 .iter()
                 .map(|_| Slot::Unavailable(Unavailable::SymbolMissing))
                 .collect(),
+            single_row_bf16: [None, None, None],
             timings: Vec::new(),
             architecture_target,
             maps: TensorMapCache::default(),
@@ -660,6 +662,28 @@ fn resolve(
     timings: Vec<ModuleTiming>,
     architecture_target: bool,
 ) -> Result<KernelTable, LoadError> {
+    let mut single_row_bf16 = [None, None, None];
+    if gpu.arch() == (12, 0)
+        && architecture_target
+        && matches!(sources.modules, ModuleSet::Flash)
+        && let Some((_, Compiled::Module(module))) = modules.iter().find(|(id, _)| *id == Module::Qwen4)
+    {
+        for (slot, symbol) in single_row_bf16
+            .iter_mut()
+            .zip(super::flash_ops::SINGLE_ROW_BF16_SYMBOLS)
+        {
+            match module.kernel_with(
+                symbol,
+                KernelOptions {
+                    max_dynamic_shared_bytes: 0,
+                },
+            ) {
+                Ok(kernel) => *slot = Some(kernel),
+                Err(GpuError::NotFound(_)) => {}
+                Err(error) => return Err(LoadError::Gpu(error)),
+            }
+        }
+    }
     let mut slots = Vec::with_capacity(KERNELS.len());
     for spec in &KERNELS {
         let compiled = modules
@@ -691,6 +715,7 @@ fn resolve(
     }
     Ok(KernelTable {
         slots,
+        single_row_bf16,
         timings,
         architecture_target,
         maps: TensorMapCache::default(),

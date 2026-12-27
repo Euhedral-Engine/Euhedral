@@ -101,4 +101,4 @@ kernels:
   compile:
     stack: 256MiB                             # optional, default 256MiB: stack of the thread that compiles a kernel module at load (applies when the engine loads its kernels through RustEE, which it does not do yet)
   graphs:
-    captures-per-view: 0                      # optional, default 0: CUDA graphs a sequence keeps for each of decode, verification and draft, counted together (the cache holds this many times the number of views, and releases the graph used least recently, of any view, when it is full); the default 0 captures nothing and every quantum runs stage by stage, a positive value (8 is a usual choice) turns captures on
+    captures-per-view: 0                      # optional, default 0: Zero disables capture. A positive value enables one graph per eligible GDN layer for resident Qwen4 decode. Dense sequences share an LRU cache sized by this value times the number of capturable views (decode, verification and draft).
