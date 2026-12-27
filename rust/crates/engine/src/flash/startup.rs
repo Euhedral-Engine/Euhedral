@@ -53,13 +53,13 @@ use crate::runtime::{Closing, Core, RuntimeOwner, build_flash};
 use crate::startup::{self, read_region};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::sequence::Op;
-use euhedral_inference_model::flash_config::FlashModelConfig;
+use euhedral_inference_model::flash_config::{FlashModelConfig, LARGEST_PREFILL_CHUNK_TOKENS};
 use euhedral_inference_model::residency::accounting::PlanReservation;
 use euhedral_inference_model::residency::budget::DiskReadPiece;
 use euhedral_inference_model::residency::budget::{BudgetSource, HostBudget};
 use euhedral_inference_model::residency::consumers::Consumer;
 use euhedral_inference_model::residency::flash::{
-    ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash,
+    ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash_with_prefill,
 };
 use euhedral_inference_model::workspace_layout::input_record_bytes;
 use euhedral_inference_runtime::Handoff;
@@ -696,7 +696,9 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             let core = &boot.core;
             let dimensions = FlashModelConfig::from_flash(opened.artifact.config())?;
             let tables = opened.artifact.tables();
-            let mut plan = plan_flash(
+            let stated_chunk = core.settings.batching.prefill_chunk_tokens.into_value().map(u64::from);
+            let base_chunk = stated_chunk.map(|rows| rows.min(LARGEST_PREFILL_CHUNK_TOKENS));
+            let mut plan = plan_flash_with_prefill(
                 &dimensions,
                 tables.tensors(),
                 tables.banks(),
@@ -708,6 +710,7 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                     max_context_tokens: core.settings.context.max_tokens as usize,
                     mode: FlashMode::TEXT,
                 },
+                base_chunk,
             )?;
             refuse_unserved(&plan, &core.host_budget)?;
             let layout = FixedLayout::of(&plan, tables.tensors()).map_err(flash_failed)?;
@@ -742,20 +745,31 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 (charge.device, charge.pinned, charge.pinned + charge.host)
             });
             let config = opened.artifact.config();
-            let prefill_host = if core.settings.batching.prefill_chunk_tokens.is_auto()
+            let stated_wide = stated_chunk.filter(|rows| *rows > LARGEST_PREFILL_CHUNK_TOKENS);
+            let prefill_host = if (stated_chunk.is_none() || stated_wide.is_some())
                 && indexed_prefill_shape(config)
                 && indexed_prefill_kernels(|kernel| core.qwen4_kernel_resolved(kernel))
             {
                 let host = &core.host_budget;
                 let pinnable = host.pinnable_bytes.saturating_sub(plan.host.pinned() + route_pinned);
                 let resident = host.resident_bytes.saturating_sub(plan.host.resident() + route_host);
-                plan.grow_prefill(&dimensions, MAX_INDEXED_PREFILL_CHUNK_TOKENS, route_device, |rows| {
+                let limit = stated_wide.unwrap_or(MAX_INDEXED_PREFILL_CHUNK_TOKENS);
+                plan.grow_prefill(&dimensions, limit, route_device, |rows| {
                     let (pinned, total) = prefill_host_workspace(config, rows)?;
-                    (pinned <= pinnable && total <= resident).then_some(total)
+                    (stated_wide.is_none_or(|stated| stated == rows) && pinned <= pinnable && total <= resident)
+                        .then_some(total)
                 })
             } else {
                 0
             };
+            if let Some(stated) = stated_wide
+                && plan.prefill_chunk_tokens != stated
+            {
+                return Err(EngineError::Runtime(format!(
+                    "batching.prefill-chunk-tokens is {stated}; that width needs indexed Qwen4 prefill, a resident \
+                     expert bank, and enough context, device memory and host workspace"
+                )));
+            }
             let reservation = core
                 .account
                 .admit_flash_with(&plan, route_device, route_host + prefill_host)?;
