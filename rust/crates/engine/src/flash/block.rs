@@ -31,7 +31,6 @@ pub struct BlockCall {
     pub rows: u32,
     /// Whether the lane runs the exact-numerics kernels.
     pub exact: bool,
-    pub(super) prompt_arithmetic: PromptArithmetic,
     /// The scratch of the block in flight ([`FlashRegions::layer_scratch`]).
     pub scratch: DevicePtr,
     /// The expansion scratch of the NVFP4 linears' native route.
@@ -44,6 +43,11 @@ pub struct BlockCall {
 pub trait BlockBody: Send + Sync + Debug {
     /// The operations of the block for `call`, in the order they are queued.
     fn ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError>;
+
+    /// The operations for a one-row prompt.
+    fn singleton_prompt_ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {
+        self.ops(call)
+    }
 
     /// The exact operator sequence for the two rows of a verifier.
     fn verify_ops(&self, call: &BlockCall, _prefix: Option<GdnPrefix>) -> Result<OpList<'static>, FlashError> {
@@ -185,7 +189,6 @@ impl BlockStage {
                 output: regions.block_output,
                 rows,
                 exact,
-                prompt_arithmetic: arithmetic,
                 scratch: regions.layer_scratch,
                 expansion: regions.expansion_scratch(),
                 chunk,
@@ -221,14 +224,12 @@ impl Launch<FlashQuantum> for BlockStage {
             self.build_ops(rows, exact, chunk, PromptArithmetic::Ordinary, |body, call| {
                 body.verify_ops(call, checkpoint.gdn(self.layer))
             })
+        } else if quantum.prompt_arithmetic.for_lane(kernels) == PromptArithmetic::Singleton {
+            self.build_ops(rows, exact, chunk, PromptArithmetic::Singleton, |body, call| {
+                body.singleton_prompt_ops(call)
+            })
         } else {
-            self.build_ops(
-                rows,
-                exact,
-                chunk,
-                quantum.prompt_arithmetic.for_lane(kernels),
-                |body, call| body.ops(call),
-            )
+            self.ops_at(rows, exact, chunk)
         }
         .map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)

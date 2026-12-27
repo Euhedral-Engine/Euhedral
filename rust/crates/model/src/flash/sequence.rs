@@ -8,6 +8,7 @@ use euhedral_inference_cuda::{CudaError, DevicePtr, KernelOps, PinnedBuffer};
 use smallvec::SmallVec;
 
 use super::buffers::Expansion;
+use euhedral_inference_cuda::launch::gdn::RecurrenceShape;
 use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_cuda::sys::EUHEDRAL_CUDA_ROUTE_UNAVAILABLE;
 use euhedral_inference_cuda::types::{ChunkControl, RecurrenceRecord};
@@ -46,9 +47,10 @@ pub enum Op<'a> {
         key_head_dim: u32,
         value_head_dim: u32,
         output_scale: f32,
-        prompt_singleton: bool,
         record: RecurrenceRecord,
     },
+    /// A one-row prompt uses the aligned multi-row GDN arithmetic.
+    GdnPromptSingleton(RecurrenceShape),
     /// `output = residual + delta` (`ExecutionGpu.residualAddBf16`).
     ResidualAdd {
         residual: DevicePtr,
@@ -147,43 +149,22 @@ impl Op<'_> {
                 value_head_dim,
                 output_scale,
                 record,
-                prompt_singleton,
-            } => {
-                if prompt_singleton {
-                    return kernels.gdn_prompt_singleton_c8(&euhedral_inference_cuda::launch::gdn::RecurrenceShape {
-                        convolved,
-                        alpha,
-                        beta,
-                        recurrent_state,
-                        output,
-                        rows,
-                        key_heads,
-                        value_heads,
-                        key_head_dim,
-                        value_head_dim,
-                        output_scale,
-                        record,
-                        control: DevicePtr::NULL,
-                        control_bytes: 0,
-                        start_row: 0,
-                    });
-                }
-                kernels.gdn_recurrence_recording_bf16(
-                    convolved,
-                    alpha,
-                    beta,
-                    recurrent_state,
-                    output,
-                    rows,
-                    key_heads,
-                    value_heads,
-                    key_head_dim,
-                    value_head_dim,
-                    output_scale,
-                    record,
-                    ChunkControl::NONE,
-                )
-            }
+            } => kernels.gdn_recurrence_recording_bf16(
+                convolved,
+                alpha,
+                beta,
+                recurrent_state,
+                output,
+                rows,
+                key_heads,
+                value_heads,
+                key_head_dim,
+                value_head_dim,
+                output_scale,
+                record,
+                ChunkControl::NONE,
+            ),
+            Op::GdnPromptSingleton(ref shape) => kernels.gdn_prompt_singleton_c8(shape),
             Op::ResidualAdd {
                 residual,
                 delta,
@@ -263,6 +244,11 @@ impl Op<'_> {
                 address(recurrent_state),
                 address(output),
                 output_scale.to_bits()
+            ),
+            Op::GdnPromptSingleton(shape) => format!(
+                "gdn_prompt_singleton {},i{}",
+                address(shape.recurrent_state),
+                shape.rows
             ),
             Op::ResidualAdd {
                 residual,
