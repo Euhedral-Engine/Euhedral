@@ -51,6 +51,8 @@ use euhedral_inference_runtime::raw_file;
 pub enum Check {
     /// Nothing: the bytes are payload the format cannot validate.
     None,
+    /// The frozen INT8 sidecar's SHA-256 for this exact staging range.
+    HeadSha256([u8; 32]),
     /// The E4M3 block scales of an NVFP4 plane (`from` bytes into the plane): none is NaN (code 0x7F or 0xFF).
     Nvfp4Scales { from: u64 },
     /// An NVFP4 trailer: for an SD4 layout the 16-entry scale table (no NaN), then the global scale, a finite
@@ -269,6 +271,15 @@ fn whole(placement: &Placement) -> Vec<Copy> {
 pub fn check_piece(check: Check, bytes: &[u8]) -> Result<(), String> {
     match check {
         Check::None => Ok(()),
+        Check::HeadSha256(expected) => {
+            use sha2::{Digest, Sha256};
+            let actual: [u8; 32] = Sha256::digest(bytes).into();
+            if actual == expected {
+                Ok(())
+            } else {
+                Err("the INT8 head bytes changed between validation and upload".into())
+            }
+        }
         Check::P2e2 {
             from,
             rows,

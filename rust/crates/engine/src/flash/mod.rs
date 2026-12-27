@@ -32,6 +32,7 @@ pub mod engine;
 pub mod gdn;
 pub mod generate;
 pub mod head;
+mod head_sidecar;
 pub mod hyper;
 pub mod load;
 pub mod moe;

@@ -9,6 +9,8 @@
 use std::sync::Arc;
 
 use euhedral_graph::StageError;
+use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
+use euhedral_inference_cuda::shapes::KernelArguments;
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
 use super::{FlashError, ops};
@@ -18,6 +20,7 @@ use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::buffers::FlashRegions;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
+use euhedral_inference_model::residency::flash::INT8_HEAD_BYTES;
 
 const OP: &str = "head";
 const BF16: u64 = 2;
@@ -31,10 +34,16 @@ pub enum Select {
     Row,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum HeadWeights {
+    Bf16(Weight),
+    Int8(Weight),
+}
+
 /// The logits of the last row and the copy of what the host reads.
 #[derive(Debug)]
 pub struct HeadStage {
-    head: Weight,
+    head: HeadWeights,
     logits: DevicePtr,
     final_mixed: DevicePtr,
     hidden: u32,
@@ -48,6 +57,16 @@ impl HeadStage {
     /// `vocabulary` entries.
     pub fn new(
         head: Weight,
+        logits: DevicePtr,
+        regions: &FlashRegions,
+        hidden: u32,
+        vocabulary: u32,
+    ) -> Result<Self, FlashError> {
+        Self::with_weights(HeadWeights::Bf16(head), logits, regions, hidden, vocabulary)
+    }
+
+    pub(super) fn with_weights(
+        head: HeadWeights,
         logits: DevicePtr,
         regions: &FlashRegions,
         hidden: u32,
@@ -71,14 +90,18 @@ impl HeadStage {
             ));
         }
         let expected = u64::from(vocabulary) * u64::from(hidden) * BF16;
-        if head.bytes != expected {
-            return Err(FlashError::refused(
-                OP,
-                format!(
-                    "the output weights hold {} bytes, {vocabulary} x {hidden} BF16 need {expected}",
-                    head.bytes
-                ),
-            ));
+        match head {
+            HeadWeights::Bf16(weight) if weight.bytes != expected => {
+                return Err(FlashError::refused(OP, format!("BF16 head needs {expected} bytes")));
+            }
+            HeadWeights::Int8(weight)
+                if (hidden, vocabulary, weight.bytes) != (2048, 248_320, INT8_HEAD_BYTES)
+                    || weight.address.is_null()
+                    || !weight.address.get().is_multiple_of(256) =>
+            {
+                return Err(FlashError::refused(OP, "invalid planar INT8 head arena"));
+            }
+            _ => {}
         }
         if !logits.get().is_multiple_of(16) {
             return Err(FlashError::refused(
@@ -102,6 +125,9 @@ impl HeadStage {
     }
 
     fn verify(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        if matches!(self.head, HeadWeights::Int8(_)) {
+            return Err(fatal("the INT8 output head does not support verification"));
+        }
         let selection = quantum
             .selection()
             .ok_or_else(|| fatal("verification has no selection"))?;
@@ -133,15 +159,32 @@ impl HeadStage {
     /// The operations that write the logits row, and the key when `select` names one, in the order they are queued.
     pub fn ops<'a>(&self, exact: bool, select: Select) -> Result<OpList<'a>, FlashError> {
         let mut list = OpList::new();
-        list.push(Op::Launch(ops::linear_bf16(
-            self.final_mixed,
-            self.head.address,
-            self.logits,
-            1,
-            self.hidden,
-            self.vocabulary,
-            exact,
-        )?));
+        let projection = match self.head {
+            HeadWeights::Bf16(weight) => ops::linear_bf16(
+                self.final_mixed,
+                weight.address,
+                self.logits,
+                1,
+                self.hidden,
+                self.vocabulary,
+                exact,
+            )?,
+            HeadWeights::Int8(weight) => {
+                let scale_offset = u64::from(self.hidden) * u64::from(self.vocabulary);
+                Qwen4Kernel::HeadInt8.launch(
+                    [self.vocabulary / 8, 1, 1],
+                    [256, 1, 1],
+                    KernelArguments::new()
+                        .pointer(self.final_mixed)
+                        .pointer(weight.address)
+                        .pointer(weight.address.offset(scale_offset))
+                        .pointer(self.logits)
+                        .int32(self.hidden)
+                        .int32(self.vocabulary),
+                )
+            }
+        };
+        list.push(Op::Launch(projection));
         if let Select::Key(keys) = select {
             list.push(Op::Argmax {
                 logits: self.logits,

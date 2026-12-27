@@ -447,6 +447,11 @@ pub fn begin_start_with_images(
         return Err(StartError::Setup(problem));
     }
     let family = family_at(&settings.model.artifact)?;
+    if settings.qwen4_int8_output_head.is_some() && family != ModelFamily::Qwen4MoeV3 {
+        return Err(StartError::Setup(
+            "the INT8 output head requires the supported Qwen4 artifact".into(),
+        ));
+    }
     let section =
         read_artifact_section(&settings.model.artifact).map_err(|error| StartError::Tokenizer(error.to_string()))?;
     let tokenizer = tokenizer_for_family(family, &section)?;

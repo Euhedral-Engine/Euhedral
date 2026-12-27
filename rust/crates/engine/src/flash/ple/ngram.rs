@@ -12,10 +12,12 @@ use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_inference_cuda::PinnedPool;
 use euhedral_inference_edrl::NgramLayout;
-use euhedral_io::Continuation;
+use euhedral_io::{Continuation, IoMemory};
 
+use super::direct;
 use crate::flash::FlashError;
 use crate::frames::{Kind, transition};
+use crate::generation::CancelHandle;
 
 /// The most parts one gather splits into.
 pub const PARTS: usize = 8;
@@ -189,6 +191,11 @@ pub type RowRead = Continuation<Result<Vec<u8>, String>>;
 /// The bytes of one shard of the table, read asynchronously: from the artifact file through RustEE's I/O
 /// ([`FileShard`]), or a fake in a test.
 pub trait ShardBytes: Send + Sync + fmt::Debug {
+    /// Only file-backed shards can hand off a read into an exclusive range.
+    fn file_shard(&self) -> Option<&super::FileShard> {
+        None
+    }
+
     /// The shard's length in bytes.
     fn size(&self) -> u64;
 
@@ -459,6 +466,39 @@ impl NgramRows {
     /// no rows ends at once, in this call.
     pub fn gather(self: &Arc<Self>, ids: &[u64], range: Range<usize>, done: GatherDone) -> Result<(), FlashError> {
         self.gather_with_reads(ids, range, done, GatherReads::Direct)
+    }
+
+    pub(super) fn supports_split(&self) -> bool {
+        matches!(self.codec, NgramCodec::Fp8 { .. })
+            && self.row_bytes as usize == direct::WIDTH
+            && self.record_bytes as usize == direct::WIDTH
+            && self.shards.iter().all(|shard| shard.file_shard().is_some())
+    }
+
+    pub(super) fn split_reads<L: IoMemory + Sync>(
+        &self,
+        ids: &[u64],
+        range: Range<usize>,
+        loan: L,
+        cancel: CancelHandle,
+        publish: direct::Publish<L>,
+    ) -> Result<(), String> {
+        let mut places = self.places(ids, range).map_err(|error| error.to_string())?;
+        let (first, outputs) = distinct_places(&mut places);
+        direct::split(
+            loan,
+            places,
+            first,
+            outputs,
+            cancel,
+            |shard, at, slot, then| {
+                self.shards[shard]
+                    .file_shard()
+                    .ok_or("file shard missing")?
+                    .start_slot(at, slot, then)
+            },
+            publish,
+        )
     }
 
     pub(super) fn gather_with_reads(

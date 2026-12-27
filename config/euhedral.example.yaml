@@ -20,6 +20,7 @@
 model:
   artifact: /models/qwen4-35b-a3b-nvfp4.edrl          # required: the model artifact file
   name: qwen4-35b-a3b                           # required: the model name clients send as "model"
+  qwen4-int8-output-head: off                 # optional: a matching INT8 head companion path, or off to use the artifact's BF16 head
 
 sampling:                                     # used for the fields a request leaves out
   temperature: 1.0                            # optional, default 1.0: 0 is greedy decoding

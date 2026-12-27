@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::FrameBox;
+use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PinnedPool, PooledPinned};
 use euhedral_inference_edrl::{
     DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig, FlashHeader, ModelFamily, ReadPlan,
@@ -32,7 +33,6 @@ use euhedral_inference_settings::{KvFormat, Qwen4ExpertRouting, Settings};
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
-use super::FlashError;
 use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_launches, padding};
 use super::moe::routing::DescriptorLayout;
 use super::ple::{FileShard, NgramRows, ShardBytes};
@@ -41,6 +41,7 @@ use super::start::{check_settings, family_of};
 use super::static_bank::populate::{self, PublishedBank};
 use super::static_bank::{StaticBankPlan, StaticChoice, UPLOAD_BYTES};
 use super::step::{MAX_INDEXED_PREFILL_CHUNK_TOKENS, indexed_prefill_kernels, indexed_prefill_shape};
+use super::{FlashError, head_sidecar};
 use crate::error::EngineError;
 use crate::frames::{Kind, transition};
 use crate::residency::expert_cache::{
@@ -60,10 +61,10 @@ use euhedral_inference_model::residency::budget::DiskReadPiece;
 use euhedral_inference_model::residency::budget::{BudgetSource, HostBudget};
 use euhedral_inference_model::residency::consumers::Consumer;
 use euhedral_inference_model::residency::flash::{
-    ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash_with_prefill,
+    ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash_with_head,
 };
 use euhedral_inference_model::workspace_layout::input_record_bytes;
-use euhedral_inference_runtime::Handoff;
+use euhedral_inference_runtime::{Handoff, raw_file};
 
 /// What a Flash-Next start delivers: the model on the device, or why it did not start.
 pub type FlashReady = Arc<Handoff<Result<FlashModel, EngineError>>>;
@@ -136,6 +137,12 @@ impl fmt::Debug for FlashModel {
 }
 
 impl FlashModel {
+    pub(super) fn has_int8_head(&self) -> bool {
+        self.weights
+            .output_head()
+            .is_ok_and(|weight| matches!(weight, super::head::HeadWeights::Int8(_)))
+    }
+
     pub(super) fn static_bank_view(&self) -> Option<super::static_bank::BankView> {
         self.held.static_bank.as_ref().map(PublishedBank::view)
     }
@@ -379,10 +386,22 @@ pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration
             return (RuntimeOwner::idle(), ready);
         }
     };
+    let sidecar = match settings
+        .qwen4_int8_output_head
+        .as_deref()
+        .map(head_sidecar::HeadSidecar::scan_path)
+        .transpose()
+    {
+        Ok(sidecar) => sidecar,
+        Err(error) => {
+            ready.send(Err(error));
+            return (RuntimeOwner::idle(), ready);
+        }
+    };
     match build_flash(settings, library, close_timeout) {
         Ok(core) => {
             let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
-            begin(core, Arc::clone(&ready), kv_format);
+            begin(core, Arc::clone(&ready), kv_format, sidecar);
             (owner, ready)
         }
         Err(error) => {
@@ -398,6 +417,8 @@ struct Boot {
     core: Arc<Core>,
     ready: Option<FlashReady>,
     reservation: Option<PlanReservation>,
+    head_sidecar: Option<head_sidecar::HeadSidecar>,
+    head_file: Option<OwnedFile>,
 }
 
 impl Boot {
@@ -451,14 +472,79 @@ impl Drop for Boot {
     }
 }
 
-fn begin(core: Arc<Core>, ready: FlashReady, kv_format: KvFormat) {
+fn begin(core: Arc<Core>, ready: FlashReady, kv_format: KvFormat, head_sidecar: Option<head_sidecar::HeadSidecar>) {
     let boot = Boot {
         kv_format,
         core,
         ready: Some(ready),
         reservation: None,
+        head_sidecar,
+        head_file: None,
     };
-    boot.then(open);
+    if boot.head_sidecar.is_some() {
+        boot.then(open_head);
+    } else {
+        boot.then(open);
+    }
+}
+
+/// Opens a transport-compatible read handle before starting the base artifact load.
+fn open_head(boot: Boot) {
+    let Some(head) = &boot.head_sidecar else {
+        return boot.fail(EngineError::Runtime("the INT8 output head preflight is missing".into()));
+    };
+    let path = head.path().to_owned();
+    let core = Arc::clone(&boot.core);
+    let then = Box::new(move |opened: io::Result<OwnedFile>| -> FrameBox {
+        transition(
+            Kind::Startup,
+            0,
+            (boot, Some(opened)),
+            |(_, opened)| opened.take(),
+            move |(boot, _), opened| match opened.flatten() {
+                Some(Ok(file)) => measure_head(boot, file),
+                Some(Err(error)) => boot.fail(EngineError::io("opening the INT8 output head", error)),
+                None => boot.fail(EngineError::Runtime(
+                    "opening the INT8 output head did not finish".into(),
+                )),
+            },
+        )
+        .into_box()
+    });
+    // A refused submission returns and drops the continuation, whose Boot reports startup failure.
+    drop(core.io.open_path(&path, OpenSpec::default(), then));
+}
+
+/// Checks the extent of the actual handle the fixed loader will own.
+fn measure_head(boot: Boot, file: OwnedFile) {
+    let core = Arc::clone(&boot.core);
+    let raw = raw_file(&file);
+    let then = Box::new(move |length: io::Result<u64>| -> FrameBox {
+        transition(
+            Kind::Startup,
+            0,
+            (boot, file, Some(length)),
+            |(_, _, length)| {
+                length.take().map(|result| {
+                    let length = result.map_err(|error| EngineError::io("measuring the INT8 output head", error))?;
+                    head_sidecar::verify_extent(length)
+                })
+            },
+            move |(mut boot, file, _), checked| match checked.flatten() {
+                Some(Ok(())) => {
+                    boot.head_file = Some(file);
+                    boot.then(open);
+                }
+                Some(Err(error)) => boot.fail(error),
+                None => boot.fail(EngineError::Runtime(
+                    "measuring the INT8 output head did not finish".into(),
+                )),
+            },
+        )
+        .into_box()
+    });
+    // The continuation owns both the handle and startup, including when the submission is refused.
+    drop(core.io.file_len(raw, then));
 }
 
 /// Reads each of `ranges` of `file` in turn, then calls `then` with the bytes of all of them.
@@ -544,7 +630,7 @@ fn index(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, ranges: V
 fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Vec<Vec<u8>>) {
     boot.stage(
         (path, file, read),
-        move |_, (path, _, read)| {
+        move |boot, (path, _, read)| {
             let [header_bytes, footer_bytes] = read.as_slice() else {
                 return Err(EngineError::Runtime(
                     "the header and footer reads came back short".to_string(),
@@ -554,9 +640,15 @@ fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Ve
                 .get(..DETECT_BYTES)
                 .and_then(|head| head.try_into().ok())
                 .ok_or_else(|| EngineError::Runtime("the header read returned too few bytes".to_string()))?;
-            if family_of(&head)? == ModelFamily::DenseV2 {
+            let family = family_of(&head)?;
+            if family == ModelFamily::DenseV2 {
                 return Err(EngineError::Runtime(
                     "the artifact is a dense model, not a Flash-Next one".to_string(),
+                ));
+            }
+            if boot.head_sidecar.is_some() && family != ModelFamily::Qwen4MoeV3 {
+                return Err(EngineError::Runtime(
+                    "the INT8 output head requires the supported Qwen4 artifact".into(),
                 ));
             }
             let header_bytes: [u8; FLASH_HEADER_BYTES] = header_bytes
@@ -697,9 +789,17 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             let core = &boot.core;
             let dimensions = FlashModelConfig::from_flash(opened.artifact.config())?;
             let tables = opened.artifact.tables();
+            if let Some(sidecar) = &boot.head_sidecar {
+                sidecar.check_source(tables.tensors())?;
+                if core.library.exact_numerics() {
+                    return Err(EngineError::Runtime(
+                        "the INT8 output head requires ordinary numerical mode".into(),
+                    ));
+                }
+            }
             let stated_chunk = core.settings.batching.prefill_chunk_tokens.into_value().map(u64::from);
             let base_chunk = stated_chunk.map(|rows| rows.min(LARGEST_PREFILL_CHUNK_TOKENS));
-            let mut plan = plan_flash_with_prefill(
+            let mut plan = plan_flash_with_head(
                 &dimensions,
                 tables.tensors(),
                 tables.banks(),
@@ -712,9 +812,16 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                     mode: FlashMode::TEXT,
                 },
                 base_chunk,
+                boot.head_sidecar.is_some(),
             )?;
             refuse_unserved(&plan, &core.host_budget)?;
-            let layout = FixedLayout::of(&plan, tables.tensors()).map_err(flash_failed)?;
+            let layout =
+                FixedLayout::with_head(&plan, tables.tensors(), boot.head_sidecar.is_some()).map_err(flash_failed)?;
+            if boot.head_sidecar.is_some() && !core.qwen4_kernel_resolved(Qwen4Kernel::HeadInt8) {
+                return Err(EngineError::Runtime(
+                    "the INT8 output head kernel is unavailable".into(),
+                ));
+            }
             let experts = Arc::new(ExpertLayout::new(tables.banks(), opened.length).map_err(expert_failed)?);
             let streaming = &core.settings.memory.weight_streaming;
             let piece =
@@ -1068,7 +1175,7 @@ fn sized(bytes: u64, what: &str) -> Result<usize, EngineError> {
 }
 
 /// Step 5: uploads the fixed objects.
-fn load(boot: Boot, planned: Planned, memory: Memory) {
+fn load(mut boot: Boot, planned: Planned, memory: Memory) {
     let core = Arc::clone(&boot.core);
     let Memory {
         ring,
@@ -1081,16 +1188,30 @@ fn load(boot: Boot, planned: Planned, memory: Memory) {
         pool,
         claims,
     } = memory;
-    let pieces = planned.layout.pieces(ring.piece_bytes);
-    let files: Arc<[Arc<OwnedFile>]> = Arc::from([Arc::clone(&planned.opened.file)]);
-    let names: Arc<[String]> = planned
+    let (pieces, file_of) = match planned
         .layout
-        .placements()
-        .iter()
-        .map(|placement| placement.name.clone())
-        .collect();
-    // One file: no table of files, every piece reads from the first.
-    let file_of: Arc<[usize]> = Arc::from([]);
+        .upload_pieces(ring.piece_bytes, boot.head_sidecar.as_ref())
+    {
+        Ok(pieces) => pieces,
+        Err(error) => return boot.fail(flash_failed(error)),
+    };
+    let mut files = vec![Arc::clone(&planned.opened.file)];
+    let mut names: Vec<_> = planned.layout.placements().iter().map(|p| p.name.clone()).collect();
+    match (boot.head_sidecar.is_some(), boot.head_file.take()) {
+        (true, Some(file)) => {
+            files.push(Arc::new(file));
+            names.push("text/int8_output_head".into());
+        }
+        (false, None) => {}
+        _ => {
+            return boot.fail(EngineError::Runtime(
+                "the INT8 output head upload handle disagrees with preflight".into(),
+            ));
+        }
+    }
+    let files = Arc::from(files);
+    let names = Arc::from(names);
+    let file_of = Arc::from(file_of);
     let chains = ring.depth;
     let done = move |outcome: LoadOutcome| {
         // The last frame of the load lets go: the next step is a frame of its own.

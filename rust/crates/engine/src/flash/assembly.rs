@@ -21,7 +21,7 @@ use super::FlashError;
 use super::block::{BlockBody, BlockStage, EndInject, FinalMix};
 use super::embed::EmbedStreams;
 use super::gdn::{GdnBody, GdnShape, GdnWeights};
-use super::head::HeadStage;
+use super::head::{HeadStage, HeadWeights};
 use super::hyper::{HyperShape, HyperWeights};
 use super::load::{FixedLinear, FixedWeights, layer_prefix};
 use super::moe::expert::MoeExpert;
@@ -163,7 +163,7 @@ pub struct Blueprint {
     moe: Vec<LayerMoe>,
     ple: PleBlueprint,
     embedding: Weight,
-    head: Weight,
+    head: HeadWeights,
     final_site: HyperWeights,
     scratch: ScratchSizes,
 }
@@ -259,7 +259,7 @@ impl Blueprint {
         }
         let ple = ple_blueprint(inputs, &hyper)?;
         let embedding = inputs.weights.weight("text/token_embedding")?;
-        let head = inputs.weights.weight("text/output_head")?;
+        let head = inputs.weights.output_head()?;
         let final_site = site(inputs.weights, "text/hyper_connection_mixer", false)?;
         let mut blueprint = Self {
             config: config.clone(),
@@ -377,7 +377,8 @@ impl Blueprint {
         }
         let final_mix = Arc::new(FinalMix::new(self.hyper, self.final_site, regions)?);
         let head = Arc::new(
-            HeadStage::new(self.head, logits, &regions, hidden, vocabulary)?.with_verifier_mix(Arc::clone(&final_mix)),
+            HeadStage::with_weights(self.head, logits, &regions, hidden, vocabulary)?
+                .with_verifier_mix(Arc::clone(&final_mix)),
         );
         let mut layers = Vec::with_capacity(self.buckets.sizes().len());
         for bucket in self.buckets.sizes() {

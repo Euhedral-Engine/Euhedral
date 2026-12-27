@@ -1,6 +1,6 @@
 # Quantization tools
 
-Every command below runs from the repository root as `cargo run --release --manifest-path rust/Cargo.toml -p euhedral-inference-quantize -- COMMAND [FLAGS]` (or `rust/target/release/quantization COMMAND [FLAGS]` once built). Run with no command to list them. The CUDA library defaults to `build/native/linux-x64/lib/libeuhedral_cuda.so` (build it with `(cd rust && cargo xtask native --product linux-x64)`); `--cuda-library FILE` (alias `--library`) names another. `--config YAML` takes the engine settings. Commands: `calibrate`, `score`, `generate`, `train-drafter`, `export-drafter`, `assemble`, `cost`, `allocate`, `reference` and `package-tokenizer`.
+Every command below runs from the repository root as `cargo run --release --manifest-path rust/Cargo.toml -p euhedral-inference-quantize -- COMMAND [FLAGS]` (or `rust/target/release/quantization COMMAND [FLAGS]` once built). Run with no command to list them. The CUDA library defaults to `build/native/linux-x64/lib/libeuhedral_cuda.so` (build it with `(cd rust && cargo xtask native --product linux-x64)`); `--cuda-library FILE` (alias `--library`) names another. `--config YAML` takes the engine settings. Commands: `calibrate`, `score`, `generate`, `train-drafter`, `export-drafter`, `export-int8-head`, `assemble`, `cost`, `allocate`, `reference` and `package-tokenizer`.
 
 The quantization commands (`rust/crates/quantize`, binary `quantization`; the work is in `rust/crates/quantization`) run on the engine's CUDA kernels through the Euhedral lattice. They write pre-rounded codes
 for the converter (`tools/convert_checkpoint.py --codes-from`); nothing here is part of the engine or the API.
@@ -164,3 +164,11 @@ one, from the checkpoint's MTP weights.
 ## Tests
 
 The tests of the quantization crate are in `rust/crates/quantization`: CPU tests run with `mise run rust-test`; the device tests (`kernels_gpu`, `generate_gpu`, `drafter_gpu`) are `#[ignore]` tests that need a GPU, the checkpoint and the fixtures, and run with `cargo test --release --manifest-path rust/Cargo.toml -p euhedral-inference-quantization --test <name> -- --ignored` ([testing](../../../docs/evaluation/TESTING.md)).
+
+## Export the Qwen4 INT8 output head
+
+```bash
+rust/target/release/quantization export-int8-head --artifact /path/to/qwen4.edrl --out /path/to/head.int8
+```
+
+This CPU command checks the frozen Qwen4 MoE BF16 output head (248,320 rows by 2,048 columns) against the source CRC and SHA-256. It streams 508,559,360 signed code bytes followed by 993,280 bytes of little-endian FP32 row scales. Each scale is the row maximum absolute weight divided by 127, with scale 1 for an all-zero row. Codes round to nearest with ties to even. The command reports the source and plane checksums and publishes the pack only to a new path after verification. Exporting a pack leaves the source artifact and model settings unchanged.

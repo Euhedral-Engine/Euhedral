@@ -5,8 +5,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use euhedral_io::{AsyncIo, IoDoneOwned, OwnedFile};
+use euhedral_io::{AsyncIo, Continuation, IoDoneOwned, IoMemory, OwnedFile};
 
+use super::direct::{Slot, WIDTH};
 use super::{RowRead, ShardBytes};
 use euhedral_inference_runtime::raw_file;
 
@@ -46,17 +47,32 @@ impl FileShard {
         // The sum is at most `base + len`, which `over` proved fits.
         Ok(self.base + offset)
     }
+
+    pub(super) fn start_slot<L: IoMemory + Sync>(
+        &self,
+        offset: u64,
+        slot: Slot<L>,
+        then: Continuation<IoDoneOwned<Slot<L>>>,
+    ) -> Result<(), String> {
+        let at = self.locate(offset, WIDTH)?;
+        self.io
+            .read_into(raw_file(&self.file), at, slot, then)
+            .map_err(|refused| format!("slot read at {at}: {}", refused.error))
+    }
 }
 
 impl ShardBytes for FileShard {
+    fn file_shard(&self) -> Option<&FileShard> {
+        Some(self)
+    }
+
     fn size(&self) -> u64 {
         self.len
     }
 
     fn start(&self, offset: u64, len: usize, then: RowRead) -> Result<(), String> {
         let at = self.locate(offset, len)?;
-        let ended: euhedral_io::Continuation<IoDoneOwned<Vec<u8>>> =
-            Box::new(move |done| then(read_result(done, len, at)));
+        let ended: Continuation<IoDoneOwned<Vec<u8>>> = Box::new(move |done| then(read_result(done, len, at)));
         self.io
             .read_into(raw_file(&self.file), at, vec![0u8; len], ended)
             .map_err(|error| format!("starting the read of {len} bytes at {at} of the file: {error}"))

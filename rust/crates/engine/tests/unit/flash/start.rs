@@ -21,6 +21,18 @@ fn a_flash_next_head_selects_its_family_and_an_unknown_architecture_is_refused_b
 }
 
 #[test]
+fn an_int8_output_head_can_start_when_speculation_is_disabled() {
+    let mut settings = Settings::with_model(ModelSettings::default());
+    settings.qwen4_int8_output_head = Some("head.int8".into());
+    let reason = check_settings(&settings)
+        .expect_err("artifact speculation requested")
+        .to_string();
+    assert!(reason.contains("requires speculation.mode=none"), "{reason}");
+    settings.speculation.mode = SpeculationMode::None;
+    check_settings(&settings).expect("ordinary decoding is accepted");
+}
+
+#[test]
 fn a_flash_next_start_refuses_a_single_term_mask_naming_it() {
     let mut kernels = KernelSettings::default();
     no_single_term(&kernels).expect("none is accepted");

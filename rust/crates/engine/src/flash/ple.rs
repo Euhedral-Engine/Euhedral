@@ -11,6 +11,7 @@
 //! What the host stages share with the device stage travels in the quantum ([`PleRows`]), which they reach through
 //! [`FlashQuantum::ple`]; no stage holds a lock or waits for another: the graph's edges order them.
 
+mod direct;
 mod file_shard;
 mod ngram;
 
@@ -30,6 +31,7 @@ use super::load::FixedLinear;
 use super::prefix::retain_history;
 use super::{FlashError, ops};
 use crate::flash::quantum::FlashQuantum;
+use crate::generation::CancelHandle;
 use crate::stages::{Launch, fatal};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes, StreamShape, bf16_bytes};
@@ -138,6 +140,7 @@ pub struct PleGatherStage {
     part: usize,
     table: Arc<NgramRows>,
     pool: Arc<PinnedPool>,
+    split: bool,
 }
 
 impl PleGatherStage {
@@ -146,7 +149,13 @@ impl PleGatherStage {
         if part >= PARTS {
             return Err(FlashError::refused("ple gather", format!("part {part} of {PARTS}")));
         }
-        Ok(Self { part, table, pool })
+        let split = table.supports_split();
+        Ok(Self {
+            part,
+            table,
+            pool,
+            split,
+        })
     }
 }
 
@@ -164,6 +173,12 @@ impl Stage<FlashQuantum> for PleGatherStage {
         let rows = &quantum.ple;
         let reads = wide_prefill_reads(quantum.rows, self.table.encoding());
         run_part(cx, self.part, rows.ids(), &rows.parts, |end| {
+            if self.split
+                && matches!(reads, GatherReads::Distinct)
+                && rows.ids().is_some_and(|ids| direct::fits(quantum.rows, ids.len()))
+            {
+                return self.start_split(Arc::clone(rows), end, quantum.cancel.clone());
+            }
             self.start_reads(Arc::clone(rows), end, reads)
         })
     }
@@ -229,6 +244,28 @@ impl PleGatherStage {
     /// the ids and a part published twice, starting nothing: `end` is then dropped unrun.
     pub fn start(&self, rows: Arc<PleRows>, end: GatherEnd) -> Result<(), StageError> {
         self.start_reads(rows, end, GatherReads::Direct)
+    }
+
+    fn start_split(&self, rows: Arc<PleRows>, end: GatherEnd, cancel: CancelHandle) -> Result<(), StageError> {
+        let ids = rows.ids().ok_or_else(|| fatal("missing n-gram ids"))?;
+        let part = self.part;
+        let range = part_range(ids.len(), part);
+        let bytes = range.len() * direct::WIDTH;
+        let loan = self.pool.acquire(bytes).map_err(fatal)?;
+        let published = Arc::clone(&rows);
+        // File handles must outlive every asynchronous read, including a discarded completion.
+        let keep_files = Arc::clone(&self.table);
+        let done = Box::new(move |result: Result<PooledPinned, String>| {
+            let publication = result.map_err(fatal).and_then(|loan| {
+                published
+                    .parts
+                    .publish(part, GatheredPart { loan })
+                    .map_err(|(why, _)| fatal(format!("part {part}: {why:?}")))
+            });
+            end(publication);
+            drop(keep_files);
+        });
+        self.table.split_reads(ids, range, loan, cancel, done).map_err(fatal)
     }
 
     fn start_reads(&self, rows: Arc<PleRows>, end: GatherEnd, reads: GatherReads) -> Result<(), StageError> {

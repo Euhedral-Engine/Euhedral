@@ -12,6 +12,7 @@ use euhedral_inference_model::flash_config::LARGEST_PREFILL_CHUNK_TOKENS;
 use euhedral_inference_model::residency::layout::PAGE_TOKENS;
 use euhedral_inference_settings::{
     Auto, BatchingSettings, ContextSettings, GdnPromptRecurrence, KernelSettings, KvFormat, MemorySettings, Settings,
+    SpeculationMode,
 };
 
 use super::step::MAX_INDEXED_PREFILL_CHUNK_TOKENS;
@@ -95,6 +96,11 @@ fn check_prefill_chunk(batching: &BatchingSettings) -> Result<(), EngineError> {
 
 /// Validates the settings before opening the artifact and returns the stream count and resolved cache format.
 pub fn check_settings(settings: &Settings) -> Result<(usize, KvFormat), EngineError> {
+    if settings.qwen4_int8_output_head.is_some() && settings.speculation.mode != SpeculationMode::None {
+        return Err(EngineError::Runtime(
+            "model.qwen4-int8-output-head requires speculation.mode=none".into(),
+        ));
+    }
     one_sequence(&settings.batching)?;
     no_single_term(&settings.kernels)?;
     no_chunked_recurrence(&settings.kernels)?;
