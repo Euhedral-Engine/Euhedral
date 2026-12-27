@@ -86,6 +86,21 @@ pub unsafe fn enqueue_overlapping<Q>(
 where
     Q: LaneEnqueue<Kernel = CudaKernel>,
 {
+    // SAFETY: the caller's contract.
+    unsafe { enqueue_with_kernel(queue, table, launch, programmatic, None) }
+}
+
+/// Enqueues with an optional binary-compatible kernel from the same module.
+pub(super) unsafe fn enqueue_with_kernel<Q>(
+    queue: &mut Q,
+    table: &KernelTable,
+    launch: &Launch,
+    programmatic: bool,
+    selected: Option<&CudaKernel>,
+) -> Result<(), EnqueueError>
+where
+    Q: LaneEnqueue<Kernel = CudaKernel>,
+{
     let name = launch.kernel.name();
     let resolved = match table.get(launch.kernel) {
         Slot::Ready(resolved) => resolved,
@@ -111,11 +126,12 @@ where
             count: launch.args.map_count(),
         });
     }
+    let kernel = selected.unwrap_or_else(|| resolved.kernel());
     check_parameter_sizes(
         name,
         launch.args.map_count(),
         launch.args.sizes(),
-        resolved.parameter_sizes(),
+        kernel.parameter_sizes(),
     )?;
     let geometry = Geometry {
         programmatic,
@@ -126,8 +142,7 @@ where
             resolved.tensor_map(&tiled_map(plan))
         })?;
         // SAFETY: the caller's contract; the arguments were checked against the kernel's parameter sizes above.
-        unsafe { queue.launch(resolved.kernel(), geometry, arguments) }
-            .map_err(|source| EnqueueError::Gpu { name, source })
+        unsafe { queue.launch(kernel, geometry, arguments) }.map_err(|source| EnqueueError::Gpu { name, source })
     })
 }
 

@@ -1395,6 +1395,11 @@ pub trait StageQuantum: Send + Sync + 'static {
     /// The mode its submissions run in.
     fn submit_mode(&self) -> SubmitMode;
 
+    /// Whether this is an admitted ordinary resident decode quantum.
+    fn resident_decode(&self) -> bool {
+        false
+    }
+
     /// The markers of the quantum's failed submissions, which its home lane is ordered behind on abandonment.
     fn failed_markers(&self) -> &Unmarked;
 
@@ -1526,7 +1531,12 @@ pub fn run_stage<Q: StageQuantum, L: StageLaunch<Q> + ?Sized>(
     let table = lanes.kernels();
     let waits = cx.waits.iter().copied().chain(stage.waits(quantum));
     let marker = submit_on(&**lane, waits, quantum.failed_markers(), |queue| {
-        stage.launch(quantum, &mut RusteeOps::new(queue, table, modes).with_pdl(mode.pdl))
+        stage.launch(
+            quantum,
+            &mut RusteeOps::new(queue, table, modes)
+                .with_pdl(mode.pdl)
+                .with_resident_decode(quantum.resident_decode()),
+        )
     })?;
     Ok(Submitted::marker(marker))
 }

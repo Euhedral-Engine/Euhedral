@@ -134,7 +134,9 @@ impl Launches<CudaGpu> for Body<'_> {
     fn launch<E: Enqueue<Kernel = CudaKernel>>(&mut self, queue: &mut E) -> Result<(), StageError> {
         let Self(layer, quantum) = *self;
         let lanes = quantum.lanes();
-        let mut ops = RusteeOps::new(queue, lanes.kernels(), lanes.modes(false, false)).with_pdl(false);
+        let mut ops = RusteeOps::new(queue, lanes.kernels(), lanes.modes(false, false))
+            .with_pdl(false)
+            .with_resident_decode(quantum.resident_decode());
         layer.block.launch(quantum, &mut ops)?;
         layer.experts.launch(quantum, &mut ops)?;
         layer.end.launch(quantum, &mut ops)
