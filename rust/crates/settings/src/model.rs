@@ -604,7 +604,8 @@ impl Default for CompileKernelSettings {
 /// The CUDA graphs of captured quanta (`kernels.graphs`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GraphKernelSettings {
-    /// Graphs a sequence keeps for each capturable view (decode, verification, draft), counted together: the sequence's
+    /// A positive value permits one capture per eligible resident Qwen4 GDN layer.
+    /// Dense graphs a sequence keeps for each capturable view (decode, verification, draft), counted together: the sequence's
     /// cache holds this many times the number of views, and when it is full the graph used least recently is
     /// released, whichever view it belongs to. The default 0 captures nothing: every quantum runs stage by stage.
     pub captures_per_view: u32,

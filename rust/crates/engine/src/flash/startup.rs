@@ -786,6 +786,7 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                     runtime,
                     available,
                     core.library.exact_numerics(),
+                    core.settings.kernels.graphs.captures_per_view,
                 );
                 host += bank.admit_replay(layers);
             }

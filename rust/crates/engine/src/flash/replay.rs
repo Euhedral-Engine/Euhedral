@@ -26,9 +26,15 @@ use crate::stages::{Launch, StageQuantum, fatal};
 pub(super) struct Layers(u64);
 
 impl Layers {
-    pub(super) fn admit(kinds: &[FlashLayerType], runtime: u64, host: u64, exact: bool) -> Self {
+    pub(super) fn admit(
+        kinds: &[FlashLayerType],
+        runtime: u64,
+        host: u64,
+        exact: bool,
+        captures_per_view: u32,
+    ) -> Self {
         // The driver owns the executable pool inside the existing runtime reserve.
-        if exact || runtime < DEFAULT_RUNTIME_RESERVE_BYTES || kinds.len() != LAYERS {
+        if captures_per_view == 0 || exact || runtime < DEFAULT_RUNTIME_RESERVE_BYTES || kinds.len() != LAYERS {
             return Self::default();
         }
         let mut layers = Self::default();

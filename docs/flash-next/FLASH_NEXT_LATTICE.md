@@ -45,8 +45,9 @@ chunk publishes no rows, and its storage stays live until the queued work retire
 
 ## Resident Qwen4 decode
 
-An ordinary one-row decode can submit each GDN block, its resident experts and the final injection as one
-home-lane stage. The sequence owns one graph slot per GDN layer. The first use runs directly, the second
+The default `kernels.graphs.captures-per-view: 0` keeps the separate block, expert and injection stages.
+With a positive setting an ordinary one-row decode can submit each GDN block, its resident experts and
+the final injection as one home-lane stage. The sequence owns one graph slot per GDN layer. The first use runs directly, the second
 records, and subsequent uses replay with the same addresses and launch arguments. Each replay reads current
 state and router choices from device memory. Sparse attention keeps its position-dependent stages. The head
 copies status into the current quantum's staging, and retirement checks it before the owner publishes a token.
