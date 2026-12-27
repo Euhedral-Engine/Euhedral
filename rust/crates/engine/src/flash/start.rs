@@ -8,10 +8,13 @@ use std::path::Path;
 
 pub use euhedral_inference_edrl::ModelFamily;
 use euhedral_inference_edrl::{DETECT_BYTES, EdrlError};
+use euhedral_inference_model::flash_config::LARGEST_PREFILL_CHUNK_TOKENS;
+use euhedral_inference_model::residency::layout::PAGE_TOKENS;
 use euhedral_inference_settings::{
     Auto, BatchingSettings, ContextSettings, GdnPromptRecurrence, KernelSettings, KvFormat, MemorySettings, Settings,
 };
 
+use super::step::MAX_INDEXED_PREFILL_CHUNK_TOKENS;
 use crate::error::EngineError;
 
 /// The sequences a Flash-Next engine holds: one, its state being a single sequence's. `batching.max-sequences` 0
@@ -72,11 +75,30 @@ pub fn cache_format(context: &ContextSettings) -> Result<KvFormat, EngineError> 
     }
 }
 
+fn check_prefill_chunk(batching: &BatchingSettings) -> Result<(), EngineError> {
+    let Some(rows) = batching.prefill_chunk_tokens.into_value().map(u64::from) else {
+        return Ok(());
+    };
+    if rows == 0 || rows > MAX_INDEXED_PREFILL_CHUNK_TOKENS {
+        return Err(EngineError::Runtime(format!(
+            "batching.prefill-chunk-tokens is {rows}; Flash-Next accepts 1 through {MAX_INDEXED_PREFILL_CHUNK_TOKENS}"
+        )));
+    }
+    if rows > LARGEST_PREFILL_CHUNK_TOKENS && !rows.is_multiple_of(PAGE_TOKENS) {
+        return Err(EngineError::Runtime(format!(
+            "batching.prefill-chunk-tokens is {rows}; above {LARGEST_PREFILL_CHUNK_TOKENS} it must be a multiple of \
+             {PAGE_TOKENS}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates the settings before opening the artifact and returns the stream count and resolved cache format.
 pub fn check_settings(settings: &Settings) -> Result<(usize, KvFormat), EngineError> {
     one_sequence(&settings.batching)?;
     no_single_term(&settings.kernels)?;
     no_chunked_recurrence(&settings.kernels)?;
+    check_prefill_chunk(&settings.batching)?;
     Ok((compute_streams(&settings.memory)?, cache_format(&settings.context)?))
 }
 

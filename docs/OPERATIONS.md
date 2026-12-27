@@ -74,6 +74,10 @@ bank fits and both indexed prefill kernels are available, it uses spare device m
 Candidates advance by one 256-token KV page and are bounded by the configured context. The budget accounts for both
 GPU reserves, any device expert routing metadata, and the wider chunk’s host staging before increasing the chunk.
 
+Flash-Next uses a numeric `batching.prefill-chunk-tokens` value as the maximum prompt chunk and sizes the workspace
+before placing the expert cache. Widths above 4,096 must be multiples of 256 through 7,936 and fit the same wide-prefill
+requirements as automatic growth. Startup refuses an unsupported explicit width and names the value.
+
 The machine needs only the NVIDIA driver: each platform's server bundle (`euhedral-server-linux-x64`,
 `euhedral-server-windows-x64`) carries the CUDA runtime, NVRTC and the CUDA headers the kernels compile against.
 

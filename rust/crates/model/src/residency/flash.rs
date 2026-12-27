@@ -342,6 +342,26 @@ pub fn plan_flash(
     memory: &MemorySettings,
     inputs: FlashPlanInputs,
 ) -> Result<FlashPlan, PlanError> {
+    plan_flash_with_prefill(config, tensors, banks, memory, inputs, None)
+}
+
+/// Plans a stated base prefill width, or chooses the base width when it is automatic. A stated width is
+/// charged before fixed-object placement and expert cache sizing.
+pub fn plan_flash_with_prefill(
+    config: &FlashModelConfig,
+    tensors: &[FlashTensor],
+    banks: &[ExpertBank],
+    memory: &MemorySettings,
+    inputs: FlashPlanInputs,
+    prefill: Option<u64>,
+) -> Result<FlashPlan, PlanError> {
+    if let Some(stated) = prefill
+        && !(1..=LARGEST_PREFILL_CHUNK_TOKENS).contains(&stated)
+    {
+        return Err(PlanError::Setting(format!(
+            "a Flash-Next base prefill chunk of {stated} rows must be between 1 and {LARGEST_PREFILL_CHUNK_TOKENS}"
+        )));
+    }
     let streaming = memory.weight_streaming;
     let context = inputs.max_context_tokens;
     if context == 0 {
@@ -444,7 +464,7 @@ pub fn plan_flash(
     let kv = sized(sizes.kv_bytes(context, inputs.kv_format))?;
     let indexer = sized(sizes.indexer_bytes(context))?;
     let gdn_state = sized(sizes.gdn_state_bytes())?;
-    let padding = sized(sizes.shared_down_padding_bytes(LARGEST_PREFILL_CHUNK_TOKENS))?;
+    let padding = sized(sizes.shared_down_padding_bytes(prefill.unwrap_or(LARGEST_PREFILL_CHUNK_TOKENS)))?;
     let workspace_of =
         |chunk: u64| sized(sizes.workspace_bytes(chunk)).and_then(|bytes| sized(bytes.checked_add(padding)));
     let state = kv
@@ -499,7 +519,9 @@ pub fn plan_flash(
     };
 
     // The fewest bytes moved to the host that leave the minimum cache.
-    let base_reserved = reserved_with(workspace_of(PREFILL_CHUNK_TOKENS)?);
+    let mut chunk = prefill.unwrap_or(PREFILL_CHUNK_TOKENS);
+    let base = workspace_of(chunk)?;
+    let base_reserved = reserved_with(base);
     let mut target = 0u64;
     let selection = loop {
         let selection = select(&movable_objects, target);
@@ -515,7 +537,7 @@ pub fn plan_flash(
             return Err(PlanError::FlashDeviceTooSmall {
                 context_tokens: context as u64,
                 free,
-                state_bytes: state.saturating_add(workspace_of(PREFILL_CHUNK_TOKENS)?),
+                state_bytes: state.saturating_add(base),
                 runtime_reserve,
                 fixed_stay_bytes: fixed_bytes - movable_bytes,
                 fixed_after_move_bytes: device_need(&everything),
@@ -545,17 +567,17 @@ pub fn plan_flash(
     // A longer chunk spends the device's memory on workspace instead of expert slots. A prefill chunk reads most of the
     // experts of every layer once, whatever its length, so the longest chunk the cache can afford to give up memory
     // for is the one that serves a prompt best. A decode token needs none of it.
-    let budget_at_base = free - need - base_reserved;
-    let base = workspace_of(PREFILL_CHUNK_TOKENS)?;
-    let mut chunk = PREFILL_CHUNK_TOKENS;
-    let mut candidate = chunk * 2;
-    while candidate <= LARGEST_PREFILL_CHUNK_TOKENS && candidate / 2 < context as u64 {
-        let extra = workspace_of(candidate)?.saturating_sub(base);
-        if extra > budget_at_base / CHUNK_SHARE_DIVISOR || budget_at_base.saturating_sub(extra) < minimum_cache {
-            break;
+    if prefill.is_none() {
+        let budget_at_base = free - need - base_reserved;
+        let mut candidate = chunk * 2;
+        while candidate <= LARGEST_PREFILL_CHUNK_TOKENS && candidate / 2 < context as u64 {
+            let extra = workspace_of(candidate)?.saturating_sub(base);
+            if extra > budget_at_base / CHUNK_SHARE_DIVISOR || budget_at_base.saturating_sub(extra) < minimum_cache {
+                break;
+            }
+            chunk = candidate;
+            candidate *= 2;
         }
-        chunk = candidate;
-        candidate *= 2;
     }
     let workspace = workspace_of(chunk)?;
     let cache_budget = free - need - reserved_with(workspace);
