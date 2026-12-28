@@ -24,14 +24,19 @@ use std::time::Instant;
 use euhedral_gpu::Gpu;
 use euhedral_graph::{LaneId, Marker, QuantumOutcome};
 use euhedral_inference_cuda::{DeviceBuffer, PooledPinned, SubmitMode};
+use euhedral_inference_runtime::Handoff;
 
 use super::FlashError;
 use super::assembly::{Blueprint, Ingredients, StaticStages, ngram_ids, sequence_spec};
-use super::generate::{FlashOwner, Limits, Message, Retired, Score, Step, Stepper};
+use super::generate::{FlashOwner, Limits, Message, Retired, Score, StartError, Step, Stepper};
 use super::moe::block::{MoeBlock, MoeStaging};
 use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
-use super::ple::PleRows;
+use super::ple::{
+    PleRows,
+    prepared::{Allowance, PreparedOffer, Source as PreparedSource},
+    publication::Publication,
+};
 use super::prefix::{Checkpoint, Choices, Progress, Repaired, Settled, Verified};
 use super::quantum::{FlashQuantum, Scoring};
 use super::replay::{Layers, Recordings};
@@ -183,6 +188,115 @@ impl Debug for VerificationSeat {
     }
 }
 
+/// The extra host seat and the offer for the next prefill position.
+struct Lookahead {
+    allowance: Arc<Allowance>,
+    gather: Arc<PreparedSource>,
+    epoch: Arc<()>,
+    next: Option<Arc<LookaheadSlot>>,
+}
+
+struct LookaheadSlot {
+    position: u32,
+    cancel: CancelHandle,
+    offer: Handoff<PreparedOffer>,
+}
+
+impl LookaheadSlot {
+    fn new(position: u32) -> Self {
+        Self {
+            position,
+            cancel: CancelHandle::default(),
+            offer: Handoff::empty(),
+        }
+    }
+
+    fn publish(&self, offer: PreparedOffer) {
+        self.offer.deliver(offer, |late| late.cancel());
+    }
+
+    fn consume(&self, position: u32) -> Option<PreparedOffer> {
+        if self.position != position {
+            self.close();
+            return None;
+        }
+        // Abandon is terminal even when no publisher reached the slot.
+        let offer = self.offer.abandon();
+        if offer.is_none() {
+            self.cancel.cancel();
+        }
+        offer
+    }
+
+    fn close(&self) {
+        self.cancel.cancel();
+        if let Some(offer) = self.offer.abandon() {
+            offer.cancel();
+        }
+    }
+}
+
+impl Lookahead {
+    fn clear(&mut self) {
+        if let Some(slot) = self.next.take() {
+            slot.close();
+        }
+        self.epoch = Arc::new(());
+    }
+
+    fn arm(
+        &mut self,
+        publication: &Publication,
+        accepted: super::release_handoff::AcceptedStart,
+        cancel: &CancelHandle,
+        start: u32,
+        tokens: &[u32],
+    ) {
+        let slot = Arc::new(LookaheadSlot::new(start));
+        if let Some(previous) = self.next.replace(Arc::clone(&slot)) {
+            previous.close();
+        }
+        let gather = Arc::clone(&self.gather);
+        let allowance = Arc::clone(&self.allowance);
+        let epoch = Arc::clone(&self.epoch);
+        let request = cancel.clone();
+        let tokens: Box<[u32]> = tokens.into();
+        publication.arm(
+            accepted,
+            cancel.clone(),
+            Box::new(move |context| {
+                if slot.offer.is_abandoned() {
+                    return;
+                }
+                if let Some(offer) = gather.prepare(
+                    &allowance,
+                    context,
+                    epoch,
+                    start,
+                    &tokens,
+                    &request,
+                    slot.cancel.clone(),
+                    Arc::new(Publication::default()),
+                ) {
+                    if request.is_cancelled() {
+                        offer.cancel();
+                    } else {
+                        slot.publish(offer);
+                    }
+                }
+            }),
+        );
+    }
+}
+
+impl Drop for Lookahead {
+    fn drop(&mut self) {
+        if let Some(slot) = self.next.take() {
+            slot.close();
+        }
+    }
+}
+
 /// One sequence's device memory, graphs and quantum builder.
 pub struct DeviceStepper {
     core: Arc<Core>,
@@ -201,6 +315,7 @@ pub struct DeviceStepper {
     fresh_context: Box<[i32]>,
     attention_layers: usize,
     flight: Option<InFlight>,
+    lookahead: Option<Lookahead>,
     verifier: Option<Verifier>,
     needs_reset: bool,
     failed_preparation: Option<Unsettled<PreparedHold>>,
@@ -224,6 +339,7 @@ impl DeviceStepper {
         address: &Arc<OwnerAddress>,
         verification: Option<VerificationSeat>,
     ) -> Result<(Self, Limits), FlashError> {
+        let allow_prepared_ple = verification.is_none();
         let core = Arc::clone(model.core());
         let library = &core.library;
         let config = model.artifact.config();
@@ -236,15 +352,14 @@ impl DeviceStepper {
             && model.plan.kv_format == euhedral_inference_settings::KvFormat::Fp8
             && max_rows == super::moe::layer::FUSED_WEIGHT_COMBINE_ROWS
             && core.qwen4_kernel_resolved(super::kernels::Qwen4Kernel::FusedWeightCombine);
-        let buckets = Buckets::new(max_rows, config.moe.num_experts, config.moe.experts_per_token)?
-            .with_prefill_kernels(|kernel| core.qwen4_kernel_resolved(kernel))
-            .with_resident_prefill(
-                config,
-                static_route.is_some(),
-                Nvfp4Device::new(library).supports_native(),
-                library.exact_numerics(),
-                |kernel| core.qwen4_kernel_resolved(kernel),
-            );
+        let buckets = Buckets::for_graph(
+            max_rows,
+            config,
+            static_route.is_some(),
+            Nvfp4Device::new(library).supports_native(),
+            library.exact_numerics(),
+            |kernel| core.qwen4_kernel_resolved(kernel),
+        )?;
         let source: Arc<dyn ExpertSource> = model
             .shared_cache()
             .ok_or_else(|| FlashError::refused(OP, "the model has no expert cache"))?;
@@ -331,7 +446,10 @@ impl DeviceStepper {
         let seat = core.graph_seat();
         let retiring = Arc::clone(address);
         let mut step = FlashStep::new(config, buckets, &seat, LaneId(0), &stages, move |quantum, outcome| {
-            retiring.post_from_frame(Message::Retired(retired(&quantum, &outcome)));
+            let event = retired(&quantum, &outcome);
+            super::release_handoff::after_release(quantum, event, |event| {
+                retiring.post_from_frame(Message::Retired(event));
+            });
         })
         .map_err(refuse("the step"))?;
         let mut recordings = None;
@@ -347,7 +465,10 @@ impl DeviceStepper {
             };
             let retiring = Arc::clone(address);
             step.install_static_route(config, &seat, LaneId(0), &source, move |quantum, outcome| {
-                retiring.post_from_frame(Message::Retired(retired(&quantum, &outcome)));
+                let event = retired(&quantum, &outcome);
+                super::release_handoff::after_release(quantum, event, |event| {
+                    retiring.post_from_frame(Message::Retired(event));
+                });
             })
             .map_err(refuse("the device routing graph"))?;
         }
@@ -401,6 +522,18 @@ impl DeviceStepper {
             fresh_context,
             attention_layers,
             flight: None,
+            lookahead: model
+                .ple_lookahead
+                .as_ref()
+                .filter(|_| allow_prepared_ple)
+                .and_then(|allowance| {
+                    stages.prepared_ple().map(|gather| Lookahead {
+                        allowance: Arc::clone(allowance),
+                        gather: Arc::new(gather),
+                        epoch: Arc::new(()),
+                        next: None,
+                    })
+                }),
             verifier,
             needs_reset: false,
             failed_preparation: None,
@@ -419,12 +552,34 @@ impl DeviceStepper {
     /// Builds the quantum of `step` for the request `cancel` ends, and starts it. The owner lane's one submission
     /// reserves the cache rows (after zeroing the state of a request's first chunk), uploads the input record and
     /// frees the buffers the caches let go of.
+    /// Takes a host-prepared gather only at the ordinary begin boundary after commit.
+    pub(super) fn begin_with_prepared(
+        &mut self,
+        step: &Step,
+        cancel: &CancelHandle,
+        offer: &mut super::ple::prepared::PreparedOffer,
+        epoch: &Arc<()>,
+    ) -> Result<super::release_handoff::AcceptedStart, String> {
+        if step.fresh || !step.prefill || cancel.is_cancelled() {
+            return Err("prepared PLE needs a live successor prefill".into());
+        }
+        self.check_begin(step)?;
+        let tracker = self.state.tracker();
+        let rows = offer.admit(epoch, tracker.position(), tracker.context(), &step.tokens)?;
+        let (_, accepted) = self.launch(step, cancel, None, Some(rows), None)?;
+        offer.accepted_as_current(&accepted);
+        self.needs_reset = false;
+        Ok(accepted)
+    }
+
     fn launch(
         &mut self,
         step: &Step,
         cancel: &CancelHandle,
         verification: Option<(Arc<Selection>, Arc<Checkpoint>)>,
-    ) -> Result<u64, String> {
+        prepared_ple: Option<Arc<PleRows>>,
+        publication: Option<Arc<super::ple::publication::Publication>>,
+    ) -> Result<(u64, super::release_handoff::AcceptedStart), String> {
         let rows = u32::try_from(step.tokens.len()).map_err(|_| "a chunk of too many rows".to_owned())?;
         let static_route = if device_route_eligible(step, verification.is_some()) {
             self.static_route
@@ -450,6 +605,9 @@ impl DeviceStepper {
         } else {
             None
         };
+        if (prepared_ple.is_some() || publication.is_some()) && bank_prefill.is_none() {
+            return Err("prepared PLE needs resident wide prefill".into());
+        }
         let staging = MoeStaging::new(&self.core.pool, layout).map_err(|error| error.to_string())?;
         let block = Arc::new(MoeBlock::new(staging, &layout).map_err(|error| error.to_string())?);
         let mut retained = KvRetained::default();
@@ -467,7 +625,12 @@ impl DeviceStepper {
                 if step.fresh {
                     state.reset(lane, fresh_context).map_err(|error| error.to_string())?;
                 }
-                let ple = Arc::new(PleRows::new(state.tracker().context().into()));
+                let ple = prepared_ple.unwrap_or_else(|| Arc::new(PleRows::new(state.tracker().context().into())));
+                if let Some(publication) = publication {
+                    ple.publication
+                        .set(publication)
+                        .map_err(|_| "PLE publication already installed".to_owned())?;
+                }
                 let placement = state
                     .begin_chunk(rows, lane, &core.pool, &mut retained)
                     .map_err(|error| error.to_string())?;
@@ -559,18 +722,21 @@ impl DeviceStepper {
                 _quantum: None,
             },
         );
-        if let Err((error, quantum)) = self.step.start(quantum, &[]) {
-            if let Some(held) = preparation.held.as_mut() {
-                held._quantum = Some(quantum);
+        let accepted = match super::release_handoff::AcceptedStart::after(self.step.start(quantum, &[])) {
+            Ok(accepted) => accepted,
+            Err((error, quantum)) => {
+                if let Some(held) = preparation.held.as_mut() {
+                    held._quantum = Some(quantum);
+                }
+                self.failed_preparation = Some(preparation);
+                self.needs_reset = true;
+                return Err(error.to_string());
             }
-            self.failed_preparation = Some(preparation);
-            self.needs_reset = true;
-            return Err(error.to_string());
-        }
+        };
         self.flight = Some(InFlight {
             preparation: Some(preparation),
         });
-        Ok(id)
+        Ok((id, accepted))
     }
 
     fn fence_after_owner_error(&self) -> Option<Marker> {
@@ -664,7 +830,7 @@ impl DeviceStepper {
             prefill: false,
             fresh: false,
         };
-        let id = self.launch(&step, cancel, Some(staging))?;
+        let (id, _) = self.launch(&step, cancel, Some(staging), None, None)?;
         if let Some(verifier) = self.verifier.as_mut() {
             verifier.progress = Some((Progress::Verifying { id, proposed }, cancel.clone()));
         }
@@ -896,9 +1062,16 @@ fn verified(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Verified {
     }
 }
 
-impl Stepper for DeviceStepper {
-    fn begin(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String> {
+impl DeviceStepper {
+    fn check_begin(&mut self, step: &Step) -> Result<(), String> {
         self.reap_external_failure()?;
+        if self
+            .lookahead
+            .as_ref()
+            .is_some_and(|lookahead| lookahead.allowance.quarantined())
+        {
+            return Err("a prepared PLE loan is quarantined after an unreturned disk slot".into());
+        }
         if self
             .verifier
             .as_ref()
@@ -912,8 +1085,77 @@ impl Stepper for DeviceStepper {
         if self.flight.is_some() {
             return Err("the preceding Flash graph has not retired".into());
         }
-        self.launch(step, cancel, None)?;
+        Ok(())
+    }
+}
+
+impl Stepper for DeviceStepper {
+    fn begin(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String> {
+        self.check_begin(step)?;
+        let _ = self.launch(step, cancel, None, None, None)?;
         self.needs_reset = false;
+        Ok(())
+    }
+
+    fn begin_prefill_chain(
+        &mut self,
+        step: &Step,
+        cancel: &CancelHandle,
+        next: Option<(u32, &[u32])>,
+    ) -> Result<(), StartError> {
+        let Some(lookahead) = self.lookahead.as_mut() else {
+            return self.begin(step, cancel).map_err(StartError::Refused);
+        };
+        let supported = |rows: usize| {
+            super::ple::prepared::supports_rows(rows)
+                && self
+                    .buckets
+                    .uses_bank(rows as u32, step.prefill, false)
+                    .is_ok_and(|uses| uses)
+        };
+        let current_supported = supported(step.tokens.len());
+        let next = next.filter(|(_, tokens)| current_supported && supported(tokens.len()));
+        if step.fresh {
+            lookahead.clear();
+        }
+        let position = if step.fresh { 0 } else { self.state.tracker().position() };
+        let mut offer = lookahead.next.take().and_then(|slot| slot.consume(position));
+        let epoch = Arc::clone(&lookahead.epoch);
+        if !current_supported {
+            if let Some(offer) = offer.take() {
+                offer.cancel();
+            }
+            return self.begin(step, cancel).map_err(StartError::Refused);
+        }
+        let publication = offer
+            .as_ref()
+            .and_then(PreparedOffer::publication)
+            .or_else(|| next.map(|_| Arc::new(Publication::default())));
+        let accepted = if let Some(offer) = &mut offer {
+            offer.predecessor_committed();
+            match self.begin_with_prepared(step, cancel, offer, &epoch) {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    offer.cancel();
+                    return Err(if cancel.is_cancelled() {
+                        StartError::Cancelled
+                    } else {
+                        error.into()
+                    });
+                }
+            }
+        } else if let Some(publication) = &publication {
+            self.check_begin(step)?;
+            let (_, accepted) = self.launch(step, cancel, None, None, Some(Arc::clone(publication)))?;
+            self.needs_reset = false;
+            accepted
+        } else {
+            return self.begin(step, cancel).map_err(StartError::Refused);
+        };
+        drop(offer);
+        if let (Some((start, tokens)), Some(publication), Some(lookahead)) = (next, publication, &mut self.lookahead) {
+            lookahead.arm(&publication, accepted, cancel, start, tokens);
+        }
         Ok(())
     }
 
@@ -942,11 +1184,28 @@ impl Stepper for DeviceStepper {
             .map_err(|error| error.to_string())
     }
 
+    fn finish_request(&mut self) {
+        if let Some(lookahead) = &mut self.lookahead {
+            lookahead.clear();
+        }
+    }
+
     fn drain_external_at_shutdown(&mut self) -> bool {
+        if self
+            .lookahead
+            .as_ref()
+            .is_some_and(|lookahead| lookahead.allowance.quarantined())
+        {
+            log::error!("an unreturned prepared PLE disk slot prevents confirmed release");
+            return false;
+        }
         self.drain_owner_lane_at_shutdown()
     }
 
     fn discard(&mut self) {
+        if let Some(lookahead) = &mut self.lookahead {
+            lookahead.clear();
+        }
         if self.failed_preparation.is_some() || self.failed_repair.is_some() {
             return;
         }
@@ -973,3 +1232,7 @@ mod retirement_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/flash/static_graph.rs"]
 mod static_graph_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/ple/lookahead_slot.rs"]
+mod lookahead_slot_tests;

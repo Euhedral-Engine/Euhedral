@@ -6,22 +6,25 @@ use std::sync::{Arc, OnceLock};
 use std::vec::IntoIter;
 
 use euhedral_data_structures::sync::ClaimCell;
-use euhedral_io::{Continuation, IoDoneOwned, IoMemory};
+#[cfg(test)]
+use euhedral_io::IoMemory;
+use euhedral_io::{Continuation, IoDoneOwned};
 
-use super::{Finish, Group, Publish, Slot, WIDTH, complete_slot, validate_map};
+use super::{Finish, GatherLoan, Group, Publish, ReadCancel, Slot, WIDTH, complete_slot, validate_map};
 use crate::frames::{Kind, transition};
+#[cfg(test)]
 use crate::generation::CancelHandle;
 
 const WINDOW: usize = 32;
 const BURST: usize = 16;
 
-struct Arrival<L: IoMemory + Sync> {
+struct Arrival<L: GatherLoan> {
     group: Arc<Group<L>>,
     output: usize,
     pump: Arc<Pump<L>>,
     settled: bool,
 }
-impl<L: IoMemory + Sync> Drop for Arrival<L> {
+impl<L: GatherLoan> Drop for Arrival<L> {
     fn drop(&mut self) {
         if !self.settled {
             // A refusal can drop its callback before returning the more specific error to the issuer.
@@ -33,7 +36,7 @@ impl<L: IoMemory + Sync> Drop for Arrival<L> {
     }
 }
 
-fn complete<L: IoMemory + Sync>(mut arrival: Arrival<L>, done: IoDoneOwned<Slot<L>>) -> impl FnOnce(Option<()>) + Send {
+fn complete<L: GatherLoan>(mut arrival: Arrival<L>, done: IoDoneOwned<Slot<L>>) -> impl FnOnce(Option<()>) + Send {
     let status = complete_slot(arrival.output, arrival.group.identity, done);
     move |ran| {
         match ran {
@@ -51,12 +54,12 @@ fn complete<L: IoMemory + Sync>(mut arrival: Arrival<L>, done: IoDoneOwned<Slot<
 
 /// Issues the first window, then refills when a whole group of credits has returned.
 #[allow(clippy::too_many_arguments, reason = "one bounded gather plan and its I/O callbacks")]
-pub(in crate::flash::ple) fn split<L: IoMemory + Sync>(
+pub(in crate::flash::ple) fn split<L: GatherLoan>(
     mut loan: L,
     places: Vec<(usize, u64)>,
     first: Vec<usize>,
     outputs: Vec<usize>,
-    cancel: CancelHandle,
+    cancel: impl Into<ReadCancel>,
     issue: impl FnMut(usize, u64, Slot<L>, Continuation<IoDoneOwned<Slot<L>>>) -> Result<(), String> + Send + 'static,
     publish: Publish<L>,
 ) -> Result<(), String> {
@@ -70,7 +73,7 @@ pub(in crate::flash::ple) fn split<L: IoMemory + Sync>(
         failure: OnceLock::new(),
         discarded: AtomicBool::new(false),
         finish: ClaimCell::new(None),
-        cancel,
+        cancel: cancel.into(),
     });
 
     let cursor = Cursor {
@@ -101,14 +104,14 @@ struct Cursor<L> {
     issue: Issue<L>,
 }
 // SAFETY: Loan behind finish.owner remains stationary. Only the elected issuer advances checked, disjoint pointers.
-unsafe impl<L: IoMemory + Sync> Send for Cursor<L> {}
+unsafe impl<L: GatherLoan> Send for Cursor<L> {}
 struct Pump<L> {
     group: Arc<Group<L>>,
     cursor: ClaimCell<Option<Cursor<L>>>,
     credits: AtomicUsize,
     outstanding: AtomicUsize,
 }
-impl<L: IoMemory + Sync> Pump<L> {
+impl<L: GatherLoan> Pump<L> {
     fn grant(self: &Arc<Self>, mut count: usize) {
         // One issuer wins the crossing of the refill threshold. Leave a partial credit group pending.
         // Active issuance retains at least that threshold until it has released its claim.

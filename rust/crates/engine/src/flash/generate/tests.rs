@@ -18,11 +18,14 @@ const VOCABULARY: usize = 8;
 #[derive(Default)]
 struct Device {
     begun: Vec<Step>,
+    successors: Vec<Option<(u32, Vec<u32>)>>,
+    finished: usize,
     /// The cancel handle the last quantum was begun with.
     cancel: Option<CancelHandle>,
     committed: Vec<Vec<i32>>,
     discarded: usize,
     refuse_begin: Option<String>,
+    cancel_on_refusal: bool,
     refuse_commit: bool,
     /// The token the device argmax chose; `None` when nothing could be selected.
     selected: Option<u32>,
@@ -40,12 +43,40 @@ impl Stepper for Fake {
     fn begin(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String> {
         let mut device = self.device.lock().unwrap();
         if let Some(why) = device.refuse_begin.clone() {
+            if device.cancel_on_refusal {
+                cancel.cancel();
+            }
             return Err(why);
         }
         device.begun.push(step.clone());
         device.cancel = Some(cancel.clone());
         self.row = device.row.clone();
         Ok(())
+    }
+
+    fn begin_prefill_chain(
+        &mut self,
+        step: &Step,
+        cancel: &CancelHandle,
+        next: Option<(u32, &[u32])>,
+    ) -> Result<(), StartError> {
+        self.begin(step, cancel).map_err(|reason| {
+            if cancel.is_cancelled() && self.device.lock().unwrap().cancel_on_refusal {
+                StartError::Cancelled
+            } else {
+                StartError::Refused(reason)
+            }
+        })?;
+        self.device
+            .lock()
+            .unwrap()
+            .successors
+            .push(next.map(|(start, tokens)| (start, tokens.to_vec())));
+        Ok(())
+    }
+
+    fn finish_request(&mut self) {
+        self.device.lock().unwrap().finished += 1;
     }
 
     fn selected(&self) -> Option<u32> {
@@ -645,3 +676,10 @@ fn an_abandoned_turn_fails_the_request_and_frees_the_owner() {
 
 #[path = "../../../tests/unit/flash/static_retirement_owner.rs"]
 mod static_retirement_owner;
+
+#[path = "../../../tests/unit/flash/ple/inline_retirement.rs"]
+mod inline_retirement_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/flash/ple/owner_chain.rs"]
+mod owner_chain;

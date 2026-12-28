@@ -50,12 +50,34 @@ pub struct Step {
     pub fresh: bool,
 }
 
+/// The owner must discard when a quantum refuses to start, including a cancelled prepared input.
+#[derive(Debug)]
+pub enum StartError {
+    Refused(String),
+    Cancelled,
+}
+
+impl From<String> for StartError {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
 /// The device side of one sequence, as the owner uses it.
 pub trait Stepper: Send + 'static {
     /// Starts the quantum of `step` at the sequence's position, for the request `cancel` ends: once it is cancelled
     /// the quantum's experts are neither fetched nor run, so its rows are not valid. Its retirement is posted as
     /// [`Message::Retired`] (also when it failed); a refusal here means nothing was started and nothing will be posted.
     fn begin(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String>;
+    /// Starts a quantum with the uncommitted next prompt slice, if any.
+    fn begin_prefill_chain(
+        &mut self,
+        step: &Step,
+        cancel: &CancelHandle,
+        _next: Option<(u32, &[u32])>,
+    ) -> Result<(), StartError> {
+        self.begin(step, cancel).map_err(StartError::Refused)
+    }
     /// The token the retired quantum's argmax chose; `None` when no logit could be selected.
     fn selected(&self) -> Option<u32>;
     /// The BF16 bytes of the retired quantum's logits row.
@@ -64,6 +86,8 @@ pub trait Stepper: Send + 'static {
     fn commit(&mut self, next_context: &[i32]) -> Result<(), String>;
     /// Drops what a failed or cancelled quantum reserved.
     fn discard(&mut self);
+    /// Releases request-local input work after the final owner turn.
+    fn finish_request(&mut self) {}
     /// Proves outstanding external submissions have stopped before shutdown releases their memory.
     fn drain_external_at_shutdown(&mut self) -> bool {
         true
@@ -339,11 +363,21 @@ impl<S: Stepper> FlashOwner<S> {
             prefill,
             admitted: Instant::now(),
         });
-        if let Err(why) = self.stepper.begin(&step, &run.cancel) {
+        let next = prefill
+            .then(|| run.chunks.get(run.done + 1))
+            .flatten()
+            .map(|next| (next.start as u32, &run.prompt[next.start..next.start + next.rows]));
+        if let Err(error) = self.stepper.begin_prefill_chain(&step, &run.cancel, next) {
             if let Some(run) = self.run.as_mut() {
                 run.flight = None;
             }
-            self.fail(why);
+            match error {
+                StartError::Refused(why) => self.fail(why),
+                StartError::Cancelled => {
+                    self.stepper.discard();
+                    self.end(FinishReason::Cancelled);
+                }
+            }
         }
     }
 
@@ -421,6 +455,7 @@ impl<S: Stepper> FlashOwner<S> {
 
     fn end(&mut self, reason: FinishReason) {
         let Some(run) = self.run.take() else { return };
+        self.stepper.finish_request();
         let told = outcome(reason, run.prompt_tokens, run.generated as usize, run.began);
         self.finished.push_back(Finished::Outcome(run.listener, told));
     }

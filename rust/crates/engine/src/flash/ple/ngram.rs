@@ -12,11 +12,12 @@ use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_inference_cuda::PinnedPool;
 use euhedral_inference_edrl::NgramLayout;
-use euhedral_io::{Continuation, IoMemory};
+use euhedral_io::Continuation;
 
 use super::direct;
 use crate::flash::FlashError;
 use crate::frames::{Kind, transition};
+#[cfg(test)]
 use crate::generation::CancelHandle;
 
 /// The most parts one gather splits into.
@@ -439,7 +440,7 @@ impl NgramRows {
 
     /// The shard and the offset in it of each row of `ids[range]`. Refuses a row outside the table and a range outside
     /// `ids`.
-    fn places(&self, ids: &[u64], range: Range<usize>) -> Result<Vec<(usize, u64)>, FlashError> {
+    pub(super) fn places(&self, ids: &[u64], range: Range<usize>) -> Result<Vec<(usize, u64)>, FlashError> {
         const OP: &str = "ngram gather";
         let Some(rows) = ids.get(range.clone()) else {
             return Err(FlashError::refused(
@@ -475,7 +476,8 @@ impl NgramRows {
             && self.shards.iter().all(|shard| shard.file_shard().is_some())
     }
 
-    pub(super) fn split_reads<L: IoMemory + Sync>(
+    #[cfg(test)]
+    pub(super) fn split_reads<L: direct::GatherLoan>(
         self: &Arc<Self>,
         ids: &[u64],
         range: Range<usize>,
@@ -483,8 +485,23 @@ impl NgramRows {
         cancel: CancelHandle,
         publish: direct::Publish<L>,
     ) -> Result<(), String> {
+        self.submit_split(self.split_plan(ids, range)?, loan, cancel, publish)
+    }
+
+    pub(super) fn split_plan(&self, ids: &[u64], range: Range<usize>) -> Result<SplitPlan, String> {
         let mut places = self.places(ids, range).map_err(|error| error.to_string())?;
         let (first, outputs) = distinct_places(&mut places);
+        Ok(SplitPlan { places, first, outputs })
+    }
+
+    pub(super) fn submit_split<L: direct::GatherLoan>(
+        self: &Arc<Self>,
+        plan: SplitPlan,
+        loan: L,
+        cancel: impl Into<direct::ReadCancel>,
+        publish: direct::Publish<L>,
+    ) -> Result<(), String> {
+        let SplitPlan { places, first, outputs } = plan;
         #[cfg(target_os = "linux")]
         {
             let table = Arc::clone(self);
@@ -529,7 +546,15 @@ impl NgramRows {
         done: GatherDone,
         reads: GatherReads,
     ) -> Result<(), FlashError> {
-        let mut places = self.places(ids, range)?;
+        self.gather_places(self.places(ids, range)?, done, reads)
+    }
+
+    pub(super) fn gather_places(
+        self: &Arc<Self>,
+        mut places: Vec<(usize, u64)>,
+        done: GatherDone,
+        reads: GatherReads,
+    ) -> Result<(), FlashError> {
         let (first_outputs, output_reads) = match reads {
             GatherReads::Direct => (Vec::new(), Vec::new()),
             GatherReads::Distinct => distinct_places(&mut places),
@@ -576,6 +601,12 @@ impl NgramRows {
         gather.tick();
         Ok(())
     }
+}
+
+pub(super) struct SplitPlan {
+    places: Vec<(usize, u64)>,
+    first: Vec<usize>,
+    outputs: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]

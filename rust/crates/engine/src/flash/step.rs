@@ -103,6 +103,22 @@ impl Buckets {
         })
     }
 
+    /// Builds the bucket capabilities shared by startup admission and graph assembly.
+    pub(super) fn for_graph(
+        max_rows: u32,
+        config: &FlashConfig,
+        published: bool,
+        native: bool,
+        exact: bool,
+        resolved: impl Fn(Qwen4Kernel) -> bool,
+    ) -> Result<Self, FlashError> {
+        Ok(
+            Self::new(max_rows, config.moe.num_experts, config.moe.experts_per_token)?
+                .with_prefill_kernels(&resolved)
+                .with_resident_prefill(config, published, native, exact, resolved),
+        )
+    }
+
     /// Records whether graph assembly can use the shared prefill pack.
     pub(super) fn with_prefill_kernels(mut self, resolved: impl Fn(Qwen4Kernel) -> bool) -> Self {
         self.indexed_prefill = indexed_prefill_kernels(resolved);
