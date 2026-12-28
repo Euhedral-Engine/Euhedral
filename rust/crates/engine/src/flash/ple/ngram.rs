@@ -488,6 +488,15 @@ impl NgramRows {
         self.submit_split(self.split_plan(ids, range)?, loan, cancel, publish)
     }
 
+    pub(super) fn split_plan_identity(&self, ids: &[u64], range: Range<usize>) -> Result<SplitPlan, String> {
+        let places = self.places(ids, range).map_err(|error| error.to_string())?;
+        Ok(SplitPlan {
+            places,
+            first: Vec::new(),
+            outputs: Vec::new(),
+        })
+    }
+
     pub(super) fn split_plan(&self, ids: &[u64], range: Range<usize>) -> Result<SplitPlan, String> {
         let mut places = self.places(ids, range).map_err(|error| error.to_string())?;
         let (first, outputs) = distinct_places(&mut places);

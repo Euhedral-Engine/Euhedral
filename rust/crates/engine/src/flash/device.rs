@@ -659,7 +659,12 @@ impl DeviceStepper {
                 if step.fresh {
                     state.reset(lane, fresh_context).map_err(|error| error.to_string())?;
                 }
-                let ple = prepared_ple.unwrap_or_else(|| Arc::new(PleRows::new(state.tracker().context().into())));
+                let ple = prepared_ple.unwrap_or_else(|| {
+                    let mut ple = PleRows::new(state.tracker().context().into());
+                    ple.first_scored_qwen4_prefill =
+                        qwen4 && step.fresh && step.prefill && !verifies && step.score != Score::None;
+                    Arc::new(ple)
+                });
                 if let Some(publication) = publication {
                     ple.publication
                         .set(publication)
