@@ -4,11 +4,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use euhedral_data_structures::sync::ClaimCell;
-use euhedral_io::{Continuation, IoDoneOwned, IoMemory};
+#[cfg(any(not(target_os = "linux"), test))]
+use euhedral_io::Continuation;
+use euhedral_io::{IoDoneOwned, IoMemory};
 
 use super::PARTS;
+#[cfg(any(not(target_os = "linux"), test))]
 use crate::frames::{Kind, transition};
 use crate::generation::CancelHandle;
+
+#[cfg(target_os = "linux")]
+pub(super) mod burst;
 
 // One FP8 record per head. A wider planner bucket must qualify separately.
 pub(super) const WIDTH: usize = 128;
@@ -60,11 +66,13 @@ struct Group<L> {
     finish: ClaimCell<Option<Finish<L>>>,
     cancel: CancelHandle,
 }
+#[cfg(any(not(target_os = "linux"), test))]
 struct Arrival<L: IoMemory + Sync> {
     group: Arc<Group<L>>,
     output: usize,
     settled: bool,
 }
+#[cfg(any(not(target_os = "linux"), test))]
 impl<L: IoMemory + Sync> Drop for Arrival<L> {
     fn drop(&mut self) {
         if !self.settled {
@@ -129,13 +137,12 @@ impl<L: IoMemory + Sync> Group<L> {
     }
 }
 
-fn complete<L: IoMemory + Sync>(mut arrival: Arrival<L>, done: IoDoneOwned<Slot<L>>) -> impl FnOnce(Option<()>) + Send {
+/// Validate completion and release the slot before reporting a settled arrival.
+fn complete_slot<L: IoMemory + Sync>(output: usize, identity: usize, done: IoDoneOwned<Slot<L>>) -> Result<(), String> {
     let IoDoneOwned { buf, result, filled } = done;
     let status = match (&buf, result) {
         (Some(slot), Ok(WIDTH))
-            if filled == WIDTH
-                && slot.output == arrival.output
-                && Arc::as_ptr(&slot.owner) as usize == arrival.group.identity =>
+            if filled == WIDTH && slot.output == output && Arc::as_ptr(&slot.owner) as usize == identity =>
         {
             Ok(())
         }
@@ -143,6 +150,12 @@ fn complete<L: IoMemory + Sync>(mut arrival: Arrival<L>, done: IoDoneOwned<Slot<
         _ => Err("short, absent, or foreign row".into()),
     };
     drop(buf);
+    status
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn complete<L: IoMemory + Sync>(mut arrival: Arrival<L>, done: IoDoneOwned<Slot<L>>) -> impl FnOnce(Option<()>) + Send {
+    let status = complete_slot(arrival.output, arrival.group.identity, done);
     move |ran| {
         match ran {
             Some(()) => {
@@ -157,6 +170,28 @@ fn complete<L: IoMemory + Sync>(mut arrival: Arrival<L>, done: IoDoneOwned<Slot<
     }
 }
 
+fn validate_map(reads: usize, bytes: usize, first: &[usize], outputs: &[usize]) -> Result<(), String> {
+    let n = if outputs.is_empty() { reads } else { outputs.len() };
+    if n == 0
+        || n > MAX_RECORDS
+        || bytes != n * WIDTH
+        || reads == 0
+        || reads > n
+        || (outputs.is_empty() && !first.is_empty())
+        || (!outputs.is_empty() && first.len() != reads)
+        || first.windows(2).any(|v| v[0] >= v[1])
+        || first.iter().enumerate().any(|(i, &slot)| outputs.get(slot) != Some(&i))
+        || outputs
+            .iter()
+            .enumerate()
+            .any(|(i, &r)| first.get(r).is_none_or(|&f| f > i))
+    {
+        return Err("invalid first-output map or loan length".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
 /// Each physical read owns its first output slot. Only the last arrival can copy duplicates and return the loan.
 /// An empty pair of maps is the identity plan. Otherwise verify the whole map before exposing a single pointer.
 #[allow(
@@ -173,23 +208,7 @@ pub(super) fn split<L: IoMemory + Sync>(
     publish: Publish<L>,
 ) -> Result<(), String> {
     let reads = places.len();
-    let n = if outputs.is_empty() { reads } else { outputs.len() };
-    if n == 0
-        || n > MAX_RECORDS
-        || loan.len() != n * WIDTH
-        || reads == 0
-        || reads > n
-        || (outputs.is_empty() && !first.is_empty())
-        || (!outputs.is_empty() && first.len() != reads)
-        || first.windows(2).any(|v| v[0] >= v[1])
-        || first.iter().enumerate().any(|(i, &slot)| outputs.get(slot) != Some(&i))
-        || outputs
-            .iter()
-            .enumerate()
-            .any(|(i, &r)| first.get(r).is_none_or(|&f| f > i))
-    {
-        return Err("invalid first-output map or loan length".into());
-    }
+    validate_map(reads, loan.len(), &first, &outputs)?;
     let base = NonNull::new(loan.as_mut_ptr()).ok_or("null loan")?;
     let owner = Arc::new(loan);
     let group = Arc::new(Group {

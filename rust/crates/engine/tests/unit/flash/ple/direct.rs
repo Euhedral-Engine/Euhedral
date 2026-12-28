@@ -236,7 +236,7 @@ fn only_file_backed_fp8_records_use_the_part_loan_and_fill_repeated_ids_in_place
     let answer = Answer::default();
     let loan = vec![0xff; ids.len() * WIDTH];
     let base = loan.as_ptr();
-    table
+    Arc::new(table)
         .split_reads(&ids, 0..ids.len(), loan, CancelHandle::default(), publisher(&answer))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);

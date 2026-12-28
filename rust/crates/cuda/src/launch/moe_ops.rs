@@ -353,6 +353,50 @@ pub fn expert_combine(
     ))
 }
 
+/// Weights raw BF16 down rows from compact ExpertPairs and adds in the existing token-pair order.
+pub fn fused_weight_combine(
+    geometry: &ExpertGeometry,
+    down: DevicePtr,
+    pairs: DevicePtr,
+    row_offsets: DevicePtr,
+    row_pairs: DevicePtr,
+    output: DevicePtr,
+    rows: u32,
+) -> Result<Launch, FlashError> {
+    const OP: &str = "fused expert weight and combine";
+    positive(OP, &[("rows", rows)])?;
+    aligned(
+        OP,
+        EXPERT_ALIGNMENT,
+        &[
+            ("raw down", down),
+            ("pair weights", pairs),
+            ("row offsets", row_offsets),
+            ("row pairs", row_pairs),
+            ("output", output),
+        ],
+    )?;
+    if output == down {
+        return Err(FlashError::refused(OP, "raw down and routed output must not alias"));
+    }
+    Ok(Qwen4Kernel::FusedWeightCombine.launch(
+        [
+            blocks(OP, u64::from(geometry.hidden / 8), u64::from(WIDE_BLOCK))?,
+            rows,
+            1,
+        ],
+        [WIDE_BLOCK, 1, 1],
+        KernelArguments::new()
+            .pointer(down)
+            .pointer(pairs)
+            .pointer(row_offsets)
+            .pointer(row_pairs)
+            .pointer(output)
+            .int32(geometry.hidden)
+            .int32(1),
+    ))
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/launch/moe_ops.rs"]
 mod tests;

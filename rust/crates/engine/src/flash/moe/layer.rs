@@ -27,6 +27,9 @@ use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 /// fewer rows take the unpadded weight.
 pub const PREFILL_ROWS: u32 = 8;
 
+/// The full resident prefill width qualified for fused weighting and ordered combine.
+pub(in crate::flash) const FUSED_WEIGHT_COMBINE_ROWS: u32 = 7_936;
+
 const BF16: u64 = 2;
 
 /// The extents of a layer's MoE block.
@@ -786,6 +789,7 @@ impl MoeLayer {
         bank: BankView,
         plan: &super::block::BlockPlan,
         rows: u32,
+        fused_weight_combine: bool,
     ) -> Result<OpList<'static>, FlashError> {
         use crate::flash::static_bank::{
             ADDRESS_BYTES, EXPERTS, LAYERS, RECORD_BYTES, RECORDS, STATUS_BYTES, UPLOAD_BYTES,
@@ -869,7 +873,23 @@ impl MoeLayer {
                     .pointer(status),
             ),
         ));
-        let finish = self.indexed_finish_ops(rows, pairs)?;
+        let finish = if fused_weight_combine && rows == FUSED_WEIGHT_COMBINE_ROWS && pairs == 8 * rows && mma != 0 {
+            let mut finish = self.finish_ops(rows, pairs)?;
+            // The down stages still target the untouched raw pair rows. Replace only
+            // the original ordered combine; the shared-gated MoeFinish stays last.
+            finish[0] = Op::Launch(ops::fused_weight_combine(
+                &geometry,
+                scratch.experts,
+                pair_rows,
+                scratch.descriptor.offset(layout.row_offsets_offset() as u64),
+                scratch.descriptor.offset(layout.row_pairs_offset() as u64),
+                scratch.routed,
+                rows,
+            )?);
+            finish
+        } else {
+            self.indexed_finish_ops(rows, pairs)?
+        };
         if pairs == 0 {
             list.extend(finish);
             return Ok(list);

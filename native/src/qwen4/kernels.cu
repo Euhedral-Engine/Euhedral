@@ -17,3 +17,5 @@
 #include "qwen4/shared_input.cuh"
 
 #include "qwen4/int8_head.cuh"
+
+#include "qwen4/fused_weight_combine.cuh"

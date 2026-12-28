@@ -476,7 +476,7 @@ impl NgramRows {
     }
 
     pub(super) fn split_reads<L: IoMemory + Sync>(
-        &self,
+        self: &Arc<Self>,
         ids: &[u64],
         range: Range<usize>,
         loan: L,
@@ -485,20 +485,41 @@ impl NgramRows {
     ) -> Result<(), String> {
         let mut places = self.places(ids, range).map_err(|error| error.to_string())?;
         let (first, outputs) = distinct_places(&mut places);
-        direct::split(
-            loan,
-            places,
-            first,
-            outputs,
-            cancel,
-            |shard, at, slot, then| {
-                self.shards[shard]
-                    .file_shard()
-                    .ok_or("file shard missing")?
-                    .start_slot(at, slot, then)
-            },
-            publish,
-        )
+        #[cfg(target_os = "linux")]
+        {
+            let table = Arc::clone(self);
+            direct::burst::split(
+                loan,
+                places,
+                first,
+                outputs,
+                cancel,
+                move |shard, at, slot, then| {
+                    table.shards[shard]
+                        .file_shard()
+                        .ok_or("file shard missing")?
+                        .start_slot(at, slot, then)
+                },
+                publish,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            direct::split(
+                loan,
+                places,
+                first,
+                outputs,
+                cancel,
+                |shard, at, slot, then| {
+                    self.shards[shard]
+                        .file_shard()
+                        .ok_or("file shard missing")?
+                        .start_slot(at, slot, then)
+                },
+                publish,
+            )
+        }
     }
 
     pub(super) fn gather_with_reads(
