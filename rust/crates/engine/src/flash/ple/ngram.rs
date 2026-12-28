@@ -17,7 +17,7 @@ use euhedral_io::Continuation;
 use super::direct;
 use crate::flash::FlashError;
 use crate::frames::{Kind, transition};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::generation::CancelHandle;
 
 /// The most parts one gather splits into.
@@ -476,7 +476,7 @@ impl NgramRows {
             && self.shards.iter().all(|shard| shard.file_shard().is_some())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn split_reads<L: direct::GatherLoan>(
         self: &Arc<Self>,
         ids: &[u64],

@@ -4,23 +4,20 @@ use std::sync::{
 };
 
 use super::*;
-use crate::flash::ple::{PleRows, finish_part};
+use crate::flash::ple::{Hashed, PleRows, finish_part};
+use crate::stages::fatal;
 
 fn finish(publication: &Arc<Publication>, part: usize, success: bool) {
     let rows = Arc::new(PleRows::new(Box::new([])));
     rows.hashed
-        .set(crate::flash::ple::Hashed {
+        .set(Hashed {
             ids: vec![],
             next_context: Box::new([1, 2]),
         })
         .unwrap();
     rows.publication.set(Arc::clone(publication)).unwrap();
     let state = Arc::downgrade(&rows);
-    let result = if success {
-        Ok(())
-    } else {
-        Err(crate::stages::fatal("refused"))
-    };
+    let result = if success { Ok(()) } else { Err(fatal("refused")) };
     finish_part(
         rows,
         part,

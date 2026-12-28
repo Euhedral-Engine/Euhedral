@@ -34,11 +34,12 @@ use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
 use super::ple::{
     PleRows,
-    prepared::{Allowance, PreparedOffer, Source as PreparedSource},
+    prepared::{Allowance, GatherLifetime, PreparedOffer, Source as PreparedSource, SuccessorSpan, supports_rows},
     publication::Publication,
 };
 use super::prefix::{Checkpoint, Choices, Progress, Repaired, Settled, Verified};
 use super::quantum::{FlashQuantum, Scoring};
+use super::release_handoff::{AcceptedStart, after_release};
 use super::replay::{Layers, Recordings};
 use super::startup::FlashModel;
 use super::step::{Buckets, FlashStep};
@@ -247,7 +248,7 @@ impl Lookahead {
     fn arm(
         &mut self,
         publication: &Publication,
-        accepted: super::release_handoff::AcceptedStart,
+        accepted: AcceptedStart,
         cancel: &CancelHandle,
         start: u32,
         tokens: &[u32],
@@ -270,13 +271,17 @@ impl Lookahead {
                 }
                 if let Some(offer) = gather.prepare(
                     &allowance,
-                    context,
-                    epoch,
-                    start,
-                    &tokens,
-                    &request,
-                    slot.cancel.clone(),
-                    Arc::new(Publication::default()),
+                    SuccessorSpan {
+                        context,
+                        start,
+                        tokens: &tokens,
+                    },
+                    GatherLifetime {
+                        epoch,
+                        request_cancel: &request,
+                        cancel: slot.cancel.clone(),
+                        publication: Arc::new(Publication::default()),
+                    },
                 ) {
                     if request.is_cancelled() {
                         offer.cancel();
@@ -447,7 +452,7 @@ impl DeviceStepper {
         let retiring = Arc::clone(address);
         let mut step = FlashStep::new(config, buckets, &seat, LaneId(0), &stages, move |quantum, outcome| {
             let event = retired(&quantum, &outcome);
-            super::release_handoff::after_release(quantum, event, |event| {
+            after_release(quantum, event, |event| {
                 retiring.post_from_frame(Message::Retired(event));
             });
         })
@@ -466,7 +471,7 @@ impl DeviceStepper {
             let retiring = Arc::clone(address);
             step.install_static_route(config, &seat, LaneId(0), &source, move |quantum, outcome| {
                 let event = retired(&quantum, &outcome);
-                super::release_handoff::after_release(quantum, event, |event| {
+                after_release(quantum, event, |event| {
                     retiring.post_from_frame(Message::Retired(event));
                 });
             })
@@ -557,9 +562,9 @@ impl DeviceStepper {
         &mut self,
         step: &Step,
         cancel: &CancelHandle,
-        offer: &mut super::ple::prepared::PreparedOffer,
+        offer: &mut PreparedOffer,
         epoch: &Arc<()>,
-    ) -> Result<super::release_handoff::AcceptedStart, String> {
+    ) -> Result<AcceptedStart, String> {
         if step.fresh || !step.prefill || cancel.is_cancelled() {
             return Err("prepared PLE needs a live successor prefill".into());
         }
@@ -578,8 +583,8 @@ impl DeviceStepper {
         cancel: &CancelHandle,
         verification: Option<(Arc<Selection>, Arc<Checkpoint>)>,
         prepared_ple: Option<Arc<PleRows>>,
-        publication: Option<Arc<super::ple::publication::Publication>>,
-    ) -> Result<(u64, super::release_handoff::AcceptedStart), String> {
+        publication: Option<Arc<Publication>>,
+    ) -> Result<(u64, AcceptedStart), String> {
         let rows = u32::try_from(step.tokens.len()).map_err(|_| "a chunk of too many rows".to_owned())?;
         let static_route = if device_route_eligible(step, verification.is_some()) {
             self.static_route
@@ -722,7 +727,7 @@ impl DeviceStepper {
                 _quantum: None,
             },
         );
-        let accepted = match super::release_handoff::AcceptedStart::after(self.step.start(quantum, &[])) {
+        let accepted = match AcceptedStart::after(self.step.start(quantum, &[])) {
             Ok(accepted) => accepted,
             Err((error, quantum)) => {
                 if let Some(held) = preparation.held.as_mut() {
@@ -1107,7 +1112,7 @@ impl Stepper for DeviceStepper {
             return self.begin(step, cancel).map_err(StartError::Refused);
         };
         let supported = |rows: usize| {
-            super::ple::prepared::supports_rows(rows)
+            supports_rows(rows)
                 && self
                     .buckets
                     .uses_bank(rows as u32, step.prefill, false)

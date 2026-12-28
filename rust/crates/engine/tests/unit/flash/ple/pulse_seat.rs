@@ -1,9 +1,8 @@
-use std::sync::{
-    Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::mem::take;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use euhedral_core::{generics::AbstractExecutor, impls::DefaultExecutor};
+use euhedral_data_structures::sync::ClaimCell;
 use euhedral_io::{Continuation, IoDoneOwned, IoMemory};
 
 use super::*;
@@ -27,7 +26,7 @@ fn prepare(issued: &Arc<AtomicUsize>, cancel: CancelHandle) -> (Arc<PreparedPart
         completion: prepared::PartGate::new(),
     });
     let published = Arc::clone(&part);
-    let pending = Arc::new(Mutex::new(Vec::new()));
+    let pending = Arc::new(ClaimCell::new(Vec::new()));
     let disk = Arc::clone(&pending);
     let issued = Arc::clone(issued);
     direct::burst::split(
@@ -38,7 +37,7 @@ fn prepare(issued: &Arc<AtomicUsize>, cancel: CancelHandle) -> (Arc<PreparedPart
         cancel,
         move |_, _, slot, then| {
             issued.fetch_add(1, Ordering::Relaxed);
-            disk.lock().unwrap().push((slot, then));
+            disk.try_claim().unwrap().push((slot, then));
             Ok(())
         },
         Box::new(move |result| match result {
@@ -50,7 +49,7 @@ fn prepare(issued: &Arc<AtomicUsize>, cancel: CancelHandle) -> (Arc<PreparedPart
         }),
     )
     .unwrap();
-    let reads = std::mem::take(&mut *pending.lock().unwrap());
+    let reads = take(&mut *pending.try_claim().unwrap());
     assert_eq!(reads.len(), 2);
     (part, reads)
 }

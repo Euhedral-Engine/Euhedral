@@ -1,4 +1,5 @@
 //! A host-only gather admitted at the ordinary quantum boundary.
+use std::array::from_fn;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -16,7 +17,9 @@ use euhedral_inference_runtime::Handoff;
 use euhedral_io::IoMemory;
 use euhedral_memory::Claim;
 
+use super::publication::Publication;
 use super::{GatherEnd, PARTS, PleGatherStage, PleIdsStage, PleRows, direct, fatal, part_range};
+use crate::flash::release_handoff::AcceptedStart;
 use crate::generation::CancelHandle;
 
 const COMPLETE: u8 = 1;
@@ -213,71 +216,35 @@ impl Source {
         })
     }
 
+    /// A refusal before submission permits ordinary gather. Once submitted, the result owns its completion.
     pub(in crate::flash) fn prepare(
         &self,
         allowance: &Arc<Allowance>,
-        context: [i32; 2],
-        epoch: Arc<()>,
-        start: u32,
-        tokens: &[u32],
-        request: &CancelHandle,
-        cancel: CancelHandle,
-        publication: Arc<super::publication::Publication>,
+        span: SuccessorSpan<'_>,
+        lifetime: GatherLifetime<'_>,
     ) -> Option<PreparedOffer> {
-        PreparedOffer::after_publication(
-            allowance,
-            context,
+        let SuccessorSpan { context, start, tokens } = span;
+        let GatherLifetime {
             epoch,
-            start,
-            tokens,
-            request,
+            request_cancel,
             cancel,
-            &self.ids,
-            &self.gathers,
             publication,
-        )
-    }
-}
-
-#[derive(Debug)]
-pub(in crate::flash) struct PreparedOffer {
-    epoch: Arc<()>,
-    start: u32,
-    tokens: Box<[u32]>,
-    cancel: CancelHandle,
-    committed: bool,
-    admitted: bool,
-    rows: Arc<PleRows>,
-}
-
-impl PreparedOffer {
-    /// A refusal before submission permits ordinary gather. Once submitted, the result owns its completion.
-    fn after_publication(
-        allowance: &Arc<Allowance>,
-        context: [i32; 2],
-        epoch: Arc<()>,
-        start: u32,
-        tokens: &[u32],
-        request_cancel: &CancelHandle,
-        cancel: CancelHandle,
-        ids: &PleIdsStage,
-        gathers: &[Arc<PleGatherStage>],
-        publication: Arc<super::publication::Publication>,
-    ) -> Option<Self> {
+        } = lifetime;
         if request_cancel.is_cancelled() || cancel.is_cancelled() || !supports_rows(tokens.len()) {
             return None;
         }
         let mut rows = PleRows::new(context.into());
-        rows.prepared = Some(Box::new(std::array::from_fn(|_| Arc::new(PartGate::new()))));
+        rows.prepared = Some(Box::new(from_fn(|_| Arc::new(PartGate::new()))));
         let seat = allowance.take()?;
         rows.prepared_seat = Some(Arc::clone(&seat));
         rows.publication.set(publication).ok()?;
-        ids.hash(&rows, tokens, tokens.len()).ok()?;
+        self.ids.hash(&rows, tokens, tokens.len()).ok()?;
         let count = rows.ids()?.len();
         if !direct::fits(tokens.len(), count) {
             return None;
         }
-        let loans: Vec<_> = gathers
+        let loans: Vec<_> = self
+            .gathers
             .iter()
             .map(|gather| {
                 gather
@@ -293,7 +260,7 @@ impl PreparedOffer {
             .ok()?;
         let rows = Arc::new(rows);
         let read_cancel = direct::ReadCancel::prepared(request_cancel.clone(), cancel.clone());
-        for (ordinal, (gather, loan)) in gathers.iter().zip(loans).enumerate() {
+        for (ordinal, (gather, loan)) in self.gathers.iter().zip(loans).enumerate() {
             let part = gather.part;
             let gate = Arc::clone(&rows.prepared.as_ref()?[part]);
             let end: GatherEnd = Box::new(move |result| {
@@ -309,7 +276,7 @@ impl PreparedOffer {
                 cancel.cancel();
             }
         }
-        Some(Self {
+        Some(PreparedOffer {
             epoch,
             start,
             tokens: tokens.into(),
@@ -319,7 +286,33 @@ impl PreparedOffer {
             rows,
         })
     }
+}
 
+pub(in crate::flash) struct SuccessorSpan<'a> {
+    pub context: [i32; 2],
+    pub start: u32,
+    pub tokens: &'a [u32],
+}
+
+pub(in crate::flash) struct GatherLifetime<'a> {
+    pub epoch: Arc<()>,
+    pub request_cancel: &'a CancelHandle,
+    pub cancel: CancelHandle,
+    pub publication: Arc<Publication>,
+}
+
+#[derive(Debug)]
+pub(in crate::flash) struct PreparedOffer {
+    epoch: Arc<()>,
+    start: u32,
+    tokens: Box<[u32]>,
+    cancel: CancelHandle,
+    committed: bool,
+    admitted: bool,
+    rows: Arc<PleRows>,
+}
+
+impl PreparedOffer {
     /// The sequence owner marks this only after successful graph retirement and state commit.
     pub(in crate::flash) fn predecessor_committed(&mut self) {
         self.committed = true;
@@ -351,14 +344,14 @@ impl PreparedOffer {
     }
 
     /// The previous ordinary graph retired, and launch installed these same rows as its successor.
-    pub(in crate::flash) fn accepted_as_current(&self, _accepted: &crate::flash::release_handoff::AcceptedStart) {
+    pub(in crate::flash) fn accepted_as_current(&self, _accepted: &AcceptedStart) {
         assert!(self.admitted, "only admitted rows can become the current gather");
         if let Some(seat) = &self.rows.prepared_seat {
             seat.release_extra();
         }
     }
 
-    pub(in crate::flash) fn publication(&self) -> Option<Arc<super::publication::Publication>> {
+    pub(in crate::flash) fn publication(&self) -> Option<Arc<Publication>> {
         self.rows.publication.get().cloned()
     }
 

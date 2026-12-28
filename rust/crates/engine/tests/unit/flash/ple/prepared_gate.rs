@@ -1,4 +1,7 @@
 use super::*;
+use crate::flash::release_handoff::after_release;
+#[cfg(target_os = "linux")]
+use std::io;
 
 fn observer() -> (Arc<OnceLock<bool>>, GatherEnd) {
     let record = Arc::new(OnceLock::new());
@@ -11,7 +14,7 @@ fn observer() -> (Arc<OnceLock<bool>>, GatherEnd) {
 
 fn offer(epoch: &Arc<()>) -> PreparedOffer {
     let mut rows = PleRows::new(vec![5, 6].into());
-    rows.prepared = Some(Box::new(std::array::from_fn(|_| Arc::new(PartGate::new()))));
+    rows.prepared = Some(Box::new(from_fn(|_| Arc::new(PartGate::new()))));
     PreparedOffer {
         epoch: Arc::clone(epoch),
         start: 7936,
@@ -193,7 +196,7 @@ fn planner_refusal_spends_nothing_and_a_live_seat_holds_the_full_allowance() {
     let current = first.admit(&epoch, 7936, &[5, 6], &[7, 8]).unwrap();
     assert!(Arc::ptr_eq(&current, &pending_read));
     assert!(allowance.take().is_none());
-    let accepted = crate::flash::release_handoff::AcceptedStart::after(Ok::<(), ()>(())).unwrap();
+    let accepted = AcceptedStart::after(Ok::<(), ()>(())).unwrap();
     first.accepted_as_current(&accepted);
     assert!(allowance.released_after_shutdown());
     drop(first);
@@ -248,7 +251,7 @@ fn pending_completion_releases_rows_before_the_independent_waiter_runs_inline() 
         assert!(observed.set(()).is_ok());
     }))
     .unwrap();
-    crate::flash::release_handoff::after_release(rows, Ok(()), |result| gate.settle(result));
+    after_release(rows, Ok(()), |result| gate.settle(result));
     assert!(called.get().is_some());
 }
 
@@ -281,9 +284,8 @@ impl direct::GatherLoan for PaidLoan {
 fn broken_burst_slot(seat: Arc<Seat>) -> direct::Slot<PaidLoan> {
     use euhedral_core::{generics::AbstractExecutor, impls::DefaultExecutor};
     use euhedral_io::IoDoneOwned;
-    use std::sync::Mutex;
 
-    let read = Arc::new(Mutex::new(None));
+    let read = Handoff::new();
     let pending = Arc::clone(&read);
     let result = Arc::new(OnceLock::new());
     let published = Arc::clone(&result);
@@ -297,17 +299,17 @@ fn broken_burst_slot(seat: Arc<Seat>) -> direct::Slot<PaidLoan> {
         vec![],
         CancelHandle::default(),
         move |_, _, slot, then| {
-            *pending.lock().unwrap() = Some((slot, then));
+            pending.send((slot, then));
             Ok(())
         },
         Box::new(move |done| assert!(published.set(done.is_err()).is_ok())),
     )
     .unwrap();
-    let (slot, then) = read.lock().unwrap().take().unwrap();
+    let (slot, then) = read.take().unwrap();
     DefaultExecutor::new().run(then(IoDoneOwned {
         buf: None,
         filled: 0,
-        result: Err(std::io::Error::other("broken ring")),
+        result: Err(io::Error::other("broken ring")),
     }));
     assert_eq!(result.get(), Some(&true));
     slot

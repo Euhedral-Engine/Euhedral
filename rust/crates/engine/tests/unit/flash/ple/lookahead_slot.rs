@@ -1,5 +1,6 @@
 use super::LookaheadSlot;
 use crate::flash::ple::prepared::tests::offer_with_cancel;
+use crate::generation::CancelHandle;
 
 #[test]
 fn a_published_offer_is_taken_once_without_cancelling_its_reads() {
@@ -13,7 +14,7 @@ fn a_published_offer_is_taken_once_without_cancelling_its_reads() {
 #[test]
 fn consuming_without_an_offer_cancels_a_later_publication_in_the_same_request() {
     let slot = LookaheadSlot::new(7936);
-    let late_cancel = crate::generation::CancelHandle::default();
+    let late_cancel = CancelHandle::default();
     let late = offer_with_cancel(late_cancel.clone());
     assert!(slot.consume(7936).is_none());
     assert!(slot.cancel.is_cancelled());
@@ -28,7 +29,7 @@ fn consuming_without_an_offer_cancels_a_later_publication_in_the_same_request() 
 fn closing_or_consuming_the_wrong_position_cancels_an_already_published_offer() {
     for wrong_position in [true, false] {
         let slot = LookaheadSlot::new(7936);
-        let close_cancel = crate::generation::CancelHandle::default();
+        let close_cancel = CancelHandle::default();
         slot.publish(offer_with_cancel(close_cancel.clone()));
         if wrong_position {
             assert!(slot.consume(15872).is_none());
