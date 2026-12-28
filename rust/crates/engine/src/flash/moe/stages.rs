@@ -223,7 +223,10 @@ impl Launch<FlashQuantum> for MoeFinish {
             if quantum.stopped() {
                 return Ok(());
             }
-            let ops = self.layer.bank_ops(bank, plan, rows).map_err(fatal)?;
+            let ops = self
+                .layer
+                .bank_ops(bank, plan, rows, quantum.fused_weight_combine)
+                .map_err(fatal)?;
             queue_all(&ops, kernels).map_err(fatal)?;
             // Ordered after the descriptor upload. Retire the status copy even on chunks that skip the head.
             if self.layer.index() as usize + 1 == LAYERS {

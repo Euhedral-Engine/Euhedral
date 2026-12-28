@@ -190,6 +190,7 @@ pub struct DeviceStepper {
     recordings: Option<Arc<Recordings>>,
     static_route: Option<super::static_bank::BankView>,
     qwen4: bool,
+    fused_weight_combine: bool,
     state: SequenceState,
     workspace: Arc<Workspace>,
     config: Arc<ModelConfig>,
@@ -231,6 +232,10 @@ impl DeviceStepper {
         let max_rows = u32::try_from(model.plan.prefill_chunk_tokens)
             .map_err(|_| FlashError::refused(OP, format!("a chunk of {} tokens", model.plan.prefill_chunk_tokens)))?;
         let static_route = model.static_bank_view();
+        let fused_weight_combine = static_route.is_some()
+            && model.plan.kv_format == euhedral_inference_settings::KvFormat::Fp8
+            && max_rows == super::moe::layer::FUSED_WEIGHT_COMBINE_ROWS
+            && core.qwen4_kernel_resolved(super::kernels::Qwen4Kernel::FusedWeightCombine);
         let buckets = Buckets::new(max_rows, config.moe.num_experts, config.moe.experts_per_token)?
             .with_prefill_kernels(|kernel| core.qwen4_kernel_resolved(kernel))
             .with_resident_prefill(
@@ -385,6 +390,7 @@ impl DeviceStepper {
             recordings,
             static_route,
             qwen4: config.qwen4_moe.is_some(),
+            fused_weight_combine,
             state,
             workspace,
             config: carrier,
@@ -496,6 +502,7 @@ impl DeviceStepper {
                     quantum.replay = self.recordings.as_ref().map(Recordings::begin);
                 }
                 quantum.bank_prefill = bank_prefill;
+                quantum.fused_weight_combine = self.fused_weight_combine;
                 quantum.prompt_arithmetic =
                     super::quantum::PromptArithmetic::for_step(qwen4, step.prefill, rows, verifies);
                 if static_route.is_some() || bank_prefill.is_some() {

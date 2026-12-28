@@ -92,7 +92,7 @@ fn grouped_launches_consume_exactly_the_mixed_pack_and_compact_pair_layout() {
     let plan = BlockPlan::new(layout.max_active());
     routing.plan(7936, |i| if i < 7 { 3 } else { 1 }, |_| 0x3f00).unwrap();
     plan.publish(&routing).unwrap();
-    let ops = layer.bank_ops(bank, &plan, 7936).unwrap();
+    let ops = layer.bank_ops(bank, &plan, 7936, false).unwrap();
     let launches: Vec<_> = ops
         .iter()
         .map(|op| match op {
@@ -140,7 +140,56 @@ fn grouped_launches_consume_exactly_the_mixed_pack_and_compact_pair_layout() {
         assert_eq!(words[8], status);
         assert_eq!(words[7], u64::from((if i < 3 { 0.125f32 } else { 0.25f32 }).to_bits()));
     }
-    assert!(layer.bank_ops(bank, &plan, 7935).is_err());
+    let fused = layer.bank_ops(bank, &plan, 7936, true).unwrap();
+    let candidate: Vec<_> = fused
+        .iter()
+        .map(|op| match op {
+            Op::Launch(launch) => launch,
+            _ => panic!("unexpected fused non-launch"),
+        })
+        .collect();
+    assert_eq!(candidate.len(), 8);
+    assert_eq!(&candidate[..6], &launches[..6]);
+    assert_eq!(candidate[7], launches[8]);
+    let suffix = candidate[6];
+    assert_eq!(suffix.kernel, FusedWeightCombine.index());
+    assert_eq!(suffix.grid, [1, 7936, 1]);
+    assert_eq!(suffix.block, [256, 1, 1]);
+    let args = suffix.args.arguments();
+    assert_eq!(args.sizes(), &[8, 8, 8, 8, 8, 4, 4]);
+    assert_eq!(
+        args.words(),
+        &[
+            launches[4].args.arguments().words()[4],
+            desc + layout.pairs_offset() as u64,
+            desc + layout.row_offsets_offset() as u64,
+            desc + layout.row_pairs_offset() as u64,
+            launches[7].args.arguments().words()[3],
+            2048,
+            1,
+        ]
+    );
+    assert_eq!(args.words()[0], launches[5].args.arguments().words()[4]);
+
+    for (rows, partial) in [(7810, false), (7936, true), (33, true)] {
+        routing
+            .plan(
+                rows,
+                |i| if partial && i > 16 { 256 } else { (i % 7) as i32 },
+                |_| 0x3f00,
+            )
+            .unwrap();
+        let edge_plan = BlockPlan::new(layout.max_active());
+        edge_plan.publish(&routing).unwrap();
+        let ordinary = layer.bank_ops(bank, &edge_plan, rows, false).unwrap();
+        let enabled = layer.bank_ops(bank, &edge_plan, rows, true).unwrap();
+        assert!(ordinary.iter().zip(&enabled).all(|(left, right)| match (left, right) {
+            (Op::Launch(left), Op::Launch(right)) => left == right,
+            _ => false,
+        }));
+        assert_eq!(ordinary.len(), enabled.len());
+    }
+    assert!(layer.bank_ops(bank, &plan, 7935, false).is_err());
     assert!(
         layer
             .bank_ops(
@@ -149,26 +198,27 @@ fn grouped_launches_consume_exactly_the_mixed_pack_and_compact_pair_layout() {
                     ..bank
                 },
                 &plan,
-                7936
+                7936,
+                false,
             )
             .is_err()
     );
     for invalid in [at(u64::MAX - 255), at(0x400004)] {
         assert!(
             layer
-                .bank_ops(BankView { table: invalid, ..bank }, &plan, 7936)
+                .bank_ops(BankView { table: invalid, ..bank }, &plan, 7936, false)
                 .is_err()
         );
     }
     routing.plan(33, |_| 256, |_| 0).unwrap();
     plan.publish(&routing).unwrap();
     assert!(
-        matches!(layer.bank_ops(bank, &plan, 33).unwrap().as_slice(), [Op::Launch(check), Op::Zero { .. }, Op::Launch(finish)] if check.kernel == BankCheck.index() && finish.kernel == MoeFinish.index())
+        matches!(layer.bank_ops(bank, &plan, 33, false).unwrap().as_slice(), [Op::Launch(check), Op::Zero { .. }, Op::Launch(finish)] if check.kernel == BankCheck.index() && finish.kernel == MoeFinish.index())
     );
     routing.plan(33, |i| if i < 7 { 1 } else { 256 }, |_| 0).unwrap();
     plan.publish(&routing).unwrap();
-    assert_eq!(layer.bank_ops(bank, &plan, 33).unwrap().len(), 7);
+    assert_eq!(layer.bank_ops(bank, &plan, 33, false).unwrap().len(), 7);
     routing.plan(33, |_| 7, |_| 0).unwrap();
     plan.publish(&routing).unwrap();
-    assert_eq!(layer.bank_ops(bank, &plan, 33).unwrap().len(), 7);
+    assert_eq!(layer.bank_ops(bank, &plan, 33, false).unwrap().len(), 7);
 }

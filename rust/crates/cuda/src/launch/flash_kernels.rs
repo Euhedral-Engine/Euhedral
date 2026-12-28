@@ -71,11 +71,12 @@ pub enum Qwen4Kernel {
     BankDownMma = 59,
     BankDownScalar = 60,
     HeadInt8 = 61,
+    FusedWeightCombine = 62,
 }
 
 impl Qwen4Kernel {
     /// Every kernel the engine launches from the table.
-    pub const ALL: [Qwen4Kernel; 62] = [
+    pub const ALL: [Qwen4Kernel; 63] = [
         Qwen4Kernel::LinearBf16,
         Qwen4Kernel::GroupedRmsNorm,
         Qwen4Kernel::ScaledSilu,
@@ -138,6 +139,7 @@ impl Qwen4Kernel {
         Qwen4Kernel::BankDownMma,
         Qwen4Kernel::BankDownScalar,
         Qwen4Kernel::HeadInt8,
+        Qwen4Kernel::FusedWeightCombine,
     ];
 
     /// The kernel's index in the table.
@@ -210,6 +212,7 @@ impl Qwen4Kernel {
             Qwen4Kernel::BankDownMma => "euhedral_q4_bank_down_mma",
             Qwen4Kernel::BankDownScalar => "euhedral_q4_bank_down_scalar",
             Qwen4Kernel::HeadInt8 => "euhedral_q4_head_int8",
+            Qwen4Kernel::FusedWeightCombine => "euhedral_q4_fused_weight_ordered_combine_bf16",
         }
     }
 

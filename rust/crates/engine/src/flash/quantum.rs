@@ -140,6 +140,7 @@ impl PromptArithmetic {
 pub struct FlashQuantum {
     pub(super) prompt_arithmetic: PromptArithmetic,
     pub(super) static_route: Option<super::static_bank::BankView>,
+    pub(super) fused_weight_combine: bool,
     pub(super) bank_prefill: Option<super::static_bank::BankView>,
     id: u64,
     pub(crate) rows: usize,
@@ -215,6 +216,7 @@ impl FlashQuantum {
             static_route: None,
             replay: None,
             bank_prefill: None,
+            fused_weight_combine: false,
             id: next_quantum_id(),
             rows,
             workspace,
