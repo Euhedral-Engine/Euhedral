@@ -70,7 +70,7 @@ pub use hidden::HiddenSink;
 pub use listener::GenerationListener;
 pub(crate) use mailbox::OPERATION_BOUND;
 pub use mailbox::Spawn;
-pub(crate) use mailbox::{Address, Mailbox, Turn};
+pub(crate) use mailbox::{Address, Mailbox, OwnerCloseError, Turn};
 use order::{Order, PassCaps, Reply};
 use pool::{Lease, SequencePool};
 pub use request::{

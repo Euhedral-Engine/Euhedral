@@ -284,7 +284,7 @@ fn the_scale_of_each_shard_is_read_from_its_trailer_in_the_order_of_the_tables()
 #[test]
 fn a_model_whose_engine_did_not_end_is_never_freed_and_its_cache_is_left_alone() {
     let mut asked = false;
-    let kept = Release::decide(false, || {
+    let kept = Release::from_close(Err(CloseRefusal::Active), None, || {
         asked = true;
         true
     });
@@ -294,8 +294,8 @@ fn a_model_whose_engine_did_not_end_is_never_freed_and_its_cache_is_left_alone()
 
 #[test]
 fn a_model_is_freed_only_when_the_engine_and_the_cache_have_ended() {
-    assert_eq!(Release::decide(true, || true), Release::Free);
-    assert!(matches!(Release::decide(true, || false), Release::Keep(_)));
+    assert_eq!(Release::from_close(Ok(()), None, || true), Release::Free);
+    assert!(matches!(Release::from_close(Ok(()), None, || false), Release::Keep(_)));
 }
 
 /// What a fake model did at the end of its shutdown.
@@ -346,3 +346,6 @@ mod expert_retention;
 #[cfg(test)]
 #[path = "../../../tests/unit/flash/startup_qwen4.rs"]
 mod startup_qwen4;
+
+#[path = "../../../tests/unit/flash/close_reason.rs"]
+mod close_reason;

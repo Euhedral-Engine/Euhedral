@@ -955,16 +955,26 @@ impl RuntimeOwner {
     /// waiting for the workers, then runs `free`, which frees the device memory the engine holds (it may wait for the
     /// device). Call it from the thread that started the engine, once no frame is running.
     pub(crate) fn shutdown_with<R>(mut self, closing: Closing, free: impl FnOnce() -> R) -> R {
-        let teardown = self.teardown.take();
-        if let Some(teardown) = &teardown {
-            teardown.close_by(closing);
-            teardown.release_failed_startup();
-        }
+        let teardown = self.close_teardown(closing);
         let freed = free();
         if let Some(teardown) = &teardown {
             teardown.device_bytes.store(0, Ordering::Release);
         }
         freed
+    }
+
+    /// Closes the lattice within the caller's policy and leaves memory accounting and reporting to the engine.
+    pub(crate) fn close_retaining(mut self, closing: Closing) {
+        drop(self.close_teardown(closing));
+    }
+
+    fn close_teardown(&mut self, closing: Closing) -> Option<Arc<Teardown>> {
+        let teardown = self.teardown.take();
+        if let Some(teardown) = &teardown {
+            teardown.close_by(closing);
+            teardown.release_failed_startup();
+        }
+        teardown
     }
 
     /// Stops the engine: closes the task pool and the lattice, waiting for the workers, then frees the device memory of

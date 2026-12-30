@@ -10,7 +10,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
@@ -113,20 +113,35 @@ impl FlashRuntime {
     /// the expert cache's loads did not end, or another handle to the runtime is alive. Call it on the thread that
     /// started the engine.
     pub fn shutdown(runtime: Arc<FlashRuntime>, owner: RuntimeOwner, window: Duration) -> Result<(), EngineError> {
-        FlashRuntime::shutdown_closing(runtime, owner, Closing::within(window))
+        FlashRuntime::shutdown_closing(runtime, owner, Closing::within(window), Some(window))
+    }
+
+    /// Shuts down by the server's existing deadline and reports the window the server originally allowed.
+    pub fn shutdown_by(
+        runtime: Arc<FlashRuntime>,
+        owner: RuntimeOwner,
+        deadline: Instant,
+        window: Duration,
+    ) -> Result<(), EngineError> {
+        FlashRuntime::shutdown_closing(runtime, owner, Closing::Within(deadline), Some(window))
     }
 
     /// Stops the engine at once, as the dense engine's `shutdown_forced` does: the request is cancelled and not waited
     /// for, the lattice closes, then the layers drop what they hold. Nothing is freed in the cases of
     /// [`shutdown`](FlashRuntime::shutdown).
     pub fn shutdown_forced(runtime: Arc<FlashRuntime>, owner: RuntimeOwner) -> Result<(), EngineError> {
-        FlashRuntime::shutdown_closing(runtime, owner, Closing::Forced)
+        FlashRuntime::shutdown_closing(runtime, owner, Closing::Forced, None)
     }
 
-    fn shutdown_closing(runtime: Arc<FlashRuntime>, owner: RuntimeOwner, closing: Closing) -> Result<(), EngineError> {
+    fn shutdown_closing(
+        runtime: Arc<FlashRuntime>,
+        owner: RuntimeOwner,
+        closing: Closing,
+        original_window: Option<Duration>,
+    ) -> Result<(), EngineError> {
         runtime.engine.stop(closing.left());
         let bytes = runtime.allocated_device_bytes();
-        let Ok((runtime, owner)) = sole(runtime, owner, drop) else {
+        let Ok((runtime, owner)) = sole(runtime, owner, |owner| owner.close_retaining(closing)) else {
             log::error!("{bytes} bytes of device memory stay allocated until the process exits: a handle is alive");
             return Err(EngineError::Runtime(
                 "another handle to the runtime is alive: its device memory stays allocated until the process exits"
@@ -134,7 +149,7 @@ impl FlashRuntime {
             ));
         };
         let FlashRuntime { model, engine } = runtime;
-        model.shutdown_closing(owner, |bound| engine.close(bound), closing)
+        model.shutdown_model(owner, |bound| engine.close_for_model(bound), closing, original_window)
     }
 }
 

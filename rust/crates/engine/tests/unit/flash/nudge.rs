@@ -1,8 +1,10 @@
+use std::thread::{ThreadId, current};
+
 use super::*;
 
 #[test]
 fn a_refused_owner_nudge_delivers_the_launch_failure_once_before_generate_returns() {
-    let caller = std::thread::current().id();
+    let caller = current().id();
     let told = Arc::new(Mutex::new(Vec::new()));
     let (engine, _, _queue) = engine(true, Box::new(|_| false));
     let mut request = request(&told);
@@ -16,7 +18,7 @@ fn a_refused_owner_nudge_delivers_the_launch_failure_once_before_generate_return
 }
 
 struct CallerListener {
-    caller: std::thread::ThreadId,
+    caller: ThreadId,
     told: Told,
 }
 
@@ -26,7 +28,7 @@ impl GenerationListener for CallerListener {
     fn quantum(&mut self, _: QuantumEvent) {}
 
     fn finished(&mut self, outcome: GenerationOutcome) {
-        assert_eq!(std::thread::current().id(), self.caller);
+        assert_eq!(current().id(), self.caller);
         self.told.finished(outcome);
     }
 }

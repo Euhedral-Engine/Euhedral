@@ -6,7 +6,7 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
@@ -696,6 +696,15 @@ impl EngineHost {
             Held::Dense { owner, runtime } => owner.shutdown_within(runtime, window).map_err(closing),
             Held::Flash { owner, runtime } => FlashRuntime::shutdown(runtime, owner, window).map_err(closing),
         }
+    }
+
+    /// Uses the server's existing shutdown deadline while keeping its original window for Flash error reports.
+    pub fn shutdown_by(self, deadline: Instant, window: Duration) -> Result<(), StartError> {
+        let Held::Flash { owner, runtime } = self.held else {
+            return self.shutdown(deadline.saturating_duration_since(Instant::now()));
+        };
+        self.backend.close();
+        FlashRuntime::shutdown_by(runtime, owner, deadline, window).map_err(closing)
     }
 
     /// Stops the engine at once, from the bottom up: the lattice closes, then each layer drops what it holds, and the
