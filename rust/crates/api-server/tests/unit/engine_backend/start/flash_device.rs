@@ -1,5 +1,7 @@
+use std::iter::repeat_n;
 use std::mem;
 use std::path::PathBuf;
+use std::slice::from_ref;
 use std::time::Instant;
 
 use euhedral_inference_engine::generation::{GenerationListener, GenerationOutcome, QuantumEvent};
@@ -157,6 +159,70 @@ fn relay_run(backend: &EngineBackend, prompt: &[u32], cancel_after_prefill: bool
     (live, quanta, result.expect("the relay produced a result"))
 }
 
+fn checkpoint_proof_prompts(codec: &dyn Codec, width: usize, rows: usize) -> (Vec<u32>, Vec<u32>) {
+    use euhedral_inference_tokenizer::template::{ContentPart, Message};
+
+    const QUESTION: &str = "What is 1+1?";
+    const EDIT: &str = "What is 1+2?";
+    const FINAL_TURN: usize = 17;
+    const PADDING: &str = " .";
+
+    let encode = |messages: Vec<Message>| {
+        codec
+            .encode_qwen4_prompt(
+                &TemplateInput {
+                    messages,
+                    tools: Vec::new(),
+                },
+                &TemplateOptions::THINKING_DISABLED,
+            )
+            .expect("valid Qwen4 chat template")
+            .token_ids
+    };
+    let final_turn = |history: &[Message], question: &str| {
+        let mut messages = history.to_vec();
+        messages.push(Message::user(question));
+        encode(messages)
+    };
+
+    const INSTRUCTION: &str = "Respond to the final arithmetic question with only the number.";
+    let prefix = Message::system(INSTRUCTION);
+    let extra = Message::System(Vec::new());
+    let system_rows = final_turn(from_ref(&prefix), QUESTION).len() - FINAL_TURN;
+    let extra_rows = final_turn(&[prefix.clone(), extra.clone()], QUESTION).len() - FINAL_TURN - system_rows;
+    let [padding] = codec
+        .encode(PADDING)
+        .expect("ordinary padding token")
+        .try_into()
+        .expect("single padding ID");
+    assert!(!qwen4::is_control_id(padding));
+    let padding_parts = |count| repeat_n(ContentPart::Text(PADDING.to_owned()), count);
+    let mut prefix_parts = vec![ContentPart::Text(INSTRUCTION.to_owned())];
+    prefix_parts.extend(padding_parts(width - system_rows));
+    let mut history = vec![Message::System(prefix_parts)];
+    let suffix_history = rows - width - FINAL_TURN;
+    if suffix_history > 0 {
+        assert!(suffix_history >= extra_rows);
+        history.push(Message::System(padding_parts(suffix_history - extra_rows).collect()));
+    }
+
+    let prompt = final_turn(&history, QUESTION);
+    let edited = final_turn(&history, EDIT);
+    assert_eq!(prompt.len(), rows);
+    assert_eq!(edited.len(), rows);
+    let changes: Vec<_> = prompt
+        .iter()
+        .zip(&edited)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .collect();
+    assert_eq!(changes, [(rows - 9, (&16, &17))]);
+    assert_eq!(&prompt[width - 2..width], &[248_046, 198]);
+    assert_eq!(prompt[width], 248_045);
+    assert!(prompt.ends_with(&[248_068, THINK_END_ID]));
+    (prompt, edited)
+}
+
 #[test]
 #[ignore = "needs a GPU, the native library and the Qwen4 MoE artifact"]
 fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
@@ -173,7 +239,7 @@ fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
         return;
     };
     let (width, setting, prompt_rows) = match intent.as_deref() {
-        None | Some("4096") => (4096, Auto::Value(4096), 4098),
+        None | Some("4096") => (4096, Auto::Value(4096), 4113),
         Some("259") => (259, Auto::Value(259), 522),
         Some("auto-7936") => (7936, Auto::Auto, 7953),
         Some(other) => panic!("unexpected Qwen4 prefix proof width {other}"),
@@ -218,7 +284,7 @@ fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
     };
     let ordinary = server(None);
     let other = server(runtime.trusted_prefix_scope());
-    let prompt: Vec<u32> = PROMPT.into_iter().cycle().take(prompt_rows).collect();
+    let (prompt, different_suffix) = checkpoint_proof_prompts(trusted.codec.as_ref(), width, prompt_rows);
 
     let (live, cold_quanta, expected) = relay_run(&ordinary, &prompt, false);
     assert_eq!(live, 0);
@@ -256,15 +322,23 @@ fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
         println!("confirmed raw QSA slots: capture {}, restore {}", tails.0, tails.1);
     }
 
-    let mut different_suffix = prompt.clone();
-    different_suffix[width] = if prompt[width] == 846 { 3710 } else { 846 };
     let (live, _, suffix_expected) = relay_run(&ordinary, &different_suffix, false);
     assert_eq!(live, 0);
     assert_eq!(suffix_expected.cached_prompt_tokens, 0);
-    let (live, _, suffix_restored) = relay_run(&trusted, &different_suffix, false);
+    assert_ne!(
+        suffix_expected.token_ids, expected.token_ids,
+        "the edited user digit changes the answer"
+    );
+    let (live, suffix_quanta, suffix_restored) = relay_run(&trusted, &different_suffix, false);
     assert_eq!(suffix_restored.token_ids, suffix_expected.token_ids);
     assert_eq!(live, width);
     assert_eq!(suffix_restored.cached_prompt_tokens, width);
+    assert_eq!(cold_quanta, prompt_rows.div_ceil(width));
+    assert_eq!(cold_quanta, suffix_quanta + 1);
+    println!(
+        "confirmed checkpoint {width} of {prompt_rows} rows, edited live {live}, final {}, original IDs {:?}, edited IDs {:?}",
+        suffix_restored.cached_prompt_tokens, expected.token_ids, suffix_restored.token_ids
+    );
 
     // The odd-tail path cancels during an unscored suffix chunk after the confirmed restore.
     let cancelled = usize::from(width == 259);
