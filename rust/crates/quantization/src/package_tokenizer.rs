@@ -30,8 +30,9 @@ use std::sync::Arc;
 use euhedral_inference_edrl::WriteClaim;
 use euhedral_inference_edrl::{FOOTER_BYTES, HEADER_BYTES, Header, TensorTable};
 use euhedral_inference_runtime::{Handoff, HostRuntime, raw_file};
-use euhedral_io::{AsyncIo, Create, IoBuf, OpenSpec, OwnedFile};
+use euhedral_io::{AsyncIo, IoBuf, OpenSpec, OwnedFile};
 
+use crate::checkpoint::io::open_temporary;
 use crate::package_error::PackageError;
 use crate::step::{Kind, follow, idle};
 use crate::tokenizer_files::TokenizerFiles;
@@ -288,9 +289,8 @@ impl RunEnd {
             completion.finish(Err(error));
             return;
         };
-        #[cfg(unix)]
         if let Some(temporary) = &claims.1
-            && let Err(changed) = temporary.revalidate(&part)
+            && let Err(changed) = temporary.revalidate_temporary(&part)
         {
             drop(claims);
             completion.finish(Err(changed.into()));
@@ -765,25 +765,25 @@ impl Job {
             Some(out) => {
                 let part = part_path(&out);
                 let io = Arc::clone(&self.io);
-                // Opened without truncating: the name may be another name of the source, which the run must not cut.
-                // Read as well, so that the identity of the file can be queried on every platform.
-                let spec = OpenSpec {
-                    read: true,
-                    write: true,
-                    create: Create::IfMissing,
-                    ..OpenSpec::default()
+                let host = Arc::clone(&self.host);
+                let failure = |source| PackageError::Io {
+                    what: "cannot create the output",
+                    source,
                 };
-                open(
-                    &io,
-                    &part.clone(),
-                    spec,
-                    Box::new(move |opened| match opened {
-                        Err(error) => self.fail(PackageError::Io {
-                            what: "cannot create the output",
-                            source: error,
-                        }),
-                        Ok(target) => self.start_output(source, target, part, out, content_end, section),
-                    }),
+                submit(
+                    self,
+                    |job, error| job.fail(failure(error)),
+                    |parked| {
+                        open_temporary(&io, &host, &part.clone(), move |opened| {
+                            let Some(job) = parked.take() else { return };
+                            match opened {
+                                Err(error) => job.fail(failure(error)),
+                                Ok(target) => {
+                                    job.start_output(source, Arc::new(target), part, out, content_end, section)
+                                }
+                            }
+                        })
+                    },
                 );
             }
         }
@@ -1050,10 +1050,10 @@ impl Job {
                     part: part.clone(),
                     out: out.clone(),
                 };
-                let Some(temporary) = self.end.temporary.as_mut() else {
+                let Some(temporary) = self.end.temporary.as_ref() else {
                     return self.fail(PackageError::Lost);
                 };
-                if let Err(error) = temporary.prepare_replace(&part) {
+                if let Err(error) = temporary.revalidate_temporary(&part) {
                     self.end.disarm();
                     return self.fail(error.into());
                 }

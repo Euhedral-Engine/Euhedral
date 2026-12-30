@@ -10,7 +10,7 @@ use std::io::Error as IoError;
 use std::path::Path;
 use std::sync::Arc;
 
-use euhedral_inference_runtime::{Handoff, raw_file};
+use euhedral_inference_runtime::{Handoff, HostRuntime, raw_file};
 use euhedral_io::{AsyncIo, IoDoneOwned, OpenSpec, OwnedFile};
 
 use super::CheckpointError;
@@ -114,6 +114,73 @@ impl<T> Parked<T> {
 /// The error a failed submission becomes.
 pub(crate) fn submit_error(context: &str, error: IoError) -> CheckpointError {
     CheckpointError::io(context, error)
+}
+
+/// Opens without truncating. The writer checks the handle against its inputs before using it.
+#[cfg(unix)]
+pub(crate) fn open_temporary(
+    io: &AsyncIo,
+    _host: &HostRuntime,
+    path: &Path,
+    then: impl FnOnce(Result<OwnedFile, IoError>) + Send + 'static,
+) -> Result<(), IoError> {
+    use euhedral_io::Create;
+
+    io.open_path(
+        path,
+        OpenSpec {
+            read: true,
+            write: true,
+            create: Create::IfMissing,
+            ..OpenSpec::default()
+        },
+        Box::new(move |opened| follow(Kind::Resolve, move || Some(opened), then)),
+    )
+    .map_err(|refused| refused.into_error())
+}
+
+/// The overlapped handle denies other writers until publication or cleanup. Delete sharing
+/// lets the OS rename or remove the temporary file with its identity handle still open.
+#[cfg(windows)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the host frame opens an overlapped file with exclusive write sharing"
+)]
+pub(crate) fn open_temporary(
+    io: &AsyncIo,
+    host: &HostRuntime,
+    path: &Path,
+    then: impl FnOnce(Result<OwnedFile, IoError>) + Send + 'static,
+) -> Result<(), IoError> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_DELETE: u32 = 4;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    if io.is_complete() {
+        return Err(IoError::other("the I/O engine is closed"));
+    }
+    let path = path.to_owned();
+    host.spawn_then(
+        move |ran| {
+            ran.then(|| {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                    .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)
+                    .map(OwnedFile::from)
+            })
+        },
+        then,
+    )
+    .map_err(|_| IoError::other("the host runtime is closed"))
 }
 
 /// Opens `path` for reading. `Err` started nothing, and `next` is never called.

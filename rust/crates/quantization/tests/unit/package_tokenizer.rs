@@ -279,3 +279,20 @@ fn packaging_holds_the_destination_until_temporary_cleanup_finishes() {
     io.complete();
     host.close_gracefully(Instant::now() + Duration::from_secs(60));
 }
+
+#[test]
+fn failed_packaging_leaves_a_displaced_temporary_name_intact() {
+    let host = started();
+    let directory = tempfile::tempdir().unwrap();
+    let part = directory.path().join("out.edrl.part");
+    let displaced = directory.path().join("displaced");
+    fs::write(&part, b"writer").unwrap();
+    let (mut job, receiver) = armed_job(&host, Arc::clone(host.io()), &part);
+    fs::rename(&part, &displaced).unwrap();
+    fs::write(&part, b"other").unwrap();
+    job.end.remove_then_fail(PackageError::Lost);
+    assert!(matches!(receiver.try_recv(), Ok(Err(PackageError::Guard(_)))));
+    host.close_gracefully(Instant::now() + Duration::from_secs(60));
+    assert_eq!(fs::read(&part).unwrap(), b"other");
+    assert_eq!(fs::read(displaced).unwrap(), b"writer");
+}

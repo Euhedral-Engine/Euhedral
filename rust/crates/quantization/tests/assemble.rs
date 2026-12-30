@@ -870,3 +870,74 @@ fn discarding_an_assembly_step_releases_both_claims_and_reports_closure_once() {
     assert!(steps > 0);
     fixture.world.finish();
 }
+
+#[test]
+fn a_competing_writer_cannot_truncate_or_publish_the_first_writers_temporary_file() {
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("out.edrl");
+    let part = fixture.dir.path().join("out.edrl.part");
+    let driven = World::driven();
+    let outcome = Handoff::new();
+    let reporter = Arc::clone(&outcome);
+    write(
+        &driven.io,
+        &driven.host,
+        &composite,
+        &out,
+        1 << 20,
+        Arc::new(move |result| reporter.send(result)),
+    )
+    .unwrap();
+    // Unix opens through the driven I/O engine. Windows opens on a host frame.
+    #[cfg(unix)]
+    driven.drive_step();
+    driven.drive_step();
+    driven.drive_step();
+    let written = fs::read(&part).unwrap();
+    assert!(!written.is_empty());
+    assert!(fixture.write(&composite, &out, 1 << 20).is_err());
+    assert!(!out.exists());
+    assert_eq!(fs::read(&part).unwrap(), written);
+    driven.drive_until(&outcome).unwrap();
+    assert!(!part.exists());
+    assert!(fs::read(&out).unwrap().starts_with(&written));
+    driven.finish();
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn assembly_refuses_to_publish_a_symbolic_link_to_its_own_temporary_file() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("out.edrl");
+    let part = fixture.dir.path().join("out.edrl.part");
+    let displaced = fixture.dir.path().join("displaced");
+    fs::write(&out, b"original").unwrap();
+    let driven = World::driven();
+    let outcome = Handoff::new();
+    let reporter = Arc::clone(&outcome);
+    write(
+        &driven.io,
+        &driven.host,
+        &composite,
+        &out,
+        1 << 20,
+        Arc::new(move |result| reporter.send(result)),
+    )
+    .unwrap();
+    driven.drive_step();
+    driven.drive_step();
+    fs::rename(&part, &displaced).unwrap();
+    symlink(&displaced, &part).unwrap();
+    assert!(driven.drive_until(&outcome).is_err());
+    assert_eq!(fs::read(&out).unwrap(), b"original");
+    assert_eq!(fs::read_link(&part).unwrap(), displaced);
+    driven.finish();
+    fixture.world.finish();
+}

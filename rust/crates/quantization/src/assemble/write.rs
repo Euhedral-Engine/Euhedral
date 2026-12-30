@@ -18,14 +18,14 @@ use euhedral_inference_edrl::{
     encode_tokenizer_section,
 };
 use euhedral_inference_runtime::{Handoff, HostRuntime, raw_file};
-use euhedral_io::{AsyncIo, Create, IoBuf, IoDone, OpenSpec, OwnedFile};
+use euhedral_io::{AsyncIo, IoBuf, IoDone, OwnedFile};
 use same_file::Handle;
 
 use super::chunks::read_chunk;
 use super::view::View;
 use super::{AssembleError, Done};
 use crate::checkpoint::CheckpointError;
-use crate::checkpoint::io::{Closing, submit_error};
+use crate::checkpoint::io::{Closing, open_temporary, submit_error};
 use crate::step::{Kind, follow, idle, step};
 
 /// One payload to copy.
@@ -141,14 +141,6 @@ pub(crate) fn write_claimed(
     let mut part: OsString = out.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
-    // Opened without truncating: a source may be another name of this file, which the run must not cut. Read as well,
-    // so that the identity of the file can be queried on every platform.
-    let spec = OpenSpec {
-        read: true,
-        write: true,
-        create: Create::IfMissing,
-        ..OpenSpec::default()
-    };
     let writing = Writing {
         io: Arc::clone(io),
         host: Arc::clone(host),
@@ -172,27 +164,20 @@ pub(crate) fn write_claimed(
     pending.send(writing);
     let started = Arc::clone(&pending);
     let context = part.display().to_string();
-    io.open_path(
-        &part,
-        spec,
-        Box::new(move |opened| {
-            follow(
-                Kind::Resolve,
-                move || Some((started.take()?, opened)),
-                move |(writing, opened)| match opened {
-                    Ok(file) => writing.start(file, head),
-                    Err(error) => writing.end(Err(
-                        CheckpointError::io(format!("cannot create {context}"), error).into()
-                    )),
-                },
-            )
-        }),
-    )
+    open_temporary(io, host, &part, move |opened| {
+        let Some(writing) = started.take() else { return };
+        match opened {
+            Ok(file) => writing.start(file, head),
+            Err(error) => writing.end(Err(
+                CheckpointError::io(format!("cannot create {context}"), error).into()
+            )),
+        }
+    })
     .map_err(|refused| {
         if let Some(writing) = pending.take() {
             drop(writing.done.release());
         }
-        submit_error(&out.display().to_string(), refused.into_error()).into()
+        submit_error(&out.display().to_string(), refused).into()
     })
 }
 
@@ -321,9 +306,8 @@ impl Writing {
     /// Ends the chain with `error`, once the `.part` file is removed (or cannot be: the I/O engine is closed).
     fn fail(mut self, error: AssembleError) {
         drop(self.file.take());
-        #[cfg(unix)]
         if let Some(temporary) = &self.temporary
-            && let Err(changed) = temporary.revalidate(&self.part)
+            && let Err(changed) = temporary.revalidate_temporary(&self.part)
         {
             return self.end(Err(changed.into()));
         }
@@ -475,7 +459,6 @@ impl Writing {
                 follow(
                     Kind::Resolve,
                     move || {
-                        // A file that is open cannot be renamed on Windows.
                         drop(file);
                         Some((waiting.take()?, synced))
                     },
@@ -502,10 +485,10 @@ impl Writing {
 
     /// Renames the finished `.part` file to its final name.
     fn rename(mut self) {
-        let Some(temporary) = self.temporary.as_mut() else {
+        let Some(temporary) = self.temporary.as_ref() else {
             return self.end(Err(AssembleError::invalid("the temporary output is unclaimed")));
         };
-        if let Err(error) = temporary.prepare_replace(&self.part) {
+        if let Err(error) = temporary.revalidate_temporary(&self.part) {
             return self.end(Err(error.into()));
         }
         if let Err(error) = self.claim.prepare_replace(&self.target) {

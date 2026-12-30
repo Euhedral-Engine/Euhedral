@@ -14,7 +14,7 @@
 //! [`WriteClaim`] is the writers' side: before it writes an artifact, a tool takes the exclusive lock on the target,
 //! which fails while any engine holds it, and keeps it until the write has ended.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions, TryLockError, symlink_metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -218,9 +218,7 @@ impl WriteClaim {
     /// link whose target would be truncated and whose name would be published, cannot be used.
     pub fn claim_temporary(&self, path: &Path, opened: &File) -> Result<Self, GuardError> {
         let failed = |source| lock_error(path, source);
-        if path.is_symlink() {
-            return Err(failed(io::Error::other("the temporary output is a symbolic link")));
-        }
+        regular_temporary(path)?;
         if let Some(held) = &self._file
             && same_file(held, opened).map_err(failed)?
         {
@@ -228,7 +226,19 @@ impl WriteClaim {
         }
         let claim = Self::take(path)?;
         claim.admit(path, opened)?;
+        #[cfg(windows)]
+        let claim = Self {
+            _file: Some(opened.try_clone().map_err(failed)?),
+            missing: false,
+        };
         Ok(claim)
+    }
+
+    /// Checks the actual temporary directory entry before publishing or removing it.
+    /// The exclusive writer remains live across the operation.
+    pub fn revalidate_temporary(&self, path: &Path) -> Result<(), GuardError> {
+        regular_temporary(path)?;
+        self.revalidate(path)
     }
 
     /// Confirms that the path still names the file claimed before preparation, or is still absent.
@@ -273,6 +283,17 @@ impl WriteClaim {
         drop(self._file.take());
         Ok(())
     }
+}
+
+fn regular_temporary(path: &Path) -> Result<(), GuardError> {
+    let metadata = symlink_metadata(path).map_err(|error| lock_error(path, error))?;
+    if !metadata.is_file() {
+        return Err(lock_error(
+            path,
+            io::Error::other("the temporary output must be a regular file"),
+        ));
+    }
+    Ok(())
 }
 
 fn lock_error(target: &Path, source: io::Error) -> GuardError {
