@@ -92,6 +92,7 @@ fn flash_dispatch_returns_moe_block_ownership_on_refusal_and_retirement() {
     let pool = PinnedPool::new(&rig.library, 1 << 20);
     let block_for = || Arc::new(MoeBlock::new(MoeStaging::new(&pool, layout).unwrap(), &layout).unwrap());
     let block = block_for();
+    let other = block_for();
     let quantum = |moe: &Arc<MoeBlock>| {
         FlashQuantum::new(
             vec![0],
@@ -118,13 +119,22 @@ fn flash_dispatch_returns_moe_block_ownership_on_refusal_and_retirement() {
     });
     let retired = Arc::new(Handoff::empty());
     let notify = Arc::clone(&retired);
+    let predecessor_retired = Arc::new(Handoff::empty());
+    let notify_predecessor = Arc::clone(&predecessor_retired);
+    let predecessor_block = Arc::clone(&other);
     let step = FlashStep::new(
         &tiny_config(),
         Buckets::new(1, 3, 2).unwrap(),
         &rig.typed.seat(&host),
         LaneId(0),
         &Stages(Arc::clone(&controlled)),
-        move |quantum, outcome| notify.send((quantum, outcome)),
+        move |quantum, outcome| {
+            if Arc::ptr_eq(quantum.moe_block(), &predecessor_block) {
+                notify_predecessor.send((quantum, outcome));
+            } else {
+                notify.send((quantum, outcome));
+            }
+        },
     )
     .unwrap();
     let (old, old_refusal) = {
@@ -146,7 +156,6 @@ fn flash_dispatch_returns_moe_block_ownership_on_refusal_and_retirement() {
 
     // Retain a different block's predecessor to exercise graph refusal without
     // holding a reference that prevents the tested block from retiring.
-    let other = block_for();
     let mut predecessor = step.start(quantum(&other), &[]).unwrap();
     predecessor.sink = StageId(usize::MAX);
     let (error, refused) = step.start(quantum(&block), &[&predecessor]).unwrap_err();
@@ -169,8 +178,12 @@ fn flash_dispatch_returns_moe_block_ownership_on_refusal_and_retirement() {
     let (retried, outcome) = retired.wait(GUARD).expect("the retried Flash step never retired");
     assert_eq!(outcome, QuantumOutcome::Completed);
     assert_eq!(retried.id(), serial);
+    let predecessor_serial = predecessor.serial;
     drop(predecessor);
-    let (retired, outcome) = retired.wait(GUARD).expect("the separate predecessor never retired");
+    let (retired, outcome) = predecessor_retired
+        .wait(GUARD)
+        .expect("the separate predecessor never retired");
+    assert_eq!(retired.id(), predecessor_serial);
     assert_eq!(outcome, QuantumOutcome::Completed);
     assert!(Arc::ptr_eq(retired.moe_block(), &other));
     host.close();
