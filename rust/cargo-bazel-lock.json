@@ -1,5 +1,5 @@
 {
-  "checksum": "f1a9cf645523752d1993ec697331a109e174a3c06c5a423b810b04e1469fcd4b",
+  "checksum": "5a9a0080a1dedc70ccf1656eda70da4f8ebe17510d2f8da563793e108e98e9fb",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -2988,10 +2988,6 @@
         ],
         "deps": [
           {
-            "id": "crc32fast 1.5.3",
-            "target": "crc32fast"
-          },
-          {
             "id": "euhedral-core 0.1.0",
             "target": "euhedral_core"
           },
@@ -3037,6 +3033,10 @@
           }
         ],
         "deps_dev": [
+          {
+            "id": "crc32fast 1.5.3",
+            "target": "crc32fast"
+          },
           {
             "id": "tempfile 3.27.0",
             "target": "tempfile"
