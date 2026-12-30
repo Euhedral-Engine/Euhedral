@@ -57,7 +57,7 @@ fn encode_plane(raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     let mut escapes = Vec::new();
     restart.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&symbols);
-    for tile in raw.chunks_exact(SCALE_TILE) {
+    for tile in raw.as_chunks::<SCALE_TILE>().0 {
         for &[low, high] in tile.as_chunks::<2>().0 {
             let first = lookup[usize::from(low)];
             let second = lookup[usize::from(high)];
@@ -81,7 +81,7 @@ fn restores_plane(encoded: &[u8], raw: &[u8]) -> bool {
     let (nibbles, rest) = rest.split_at(raw.len() / 2);
     let (restarts, literals) = rest.split_at(4 * (raw.len() / SCALE_TILE + 1));
     let mut cursor = 0;
-    for (tile, original) in raw.chunks_exact(SCALE_TILE).enumerate() {
+    for (tile, original) in raw.as_chunks::<SCALE_TILE>().0.iter().enumerate() {
         let offset = tile * 4;
         let mut value = [0; 4];
         value.copy_from_slice(&restarts[offset..offset + 4]);

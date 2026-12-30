@@ -1,5 +1,7 @@
 //! Index of the two-stride lossless Qwen4 expert companion.
 
+use std::fmt::Display;
+
 use crate::{ComponentGroup, EdrlError, ExpertBank, FlashArtifact, TensorDataType, WeightFormat, WeightLayout};
 
 const MAGIC: &[u8; 8] = b"R25BNK02";
@@ -262,7 +264,7 @@ fn read_u64(bytes: &[u8], at: usize) -> Result<u64, EdrlError> {
         .ok_or_else(|| invalid("truncated 64-bit index field"))
 }
 
-fn invalid(message: impl std::fmt::Display) -> EdrlError {
+fn invalid(message: impl Display) -> EdrlError {
     EdrlError::invalid(format!("Qwen4 compact expert companion: {message}"))
 }
 

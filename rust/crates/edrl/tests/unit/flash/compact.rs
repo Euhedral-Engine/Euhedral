@@ -115,7 +115,7 @@ fn unrepresentable_body_and_extent_fields_are_refused() {
     assert!(CompactExpertIndex::parse_banks(&huge_body, file_bytes, source_bytes, &banks).is_err());
 
     let mut huge_offset = index.clone();
-    write_u64(&mut huge_offset, HEADER_BYTES, u64::MAX & !(ALIGNMENT - 1));
+    write_u64(&mut huge_offset, HEADER_BYTES, !(ALIGNMENT - 1));
     let refusal = CompactExpertIndex::parse_banks(&huge_offset, file_bytes, source_bytes, &banks).unwrap_err();
     assert!(refusal.to_string().contains("record 0 has a gap, overlap"));
 
