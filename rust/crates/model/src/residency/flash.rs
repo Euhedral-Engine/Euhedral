@@ -629,11 +629,10 @@ fn plan_flash_placement(
         if fits(&selection) {
             break selection;
         }
-        // A native calibrated bank can use a mapped BF16 head without staging the
-        // fixed PLE projections. Keep the head resident whenever the minimum fits.
+        // Calibrated banks can use a mapped BF16 head while keeping the fixed PLE projections on the device.
+        // Keep the head resident whenever the minimum fits.
         if target == 0
             && config.calibrated_experts
-            && compact_bytes.is_none()
             && !int8_head
             && mode == FlashMode::TEXT
             && let Some((index, (_, head))) = movable.iter().enumerate().find(|(_, (tensor, object))| {

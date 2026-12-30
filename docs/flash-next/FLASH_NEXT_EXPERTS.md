@@ -197,4 +197,6 @@ with individual literal values.
 Set `model.qwen4-compact-expert-bank` to the companion path for an ordinary FP8 KV run. Startup compares its expert
 directory with the already admitted EDRL index and holds both files during use. When the device cannot hold the native
 bank and the compact bank and its workspace fit, the compact bank fills the device before the model becomes ready.
+The planner can map the BF16 output head in pinned host memory when the compact bank needs the device space.
+The fixed PLE projections stay on the device.
 A device with room for the native bank uses the existing native path. Set the option to `off` to use native placement.
