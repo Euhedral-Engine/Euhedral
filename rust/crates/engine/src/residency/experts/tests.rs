@@ -937,25 +937,35 @@ fn request_counts_are_halved_so_an_old_record_does_not_hold_its_slot() {
     let (_memory, mut shards) = tier_over(&rig, 1, 1);
     let shard = &mut shards[0];
     shard.set_sampler(Box::new(Script(vec![0], 0)));
-    let slot = fill(shard, id(0, 0), false);
-    for _ in 0..4 {
-        shard.plan_decode(id(0, 0)).expect("a plan");
+    let incumbent = id(0, 0);
+    let challenger = id(0, 1);
+    let slot = fill(shard, incumbent, false);
+    for _ in 1..7 {
+        assert_eq!(
+            shard.plan_decode(incumbent).expect("a plan"),
+            TierDirective::Hit { slot }
+        );
         shard.apply(TierSettle::Used(slot)).expect("used");
     }
-    // 5 requests so far; AGE_PER_SLOT * 1 slot = 10 requests per halving. Other records are asked for, never admitted.
-    for _ in 0..4 {
+    // Request 10 ages the incumbent from 7 to 3 and the challenger's 2 earlier requests to 1.
+    // The challenger still loses when its prior count first reaches 3 on request 13.
+    for request in 8..=13 {
         assert_eq!(
-            shard.plan_scan(id(0, 1)).expect("a plan"),
+            shard.plan_scan(challenger).expect("a plan"),
             TierDirective::Bypass,
-            "the old record holds"
+            "the incumbent keeps its slot on request {request}"
         );
     }
-    // The tenth request halves every count (the old record's 5 becomes 2) before the victim is compared with the
-    // newcomer's 4 earlier requests: the newcomer is now asked for more often.
-    assert!(matches!(
-        shard.plan_scan(id(0, 1)).expect("a plan"),
-        TierDirective::Fill { .. }
-    ));
+    assert!(shard.is_ready(incumbent));
+    // The next request compares 4 against 3. Without aging it would compare 6 against 7 and bypass.
+    assert_eq!(
+        shard.plan_scan(challenger).expect("a plan"),
+        TierDirective::Fill { slot }
+    );
+    assert!(!shard.is_ready(incumbent));
+    shard.apply(TierSettle::Filled(slot)).expect("filled");
+    assert!(shard.is_ready(challenger));
+    shard.check_invariants();
 }
 
 #[test]
