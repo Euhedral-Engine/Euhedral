@@ -1,5 +1,5 @@
 {
-  "checksum": "24f2d444fe9ed5c1283ac1067dda85b1c5a30c9c4d842eb7ee1c0b37e9e8a345",
+  "checksum": "f1a9cf645523752d1993ec697331a109e174a3c06c5a423b810b04e1469fcd4b",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -2988,6 +2988,10 @@
         ],
         "deps": [
           {
+            "id": "crc32fast 1.5.3",
+            "target": "crc32fast"
+          },
+          {
             "id": "euhedral-core 0.1.0",
             "target": "euhedral_core"
           },
@@ -3020,6 +3024,10 @@
             "target": "log"
           },
           {
+            "id": "sha2 0.10.9",
+            "target": "sha2"
+          },
+          {
             "id": "smallvec 1.16.4",
             "target": "smallvec"
           },
@@ -3029,14 +3037,6 @@
           }
         ],
         "deps_dev": [
-          {
-            "id": "crc32fast 1.5.3",
-            "target": "crc32fast"
-          },
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
-          },
           {
             "id": "tempfile 3.27.0",
             "target": "tempfile"
@@ -3303,6 +3303,10 @@
             "target": "sha2"
           },
           {
+            "id": "tempfile 3.27.0",
+            "target": "tempfile"
+          },
+          {
             "id": "thiserror 2.0.21",
             "target": "thiserror"
           }
@@ -3311,10 +3315,6 @@
           {
             "id": "euhedral-hardware-utils 0.1.0",
             "target": "euhedral_hardware_utils"
-          },
-          {
-            "id": "tempfile 3.27.0",
-            "target": "tempfile"
           }
         ],
         "edition": "2024"
@@ -11181,14 +11181,12 @@
             "target": "tar"
           },
           {
-            "id": "zip 2.6.1",
-            "target": "zip"
-          }
-        ],
-        "deps_dev": [
-          {
             "id": "tempfile 3.27.0",
             "target": "tempfile"
+          },
+          {
+            "id": "zip 2.6.1",
+            "target": "zip"
           }
         ],
         "edition": "2024"
@@ -11537,6 +11535,7 @@
     "smallvec 1.16.4",
     "socket2 0.6.5",
     "tar 0.4.46",
+    "tempfile 3.27.0",
     "thiserror 2.0.21",
     "tokenizers 0.23.2",
     "toktrie 1.9.1",
@@ -11544,9 +11543,7 @@
     "windows-sys 0.61.2",
     "zip 2.6.1"
   ],
-  "direct_dev_deps": [
-    "tempfile 3.27.0"
-  ],
+  "direct_dev_deps": [],
   "workspace_members": {
     "bazel-gen 0.1.0": "rust/tools/bazel-gen",
     "euhedral-inference-api-protocol 0.1.0": "rust/crates/api-protocol",
