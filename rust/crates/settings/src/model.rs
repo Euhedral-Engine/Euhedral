@@ -68,6 +68,8 @@ pub struct Settings {
     pub context: ContextSettings,
     /// The prompt prefix cache.
     pub prefix_cache: PrefixCacheSettings,
+    /// Whether the Flash server may share one prompt checkpoint within its trusted lifetime.
+    pub flash_prefix_single_tenant: bool,
     /// Whether the load drafts.
     pub speculation: SpeculationSettings,
     /// How sequences share passes.
@@ -91,6 +93,7 @@ impl Settings {
             server: ServerSettings::default(),
             context: ContextSettings::default(),
             prefix_cache: PrefixCacheSettings::default(),
+            flash_prefix_single_tenant: false,
             speculation: SpeculationSettings::default(),
             batching: BatchingSettings::default(),
             memory: MemorySettings::default(),

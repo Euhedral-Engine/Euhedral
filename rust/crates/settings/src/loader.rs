@@ -178,6 +178,13 @@ pub(crate) fn load_optional(
             problems.push(SettingsError::for_key(leaf.key, &source, detail));
         }
     }
+    if settings.flash_prefix_single_tenant && settings.prefix_cache.size.bytes() == 0 {
+        problems.push(SettingsError::for_key(
+            "prefix-cache.size",
+            &source,
+            "must be greater than 0 when prefix-cache.flash is single-tenant",
+        ));
+    }
     if problems.is_empty() {
         Ok(settings)
     } else {
@@ -548,6 +555,14 @@ fn leaves() -> Vec<Leaf> {
         }),
         fixed("speculation.mode", |s, t| {
             assign!(s.speculation.mode, speculation_mode(t))
+        }),
+        fixed("prefix-cache.flash", |s, t| {
+            s.flash_prefix_single_tenant = match t {
+                "off" => false,
+                "single-tenant" => true,
+                other => return Err(format!("must be off or single-tenant, got {other:?}")),
+            };
+            Ok(())
         }),
         fixed("prefix-cache.size", |s, t| assign!(s.prefix_cache.size, size(t, 0))),
         fixed("prefix-cache.checkpoint-tokens", |s, t| {

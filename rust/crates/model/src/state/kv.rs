@@ -518,6 +518,11 @@ impl KvCache {
             .flat_map(|layer| layer.pages.iter().map(|page| page.ptr()))
     }
 
+    /// The device address of the pair of planes of a resident page.
+    pub fn resident_page(&self, layer: usize, page: usize) -> Option<DevicePtr> {
+        self.store.layers.get(layer)?.pages.get(page).map(|page| page.ptr())
+    }
+
     /// Host pages the reserved rows reach (0 without host pages).
     pub fn reserved_host_pages(&self) -> u64 {
         self.host.as_ref().map_or(0, |host| {

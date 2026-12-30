@@ -357,6 +357,21 @@ impl SequenceState {
         &self.tracker
     }
 
+    /// The device address of the KV page pair reserved for a cache layer and page.
+    pub fn resident_kv_page(&self, layer: usize, page: usize) -> Option<DevicePtr> {
+        self.kv.resident_page(layer, page)
+    }
+
+    /// The valid raw QSA tail slot of a committed checkpoint.
+    pub fn committed_tail_slot(&self) -> u32 {
+        self.tracker.qsa.first().map_or(0, QsaState::committed_tail_slot)
+    }
+
+    /// Bytes between the key and value planes of a resident page.
+    pub fn kv_plane_bytes(&self) -> u64 {
+        self.kv.plane_page_bytes()
+    }
+
     /// Returns the sequence to position 0: zeroes the device state on `kernels` (the caller waits for the lane) and
     /// forgets the cache's rows. Refuses a chunk in flight.
     pub fn reset(&mut self, kernels: &mut dyn KernelOps, context: &[i32]) -> Result<(), FlashError> {

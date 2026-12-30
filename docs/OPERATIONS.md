@@ -27,8 +27,9 @@ See [Docker deployment](DEPLOYMENT.md) for both formats and the cutover checks.
 | `sampling.top-k` | 20 | Top-k for a request that sets none (the OpenAI APIs have no field for it); 0 keeps every token. |
 | `sampling.top-p` | 0.95 | Top-p for a request that sets none, above 0 and at most 1. |
 | `context.max-tokens` | 32768 | The longest prompt plus completion. The engine keeps device memory for that much KV cache and holds weights in pinned host memory when both do not fit. At most the model's 262144 positions. |
-| `prefix-cache.size` | 4GiB | Pinned host memory for the prefix cache ([PREFIX_CACHE.md](PREFIX_CACHE.md)); 0 turns it off. |
-| `prefix-cache.checkpoint-tokens` | 2048 | Prompt tokens between stored checkpoints, a multiple of 512. |
+| `prefix-cache.flash` | off | Set to `single-tenant` to share one prompt checkpoint within a Qwen4 MoE server. Use only when all users may share prompt history. |
+| `prefix-cache.size` | 4GiB | Pinned host memory for the dense prefix cache or the Flash device checkpoint cap. 0 disables the dense cache and conflicts with explicit Flash sharing. |
+| `prefix-cache.checkpoint-tokens` | 2048 | Prompt tokens between dense checkpoints, a multiple of 512. Flash uses the natural prefill width. |
 | `prefix-cache.copy-piece-bytes` | 16MiB | The most bytes one prefix-cache copy moves at a time. Only the Rust engine reads it. |
 | `context.kv-cache-format` | the artifact's (`nvfp4`) | The attention cache format: `nvfp4` (144 bytes per head row), `fp8` (272 bytes: H256-rotated E4M3 codes with a power-of-two scale per 16 values) or `bf16` (512 bytes, the keys and values as computed). `auto` is `nvfp4` for a quantized model. Flash-Next accepts `auto`, `nvfp4`, and `fp8`. The engine sizes the context's device memory by it ([ATTENTION_DECODE.md](kernels/ATTENTION_DECODE.md#cache-formats)). |
 | `speculation.mode` | `artifact` | `artifact` drafts with the drafter the artifact carries (DFlash2 when it holds one, else MTP); `mtp` and `dflash2` choose that drafter on an artifact that holds both, and the load is refused, naming the setting, the value and the file, when the artifact lacks the one chosen (with `mtp` the DFlash2 objects are not loaded); `none` loads no draft layer, draft head or draft state and never drafts. Only the Rust engine reads it (`quantize reference` and `quantize score` set `none`). |

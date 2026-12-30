@@ -1,0 +1,124 @@
+use super::*;
+use crate::generation::Mailbox;
+
+fn begin_scoped(rig: &mut Rig, server: &Arc<()>, cancel: CancelHandle) {
+    let request = request(rig, &[1, 2, 3], 0, &[]);
+    rig.owner
+        .begin_scoped(request, cancel, Some(Arc::clone(server)))
+        .unwrap();
+}
+
+fn pending(rig: &Rig) -> u64 {
+    rig.device.lock().unwrap().copy.as_ref().unwrap().0
+}
+
+fn copy_event(id: u64, confirmed: bool) -> TaggedRetirement {
+    TaggedRetirement::Checkpoint(CheckpointRetired {
+        id,
+        confirmed,
+        result: Ok(()),
+    })
+}
+
+fn retire_copy(rig: &mut Rig, event: TaggedRetirement) {
+    rig.retirements.offer(event).unwrap();
+    rig.owner.capture_turn_inputs();
+    rig.owner.turn();
+}
+
+fn count_cached(rig: &mut Rig) -> usize {
+    let finished = rig.owner.take_finished();
+    let [Finished::Outcome(_, outcome)] = finished.as_slice() else {
+        panic!("expected one request outcome")
+    };
+    outcome.cached_prompt_tokens
+}
+
+#[test]
+fn only_the_same_server_restores_a_confirmed_checkpoint_through_the_tagged_inbox() {
+    let mut rig = rig(2, 64);
+    rig.device.lock().unwrap().checkpoint = Some(Key::new(vec![0; 2].into()));
+    let server = Arc::new(());
+    let other_server = Arc::new(());
+    begin_scoped(&mut rig, &server, CancelHandle::default());
+    rig.retire(&[11]);
+    let captured = pending(&rig);
+    retire_copy(&mut rig, copy_event(captured, true));
+    assert_eq!(rig.begun().last().unwrap().tokens, [3]);
+    rig.retire(&[12]);
+    assert_eq!(count_cached(&mut rig), 0);
+
+    begin_scoped(&mut rig, &server, CancelHandle::default());
+    let restoring = pending(&rig);
+    let submitted = rig.submitted();
+    retire_copy(&mut rig, copy_event(captured, true));
+    assert_eq!(rig.submitted(), submitted);
+    assert_eq!(pending(&rig), restoring);
+    assert!(rig.owner.take_finished().is_empty());
+
+    retire_copy(&mut rig, copy_event(restoring, true));
+    let suffix = rig.begun().pop().unwrap();
+    assert_eq!(suffix.tokens, [3]);
+    assert!(!suffix.fresh);
+    rig.retire(&[12]);
+    assert_eq!(count_cached(&mut rig), 2);
+
+    begin_scoped(&mut rig, &other_server, CancelHandle::default());
+    assert_eq!(rig.begun().last().unwrap().tokens, [1, 2]);
+    assert!(rig.begun().last().unwrap().fresh);
+}
+
+#[test]
+fn stop_while_restoring_keeps_the_owner_until_confirmation_and_never_counts_cached_rows() {
+    let mut rig = rig(2, 64);
+    let scope = Arc::new(());
+    let mut key = Key::new(vec![1, 2].into());
+    key.publish(&scope);
+    rig.device.lock().unwrap().checkpoint = Some(key);
+    begin_scoped(&mut rig, &scope, CancelHandle::default());
+    let id = pending(&rig);
+    let offered = rig.retirements.clone();
+    let mailbox = Arc::new(Mailbox::new(rig.owner, rig.producer, Box::new(|_| true)));
+
+    let idle = mailbox.stopping().unwrap();
+    mailbox.drive();
+    assert!(idle.take().is_none());
+    assert!(rig.log.lock().unwrap().is_empty());
+    assert!(rig.device.lock().unwrap().begun.is_empty());
+
+    offered.offer(copy_event(id, true)).unwrap();
+    mailbox.drive();
+    assert!(idle.take().is_some());
+    assert_eq!(*rig.log.lock().unwrap(), ["finished Cancelled 0"]);
+    assert!(rig.device.lock().unwrap().begun.is_empty());
+}
+
+#[test]
+fn cancellation_before_capture_confirmation_leaves_the_next_request_cold() {
+    let mut rig = rig(2, 64);
+    rig.device.lock().unwrap().checkpoint = Some(Key::new(vec![0; 2].into()));
+    let scope = Arc::new(());
+    let cancel = CancelHandle::default();
+    begin_scoped(&mut rig, &scope, cancel.clone());
+    rig.retire(&[11]);
+    let id = pending(&rig);
+    cancel.cancel();
+    retire_copy(&mut rig, copy_event(id, true));
+    assert_eq!(count_cached(&mut rig), 0);
+    begin_scoped(&mut rig, &scope, CancelHandle::default());
+    assert_eq!(rig.begun().last().unwrap().tokens, [1, 2]);
+}
+
+#[test]
+fn unconfirmed_restore_finishes_without_publishing_a_cache_hit() {
+    let mut rig = rig(2, 64);
+    let scope = Arc::new(());
+    let mut key = Key::new(vec![1, 2].into());
+    key.publish(&scope);
+    rig.device.lock().unwrap().checkpoint = Some(key);
+    begin_scoped(&mut rig, &scope, CancelHandle::default());
+    let id = pending(&rig);
+    retire_copy(&mut rig, copy_event(id, false));
+    assert_eq!(count_cached(&mut rig), 0);
+    assert!(rig.begun().is_empty());
+}

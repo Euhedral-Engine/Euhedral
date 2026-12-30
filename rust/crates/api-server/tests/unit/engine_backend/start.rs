@@ -261,6 +261,7 @@ fn an_artifact_too_short_to_name_its_family_is_refused() {
 fn a_flash_engine_whose_runtime_is_gone_refuses_requests_and_reports_nothing() {
     let engine = FlashServing {
         runtime: Weak::new(),
+        prefix_scope: None,
         artifact: None,
         context_length: 8,
         vocabulary_size: 4,

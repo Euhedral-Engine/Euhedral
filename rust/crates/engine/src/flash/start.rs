@@ -96,6 +96,11 @@ fn check_prefill_chunk(batching: &BatchingSettings) -> Result<(), EngineError> {
 
 /// Validates the settings before opening the artifact and returns the stream count and resolved cache format.
 pub fn check_settings(settings: &Settings) -> Result<(usize, KvFormat), EngineError> {
+    if settings.flash_prefix_single_tenant && settings.prefix_cache.size.bytes() == 0 {
+        return Err(EngineError::Runtime(
+            "prefix-cache.size must be greater than 0 when prefix-cache.flash is single-tenant".into(),
+        ));
+    }
     if settings.qwen4_int8_output_head.is_some() && settings.speculation.mode != SpeculationMode::None {
         return Err(EngineError::Runtime(
             "model.qwen4-int8-output-head requires speculation.mode=none".into(),

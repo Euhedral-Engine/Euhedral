@@ -262,7 +262,7 @@ fn a_retirement_posted_after_the_turn_snapshot_observes_the_preceding_stop() {
                 }
                 assert!(
                     inbox
-                        .offer(TaggedRetirement(
+                        .offer(TaggedRetirement::Quantum(
                             id,
                             Retired {
                                 at: Instant::now(),

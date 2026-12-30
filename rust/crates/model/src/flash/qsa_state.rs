@@ -101,6 +101,11 @@ impl QsaState {
         self.max_tokens
     }
 
+    /// The raw tail slot of the committed state.
+    pub fn committed_tail_slot(&self) -> u32 {
+        self.live_tail
+    }
+
     /// Begins a chunk and returns the slot of the tail it reads (the other is the one it writes): the committed tail
     /// for a quantum's first chunk, the previous chunk's for a prompt's later ones.
     pub fn begin_chunk(&mut self) -> u32 {

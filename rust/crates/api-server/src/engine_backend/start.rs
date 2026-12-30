@@ -15,7 +15,7 @@ use euhedral_inference_api_protocol::output_grammar::{end_ids, token_bytes};
 use euhedral_inference_api_protocol::template::{CONTROL_TOKENS, check_template_source};
 use euhedral_inference_edrl::{ArtifactGuard, DETECT_BYTES};
 use euhedral_inference_engine::error::EngineError;
-use euhedral_inference_engine::flash::serve::FlashRuntime;
+use euhedral_inference_engine::flash::serve::{FlashRuntime, TrustedFlashPrefix};
 use euhedral_inference_engine::flash::start::{ModelFamily, family_name, family_of};
 use euhedral_inference_engine::flash::startup::{FlashModel, FlashReady, start as start_flash};
 use euhedral_inference_engine::generation::{
@@ -156,6 +156,7 @@ impl Engine for RuntimeEngine {
 /// handle. One sequence, no drafter.
 struct FlashServing {
     runtime: Weak<FlashRuntime>,
+    prefix_scope: Option<TrustedFlashPrefix>,
     artifact: Option<String>,
     context_length: usize,
     vocabulary_size: usize,
@@ -164,7 +165,10 @@ struct FlashServing {
 impl Engine for FlashServing {
     fn generate(&self, request: EngineRequest, cancel: CancelHandle) -> Result<(), AdmissionError> {
         match self.runtime.upgrade() {
-            Some(runtime) => runtime.generate(request, cancel),
+            Some(runtime) => match &self.prefix_scope {
+                Some(scope) => runtime.generate_with_prefix(request, cancel, scope),
+                None => runtime.generate(request, cancel),
+            },
             None => Err(AdmissionError::Engine("the engine is closed".to_owned())),
         }
     }
@@ -201,7 +205,7 @@ impl Engine for FlashServing {
             host_backed_weight_bytes: runtime.host_backed_weight_bytes(),
             pinned_pool_bytes: pool.held_bytes,
             pinned_pool_overflows: pool.overflows,
-            prefix_cache: None,
+            prefix_cache: runtime.prefix_cache_stats().map(prefix_report),
         }
     }
 }
@@ -475,6 +479,11 @@ pub fn begin_start_with_images(
     }
     let (artifact_guard, mut file) = open_start_artifact(&settings.model.artifact)?;
     let family = family_at(&mut file, &settings.model.artifact)?;
+    if settings.flash_prefix_single_tenant && family != ModelFamily::Qwen4MoeV3 {
+        return Err(StartError::Setup(
+            "prefix-cache.flash=single-tenant requires a Qwen4 MoE artifact".into(),
+        ));
+    }
     if settings.qwen4_int8_output_head.is_some() && family != ModelFamily::Qwen4MoeV3 {
         return Err(StartError::Setup(
             "the INT8 output head requires the supported Qwen4 artifact".into(),
@@ -653,6 +662,7 @@ impl EngineStarting {
         }
         let engine = Arc::new(FlashServing {
             runtime: Arc::downgrade(&runtime),
+            prefix_scope: runtime.trusted_prefix_scope(),
             artifact: self.artifact_name(),
             context_length: runtime.context_tokens(),
             vocabulary_size: runtime.vocabulary_size(),
