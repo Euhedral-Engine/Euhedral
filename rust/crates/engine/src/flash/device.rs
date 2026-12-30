@@ -44,7 +44,7 @@ use super::replay::{Layers, Recordings};
 use super::startup::FlashModel;
 use super::step::{Buckets, FlashStep};
 use crate::frames::{Kind, transition};
-use crate::generation::{Address, CancelHandle};
+use crate::generation::{Address, CancelHandle, Turn};
 use crate::runtime::Core;
 use crate::stages::sampling::{RowReadback, Selection};
 use crate::stages::{Outcome, conclude};
@@ -193,6 +193,11 @@ impl Debug for VerificationSeat {
 struct Lookahead {
     allowance: Arc<Allowance>,
     gather: Arc<PreparedSource>,
+    chain: Option<PrefillChain>,
+}
+
+#[derive(Default)]
+struct PrefillChain {
     epoch: Arc<()>,
     next: Option<Arc<LookaheadSlot>>,
 }
@@ -237,7 +242,7 @@ impl LookaheadSlot {
     }
 }
 
-impl Lookahead {
+impl PrefillChain {
     fn clear(&mut self) {
         if let Some(slot) = self.next.take() {
             slot.close();
@@ -245,56 +250,87 @@ impl Lookahead {
         self.epoch = Arc::new(());
     }
 
-    fn arm(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the current span, successor and synchronous launch boundary"
+    )]
+    fn begin(
         &mut self,
-        publication: &Publication,
-        accepted: AcceptedStart,
+        step: &Step,
+        position: u32,
         cancel: &CancelHandle,
-        start: u32,
-        tokens: &[u32],
-    ) {
-        let slot = Arc::new(LookaheadSlot::new(start));
-        if let Some(previous) = self.next.replace(Arc::clone(&slot)) {
-            previous.close();
+        next: Option<(u32, &[u32])>,
+        buckets: Buckets,
+        start: impl FnOnce(PrefillInput<'_>) -> Result<Option<AcceptedStart>, String>,
+        prepare: impl FnOnce([i32; 2], &Arc<LookaheadSlot>, Arc<()>, u32, &[u32]) + Send + 'static,
+    ) -> Result<(), StartError> {
+        let supported = |rows: usize| {
+            supports_rows(rows)
+                && buckets
+                    .uses_bank(rows as u32, step.prefill, false)
+                    .is_ok_and(|uses| uses)
+        };
+        let current_supported = supported(step.tokens.len());
+        let next = next.filter(|(_, tokens)| current_supported && supported(tokens.len()));
+        if step.fresh {
+            self.clear();
         }
-        let gather = Arc::clone(&self.gather);
-        let allowance = Arc::clone(&self.allowance);
-        let epoch = Arc::clone(&self.epoch);
-        let request = cancel.clone();
-        let tokens: Box<[u32]> = tokens.into();
-        publication.arm(
-            accepted,
-            cancel.clone(),
-            Box::new(move |context| {
-                if slot.offer.is_abandoned() {
-                    return;
-                }
-                if let Some(offer) = gather.prepare(
-                    &allowance,
-                    SuccessorSpan {
-                        context,
-                        start,
-                        tokens: &tokens,
-                    },
-                    GatherLifetime {
-                        epoch,
-                        request_cancel: &request,
-                        cancel: slot.cancel.clone(),
-                        publication: Arc::new(Publication::default()),
-                    },
-                ) {
-                    if request.is_cancelled() {
-                        offer.cancel();
+        let mut offer = self.next.take().and_then(|slot| slot.consume(position));
+        if !current_supported {
+            if let Some(offer) = offer.take() {
+                offer.cancel();
+            }
+            return start(PrefillInput::Ordinary).map(|_| ()).map_err(StartError::Refused);
+        }
+        let publication = offer
+            .as_ref()
+            .and_then(PreparedOffer::publication)
+            .or_else(|| next.map(|_| Arc::new(Publication::default())));
+        let accepted = if let Some(offer) = &mut offer {
+            offer.predecessor_committed();
+            match start(PrefillInput::Prepared(offer, &self.epoch)) {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    offer.cancel();
+                    return Err(if cancel.is_cancelled() {
+                        StartError::Cancelled
                     } else {
-                        slot.publish(offer);
-                    }
+                        error.into()
+                    });
                 }
-            }),
-        );
+            }
+        } else if let Some(publication) = &publication {
+            start(PrefillInput::Publishing(Arc::clone(publication)))?
+        } else {
+            return start(PrefillInput::Ordinary).map(|_| ()).map_err(StartError::Refused);
+        };
+        drop(offer);
+        if let (Some((start, tokens)), Some(publication), Some(accepted)) = (next, publication, accepted) {
+            let slot = Arc::new(LookaheadSlot::new(start));
+            self.next = Some(Arc::clone(&slot));
+            let epoch = Arc::clone(&self.epoch);
+            let tokens: Box<[u32]> = tokens.into();
+            publication.arm(
+                accepted,
+                cancel.clone(),
+                Box::new(move |context| {
+                    if !slot.offer.is_abandoned() {
+                        prepare(context, &slot, epoch, start, &tokens);
+                    }
+                }),
+            );
+        }
+        Ok(())
     }
 }
 
-impl Drop for Lookahead {
+enum PrefillInput<'a> {
+    Ordinary,
+    Prepared(&'a mut PreparedOffer, &'a Arc<()>),
+    Publishing(Arc<Publication>),
+}
+
+impl Drop for PrefillChain {
     fn drop(&mut self) {
         if let Some(slot) = self.next.take() {
             slot.close();
@@ -451,10 +487,7 @@ impl DeviceStepper {
         let seat = core.graph_seat();
         let retiring = Arc::clone(address);
         let mut step = FlashStep::new(config, buckets, &seat, LaneId(0), &stages, move |quantum, outcome| {
-            let event = retired(&quantum, &outcome);
-            after_release(quantum, event, |event| {
-                retiring.post_from_frame(Message::Retired(event));
-            });
+            post_retirement(&retiring, quantum, |quantum| retired(quantum, &outcome));
         })
         .map_err(refuse("the step"))?;
         let mut recordings = None;
@@ -470,10 +503,7 @@ impl DeviceStepper {
             };
             let retiring = Arc::clone(address);
             step.install_static_route(config, &seat, LaneId(0), &source, move |quantum, outcome| {
-                let event = retired(&quantum, &outcome);
-                after_release(quantum, event, |event| {
-                    retiring.post_from_frame(Message::Retired(event));
-                });
+                post_retirement(&retiring, quantum, |quantum| retired(quantum, &outcome));
             })
             .map_err(refuse("the device routing graph"))?;
         }
@@ -535,8 +565,7 @@ impl DeviceStepper {
                     stages.prepared_ple().map(|gather| Lookahead {
                         allowance: Arc::clone(allowance),
                         gather: Arc::new(gather),
-                        epoch: Arc::new(()),
-                        next: None,
+                        chain: Some(PrefillChain::default()),
                     })
                 }),
             verifier,
@@ -554,9 +583,6 @@ impl DeviceStepper {
         self.attention_layers
     }
 
-    /// Builds the quantum of `step` for the request `cancel` ends, and starts it. The owner lane's one submission
-    /// reserves the cache rows (after zeroing the state of a request's first chunk), uploads the input record and
-    /// frees the buffers the caches let go of.
     /// Takes a host-prepared gather only at the ordinary begin boundary after commit.
     pub(super) fn begin_with_prepared(
         &mut self,
@@ -577,6 +603,9 @@ impl DeviceStepper {
         Ok(accepted)
     }
 
+    /// Builds the quantum of `step` for the request `cancel` ends, and starts it. The owner lane's one submission
+    /// reserves the cache rows (after zeroing the state of a request's first chunk), uploads the input record and
+    /// frees the buffers the caches let go of.
     fn launch(
         &mut self,
         step: &Step,
@@ -1012,6 +1041,18 @@ fn route_failure(read: impl Fn(usize) -> u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Releases the graph's quantum before posting retirement, which may run the owner inline.
+pub(super) fn post_retirement<O: Turn<Message = Message>, Q>(
+    address: &Address<O>,
+    quantum: Q,
+    event: impl FnOnce(&Q) -> Retired,
+) {
+    let event = event(&quantum);
+    after_release(quantum, event, |event| {
+        address.post_from_frame(Message::Retired(event));
+    });
+}
+
 /// What a quantum's retirement tells the owner: the context after its rows, or why it did not complete.
 fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Retired {
     let result = match conclude(outcome, false) {
@@ -1108,60 +1149,56 @@ impl Stepper for DeviceStepper {
         cancel: &CancelHandle,
         next: Option<(u32, &[u32])>,
     ) -> Result<(), StartError> {
-        let Some(lookahead) = self.lookahead.as_mut() else {
+        let Some(lookahead) = &mut self.lookahead else {
             return self.begin(step, cancel).map_err(StartError::Refused);
         };
-        let supported = |rows: usize| {
-            supports_rows(rows)
-                && self
-                    .buckets
-                    .uses_bank(rows as u32, step.prefill, false)
-                    .is_ok_and(|uses| uses)
+        let Some(mut chain) = lookahead.chain.take() else {
+            return Err(StartError::Refused("a prefill chain is already starting".into()));
         };
-        let current_supported = supported(step.tokens.len());
-        let next = next.filter(|(_, tokens)| current_supported && supported(tokens.len()));
-        if step.fresh {
-            lookahead.clear();
-        }
         let position = if step.fresh { 0 } else { self.state.tracker().position() };
-        let mut offer = lookahead.next.take().and_then(|slot| slot.consume(position));
-        let epoch = Arc::clone(&lookahead.epoch);
-        if !current_supported {
-            if let Some(offer) = offer.take() {
-                offer.cancel();
-            }
-            return self.begin(step, cancel).map_err(StartError::Refused);
-        }
-        let publication = offer
-            .as_ref()
-            .and_then(PreparedOffer::publication)
-            .or_else(|| next.map(|_| Arc::new(Publication::default())));
-        let accepted = if let Some(offer) = &mut offer {
-            offer.predecessor_committed();
-            match self.begin_with_prepared(step, cancel, offer, &epoch) {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    offer.cancel();
-                    return Err(if cancel.is_cancelled() {
-                        StartError::Cancelled
-                    } else {
-                        error.into()
-                    });
+        let buckets = self.buckets;
+        let gather = Arc::clone(&lookahead.gather);
+        let allowance = Arc::clone(&lookahead.allowance);
+        let request = cancel.clone();
+        let result = chain.begin(
+            step,
+            position,
+            cancel,
+            next,
+            buckets,
+            |input| match input {
+                PrefillInput::Ordinary => self.begin(step, cancel).map(|()| None),
+                PrefillInput::Prepared(offer, epoch) => self.begin_with_prepared(step, cancel, offer, epoch).map(Some),
+                PrefillInput::Publishing(publication) => {
+                    self.check_begin(step)?;
+                    let (_, accepted) = self.launch(step, cancel, None, None, Some(publication))?;
+                    self.needs_reset = false;
+                    Ok(Some(accepted))
                 }
-            }
-        } else if let Some(publication) = &publication {
-            self.check_begin(step)?;
-            let (_, accepted) = self.launch(step, cancel, None, None, Some(Arc::clone(publication)))?;
-            self.needs_reset = false;
-            accepted
-        } else {
-            return self.begin(step, cancel).map_err(StartError::Refused);
-        };
-        drop(offer);
-        if let (Some((start, tokens)), Some(publication), Some(lookahead)) = (next, publication, &mut self.lookahead) {
-            lookahead.arm(&publication, accepted, cancel, start, tokens);
+            },
+            move |context, slot, epoch, start, tokens| {
+                if let Some(offer) = gather.prepare(
+                    &allowance,
+                    SuccessorSpan { context, start, tokens },
+                    GatherLifetime {
+                        epoch,
+                        request_cancel: &request,
+                        cancel: slot.cancel.clone(),
+                        publication: Arc::new(Publication::default()),
+                    },
+                ) {
+                    if request.is_cancelled() {
+                        offer.cancel();
+                    } else {
+                        slot.publish(offer);
+                    }
+                }
+            },
+        );
+        if let Some(lookahead) = &mut self.lookahead {
+            lookahead.chain = Some(chain);
         }
-        Ok(())
+        result
     }
 
     fn selected(&self) -> Option<u32> {
@@ -1190,8 +1227,8 @@ impl Stepper for DeviceStepper {
     }
 
     fn finish_request(&mut self) {
-        if let Some(lookahead) = &mut self.lookahead {
-            lookahead.clear();
+        if let Some(chain) = self.lookahead.as_mut().and_then(|lookahead| lookahead.chain.as_mut()) {
+            chain.clear();
         }
     }
 
@@ -1208,8 +1245,8 @@ impl Stepper for DeviceStepper {
     }
 
     fn discard(&mut self) {
-        if let Some(lookahead) = &mut self.lookahead {
-            lookahead.clear();
+        if let Some(chain) = self.lookahead.as_mut().and_then(|lookahead| lookahead.chain.as_mut()) {
+            chain.clear();
         }
         if self.failed_preparation.is_some() || self.failed_repair.is_some() {
             return;

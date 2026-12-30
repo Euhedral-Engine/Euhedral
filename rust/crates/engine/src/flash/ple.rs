@@ -51,29 +51,32 @@ struct Hashed {
 
 /// One part of the gather: the pinned records of its rows. The rows are those of [`part_range`].
 #[derive(Debug)]
-enum GatheredPart {
+pub struct GatheredPart(GatheredLoan);
+
+#[derive(Debug)]
+enum GatheredLoan {
     Ordinary(PooledPinned),
     Prepared(prepared::Loan),
 }
 
 impl GatheredPart {
     fn loan(&self) -> &PooledPinned {
-        match self {
-            Self::Ordinary(loan) => loan,
-            Self::Prepared(loan) => loan.pinned(),
+        match &self.0 {
+            GatheredLoan::Ordinary(loan) => loan,
+            GatheredLoan::Prepared(loan) => loan.pinned(),
         }
     }
 }
 
 impl From<PooledPinned> for GatheredPart {
     fn from(loan: PooledPinned) -> Self {
-        Self::Ordinary(loan)
+        Self(GatheredLoan::Ordinary(loan))
     }
 }
 
 impl From<prepared::Loan> for GatheredPart {
     fn from(loan: prepared::Loan) -> Self {
-        Self::Prepared(loan)
+        Self(GatheredLoan::Prepared(loan))
     }
 }
 
@@ -366,7 +369,7 @@ impl PleGatherStage {
                 slot.copy_from_slice(&records);
                 published
                     .parts
-                    .publish(part, GatheredPart::Ordinary(loan))
+                    .publish(part, GatheredPart::from(loan))
                     .map_err(|(why, _)| fatal(format!("part {part} of the gather: {why:?}")))
             });
             finish_part(published, part, result, end);

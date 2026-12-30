@@ -1,5 +1,8 @@
 use super::*;
-use crate::flash::{ple::PleRows, release_handoff::after_release};
+use crate::flash::{
+    device::post_retirement,
+    ple::{NgramIds, PleIdsStage, PleRows},
+};
 use crate::generation::{Address, Mailbox};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -16,7 +19,9 @@ fn inline_owner_hand_on_follows_ple_row_release_for_retirement_and_cancel() {
         if canceled {
             cancel.cancel();
         }
-        let rows = Arc::new(PleRows::new(vec![0, 0].into()));
+        let ids = NgramIds::new(3, 1, &[3, 5, 7], &[100, 100], &[0, 100], -1).unwrap();
+        let rows = Arc::new(PleRows::new(ids.fresh_context()));
+        PleIdsStage::new(Arc::new(ids)).hash(&rows, &[1, 2], 2).unwrap();
         let prior = Arc::downgrade(&rows);
         let seen = Arc::new(AtomicUsize::new(0));
         let inline = Arc::clone(&seen);
@@ -35,19 +40,16 @@ fn inline_owner_hand_on_follows_ple_row_release_for_retirement_and_cancel() {
         ));
         let address = Address::new();
         address.set(&mailbox);
-        after_release(
-            rows,
-            Retired {
-                result: Ok(vec![1, 2].into()),
-                at: Instant::now(),
-            },
-            |event| {
-                address.post_from_frame(Message::Retired(event));
-            },
-        );
+        post_retirement(&address, rows, |rows| Retired {
+            result: Ok(rows.next_context().unwrap().into()),
+            at: Instant::now(),
+        });
         assert!(seen.load(Ordering::Relaxed) > 0);
         let device = rig.device.lock().unwrap();
         assert_eq!(device.begun.len(), if canceled { 1 } else { 2 });
         assert_eq!(device.discarded, usize::from(canceled));
+        if !canceled {
+            assert_eq!(device.committed, [vec![1, 2]]);
+        }
     }
 }

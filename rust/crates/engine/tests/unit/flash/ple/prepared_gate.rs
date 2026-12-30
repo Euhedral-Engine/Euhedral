@@ -1,3 +1,5 @@
+use std::sync::Weak;
+
 use super::*;
 use crate::flash::release_handoff::after_release;
 #[cfg(target_os = "linux")]
@@ -30,6 +32,28 @@ pub(in crate::flash) fn offer_with_cancel(cancel: CancelHandle) -> PreparedOffer
     let mut item = offer(&Arc::new(()));
     item.cancel = cancel;
     item
+}
+
+pub(in crate::flash) fn publish_completed(publication: &Publication, context: [i32; 2]) {
+    for part in 0..PARTS {
+        publication.part_published(part, Some(context));
+    }
+}
+
+pub(in crate::flash) fn successor_offer(
+    span: SuccessorSpan<'_>,
+    epoch: Arc<()>,
+    cancel: CancelHandle,
+) -> (PreparedOffer, Weak<PleRows>) {
+    let mut item = offer(&epoch);
+    item.start = span.start;
+    item.tokens = span.tokens.into();
+    item.cancel = cancel;
+    let rows = Arc::get_mut(&mut item.rows).unwrap();
+    rows.context = span.context.into();
+    rows.publication.set(Arc::new(Publication::default())).unwrap();
+    let lease = Arc::downgrade(&item.rows);
+    (item, lease)
 }
 
 #[test]
