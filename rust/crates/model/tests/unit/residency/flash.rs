@@ -796,15 +796,19 @@ fn the_ngram_tables_are_staged_only_when_every_expert_is_resident_in_ram_and_the
 #[test]
 fn fp8_reserves_whole_pages_at_the_fp8_row_width() {
     let config = config();
-    let context = 257;
-    let mut inputs = inputs(8 * GIB, context);
-    inputs.kv_format = KvFormat::Fp8;
-    let plan = plan(&immovable(), &memory(700), inputs).unwrap();
-    assert_eq!(plan.kv_format, KvFormat::Fp8);
-    assert_eq!(
-        plan.device.kv,
-        2 * 256 * 2 * 272 * config.kv_heads * config.sparse_attention_layers
-    );
+    for (context, pages, table_slots) in [(256, 1, 1), (257, 2, 1 + 2), (512, 2, 1 + 2), (513, 3, 1 + 2 + 4)] {
+        let mut inputs = inputs(8 * GIB, context);
+        inputs.kv_format = KvFormat::Fp8;
+        let plan = plan(&immovable(), &memory(700), inputs).unwrap();
+        assert_eq!(plan.kv_format, KvFormat::Fp8);
+
+        // Physical pages keep all 256 rows, including the tail. Each row holds 256 FP8 codes and 16 scale bytes.
+        let payload = pages * 256 * 2 * (256 + 16) * config.kv_heads;
+        // The current and previous table generations can coexist, with one 64-bit address per plane per slot.
+        let tables = table_slots * 2 * 8;
+        assert_eq!(plan.device.kv, (payload + tables) * config.sparse_attention_layers);
+        assert_eq!(plan.device.staging_ring, 0);
+    }
 }
 
 #[test]
