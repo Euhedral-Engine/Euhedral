@@ -441,7 +441,8 @@ mod retirement {
     use euhedral_gpu::cuda::CudaQueue;
     use euhedral_gpu::{Lane, LaneStream};
     use euhedral_graph::{
-        LaneId, Marker, QuantumOutcome, Stage, StageCx, StageError, StageGraph, StageId, Submitted, Timeline,
+        ControlError, FailureDomain, LaneControl, LaneId, LanePool, Marker, QuantumOutcome, QueueId, RetireSlot, Stage,
+        StageCx, StageError, StageGraph, StageId, Submitted, Timeline,
     };
     use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, PinnedBuffer, SubmitMode};
     use euhedral_inference_edrl::tiny_flash::tiny_config;
@@ -541,6 +542,57 @@ mod retirement {
                 forget(Arc::clone(&self.record));
                 forget(Arc::clone(&self.output));
             }
+        }
+    }
+
+    #[derive(Debug)]
+    struct ObservedHome {
+        lane: Arc<CudaQueue>,
+        awaited: Handoff<Marker>,
+        armed: Handoff<()>,
+    }
+
+    impl Timeline for ObservedHome {
+        fn id(&self) -> QueueId {
+            self.lane.id()
+        }
+
+        fn completed(&self) -> u64 {
+            self.lane.completed()
+        }
+
+        fn issued(&self) -> u64 {
+            self.lane.issued()
+        }
+
+        fn name(&self) -> &str {
+            self.lane.name()
+        }
+
+        fn control(&self) -> Option<&dyn LaneControl> {
+            Some(self)
+        }
+
+        fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
+            self.lane.failure_domain()
+        }
+    }
+
+    impl LaneControl for ObservedHome {
+        fn await_marker(&self, marker: Marker) -> Result<(), ControlError> {
+            LaneControl::await_marker(&*self.lane, marker)?;
+            self.awaited.send(marker);
+            Ok(())
+        }
+
+        fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError> {
+            LaneControl::notify_retired(&*self.lane, slot)?;
+            self.armed.send(());
+            Ok(())
+        }
+
+        fn confirm_retired(&self, status: i32) -> Option<ControlError> {
+            LaneControl::confirm_retired(&*self.lane, status)
         }
     }
 
@@ -740,6 +792,7 @@ mod retirement {
         let record = Arc::new(empty(&typed.library, RECORD.len()));
         let output = Arc::new(empty(&typed.library, RECORD.len()));
         typed::upload_to(&typed.table, typed.lane(HOME.0), &record, 0, &RECORD);
+        typed::upload_to(&typed.table, typed.lane(HOME.0), &output, 0, &[0xa1; RECORD.len()]);
 
         let plan = Arc::new(BlockPlan::new(layout.max_active()));
         let mut routing = Routing::new(layout);
@@ -773,15 +826,23 @@ mod retirement {
                 }
             })
             .collect();
+        let home = Arc::new(ObservedHome {
+            lane: Arc::clone(typed.lane(HOME.0)),
+            awaited: Handoff::empty(),
+            armed: Handoff::empty(),
+        });
+        let mut runtime = typed.runtime();
+        runtime.lanes = Arc::new(LanePool::new(vec![home.clone(), expert.clone()]).unwrap());
         let graph = StageGraph::new(
             graph_plan.spec_on(HOME, &[EXPERT]).unwrap(),
             stages,
-            typed.runtime(),
+            runtime,
             host.lattice(),
             NonZeroUsize::MIN,
             {
                 let retired = Arc::clone(&retired);
-                move |_, outcome| retired.send(outcome)
+                let dropped = Arc::clone(&dropped);
+                move |_, outcome| retired.send((outcome, dropped.is_set()))
             },
         )
         .unwrap();
@@ -798,7 +859,7 @@ mod retirement {
                 .start(
                     Quantum {
                         lanes: typed.table.clone(),
-                        plan,
+                        plan: Arc::clone(&plan),
                         failed: Unmarked::new(2),
                         cancel: Arc::new(AtomicBool::new(false)),
                         record: record.ptr(),
@@ -823,13 +884,30 @@ mod retirement {
         let notify = Arc::clone(&drained);
         assert!(graph.on_complete(Box::new(move || notify.send(()))).is_ok());
         graph.complete_gracefully();
+        home.armed.wait(GUARD).expect("home never armed quantum retirement");
+        let expected = Marker::new(expert.id(), EXPERT, marker);
         if await_expert {
+            assert_eq!(
+                home.awaited.take(),
+                Some(expected),
+                "home discarded the failed expert marker"
+            );
             assert!(
                 !dropped.is_set() && !drained.is_set(),
                 "the graph returned the slot or drained while the expert lane was gated"
             );
             gate.open();
+        } else {
+            assert!(
+                !home.awaited.is_set(),
+                "the control unexpectedly joined the expert lane"
+            );
         }
+        let (outcome, released_at_retirement) = retired.wait(GUARD).expect("the failed quantum never retired");
+        assert!(
+            released_at_retirement,
+            "the lease was still held in the retirement callback"
+        );
         let (read_marker, completed) = dropped.wait(GUARD).expect("retirement never returned the slot lease");
         assert_eq!(read_marker, marker);
         assert_eq!(
@@ -838,7 +916,7 @@ mod retirement {
             "lease release relative to the actual queued reader"
         );
         assert_eq!(
-            retired.wait(GUARD).expect("the failed quantum never retired"),
+            outcome,
             QuantumOutcome::Failed {
                 stage: stage_id,
                 error: StageError::Fatal(FAILED.to_owned())
@@ -851,6 +929,7 @@ mod retirement {
         drop(gate);
         assert_eq!(typed.download(output.ptr(), RECORD.len()), RECORD);
         host.close();
+        drop(plan);
     }
 
     #[test]
@@ -866,3 +945,6 @@ mod retirement {
         retiring_expert_keeps_its_slot_until_the_reader_stops(&typed, false);
     }
 }
+
+#[path = "../../unit/flash/step_moe_ownership.rs"]
+mod step_moe_ownership;
