@@ -56,7 +56,12 @@ pub fn read_artifact_section(path: &Path) -> Result<TokenizerSection, ArtifactTo
     read_artifact_section_from(&mut file)
 }
 
-/// Reads a tokenizer from an already opened artifact, regardless of the file's current cursor.
+/// Reads a tokenizer section from an already opened artifact, regardless of the file's current cursor.
+/// Call on a thread that may wait, before the engine starts.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "blocking I/O at startup: the tokenizer section is read once, before the engine starts"
+)]
 pub fn read_artifact_section_from(file: &mut File) -> Result<TokenizerSection, ArtifactTokenizerError> {
     let length = file
         .metadata()
