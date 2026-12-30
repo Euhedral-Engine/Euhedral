@@ -267,7 +267,7 @@ Absent when the cache is off ([PREFIX_CACHE.md](PREFIX_CACHE.md)).
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `euhedral_engine_info{model,artifact,speculative_depth}` | gauge | 1; the served model ID, the artifact (`q3`, `q3-compressed`, `nvfp4`, `nvfp4-compressed`) and its draft depth |
+| `euhedral_engine_info{artifact,family,model,speculation,speculative_depth}` | gauge | 1. `artifact` is the artifact file name or `unknown`, and `model` is the served model ID. `family` is `dense`, `flash-next`, `qwen4-moe`, or `unknown`. `speculation` is `none`, `mtp`, or `dflash2`. `speculative_depth` is the number of drafted tokens per verification, or `0` when drafting is disabled. |
 | `euhedral_engine_context_tokens` | gauge | Longest prompt plus completion |
 | `euhedral_engine_workers` | gauge | Worker CPUs |
 | `euhedral_engine_device_allocated_bytes` | gauge | Device memory the engine allocated: weights, KV cache, sequence state, workspaces |
