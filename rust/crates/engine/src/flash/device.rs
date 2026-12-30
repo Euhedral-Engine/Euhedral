@@ -1406,13 +1406,12 @@ impl Stepper for DeviceStepper {
         };
         let slot = &mut copies.slot;
         let rows = slot.geometry.rows;
-        if prompt.len() <= rows as usize {
+        if prompt.len() != rows as usize {
             if restore {
                 slot.counters.skipped.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(None);
         }
-        let prompt = &prompt[..rows as usize];
         let same = slot.key.matches(scope, prompt);
         if restore {
             slot.counters.lookups.fetch_add(1, Ordering::Relaxed);
@@ -1538,6 +1537,7 @@ impl Stepper for DeviceStepper {
         let elapsed = copy.began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         if copy.restore {
             let rows = self.state.commit(&slot.context).map_err(|error| error.to_string())?;
+            self.needs_reset = false;
             slot.counters.hits.fetch_add(1, Ordering::Relaxed);
             slot.counters.restore_nanos.fetch_add(elapsed, Ordering::Relaxed);
             slot.counters

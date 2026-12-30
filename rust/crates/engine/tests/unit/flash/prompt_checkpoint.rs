@@ -173,3 +173,34 @@ fn a_confirmed_failed_restore_restarts_at_the_first_prompt_token() {
     rig.retire(&[12]);
     assert_eq!(count_cached(&mut rig), 0);
 }
+
+#[test]
+fn a_prompt_with_an_earlier_first_chunk_prefills_from_zero() {
+    let rows = 7936;
+    let mut rig = rig(rows, 8192);
+    let scope = Arc::new(());
+    {
+        let mut device = rig.device.lock().unwrap();
+        device.checkpoint_rows = Some(rows as usize);
+        device.checkpoint = Some(Key::new(vec![0; rows as usize].into()));
+    }
+    let seed = request(&rig, &vec![1; 7953], 0, &[]);
+    rig.owner
+        .begin_scoped(seed, CancelHandle::default(), Some(Arc::clone(&scope)))
+        .unwrap();
+    assert_eq!(rig.begun().last().unwrap().tokens.len(), rows as usize);
+    rig.retire(&[11]);
+    let captured = pending(&rig);
+    retire_copy(&mut rig, copy_event(captured, true));
+    rig.retire(&[12]);
+    assert_eq!(count_cached(&mut rig), 0);
+
+    let shorter = request(&rig, &vec![1; 7937], 0, &[]);
+    rig.owner
+        .begin_scoped(shorter, CancelHandle::default(), Some(scope))
+        .unwrap();
+    assert!(rig.device.lock().unwrap().copy.is_none());
+    let first = rig.begun().pop().unwrap();
+    assert_eq!(first.tokens.len(), 7680);
+    assert!(first.fresh);
+}

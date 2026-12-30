@@ -392,10 +392,13 @@ impl<S: Stepper> FlashOwner<S> {
     fn start_checkpoint(&mut self, restore: bool) -> bool {
         let Some(run) = self.run.as_mut() else { return false };
         let Some(scope) = run.scope.as_ref() else { return false };
-        if run.cancel.is_cancelled() || run.chunks.len() < 2 {
+        let Some(chunk) = run.chunks.first().filter(|chunk| !chunk.scores) else {
+            return false;
+        };
+        if run.cancel.is_cancelled() {
             return false;
         }
-        match self.stepper.checkpoint(scope, &run.prompt, restore) {
+        match self.stepper.checkpoint(scope, &run.prompt[..chunk.rows], restore) {
             Ok(copy) => {
                 run.copy = copy;
                 copy.is_some()
@@ -419,12 +422,13 @@ impl<S: Stepper> FlashOwner<S> {
             return self.end(reason);
         }
         match result {
-            Ok(restored) if restored > 0 => {
+            Ok(0) => {}
+            Ok(restored) if run.chunks.first().is_some_and(|chunk| chunk.rows == restored as usize) => {
                 run.cached_prompt_tokens = restored;
                 run.position = restored;
                 run.done = 1;
             }
-            Ok(_) => {}
+            Ok(restored) => self.fail(format!("Flash prompt checkpoint ended at an unexpected row {restored}")),
             Err(error) => self.fail(error),
         }
     }

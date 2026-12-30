@@ -40,6 +40,7 @@ struct Device {
     /// The BF16 row the host reads: the token with the largest logit.
     row: Option<Vec<u8>>,
     checkpoint: Option<Key>,
+    checkpoint_rows: Option<usize>,
     copy: Option<(u64, bool, Arc<()>)>,
 }
 
@@ -116,11 +117,11 @@ impl Stepper for Fake {
 
     fn checkpoint(&mut self, scope: &Arc<()>, prompt: &[u32], restore: bool) -> Result<Option<u64>, String> {
         let mut device = self.device.lock().unwrap();
+        let rows = device.checkpoint_rows.unwrap_or(2);
         let Some(key) = &mut device.checkpoint else {
             return Ok(None);
         };
-        let prompt = &prompt[..2];
-        if restore != key.matches(scope, prompt) {
+        if prompt.len() != rows || restore != key.matches(scope, prompt) {
             return Ok(None);
         }
         if !restore {
@@ -142,7 +143,7 @@ impl Stepper for Fake {
             return Ok(0);
         }
         if restore {
-            return Ok(2);
+            return Ok(device.checkpoint_rows.unwrap_or(2) as u32);
         }
         device.checkpoint.as_mut().unwrap().publish(&scope);
         Ok(0)
