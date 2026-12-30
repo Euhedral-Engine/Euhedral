@@ -548,10 +548,17 @@ fn the_dense_public_entry_refuses_a_qwen4_companion_before_loading_cuda() {
 fn a_flash_start_with_a_companion_requests_the_compact_source_catalog() {
     let mut settings = host_settings();
     settings.qwen4_compact_expert_bank = Some("experts.bank".into());
-    let result = build_flash_with(&settings, Path::new("unused"), None, |_, _, _, _, images, modules| {
-        assert!(images.is_none());
-        assert!(matches!(modules, ModuleSet::FlashCompact));
-        Err(EngineError::Runtime("build observed".into()))
-    });
+    let result = build_flash_with(
+        &settings,
+        Path::new("unused"),
+        None,
+        None,
+        |_, _, _, _, images, modules, opened| {
+            assert!(opened.is_none());
+            assert!(images.is_none());
+            assert!(matches!(modules, ModuleSet::FlashCompact));
+            Err(EngineError::Runtime("build observed".into()))
+        },
+    );
     assert!(matches!(result, Err(EngineError::Runtime(message)) if message == "build observed"));
 }

@@ -90,17 +90,30 @@ fn compact_and_fixed_uploads_reuse_one_ring_even_when_the_full_host_budget_is_la
     .unwrap();
 
     let compact = Ring::sized(8, 64 << 20, 8 << 20, 8);
-    let account = MemoryAccount::open(24 << 30);
-    let mut reservation = account.admit_flash_with(&plan, 0, compact.pinned_bytes()).unwrap();
-    assert_eq!(reservation.admitted().host, compact.pinned_bytes());
-    let uploaded = UploadRing::admit(compact, &mut reservation).unwrap();
-    assert!(UploadRing::admit(compact, &mut reservation).is_err());
-    let (ordinary, claim) = fixed_upload_ring(None, 8, 64 << 20, 64 << 20, 8);
-    assert!(claim.is_none() && ordinary.piece_bytes > compact.piece_bytes);
-    let (fixed, claim) = fixed_upload_ring(Some(uploaded), 8, 64 << 20, 64 << 20, 8);
-    assert_eq!(fixed, compact);
-    assert_eq!(claim.as_ref().unwrap().bytes(), fixed.pinned_bytes());
-    drop(claim);
-    drop(reservation);
-    assert!(account.close().is_clean());
+    let spec = sequence_spec(&fixture.config, 256).unwrap();
+    let geometry = Geometry::new(&spec, 128, 256, KvFormat::Fp8, 2).unwrap();
+    for checkpoint in [None, Some(geometry)] {
+        let account = MemoryAccount::open(24 << 30);
+        let bytes = checkpoint
+            .as_ref()
+            .map_or(LocationBytes { device: 0, host: 0 }, |geometry| {
+                geometry.charges().unwrap()
+            });
+        let total_host = compact.pinned_bytes() + bytes.host;
+        let mut reservation = account.admit_flash_with(&plan, bytes.device, total_host).unwrap();
+        assert_eq!(reservation.admitted().host, total_host);
+        let admitted = Admitted::claim(checkpoint, &mut reservation).unwrap();
+        assert_eq!(admitted.is_some(), bytes.host > 0);
+        let uploaded = UploadRing::admit(compact, &mut reservation).unwrap();
+        assert!(UploadRing::admit(compact, &mut reservation).is_err());
+        let (ordinary, claim) = fixed_upload_ring(None, 8, 64 << 20, 64 << 20, 8);
+        assert!(claim.is_none() && ordinary.piece_bytes > compact.piece_bytes);
+        let (fixed, claim) = fixed_upload_ring(Some(uploaded), 8, 64 << 20, 64 << 20, 8);
+        assert_eq!(fixed, compact);
+        assert_eq!(claim.as_ref().unwrap().bytes(), fixed.pinned_bytes());
+        drop(claim);
+        drop(admitted);
+        drop(reservation);
+        assert!(account.close().is_clean());
+    }
 }
