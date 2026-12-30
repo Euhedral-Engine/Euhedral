@@ -190,3 +190,15 @@ fn a_writer_can_revalidate_an_alias_of_the_claimed_inode_but_not_a_replacement()
     );
     claim.revalidate(&alias).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_claim_reports_an_unopenable_destination_by_name_when_revalidated() {
+    use std::os::unix::fs::symlink;
+
+    let (directory, path) = artifact();
+    let claim = WriteClaim::take(&path).unwrap();
+    fs::rename(&path, directory.path().join("original")).unwrap();
+    symlink(&path, &path).unwrap();
+    assert!(matches!(claim.revalidate(&path), Err(GuardError::Open { path: refused, .. }) if refused == path));
+}
