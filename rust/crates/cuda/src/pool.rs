@@ -1,8 +1,8 @@
 //! Released pinned buffers kept for reuse.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 
@@ -169,7 +169,7 @@ impl PinnedPool {
             }
         };
         Ok(PooledPinned {
-            pool: Arc::clone(self),
+            pool: PoolOwner::Loan(Arc::clone(self)),
             buffer: Some(buffer),
             len: bytes,
             fresh,
@@ -235,11 +235,26 @@ impl PinnedPool {
     }
 }
 
+/// A startup owner holds the pool independently until the last read and copy have settled.
+/// An abandoned loan must then retain only its buffer, leaving all returned buffers free at teardown.
+enum PoolOwner<T> {
+    Loan(Arc<T>),
+    Startup(Weak<T>),
+}
+
+impl<T> PoolOwner<T> {
+    fn release_ownership(&mut self) {
+        if let Self::Loan(owner) = self {
+            *self = Self::Startup(Arc::downgrade(owner));
+        }
+    }
+}
+
 /// A pinned buffer on loan from a [`PinnedPool`]; dropping it returns the buffer to the pool, and does not free it
 /// or wait. Keep it while a queued copy still uses it: the pool may hand the buffer out again as soon as it is
 /// dropped.
 pub struct PooledPinned {
-    pool: Arc<PinnedPool>,
+    pool: PoolOwner<PinnedPool>,
     buffer: Option<PinnedBuffer>,
     len: usize,
     /// The pool allocated this buffer for this loan, so its release may count an overflow.
@@ -256,6 +271,13 @@ impl fmt::Debug for PooledPinned {
 }
 
 impl PooledPinned {
+    /// Transfers responsibility for keeping the pool alive to the startup owner. It must
+    /// hold the pool until all loans settle, or a returning buffer will be freed immediately.
+    pub fn with_startup_owner(mut self) -> Self {
+        self.pool.release_ownership();
+        self
+    }
+
     /// The buffer. Its length is the size class; use [`PooledPinned::len`] for the requested size.
     #[allow(
         clippy::expect_used,
@@ -329,7 +351,14 @@ unsafe impl IoMemory for PooledPinned {
 impl Drop for PooledPinned {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take() {
-            self.pool.release(buffer, self.fresh);
+            match &self.pool {
+                PoolOwner::Loan(pool) => pool.release(buffer, self.fresh),
+                PoolOwner::Startup(pool) => {
+                    if let Some(pool) = pool.upgrade() {
+                        pool.release(buffer, self.fresh);
+                    }
+                }
+            }
         }
     }
 }

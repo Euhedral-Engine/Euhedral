@@ -1464,10 +1464,11 @@ fn allocate(boot: Boot, planned: Planned) {
             let Planned { plan, layout, .. } = planned;
             let arena_claim = reservation.claim(Consumer::Weights, layout.device_bytes())?;
             let mut claims = Vec::new();
-            let upload_claims = if let Some(ring) = ring_claim {
+            let mut upload_claims = if let Some(ring) = ring_claim {
                 Some(UploadClaims {
                     arena: arena_claim,
                     ring,
+                    host: None,
                 })
             } else {
                 claims.push(arena_claim);
@@ -1477,7 +1478,12 @@ fn allocate(boot: Boot, planned: Planned) {
             let host = match layout.host_bytes() {
                 0 => None,
                 bytes => {
-                    claims.push(reservation.claim(Consumer::HostWeights, bytes)?);
+                    let claim = reservation.claim(Consumer::HostWeights, bytes)?;
+                    if let Some(upload) = &mut upload_claims {
+                        upload.host = Some(claim);
+                    } else {
+                        claims.push(claim);
+                    }
                     Some(Arc::new(HostWeightsArena::alloc(
                         &core.library,
                         sized(bytes, "the host arena")?,
@@ -1616,7 +1622,8 @@ fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
                 claims,
             } = outcome;
             result?;
-            if let Some(UploadClaims { arena, ring }) = claims {
+            if let Some(UploadClaims { arena, ring, host }) = claims {
+                kept.claims.extend(host);
                 kept.claims.extend([arena, ring]);
             }
             let arena =

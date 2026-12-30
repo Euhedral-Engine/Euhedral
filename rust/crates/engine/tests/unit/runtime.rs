@@ -489,7 +489,7 @@ fn a_forced_close_with_a_read_in_flight_marks_the_disk_stuck_and_one_without_doe
 mod overlap;
 
 #[test]
-fn dense_start_requests_all_source_modules() {
+fn dense_start_requests_the_dense_source_catalog() {
     let (_, ready) = EngineRuntime::start_composite_with(
         &host_settings(),
         Path::new("unused"),
@@ -498,7 +498,7 @@ fn dense_start_requests_all_source_modules() {
         None,
         |_, _, _, _, images, modules| {
             assert!(images.is_none());
-            assert!(matches!(modules, ModuleSet::Complete));
+            assert!(matches!(modules, ModuleSet::Dense));
             Err(EngineError::Runtime("build observed".into()))
         },
     );
@@ -538,4 +538,16 @@ fn the_dense_public_entry_refuses_a_qwen4_companion_before_loading_cuda() {
             .contains("compact expert companion requires the Qwen4 Flash engine")
     );
     drop(owner);
+}
+
+#[test]
+fn a_flash_start_with_a_companion_requests_the_compact_source_catalog() {
+    let mut settings = host_settings();
+    settings.qwen4_compact_expert_bank = Some("experts.bank".into());
+    let result = build_flash_with(&settings, Path::new("unused"), None, |_, _, _, _, images, modules| {
+        assert!(images.is_none());
+        assert!(matches!(modules, ModuleSet::FlashCompact));
+        Err(EngineError::Runtime("build observed".into()))
+    });
+    assert!(matches!(result, Err(EngineError::Runtime(message)) if message == "build observed"));
 }

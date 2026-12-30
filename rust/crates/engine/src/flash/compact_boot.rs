@@ -120,6 +120,17 @@ fn directory(index: &CompactExpertIndex, host: &mut [u8]) -> usize {
     cursor
 }
 
+/// Only the directory transfer's two buffers can still be in use.
+fn retain_directory(core: &Core, control: DeviceBuffer, bytes: PinnedBuffer, mut scratch: Claim, pinned: Claim) {
+    let device = control.bytes() as u64;
+    scratch.shrink(scratch.bytes().saturating_sub(device));
+    core.teardown.device_bytes.fetch_add(device, Ordering::Release);
+    core.teardown
+        .retained_upload_pinned_bytes
+        .fetch_add(bytes.len() as u64, Ordering::Release);
+    mem::forget((control, bytes, scratch, pinned));
+}
+
 pub(super) struct UploadRing {
     pub ring: Ring,
     pub claim: Claim,
@@ -202,6 +213,7 @@ pub(super) fn publish(
         Some(UploadClaims {
             arena: bank_claim,
             ring: shared_ring.claim,
+            host: None,
         }),
         cancel,
         move |outcome: LoadOutcome| {
@@ -244,6 +256,7 @@ pub(super) fn publish(
                         Some(UploadClaims {
                             arena: bank_claim,
                             ring: ring_claim,
+                            host: None,
                         }),
                     ) = (outcome.arena, outcome.claims)
                     else {
@@ -263,13 +276,7 @@ pub(super) fn publish(
                     let (copied, marker) = match submitted {
                         Ok(marked) => marked,
                         Err(error) => {
-                            core.teardown
-                                .device_bytes
-                                .fetch_add(CONTROL_BYTES as u64, Ordering::Release);
-                            core.teardown
-                                .retained_upload_pinned_bytes
-                                .fetch_add(CONTROL_BYTES as u64, Ordering::Release);
-                            mem::forget((control, bytes, scratch_claim, upload_claim));
+                            retain_directory(&core, control, bytes, scratch_claim, upload_claim);
                             return done(Err(failed(format!("compact directory marker failed: {error}"))));
                         }
                     };
@@ -311,13 +318,7 @@ pub(super) fn publish(
                             ),
                                   confirmed| {
                                 if confirmed != Some(true) {
-                                    core.teardown
-                                        .device_bytes
-                                        .fetch_add(CONTROL_BYTES as u64, Ordering::Release);
-                                    core.teardown
-                                        .retained_upload_pinned_bytes
-                                        .fetch_add(CONTROL_BYTES as u64, Ordering::Release);
-                                    mem::forget((control, bytes, scratch_claim, upload_claim));
+                                    retain_directory(&core, control, bytes, scratch_claim, upload_claim);
                                     return done(Err(failed("compact directory retirement was uncertain")));
                                 }
                                 drop((bytes, upload_claim));

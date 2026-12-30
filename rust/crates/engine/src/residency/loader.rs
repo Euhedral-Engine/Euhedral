@@ -377,6 +377,7 @@ pub struct LoadOutcome {
 pub(crate) struct UploadClaims {
     pub arena: Claim,
     pub ring: Claim,
+    pub host: Option<Claim>,
 }
 
 type Done = Box<dyn FnOnce(LoadOutcome) + Send + Sync>;
@@ -397,7 +398,8 @@ struct Shared {
     error: OnceLock<EngineError>,
     abandoned: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     completed_pieces: AtomicUsize,
-    upload_unconfirmed: AtomicBool,
+    unconfirmed_copy_bytes: AtomicU64,
+    lost_reads: LostReads,
     claims: Option<UploadClaims>,
     uploaded: AtomicU64,
     read_in_place: AtomicU64,
@@ -470,7 +472,9 @@ impl Drop for Shared {
         let (arena, claims) = retire_upload_storage(
             arena,
             self.claims.take(),
-            self.upload_unconfirmed.load(Ordering::Acquire),
+            self.unconfirmed_copy_bytes.load(Ordering::Acquire),
+            &self.lost_reads,
+            &self.core.teardown.retained_upload_pinned_bytes,
             |arena| {
                 self.core
                     .teardown
@@ -487,20 +491,61 @@ impl Drop for Shared {
     }
 }
 
+/// A lost read leaves its buffer with the OS. Loans are separate allocations, whereas
+/// all ranges of the host weights share one arena.
+#[derive(Default)]
+struct LostReads {
+    staging_bytes: AtomicU64,
+    host: AtomicBool,
+}
+
+impl LostReads {
+    fn retain(&self, target: Target, capacity: u64) {
+        match target {
+            Target::Device { .. } => {
+                self.staging_bytes.fetch_add(capacity, Ordering::Release);
+            }
+            Target::Host { .. } => self.host.store(true, Ordering::Release),
+        }
+    }
+}
+
 fn retire_upload_storage<T>(
     arena: T,
     claims: Option<UploadClaims>,
-    unconfirmed: bool,
+    copy_bytes: u64,
+    lost: &LostReads,
+    retained_pinned: &AtomicU64,
     retain: impl FnOnce(&T),
 ) -> (Option<T>, Option<UploadClaims>) {
-    if unconfirmed {
-        if claims.is_some() {
-            retain(&arena);
+    let unconfirmed = copy_bytes != 0;
+    let staging = lost.staging_bytes.load(Ordering::Acquire) + copy_bytes;
+    let host = lost.host.load(Ordering::Acquire);
+    if !unconfirmed && staging == 0 && !host {
+        return (Some(arena), claims);
+    }
+    if let Some(claims) = claims {
+        let mut bytes = staging;
+        if host && let Some(claim) = claims.host {
+            bytes += claim.bytes();
+            mem::forget(claim);
         }
-        mem::forget((arena, claims));
+        if staging != 0 {
+            let mut ring = claims.ring;
+            ring.shrink(ring.bytes().saturating_sub(staging));
+            mem::forget(ring);
+        }
+        if unconfirmed {
+            retain(&arena);
+            mem::forget(claims.arena);
+        }
+        retained_pinned.fetch_add(bytes, Ordering::Release);
+    }
+    if unconfirmed {
+        mem::forget(arena);
         (None, None)
     } else {
-        (Some(arena), claims)
+        (Some(arena), None)
     }
 }
 
@@ -614,7 +659,8 @@ fn start_inner(
         error: OnceLock::new(),
         abandoned,
         completed_pieces: AtomicUsize::new(0),
-        upload_unconfirmed: AtomicBool::new(false),
+        unconfirmed_copy_bytes: AtomicU64::new(0),
+        lost_reads: LostReads::default(),
         claims,
         uploaded: AtomicU64::new(0),
         read_in_place: AtomicU64::new(0),
@@ -625,7 +671,13 @@ fn start_inner(
         pieces: pieces.into(),
         p2e2,
     });
-    let mut loans = loans.into_iter();
+    let mut loans = loans.into_iter().map(|loan| {
+        if shared.claims.is_some() {
+            loan.with_startup_owner()
+        } else {
+            loan
+        }
+    });
     for chain in 0..chains {
         let (Some(first), Some(second)) = (loans.next(), loans.next()) else {
             shared.fail(EngineError::Runtime(
@@ -675,7 +727,11 @@ fn issue(shared: Arc<Shared>, chain: usize, index: usize, mut loan: PooledPinned
     }
     let raw = raw_file(shared.file(&piece));
     let next = Arc::clone(&shared);
+    let capacity = loan.capacity() as u64;
     let then = Box::new(move |done: IoDoneOwned<PooledPinned>| -> FrameBox {
+        if done.buf.is_none() {
+            next.lost_reads.retain(piece.target, capacity);
+        }
         transition(
             Kind::UploadRead,
             chain,
@@ -714,6 +770,9 @@ fn issue_in_place(shared: Arc<Shared>, chain: usize, index: usize, arena_offset:
     let raw = raw_file(shared.file(&piece));
     let next = Arc::clone(&shared);
     let then = Box::new(move |done: IoDoneOwned<ArenaRange>| -> FrameBox {
+        if done.buf.is_none() {
+            next.lost_reads.retain(piece.target, 0);
+        }
         transition(
             Kind::UploadRead,
             chain,
@@ -891,14 +950,9 @@ fn copy_frame(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinne
 }
 
 fn quarantine_upload(shared: &Shared, loan: PooledPinned) {
-    if shared.claims.is_some() {
-        shared
-            .core
-            .teardown
-            .retained_upload_pinned_bytes
-            .fetch_add(loan.capacity() as u64, Ordering::Release);
-    }
-    shared.upload_unconfirmed.store(true, Ordering::Release);
+    shared
+        .unconfirmed_copy_bytes
+        .fetch_add(loan.capacity() as u64, Ordering::Release);
     mem::forget(loan);
 }
 
