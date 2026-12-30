@@ -120,7 +120,7 @@ impl Stepper for Fake {
             return Ok(None);
         };
         let prompt = &prompt[..2];
-        if restore && !key.matches(scope, prompt) {
+        if restore != key.matches(scope, prompt) {
             return Ok(None);
         }
         if !restore {

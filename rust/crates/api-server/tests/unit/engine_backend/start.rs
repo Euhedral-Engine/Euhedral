@@ -311,3 +311,35 @@ fn the_server_refuses_a_compact_companion_for_a_dense_artifact_before_device_sta
     };
     assert!(message.contains("compact expert companion requires the supported Qwen4 artifact"));
 }
+
+#[test]
+fn flash_prefix_sharing_checks_the_model_family_and_capacity_before_startup() {
+    use euhedral_inference_settings::ByteSize;
+
+    let dense = artifact_with(&head(2, 0));
+    let qwen4 = artifact_with(&head(3, 2));
+    let mut settings = Settings::with_model(ModelSettings {
+        artifact: dense.to_path_buf(),
+        name: "prefix-capacity".to_owned(),
+    });
+    settings.flash_prefix_single_tenant = true;
+    let start = |settings: &Settings| begin_start(settings, Path::new("unused-native-library"), None);
+    for compact in [None, Some("unused-companion.bank".into())] {
+        settings.qwen4_compact_expert_bank = compact;
+        let Err(StartError::Setup(message)) = start(&settings) else {
+            panic!("expected Flash prefix family refusal before device startup");
+        };
+        assert!(message.contains("prefix-cache.flash=single-tenant requires a Qwen4 MoE artifact"));
+    }
+    settings.model.artifact = qwen4.to_path_buf();
+    for compact in [None, Some("unused-companion.bank".into())] {
+        settings.qwen4_compact_expert_bank = compact;
+        settings.prefix_cache.size = ByteSize(0);
+        let Err(StartError::Setup(message)) = start(&settings) else {
+            panic!("expected the explicit zero checkpoint cap to be refused");
+        };
+        assert!(message.contains("prefix-cache.size"));
+        settings.prefix_cache.size = ByteSize::mib(256);
+        assert!(matches!(start(&settings), Err(StartError::Tokenizer(_))));
+    }
+}

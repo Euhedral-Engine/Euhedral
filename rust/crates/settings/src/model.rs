@@ -222,7 +222,7 @@ impl Default for ContextSettings {
 /// The prompt prefix cache (`prefix-cache`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefixCacheSettings {
-    /// Host memory for shared prompt prefixes; 0 disables the cache.
+    /// Pinned host memory for dense checkpoints, or the device capacity limit for an enabled Flash checkpoint.
     pub size: ByteSize,
     /// Tokens between stored checkpoints; a positive multiple of 512.
     pub checkpoint_tokens: u32,

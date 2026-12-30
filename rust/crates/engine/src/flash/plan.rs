@@ -392,3 +392,7 @@ impl DensePlan {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/preparation_order.rs"]
+mod preparation_order;

@@ -97,3 +97,86 @@ fn the_server_serves_the_flash_next_artifact_with_the_same_greedy_tokens_every_t
 
     host.shutdown(Duration::from_secs(120)).expect("the engine stops");
 }
+
+#[test]
+#[ignore = "needs a GPU, the native library and the Qwen4 MoE artifact"]
+fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
+    use euhedral_inference_engine::generation::FinishReason;
+    use euhedral_inference_settings::{KvFormat, SpeculationMode};
+
+    let Some(library) = test_support::require_property("euhedral.cuda.library") else {
+        return;
+    };
+    let Some(artifact) = test_support::require_property("euhedral.qwen4.artifact") else {
+        return;
+    };
+
+    let mut settings = Settings::with_model(ModelSettings {
+        artifact: PathBuf::from(artifact),
+        name: "qwen4-prefix".to_owned(),
+    });
+    settings.context.max_tokens = 8192;
+    settings.context.kv_cache_format = Auto::Value(KvFormat::Fp8);
+    settings.batching.prefill_chunk_tokens = Auto::Value(4096);
+    settings.memory.gpu_limit = Auto::Value(ByteSize::gib(28));
+    settings.memory.host_limit = Auto::Value(ByteSize::gib(12));
+    settings.speculation.mode = SpeculationMode::None;
+    settings.flash_prefix_single_tenant = true;
+    settings.prefix_cache.size = ByteSize::mib(256);
+
+    let host = begin_start(&settings, Path::new(&library), None)
+        .expect("startup begins")
+        .wait(WAIT)
+        .expect("Qwen4 starts with one checkpoint");
+    let Held::Flash { runtime, .. } = &host.held else {
+        panic!("expected the Qwen4 engine");
+    };
+    let trusted = Arc::clone(&host.backend.engine);
+    let server = |prefix_scope| FlashServing {
+        runtime: Arc::downgrade(runtime),
+        prefix_scope,
+        artifact: None,
+        context_length: runtime.context_tokens(),
+        vocabulary_size: runtime.vocabulary_size(),
+    };
+    let ordinary = server(None);
+    let other = server(runtime.trusted_prefix_scope());
+    let prompt: Vec<u32> = PROMPT.into_iter().cycle().take(4098).collect();
+
+    let (expected, cold) = run(&ordinary, &prompt, 2, &[]);
+    assert_eq!(cold.reason, FinishReason::Length);
+    assert_eq!(cold.cached_prompt_tokens, 0);
+    assert_eq!(expected.len(), 2);
+
+    let (captured, cold) = run(trusted.as_ref(), &prompt, 2, &[]);
+    assert_eq!(captured, expected);
+    assert_eq!(cold.cached_prompt_tokens, 0);
+    let (restored, hit) = run(trusted.as_ref(), &prompt, 2, &[]);
+    assert_eq!(restored, expected);
+    assert_eq!(hit.cached_prompt_tokens, 4096);
+
+    let mut different_suffix = prompt.clone();
+    different_suffix[4096] = 846;
+    let (suffix_expected, cold) = run(&ordinary, &different_suffix, 2, &[]);
+    assert_eq!(cold.cached_prompt_tokens, 0);
+    let (suffix_restored, hit) = run(trusted.as_ref(), &different_suffix, 2, &[]);
+    assert_eq!(suffix_restored, suffix_expected);
+    assert_eq!(hit.cached_prompt_tokens, 4096);
+
+    let (isolated, miss) = run(&other, &prompt, 2, &[]);
+    assert_eq!(isolated, expected);
+    assert_eq!(miss.cached_prompt_tokens, 0);
+    let (replaced, miss) = run(trusted.as_ref(), &prompt, 2, &[]);
+    assert_eq!(replaced, expected);
+    assert_eq!(miss.cached_prompt_tokens, 0);
+
+    let report = trusted.report().prefix_cache.expect("sharing publishes its counters");
+    assert_eq!(report.lookups, 5);
+    assert_eq!(report.hits, 2);
+    assert_eq!(report.restored_tokens, 8192);
+    assert_eq!(report.captures, 3);
+    assert_eq!(report.evictions, 2);
+    assert_eq!(report.nodes, 1);
+    assert_eq!(report.used_bytes, report.capacity_bytes);
+    host.shutdown(Duration::from_secs(30)).expect("all copies retired");
+}

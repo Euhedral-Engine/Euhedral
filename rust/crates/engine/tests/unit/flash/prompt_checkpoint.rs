@@ -122,3 +122,54 @@ fn unconfirmed_restore_finishes_without_publishing_a_cache_hit() {
     assert_eq!(count_cached(&mut rig), 0);
     assert!(rig.begun().is_empty());
 }
+
+#[test]
+fn canceling_a_restore_never_advertises_a_hit_and_the_next_request_can_restore() {
+    let mut rig = rig(2, 64);
+    let scope = Arc::new(());
+    let mut key = Key::new(vec![1, 2].into());
+    key.publish(&scope);
+    rig.device.lock().unwrap().checkpoint = Some(key);
+    let cancel = CancelHandle::default();
+    begin_scoped(&mut rig, &scope, cancel.clone());
+    let cancelled = pending(&rig);
+    cancel.cancel();
+    retire_copy(&mut rig, copy_event(cancelled, true));
+    assert_eq!(count_cached(&mut rig), 0);
+    assert!(rig.begun().is_empty());
+
+    begin_scoped(&mut rig, &scope, CancelHandle::default());
+    let current = pending(&rig);
+    retire_copy(&mut rig, copy_event(cancelled, true));
+    assert_eq!(pending(&rig), current);
+    assert!(rig.begun().is_empty());
+    retire_copy(&mut rig, copy_event(current, true));
+    assert_eq!(rig.begun().last().unwrap().tokens, [3]);
+    rig.retire(&[12]);
+    assert_eq!(count_cached(&mut rig), 2);
+}
+
+#[test]
+fn a_confirmed_failed_restore_restarts_at_the_first_prompt_token() {
+    let mut rig = rig(2, 64);
+    let scope = Arc::new(());
+    let mut key = Key::new(vec![1, 2].into());
+    key.publish(&scope);
+    rig.device.lock().unwrap().checkpoint = Some(key);
+    begin_scoped(&mut rig, &scope, CancelHandle::default());
+    let id = pending(&rig);
+    retire_copy(
+        &mut rig,
+        TaggedRetirement::Checkpoint(CheckpointRetired {
+            id,
+            confirmed: true,
+            result: Err("copy refused".into()),
+        }),
+    );
+    assert_eq!(rig.begun().last().unwrap().tokens, [1, 2]);
+    assert!(rig.begun().last().unwrap().fresh);
+    rig.retire(&[11]);
+    assert_eq!(rig.begun().last().unwrap().tokens, [3]);
+    rig.retire(&[12]);
+    assert_eq!(count_cached(&mut rig), 0);
+}

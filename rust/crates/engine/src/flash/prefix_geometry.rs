@@ -9,7 +9,7 @@ use euhedral_inference_model::flash::qsa_state::{QsaBuffers, TAIL_SLOTS};
 use euhedral_inference_model::flash::seq_state::{LayerSizes, LayerState, SequenceSpec, SequenceState};
 use euhedral_inference_model::residency::accounting::PlanReservation;
 use euhedral_inference_model::residency::consumers::Consumer;
-use euhedral_inference_model::residency::layout::{PAGE_TOKENS, plane_page_bytes};
+use euhedral_inference_model::residency::layout::{PAGE_TOKENS, head_row_bytes};
 use euhedral_inference_model::residency::planner::LocationBytes;
 use euhedral_inference_settings::KvFormat;
 use euhedral_memory::Claim;
@@ -82,7 +82,9 @@ impl Geometry {
                 }
             }
         }
-        let row_bytes = plane_page_bytes(kv_width, kv_format) / PAGE_TOKENS;
+        let row_bytes = (kv_width / 256)
+            .checked_mul(head_row_bytes(kv_format))
+            .ok_or("checkpoint KV row size overflow")?;
         for layer in 0..attention_layers {
             let mut remaining = u64::from(rows);
             for page in 0.. {

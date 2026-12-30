@@ -71,7 +71,7 @@ impl Launch<FlashQuantum> for EmbedStreams {
         quantum.rows == 0
     }
 
-    /// The upload of the quantum's input record, which holds the ids.
+    /// The owner's marker covers the cache reservation and the quantum's input record. Blocks follow this stage.
     fn waits(&self, quantum: &FlashQuantum) -> Vec<euhedral_graph::Marker> {
         quantum.prepared.into_iter().collect()
     }

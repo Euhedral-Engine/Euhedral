@@ -479,10 +479,17 @@ pub fn begin_start_with_images(
     }
     let (artifact_guard, mut file) = open_start_artifact(&settings.model.artifact)?;
     let family = family_at(&mut file, &settings.model.artifact)?;
-    if settings.flash_prefix_single_tenant && family != ModelFamily::Qwen4MoeV3 {
-        return Err(StartError::Setup(
-            "prefix-cache.flash=single-tenant requires a Qwen4 MoE artifact".into(),
-        ));
+    if settings.flash_prefix_single_tenant {
+        if family != ModelFamily::Qwen4MoeV3 {
+            return Err(StartError::Setup(
+                "prefix-cache.flash=single-tenant requires a Qwen4 MoE artifact".into(),
+            ));
+        }
+        if settings.prefix_cache.size.bytes() == 0 {
+            return Err(StartError::Setup(
+                "prefix-cache.size must be greater than 0 when prefix-cache.flash is single-tenant".into(),
+            ));
+        }
     }
     if settings.qwen4_int8_output_head.is_some() && family != ModelFamily::Qwen4MoeV3 {
         return Err(StartError::Setup(
