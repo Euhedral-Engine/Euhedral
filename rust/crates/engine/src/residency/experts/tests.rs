@@ -1469,3 +1469,6 @@ mod read_settlement;
 
 #[path = "../../../tests/unit/residency/expert_checksum.rs"]
 mod expert_checksum;
+
+#[path = "../../../tests/unit/residency/host_tier.rs"]
+mod host_tier;

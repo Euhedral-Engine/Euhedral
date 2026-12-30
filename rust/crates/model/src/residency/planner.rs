@@ -1125,7 +1125,7 @@ fn admit_with_cache(budgets: Budgets, layout: Layout, prefix: u64) -> Result<boo
     let host = LocationId(0);
     let device = LocationId(1);
     let owner = planner.open_owner(OwnerSpec::new("residency", Priority(0), Scope::Plan(0)));
-    let items = plan_items(&layout.consumers(prefix), host, device);
+    let items = plan_items(&layout.consumers(prefix), host, device, host);
     match planner.admit(&PlanRequest { owner, items }) {
         Ok(admission) => Ok(prefix > 0 && admission.placed.last() != Some(&Placed::Dropped)),
         Err(shortfall) if shortfall.location == host => Err(Location::Host),

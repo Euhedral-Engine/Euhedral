@@ -635,7 +635,8 @@ fn the_consumers_are_what_the_plan_holds_on_each_side() {
         }
     }
     assert_eq!(device, plan.device.planned());
-    assert_eq!(host, plan.host.pinned());
+    assert!(plan.host.expert_ram > 0);
+    assert_eq!(host, plan.host.resident());
 }
 
 #[test]
@@ -851,5 +852,23 @@ fn the_compact_placement_only_uses_host_memory_for_fixed_weights() {
         assert_eq!(plan.host.expert_ram, 0);
         assert_eq!(plan.host.expert_file, 0);
         assert_eq!(plan.ngram, NgramMode::MappedFile);
+    }
+}
+
+#[test]
+fn the_expert_records_are_held_on_demand_only_for_partial_calibrated_banks() {
+    let mut calibrated = config();
+    calibrated.calibrated_experts = true;
+    let free = reserved(&calibrated, 700, 256) + 202 * MIB;
+    for (device, slots, ram, store) in [
+        (free, 200, 0, ExpertStoreMode::FileBacked),
+        (free - 1, 199, 200, ExpertStoreMode::RamCached),
+    ] {
+        let plan = plan_flash(&calibrated, &immovable(), &banks(), &memory(700), inputs(device, 256)).unwrap();
+        assert_eq!(plan.expert_cache.slot_count, slots);
+        assert_eq!(plan.expert_store, store);
+        assert_eq!(plan.host.expert_ram_slots, ram);
+        assert_eq!(plan.ngram, NgramMode::MappedFile);
+        assert_eq!(storage_of(&plan, "ngram/shard"), Some(StorageClass::FileMapped));
     }
 }

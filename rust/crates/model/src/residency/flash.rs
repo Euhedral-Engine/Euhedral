@@ -313,6 +313,7 @@ impl FlashPlan {
             ConsumerBytes::device(Consumer::ExpertCache, device.expert_cache),
             ConsumerBytes::host(Consumer::HostWeights, host.mapped + host.staged + host.ngram_pinned),
             ConsumerBytes::host(Consumer::ExpertStaging, host.expert_staging_pinned),
+            ConsumerBytes::host(Consumer::ExpertCache, host.expert_ram),
         ]
     }
 }
@@ -713,12 +714,13 @@ fn plan_flash_placement(
     let pinned_left = pinnable - pinned;
     let resident_left = inputs.host.resident_bytes.saturating_sub(pinned);
     let ram_slot_bytes = expert_staging.slot_bytes;
-    let mut ram_slots = if compact_bytes.is_some() {
-        0
-    } else {
-        (resident_left / ram_slot_bytes).min(total_experts)
-    };
-    let expert_store = if ram_slots >= total_experts {
+    let mut ram_slots =
+        if compact_bytes.is_some() || (config.calibrated_experts && geometry.slot_count as u64 == total_experts) {
+            0
+        } else {
+            (resident_left / ram_slot_bytes).min(total_experts)
+        };
+    let expert_store = if ram_slots >= total_experts && !config.calibrated_experts {
         ExpertStoreMode::RamResident
     } else if ram_slots > geometry.slot_count as u64 {
         // A tier no larger than the device cache would only repeat it.

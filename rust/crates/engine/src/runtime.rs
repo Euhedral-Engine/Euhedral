@@ -258,8 +258,6 @@ pub(crate) struct Core {
     pub(crate) released: Arc<ReleasedBuffers>,
     /// Pinned host bytes the load may use.
     pub(crate) host_pinned_bytes: Option<u64>,
-    /// The host memory a Flash-Next plan is made against ([`crate::flash::start::host_budget`]), read with the machine's.
-    pub(crate) host_budget: HostBudget,
     /// The memory planner's account: the plan is admitted against it and every allocation of the startup holds a claim
     /// from it. Closed by the runtime's release, which reports what is still held.
     pub(crate) account: MemoryAccount,
@@ -1798,7 +1796,6 @@ fn build_core(
         pool,
         released: Arc::new(ReleasedBuffers::new()),
         host_pinned_bytes,
-        host_budget,
         account,
         pool_bytes,
         started,

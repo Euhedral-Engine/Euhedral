@@ -106,12 +106,9 @@ fn compact_and_fixed_uploads_reuse_one_ring_even_when_the_full_host_budget_is_la
         assert_eq!(admitted.is_some(), bytes.host > 0);
         let uploaded = UploadRing::admit(compact, &mut reservation).unwrap();
         assert!(UploadRing::admit(compact, &mut reservation).is_err());
-        let (ordinary, claim) = fixed_upload_ring(None, 8, 64 << 20, 64 << 20, 8);
-        assert!(claim.is_none() && ordinary.piece_bytes > compact.piece_bytes);
-        let (fixed, claim) = fixed_upload_ring(Some(uploaded), 8, 64 << 20, 64 << 20, 8);
-        assert_eq!(fixed, compact);
-        assert_eq!(claim.as_ref().unwrap().bytes(), fixed.pinned_bytes());
-        drop(claim);
+        assert_eq!(uploaded.ring, compact);
+        assert_eq!(uploaded.claim.bytes(), compact.pinned_bytes());
+        drop(uploaded);
         drop(admitted);
         drop(reservation);
         assert!(account.close().is_clean());
