@@ -25,7 +25,7 @@ use super::chunks::read_chunk;
 use super::view::View;
 use super::{AssembleError, Done};
 use crate::checkpoint::CheckpointError;
-use crate::checkpoint::io::submit_error;
+use crate::checkpoint::io::{Closing, submit_error};
 use crate::step::{Kind, follow, idle, step};
 
 /// One payload to copy.
@@ -69,6 +69,19 @@ pub(crate) fn write_claimed(
     done: Done<()>,
 ) -> Result<(), AssembleError> {
     claim.revalidate(out)?;
+    let sources = source_handles(&view.sources)
+        .map_err(|error| CheckpointError::io(format!("cannot compare {} with its sources", out.display()), error))?;
+    match Handle::from_path(out) {
+        Ok(named) if sources.contains(&named) => {
+            return Err(AssembleError::invalid(format!(
+                "{} is a source: the run would overwrite it",
+                out.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {}
+        Err(error) => return Err(CheckpointError::io(format!("cannot compare {}", out.display()), error).into()),
+    }
     let named = |source: EdrlError| AssembleError::Artifact {
         path: out.display().to_string(),
         source,
@@ -140,18 +153,24 @@ pub(crate) fn write_claimed(
         io: Arc::clone(io),
         host: Arc::clone(host),
         claim,
+        temporary: None,
         part: part.clone(),
         target: out.to_path_buf(),
         file: None,
         jobs,
-        sources: view.sources.clone(),
+        sources,
         job: 0,
         at: 0,
         chunk: copy_buffer_bytes,
         buffer: Vec::with_capacity(buffer),
         tail: Some((plan.content_end(), tail)),
-        done,
+        done: Closing::new(Arc::new(move |result| {
+            done(result.unwrap_or_else(|error| Err(error.into())))
+        })),
     };
+    let pending = Handoff::new();
+    pending.send(writing);
+    let started = Arc::clone(&pending);
     let context = part.display().to_string();
     io.open_path(
         &part,
@@ -159,7 +178,7 @@ pub(crate) fn write_claimed(
         Box::new(move |opened| {
             follow(
                 Kind::Resolve,
-                move || Some((writing, opened)),
+                move || Some((started.take()?, opened)),
                 move |(writing, opened)| match opened {
                     Ok(file) => writing.start(file, head),
                     Err(error) => writing.end(Err(
@@ -169,7 +188,12 @@ pub(crate) fn write_claimed(
             )
         }),
     )
-    .map_err(|refused| submit_error(&out.display().to_string(), refused.into_error()).into())
+    .map_err(|refused| {
+        if let Some(writing) = pending.take() {
+            drop(writing.done.release());
+        }
+        submit_error(&out.display().to_string(), refused.into_error()).into()
+    })
 }
 
 /// The chain that writes the head, then each payload's chunks, then the tokenizer.
@@ -178,26 +202,25 @@ struct Writing {
     host: Arc<HostRuntime>,
     /// The exclusive lock on the output, until the chain has ended.
     claim: WriteClaim,
+    temporary: Option<WriteClaim>,
     part: PathBuf,
     target: PathBuf,
     /// The `.part` file while it is open.
     file: Option<OwnedFile>,
     jobs: Vec<Job>,
     /// Every source file, until the comparison with the `.part` file takes them.
-    sources: Vec<Arc<OwnedFile>>,
+    sources: Vec<Handle>,
     job: usize,
     at: u64,
     chunk: usize,
     buffer: Vec<u8>,
     /// The tokenizer section and where it goes.
     tail: Option<(u64, Vec<u8>)>,
-    done: Done<()>,
+    done: Closing<Result<(), AssembleError>>,
 }
 
 impl Writing {
-    /// The `.part` file is open: a frame of the host runtime compares it, and the output name if a file has it, with
-    /// every source. The file is refused if either is a source, which is left as it is; else it is cut to empty and
-    /// filled.
+    /// A host frame compares the open temporary file with every source before claiming it for writing.
     fn start(mut self, file: OwnedFile, head: Vec<u8>) {
         let Ok(copy) = file.try_clone().map(File::from) else {
             let error = IoError::other("the handle cannot be duplicated");
@@ -209,7 +232,6 @@ impl Writing {
         };
         self.file = Some(file);
         let sources = take(&mut self.sources);
-        let target = self.target.clone();
         let host = Arc::clone(&self.host);
         let cell = Handoff::new();
         cell.send(self);
@@ -226,7 +248,8 @@ impl Writing {
                     writing.end(Err(CheckpointError::io(context, IoError::from(ErrorKind::Other)).into()));
                     return None;
                 }
-                Some((writing, clash(&copy, &target, &sources)))
+                let checked = check_temporary(&writing, &copy, &sources);
+                Some((writing, checked))
             },
             move |(writing, found)| writing.checked(found, head),
         );
@@ -235,30 +258,10 @@ impl Writing {
     }
 
     /// The sources are compared: refuse, or go on to empty the `.part` file.
-    fn checked(mut self, found: Result<Option<Clash>, IoError>, head: Vec<u8>) {
+    fn checked(mut self, found: Result<WriteClaim, AssembleError>, head: Vec<u8>) {
         match found {
-            Ok(None) => {}
-            Ok(Some(Clash::Open)) => {
-                // The file is a source, not this run's: it is left as it is.
-                let refusal = format!(
-                    "{} is a source and the temporary name of the output: the run would overwrite its own source",
-                    self.part.display()
-                );
-                return self.end(Err(AssembleError::invalid(refusal)));
-            }
-            Ok(Some(Clash::Path)) => {
-                // The `.part` file is this run's own: it is removed.
-                let refusal = format!("{} is a source: the run would overwrite it", self.target.display());
-                return self.fail(AssembleError::invalid(refusal));
-            }
-            Err(error) => {
-                // Which file the name is, is not known: nothing is removed.
-                let context = format!(
-                    "cannot compare {} with the sources: the file was left",
-                    self.part.display()
-                );
-                return self.end(Err(CheckpointError::io(context, error).into()));
-            }
+            Ok(temporary) => self.temporary = Some(temporary),
+            Err(error) => return self.end(Err(error)),
         }
         let Some(file) = self.file.take() else {
             return self.end(Err(AssembleError::invalid("the .part file is not open")));
@@ -303,46 +306,63 @@ impl Writing {
 
     /// Hands the result over.
     fn end(self, result: Result<(), AssembleError>) {
-        let Writing { done, claim, .. } = self;
+        let Writing {
+            done,
+            claim,
+            temporary,
+            file,
+            ..
+        } = self;
         // Released before the result is handed over: the caller may write the same output again at once.
-        drop(claim);
-        done(result);
+        drop((file, temporary, claim));
+        done.end(Ok(result));
     }
 
     /// Ends the chain with `error`, once the `.part` file is removed (or cannot be: the I/O engine is closed).
     fn fail(mut self, error: AssembleError) {
         drop(self.file.take());
+        #[cfg(unix)]
+        if let Some(temporary) = &self.temporary
+            && let Err(changed) = temporary.revalidate(&self.part)
+        {
+            return self.end(Err(changed.into()));
+        }
         let Writing {
-            io, part, done, claim, ..
+            io,
+            part,
+            done,
+            claim,
+            temporary,
+            ..
         } = self;
         let pending = Handoff::new();
-        pending.send((error, claim));
-        let (reported, held) = (Arc::clone(&pending), Arc::clone(&done));
+        pending.send((error, (claim, temporary), done));
+        let reported = Arc::clone(&pending);
         let removed = io.unlink(
             &part,
             Box::new(move |removal| {
-                if let Some((error, claim)) = reported.take() {
+                if let Some((error, claim, done)) = reported.take() {
                     drop(claim);
-                    held(Err(match removal {
+                    done.end(Ok(Err(match removal {
                         Ok(()) => error,
                         Err(source) if source.kind() == ErrorKind::NotFound => error,
                         Err(source) => {
                             CheckpointError::io(format!("{error}; the .part file was not removed"), source).into()
                         }
-                    }));
+                    })));
                 }
                 idle()
             }),
         );
         if removed.is_err()
-            && let Some((error, claim)) = pending.take()
+            && let Some((error, claim, done)) = pending.take()
         {
             drop(claim);
-            done(Err(CheckpointError::io(
+            done.end(Ok(Err(CheckpointError::io(
                 format!("{error}; the .part file was not removed"),
                 IoError::other("the I/O engine is closed"),
             )
-            .into()));
+            .into())));
         }
     }
 
@@ -482,6 +502,12 @@ impl Writing {
 
     /// Renames the finished `.part` file to its final name.
     fn rename(mut self) {
+        let Some(temporary) = self.temporary.as_mut() else {
+            return self.end(Err(AssembleError::invalid("the temporary output is unclaimed")));
+        };
+        if let Err(error) = temporary.prepare_replace(&self.part) {
+            return self.end(Err(error.into()));
+        }
         if let Err(error) = self.claim.prepare_replace(&self.target) {
             return self.fail(error.into());
         }
@@ -516,30 +542,28 @@ impl Writing {
     }
 }
 
-/// Which of two names a file is another name of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Clash {
-    /// The file that was open.
-    Open,
-    /// The path.
-    Path,
+fn source_handles(sources: &[Arc<OwnedFile>]) -> Result<Vec<Handle>, IoError> {
+    sources
+        .iter()
+        .map(|source| Handle::from_file(File::from(source.try_clone()?)))
+        .collect()
 }
 
-/// Finds whether `open`, or the file at `path` (if there is one), is the same file as any of `sources`, by identity
-/// (device and index, volume and index), not by name. `open` is checked first: if it clashes, the answer is
-/// [`Clash::Open`]. It makes dup, fstat and open calls: run it on a host frame.
-fn clash(open: &File, path: &Path, sources: &[Arc<OwnedFile>]) -> Result<Option<Clash>, IoError> {
-    let mut known = Vec::with_capacity(sources.len());
-    for source in sources {
-        known.push(Handle::from_file(File::from(source.try_clone()?))?);
+fn check_temporary(writing: &Writing, file: &File, sources: &[Handle]) -> Result<WriteClaim, AssembleError> {
+    let opened = file.try_clone().and_then(Handle::from_file).map_err(|error| {
+        CheckpointError::io(
+            format!(
+                "cannot compare {} with the sources: the file was left",
+                writing.part.display()
+            ),
+            error,
+        )
+    })?;
+    if sources.contains(&opened) {
+        return Err(AssembleError::invalid(format!(
+            "{} is a source and the temporary name of the output: the run would overwrite its own source",
+            writing.part.display()
+        )));
     }
-    if known.contains(&Handle::from_file(open.try_clone()?)?) {
-        return Ok(Some(Clash::Open));
-    }
-    match Handle::from_path(path) {
-        Ok(named) => Ok(known.contains(&named).then_some(Clash::Path)),
-        // A name that does not exist, or that cannot be read, is never a source: every source was opened for reading.
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => Ok(None),
-        Err(error) => Err(error),
-    }
+    Ok(writing.claim.claim_temporary(&writing.part, file)?)
 }

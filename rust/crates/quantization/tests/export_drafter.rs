@@ -423,3 +423,19 @@ fn exporting_refuses_a_served_output_alias_before_reading_the_source() {
     ArtifactGuard::hold(&output).expect("setup failure releases the output claim before returning");
     fixture.world.finish();
 }
+
+#[test]
+fn exporting_preserves_a_served_file_at_a_sibling_payload_name() {
+    let fixture = Fixture::new();
+    let out = fixture.dir.path().join("out.edrl");
+    let payload = fixture.dir.path().join("out.edrl.mtp-payloads");
+    let part = fixture.dir.path().join("out.edrl.mtp-payloads.part");
+    fs::write(&payload, b"unrelated").unwrap();
+    fs::write(&part, b"served").unwrap();
+    let _held = ArtifactGuard::hold(&part).unwrap();
+    fixture.export(None, &out).unwrap();
+    assert_eq!(fs::read(payload).unwrap(), b"unrelated");
+    assert_eq!(fs::read(part).unwrap(), b"served");
+    check(&fixture, &out, &fixture.checkpoint.objects);
+    fixture.world.finish();
+}

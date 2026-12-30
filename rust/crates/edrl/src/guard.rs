@@ -201,6 +201,36 @@ impl WriteClaim {
         })
     }
 
+    /// Checks the handle a writer will use against the existing file it originally claimed.
+    pub fn admit(&self, target: &Path, opened: &File) -> Result<(), GuardError> {
+        if let Some(held) = &self._file
+            && same_file(held, opened).map_err(|source| lock_error(target, source))?
+        {
+            return Ok(());
+        }
+        Err(lock_error(
+            target,
+            io::Error::other("the output changed while the writer was preparing it"),
+        ))
+    }
+
+    /// Claims a temporary file opened without truncation. A link to the destination, or a symbolic
+    /// link whose target would be truncated and whose name would be published, cannot be used.
+    pub fn claim_temporary(&self, path: &Path, opened: &File) -> Result<Self, GuardError> {
+        let failed = |source| lock_error(path, source);
+        if path.is_symlink() {
+            return Err(failed(io::Error::other("the temporary output is a symbolic link")));
+        }
+        if let Some(held) = &self._file
+            && same_file(held, opened).map_err(failed)?
+        {
+            return Err(failed(io::Error::other("the temporary output aliases the destination")));
+        }
+        let claim = Self::take(path)?;
+        claim.admit(path, opened)?;
+        Ok(claim)
+    }
+
     /// Confirms that the path still names the file claimed before preparation, or is still absent.
     /// Windows also checks the current engine lock before the writer proceeds.
     #[allow(
@@ -228,12 +258,7 @@ impl WriteClaim {
             }
             Err(source) => return Err(lock_error(target, source)),
         };
-        let Some(held) = &self._file else {
-            return Err(changed());
-        };
-        if !same_file(held, &current).map_err(|source| lock_error(target, source))? {
-            return Err(changed());
-        }
+        self.admit(target, &current)?;
         if cfg!(windows) {
             lock_for_write(target, &current)?;
         }

@@ -641,3 +641,34 @@ fn packaging_replaces_an_existing_unserved_output_on_windows() {
     assert!(!fixture.path("out.edrl.part").exists());
     ArtifactGuard::hold(&output).expect("the published artifact can be served");
 }
+
+#[test]
+fn packaging_preserves_a_served_temporary_alias_and_the_previous_destination() {
+    let run = Run::start();
+    let fixture = Fixture::new(&Checkpoint::standard());
+    let out = fixture.path("out.edrl");
+    let part = fixture.path("out.edrl.part");
+    let served = fixture.path("served.edrl");
+    fs::write(&out, b"previous").unwrap();
+    fs::write(&served, b"served").unwrap();
+    fs::hard_link(&served, &part).unwrap();
+    let _guard = ArtifactGuard::hold(&served).unwrap();
+    assert!(run.package(fixture.to_output()).is_err());
+    assert_eq!(fs::read(out).unwrap(), b"previous");
+    assert_eq!(fs::read(part).unwrap(), b"served");
+    assert_eq!(fs::read(served).unwrap(), b"served");
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_packaging_preserves_a_served_replacement() {
+    let run = Run::driven();
+    let fixture = Fixture::new(&Checkpoint::standard());
+    let receiver = run.begin(fixture.in_place()).unwrap();
+    fs::rename(fixture.artifact(), fixture.path("original")).unwrap();
+    fs::write(fixture.artifact(), &fixture.content).unwrap();
+    let _guard = ArtifactGuard::hold(&fixture.artifact()).unwrap();
+    assert!(run.drive(&receiver).is_err());
+    assert_eq!(fs::read(fixture.artifact()).unwrap(), fixture.content);
+    assert_eq!(fs::read(fixture.path("original")).unwrap(), fixture.content);
+}

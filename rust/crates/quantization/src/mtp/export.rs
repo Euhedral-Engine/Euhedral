@@ -4,14 +4,14 @@
 //! values in the drafter's parameter order after the file's header) or, without one, from the checkpoint's MTP weights.
 //! The base's own MTP objects and their companions are left out; the base's tokenizer is carried.
 //!
-//! The new objects are written to `<out>.mtp-payloads` first, in the order the converter writes them, and the artifact
+//! The new objects are written in a private directory beside the output, in the order the converter writes them, and the artifact
 //! is then written by [`assemble::write`](crate::assemble::write), which copies each payload from its source and
 //! renames the finished file, so a run that stops leaves no output. The payload file is removed whatever the outcome.
 //!
 //! [`export`] runs on the calling thread, which waits for each call as the startup of `train-drafter` does: it is for
 //! a binary's main thread, never a frame.
 
-use std::io::{Error as IoError, ErrorKind};
+use std::io::Error as IoError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +20,7 @@ use euhedral_inference_edrl::{ModelMetadata, TensorDataType, TensorEntry, Weight
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_runtime::HostRuntime;
 use euhedral_io::{AsyncIo, OwnedFile};
+use tempfile::tempdir_in;
 use thiserror::Error;
 
 use super::layout::{
@@ -367,13 +368,6 @@ fn view(
     })
 }
 
-/// The name of the file the new objects are written to before the artifact: beside `out`.
-fn payloads_path(out: &Path) -> PathBuf {
-    let mut name = out.file_name().unwrap_or_default().to_owned();
-    name.push(".mtp-payloads");
-    out.with_file_name(name)
-}
-
 /// Writes the artifact `settings` describe, copying in buffers of at most `copy_buffer_bytes`. Waits for each call, and
 /// returns once `settings.out` is complete under its name, or has failed and left neither it nor the payload file.
 pub fn export(
@@ -418,7 +412,13 @@ pub fn export(
         None => build(&shapes, &Values::Checkpoint(&objects))?,
     };
     claim.revalidate(&settings.out).map_err(AssembleError::from)?;
-    let payloads = payloads_path(&settings.out);
+    let parent = settings
+        .out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let scratch = tempdir_in(parent)?;
+    let payloads = scratch.path().join("mtp-payloads");
     let size = built.bytes.len() as u64;
     call(|done| {
         write_file(
@@ -440,7 +440,7 @@ pub fn export(
         &payloads,
         claim,
     );
-    let removed = then_call_unlink(io, &payloads);
+    let removed = scratch.close().map_err(ExportError::from);
     written.and(removed)
 }
 
@@ -464,22 +464,4 @@ fn assemble(
     })?);
     let composite = view(base, base.metadata().clone(), entries, (&file, payloads))?;
     call(|done| write_claimed(io, host, &composite, &settings.out, copy_buffer_bytes, claim, done))
-}
-
-/// Removes `path` (a file that is not there is removed already), waiting for it.
-fn then_call_unlink(io: &Arc<AsyncIo>, path: &Path) -> Result<(), ExportError> {
-    let cell = Handoff::new();
-    let sender = Arc::clone(&cell);
-    io.unlink(
-        path,
-        Box::new(move |result| {
-            sender.send(match result {
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-                other => other.map_err(ExportError::from),
-            });
-            idle()
-        }),
-    )
-    .map_err(|refused| ExportError::from(refused.into_error()))?;
-    wait(&cell)
 }

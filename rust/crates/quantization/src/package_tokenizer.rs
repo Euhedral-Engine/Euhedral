@@ -156,6 +156,7 @@ pub fn package_tokenizer(
         end: RunEnd {
             io,
             part: None,
+            temporary: None,
             completion: Some(Completion { done: Some(done) }),
             cut: false,
             claim: Some(claim),
@@ -229,6 +230,7 @@ struct Job {
 struct RunEnd {
     io: Arc<AsyncIo>,
     part: Option<PathBuf>,
+    temporary: Option<WriteClaim>,
     completion: Option<Completion>,
     /// An artifact written in place was cut back: until its section lands it has none.
     cut: bool,
@@ -244,11 +246,13 @@ impl RunEnd {
 
     fn disarm(&mut self) {
         self.part = None;
+        self.temporary = None;
     }
 
     /// Spends the run without reporting: the call that returns `Err` started nothing.
     fn abandon(&mut self) {
         self.part = None;
+        self.temporary = None;
         self.claim = None;
         if let Some(completion) = self.completion.take() {
             completion.disarm();
@@ -258,6 +262,7 @@ impl RunEnd {
     /// Reports the end of the run; the output, if armed, was moved into place or is not this run's to remove.
     fn finish(&mut self, result: Result<Packaged, PackageError>) {
         self.part = None;
+        self.temporary = None;
         self.claim = None;
         if let Some(completion) = self.completion.take() {
             completion.finish(result);
@@ -268,7 +273,7 @@ impl RunEnd {
     /// [`Failing`], which reports all the same.
     fn remove_then_fail(&mut self, error: PackageError) {
         let part = self.part.take();
-        self.claim = None;
+        let claims = (self.claim.take(), self.temporary.take());
         let Some(completion) = self.completion.take() else {
             return;
         };
@@ -279,10 +284,20 @@ impl RunEnd {
             } else {
                 error
             };
+            drop(claims);
             completion.finish(Err(error));
             return;
         };
+        #[cfg(unix)]
+        if let Some(temporary) = &claims.1
+            && let Err(changed) = temporary.revalidate(&part)
+        {
+            drop(claims);
+            completion.finish(Err(changed.into()));
+            return;
+        }
         let failing = Failing {
+            claims: Some(claims),
             part: part.clone(),
             completion: Some(completion),
             error: Some(error),
@@ -306,6 +321,8 @@ impl Drop for RunEnd {
         let Some(completion) = self.completion.take() else {
             return;
         };
+        self.claim = None;
+        self.temporary = None;
         let error = match self.part.take() {
             Some(part) => PackageError::PartLeft {
                 part,
@@ -323,6 +340,7 @@ impl Drop for RunEnd {
 /// frame dropped, when this is dropped, so the real error is never replaced by `Lost`. A removal that failed is told
 /// with the error, naming the file that was left.
 struct Failing {
+    claims: Option<(Option<WriteClaim>, Option<WriteClaim>)>,
     part: PathBuf,
     completion: Option<Completion>,
     error: Option<PackageError>,
@@ -333,6 +351,7 @@ impl Failing {
         let (Some(completion), Some(error)) = (self.completion.take(), self.error.take()) else {
             return;
         };
+        self.claims = None;
         completion.finish(Err(match removed {
             Ok(()) => error,
             Err(removal) => PackageError::PartLeft {
@@ -347,6 +366,7 @@ impl Failing {
 impl Drop for Failing {
     fn drop(&mut self) {
         if let (Some(completion), Some(error)) = (self.completion.take(), self.error.take()) {
+            self.claims = None;
             completion.finish(Err(PackageError::PartLeft {
                 part: self.part.clone(),
                 removal: io::Error::other("the removal was not run: the I/O engine is closed"),
@@ -653,6 +673,11 @@ impl Job {
     }
 
     fn read_header(self, file: SharedFile, section: Vec<u8>) {
+        if self.request.out.is_none()
+            && let Err(error) = self.admit_artifact(&file)
+        {
+            return self.fail(error);
+        }
         let io = Arc::clone(&self.io);
         let held = Arc::clone(&file);
         let size_failure = |error| PackageError::Io {
@@ -775,12 +800,10 @@ impl Job {
         section: Vec<u8>,
     ) {
         let mut job = self;
-        // The file is this run's to remove unless it is the source itself.
-        job.end.arm(part.clone());
+
         match same_file(&source, &target) {
             Ok(false) => {}
             Ok(true) => {
-                job.end.disarm();
                 return job.fail(PackageError::Io {
                     what: "invalid request",
                     source: io::Error::new(
@@ -790,12 +813,25 @@ impl Job {
                 });
             }
             Err(error) => {
-                return job.end.remove_then_fail(PackageError::Io {
+                return job.fail(PackageError::Io {
                     what: "cannot compare the output with the artifact",
                     source: error,
                 });
             }
         }
+        let Some(claim) = &job.end.claim else {
+            return job.fail(PackageError::Lost);
+        };
+        let file = match duplicate(&target) {
+            Ok(file) => file,
+            Err(error) => return job.fail(error),
+        };
+        match claim.claim_temporary(&part, &file) {
+            Ok(temporary) => job.end.temporary = Some(temporary),
+            Err(error) => return job.fail(error.into()),
+        }
+        drop(file);
+        job.end.arm(part.clone());
         let written = Written::Part {
             part: part.clone(),
             out: out.clone(),
@@ -830,6 +866,12 @@ impl Job {
         );
     }
 
+    fn admit_artifact(&self, file: &OwnedFile) -> Result<(), PackageError> {
+        let claim = self.end.claim.as_ref().ok_or(PackageError::Lost)?;
+        claim.admit(&self.request.artifact, &duplicate(file)?)?;
+        Ok(())
+    }
+
     fn open_artifact_for_writing(self, artifact: PathBuf, content_end: u64, section: Vec<u8>) {
         let io = Arc::clone(&self.io);
         let spec = OpenSpec {
@@ -847,6 +889,9 @@ impl Job {
                     source: error,
                 }),
                 Ok(target) => {
+                    if let Err(error) = self.admit_artifact(&target) {
+                        return self.fail(error);
+                    }
                     // The artifact is cut back to its content, so a stale tail or a section that was cut short goes.
                     let io = Arc::clone(&self.io);
                     let raw = raw_file(&target);
@@ -1005,6 +1050,13 @@ impl Job {
                     part: part.clone(),
                     out: out.clone(),
                 };
+                let Some(temporary) = self.end.temporary.as_mut() else {
+                    return self.fail(PackageError::Lost);
+                };
+                if let Err(error) = temporary.prepare_replace(&part) {
+                    self.end.disarm();
+                    return self.fail(error.into());
+                }
                 let Some(claim) = self.end.claim.as_mut() else {
                     return self.fail_written(
                         &cleanup,
@@ -1074,6 +1126,13 @@ enum Written {
     InPlace(PathBuf),
     /// An output, under its temporary name until it is complete.
     Part { part: PathBuf, out: PathBuf },
+}
+
+fn duplicate(file: &OwnedFile) -> Result<File, PackageError> {
+    file.try_clone().map(File::from).map_err(|source| PackageError::Io {
+        what: "cannot compare the opened file with the writer's claim",
+        source,
+    })
 }
 
 /// Whether both handles are the same file: the same device and index (the volume and file index on Windows), however

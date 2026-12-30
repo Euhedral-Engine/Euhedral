@@ -288,7 +288,11 @@ fn an_output_that_is_a_source_is_refused_and_the_source_and_the_temporary_file_a
     let error = fixture.write(&composite, &base, 1 << 20).unwrap_err().to_string();
     assert!(error.contains("is a source"), "{error}");
     assert_eq!(fs::read(&base).unwrap(), before);
-    assert!(!fixture.dir.path().join("base.edrl.part").exists());
+    let part = fixture.dir.path().join("base.edrl.part");
+    assert!(!part.exists());
+    fs::write(&part, b"unrelated").unwrap();
+    assert!(fixture.write(&composite, &base, 1 << 20).is_err());
+    assert_eq!(fs::read(part).unwrap(), b"unrelated");
     fixture.world.finish();
 }
 
@@ -775,5 +779,94 @@ fn the_writer_replaces_an_existing_unserved_artifact_on_windows() {
     fixture.write(&composite, &out, 1 << 20).unwrap();
     assert_ne!(fs::read(&out).unwrap(), previous);
     ArtifactGuard::hold(&out).expect("the new artifact can be served");
+    fixture.world.finish();
+}
+
+#[test]
+fn assembly_preserves_a_served_temporary_alias_and_the_previous_destination() {
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("out.edrl");
+    let part = fixture.dir.path().join("out.edrl.part");
+    let served = fixture.dir.path().join("served.edrl");
+    fs::write(&out, b"previous").unwrap();
+    fs::write(&served, b"served").unwrap();
+    fs::hard_link(&served, &part).unwrap();
+    let _guard = ArtifactGuard::hold(&served).unwrap();
+    assert!(fixture.write(&composite, &out, 1 << 20).is_err());
+    assert_eq!(fs::read(&out).unwrap(), b"previous");
+    assert_eq!(fs::read(&part).unwrap(), b"served");
+    assert_eq!(fs::read(&served).unwrap(), b"served");
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn assembly_preserves_a_served_replacement_at_the_temporary_name() {
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("out.edrl");
+    let part = fixture.dir.path().join("out.edrl.part");
+    fs::write(&out, b"previous").unwrap();
+    let driven = World::driven();
+    let outcome = Handoff::new();
+    let reporter = Arc::clone(&outcome);
+    write(
+        &driven.io,
+        &driven.host,
+        &composite,
+        &out,
+        1 << 20,
+        Arc::new(move |result| reporter.send(result)),
+    )
+    .unwrap();
+    driven.drive_step();
+    fs::rename(&part, fixture.dir.path().join("displaced")).unwrap();
+    fs::write(&part, b"served").unwrap();
+    let _guard = ArtifactGuard::hold(&part).unwrap();
+    assert!(driven.drive_until(&outcome).is_err());
+    assert_eq!(fs::read(out).unwrap(), b"previous");
+    assert_eq!(fs::read(part).unwrap(), b"served");
+    driven.finish();
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn discarding_an_assembly_step_releases_both_claims_and_reports_closure_once() {
+    use checkpoint_support::every_step_dropped_unrun;
+    use euhedral_inference_quantization::checkpoint::CheckpointError;
+
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("out.edrl");
+    let part = fixture.dir.path().join("out.edrl.part");
+    fs::write(&out, b"original").unwrap();
+    let steps = every_step_dropped_unrun(|io, report| {
+        let target = out.clone();
+        let temporary = part.clone();
+        write(
+            io,
+            &fixture.world.host,
+            &composite,
+            &out,
+            1 << 20,
+            Arc::new(move |result| {
+                ArtifactGuard::hold(&target).expect("the destination claim must have ended");
+                if temporary.exists() {
+                    ArtifactGuard::hold(&temporary).expect("the temporary claim must have ended");
+                }
+                report(result.map_err(|error| match error {
+                    AssembleError::Io(error) => error,
+                    other => panic!("unexpected assembly failure: {other}"),
+                }));
+            }),
+        )
+        .map_err(|error| CheckpointError::Invalid(error.to_string()))
+    });
+    assert!(steps > 0);
     fixture.world.finish();
 }
