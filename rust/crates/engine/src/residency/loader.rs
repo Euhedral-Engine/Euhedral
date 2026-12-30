@@ -458,6 +458,12 @@ impl Drop for Shared {
             }),
         };
         let arena = if self.upload_unconfirmed.load(Ordering::Acquire) {
+            if self.abandoned.is_some() {
+                self.core
+                    .teardown
+                    .device_bytes
+                    .fetch_add(arena.bytes() as u64, Ordering::Release);
+            }
             mem::forget(arena);
             None
         } else {
@@ -853,6 +859,13 @@ fn copy_frame(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinne
 }
 
 fn quarantine_upload(shared: &Shared, loan: PooledPinned) {
+    if shared.abandoned.is_some() {
+        shared
+            .core
+            .teardown
+            .retained_upload_pinned_bytes
+            .fetch_add(loan.capacity() as u64, Ordering::Release);
+    }
     shared.upload_unconfirmed.store(true, Ordering::Release);
     mem::forget(loan);
 }

@@ -296,3 +296,18 @@ fn startup_holds_the_artifact_across_family_and_tokenizer_reads() {
     drop(guard);
     assert!(WriteClaim::take(artifact.as_ref()).is_ok());
 }
+
+#[test]
+fn the_server_refuses_a_compact_companion_for_a_dense_artifact_before_device_start() {
+    let dense = artifact_with(&head(2, 0));
+    let mut settings = Settings::with_model(ModelSettings {
+        artifact: dense.to_path_buf(),
+        name: "dense".to_owned(),
+    });
+    settings.qwen4_compact_expert_bank = Some("unused-companion.bank".into());
+    let result = begin_start(&settings, Path::new("unused-native-library"), None);
+    let Err(StartError::Setup(message)) = result else {
+        panic!("expected artifact family refusal before device startup");
+    };
+    assert!(message.contains("compact expert companion requires the supported Qwen4 artifact"));
+}

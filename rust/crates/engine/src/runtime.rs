@@ -629,6 +629,8 @@ pub struct Teardown {
     registrar: queues::Producer<Arc<dyn Drains>, Multi>,
     /// Device bytes the runtime allocated and `shutdown` has not freed.
     pub(crate) device_bytes: AtomicU64,
+    /// Pinned upload storage kept after an unconfirmed device read.
+    pub(crate) retained_upload_pinned_bytes: AtomicU64,
     /// The bytes the leak check at shutdown found still claimed; [`NOT_CHECKED`] until it ran.
     pub(crate) leaked_bytes: AtomicU64,
     /// How long `shutdown` waits for a running request to end after its cancel, and for the graceful close to reach the
@@ -666,6 +668,7 @@ impl Teardown {
             registered: layers.consumer(),
             registrar: layers.producer(),
             device_bytes: AtomicU64::new(0),
+            retained_upload_pinned_bytes: AtomicU64::new(0),
             leaked_bytes: AtomicU64::new(NOT_CHECKED),
             cancel_bound,
             disk: Handoff::empty(),
@@ -1115,6 +1118,10 @@ pub(crate) fn free_arrival(arrival: Result<Arc<EngineRuntime>, EngineError>) {
 
 impl Teardown {
     fn log_leak(&self) {
+        let pinned = self.retained_upload_pinned_bytes.load(Ordering::Acquire);
+        if pinned > 0 {
+            log::error!("{pinned} bytes of pinned upload storage stay allocated until the process exits");
+        }
         let bytes = self.device_bytes.load(Ordering::Acquire);
         if bytes > 0 {
             log::error!(
@@ -1243,14 +1250,13 @@ impl EngineRuntime {
             }
         };
         let ready = Handoff::new();
-        match build(
-            settings,
-            library,
-            close_timeout,
-            &composite,
-            images,
-            ModuleSet::Complete,
-        ) {
+        if settings.qwen4_compact_expert_bank.is_some() {
+            ready.send(Err(EngineError::Runtime(
+                "the compact expert companion requires the Qwen4 Flash engine".into(),
+            )));
+            return (RuntimeOwner { teardown: None }, ready);
+        }
+        match build(settings, library, close_timeout, &composite, images, ModuleSet::Dense) {
             Ok(core) => {
                 let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
                 startup::run(core, Arc::clone(&ready), composite);

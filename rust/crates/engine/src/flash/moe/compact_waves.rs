@@ -47,7 +47,7 @@ pub(super) fn plan(
         }
         previous = Some(key);
         first += span;
-        if index % 8 == 0 {
+        if index & 7 == 0 {
             waves.waves[waves.len] = Wave {
                 keys: 0,
                 count: 0,

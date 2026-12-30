@@ -134,6 +134,7 @@ pub(super) fn publish(
         let bank_claim = reservation.claim(Consumer::ExpertCache, bound.body_bytes())?;
         let scratch_claim = reservation.claim(Consumer::Scratch, DEVICE_AUX_BYTES)?;
         let upload_claim = reservation.claim(Consumer::HostWeights, PINNED_DIRECTORY_BYTES)?;
+        let ring_claim = reservation.claim(Consumer::HostWeights, ring.pinned_bytes())?;
         let body = DeviceBuffer::alloc(&core.library, bound.body_bytes() as usize)?;
         let control = DeviceBuffer::alloc(&core.library, CONTROL_BYTES)?;
         let scales = DeviceBuffer::alloc(&core.library, SCALE_BYTES)?;
@@ -146,17 +147,25 @@ pub(super) fn publish(
             control,
             scales,
             route,
-            [bank_claim, scratch_claim, upload_claim],
+            [bank_claim, scratch_claim, upload_claim, ring_claim],
             bytes,
             directory_bytes,
             loans,
         ))
     })();
-    let (body, control, scales, route, [bank_claim, scratch_claim, upload_claim], bytes, directory_bytes, loans) =
-        match preparation {
-            Ok(ready) => ready,
-            Err(error) => return done(Err(error)),
-        };
+    let (
+        body,
+        control,
+        scales,
+        route,
+        [bank_claim, scratch_claim, upload_claim, ring_claim],
+        bytes,
+        directory_bytes,
+        loans,
+    ) = match preparation {
+        Ok(ready) => ready,
+        Err(error) => return done(Err(error)),
+    };
     let start = CompactExpertIndex::INDEX_BYTES as u64;
     let pool_bytes = bound.index.pool_bytes();
     let mut offset = 0;
@@ -200,6 +209,7 @@ pub(super) fn publish(
                     bank_claim,
                     scratch_claim,
                     upload_claim,
+                    ring_claim,
                     bytes,
                     reservation,
                     done,
@@ -214,17 +224,22 @@ pub(super) fn publish(
                     bank_claim,
                     scratch_claim,
                     upload_claim,
+                    ring_claim,
                     bytes,
                     reservation,
                     done,
                 ),
                       ready| {
-                    if let Err(error) = outcome.result {
-                        if outcome.arena.is_none() {
-                            mem::forget(bank_claim);
+                    let stats = match outcome.result {
+                        Ok(stats) => stats,
+                        Err(error) => {
+                            if outcome.arena.is_none() {
+                                mem::forget((bank_claim, ring_claim));
+                            }
+                            return done(Err(error));
                         }
-                        return done(Err(error));
-                    }
+                    };
+                    drop(ring_claim);
                     let Some(body) = outcome.arena else {
                         return done(Err(failed("compact expert body did not retire")));
                     };
@@ -240,6 +255,9 @@ pub(super) fn publish(
                         Err(error) => {
                             core.teardown
                                 .device_bytes
+                                .fetch_add(CONTROL_BYTES as u64, Ordering::Release);
+                            core.teardown
+                                .retained_upload_pinned_bytes
                                 .fetch_add(CONTROL_BYTES as u64, Ordering::Release);
                             mem::forget((control, bytes, scratch_claim, upload_claim));
                             return done(Err(failed(format!("compact directory marker failed: {error}"))));
@@ -284,6 +302,9 @@ pub(super) fn publish(
                                     core.teardown
                                         .device_bytes
                                         .fetch_add(CONTROL_BYTES as u64, Ordering::Release);
+                                    core.teardown
+                                        .retained_upload_pinned_bytes
+                                        .fetch_add(CONTROL_BYTES as u64, Ordering::Release);
                                     mem::forget((control, bytes, scratch_claim, upload_claim));
                                     return done(Err(failed("compact directory retirement was uncertain")));
                                 }
@@ -294,10 +315,14 @@ pub(super) fn publish(
                                 if abandoned() {
                                     return done(Err(failed("compact publication was abandoned after copy")));
                                 }
-                                done(
-                                    Bank::bind(body, pool_bytes, control, scales, route, bank_claim, scratch_claim)
-                                        .map(|bank| (Arc::new(bank), reservation)),
+                                let bank =
+                                    Bank::bind(body, pool_bytes, control, scales, route, bank_claim, scratch_claim);
+                                log::info!(
+                                    "compact bank uploaded {} bytes in {:.2} s and published its directory",
+                                    stats.bytes,
+                                    stats.elapsed.as_secs_f64(),
                                 );
+                                done(Ok((Arc::new(bank), reservation)));
                             },
                         ),
                     );

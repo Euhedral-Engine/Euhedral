@@ -217,8 +217,6 @@ impl QsaShape {
         }
     }
 
-    /// The bytes of the scratch of `rows` rows.
-
     pub(super) fn expansion_bytes(&self, weights: &QsaWeights, device: &Nvfp4Device, rows: u32) -> u64 {
         self.linear_shapes()
             .into_iter()
@@ -228,6 +226,7 @@ impl QsaShape {
             .unwrap_or(0)
     }
 
+    /// The bytes of the scratch of `rows` rows.
     pub fn scratch_bytes(&self, rows: u32) -> u64 {
         let mut carver = Carver::new(DevicePtr::NULL);
         self.carve(&mut carver, rows);

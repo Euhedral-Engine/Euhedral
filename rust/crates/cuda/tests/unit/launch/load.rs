@@ -59,22 +59,27 @@ fn an_architecture_specific_module_is_unavailable_without_the_target_and_no_othe
 }
 
 #[test]
-fn flash_excludes_dense_weight_and_drafter_modules_and_the_complete_catalog_keeps_them() {
-    let complete = sources();
-    let flash = sources().with_modules(ModuleSet::Flash);
+fn each_engine_loads_its_modules_and_the_complete_image_contains_both() {
     for spec in KERNELS {
         let dense_only = matches!(
             spec.module,
             Module::Trellis | Module::TrellisFp8 | Module::Q3 | Module::Q45 | Module::Q3Mx | Module::Dflash
         );
-        assert_eq!(module_gate(spec.module, complete.modules, true), None);
+        let compact_only = matches!(spec.module, Module::Qwen4CompactPrefill | Module::Qwen4CompactDecode);
+        assert_eq!(module_gate(spec.module, ModuleSet::Complete, true), None);
         for target in [false, true] {
-            let expected = if dense_only {
-                Some(Unavailable::ExcludedModule)
-            } else {
-                module_gate(spec.module, complete.modules, target)
-            };
-            assert_eq!(module_gate(spec.module, flash.modules, target), expected);
+            for (selection, excludes) in [
+                (ModuleSet::Dense, compact_only),
+                (ModuleSet::Flash, dense_only || compact_only),
+                (ModuleSet::FlashCompact, dense_only),
+            ] {
+                let expected = if excludes {
+                    Some(Unavailable::ExcludedModule)
+                } else {
+                    module_gate(spec.module, ModuleSet::Complete, target)
+                };
+                assert_eq!(module_gate(spec.module, selection, target), expected);
+            }
         }
     }
 }

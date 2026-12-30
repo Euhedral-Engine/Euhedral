@@ -90,7 +90,7 @@ fn restores_plane(encoded: &[u8], raw: &[u8]) -> bool {
         }
         for (column, &expected) in original.iter().enumerate() {
             let byte = nibbles[(tile * SCALE_TILE + column) / 2];
-            let code = usize::from((byte >> (4 * (column % 2))) & 15);
+            let code = usize::from((byte >> (4 * (column & 1))) & 15);
             let actual = if let Some(value) = dictionary.get(code) {
                 *value
             } else if let Some(value) = literals.get(cursor) {
@@ -205,9 +205,14 @@ pub fn export(source: &Path, output: &Path) -> io::Result<u64> {
     if pending.as_file().metadata()?.len() != file_bytes {
         return Err(invalid("written companion length differs from the planned extent"));
     }
+    publish(pending, output)?;
+    Ok(file_bytes)
+}
+
+fn publish(pending: tempfile::NamedTempFile, output: &Path) -> io::Result<()> {
     pending.as_file().sync_all()?;
     pending.persist_noclobber(output).map_err(|error| error.error)?;
-    Ok(file_bytes)
+    Ok(())
 }
 
 #[cfg(test)]

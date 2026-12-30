@@ -1,7 +1,11 @@
 //! Compact expert operators and the device ownership of their two pools.
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use crate::error::EngineError;
+use super::moe::compact_waves::Wave;
+use super::moe::source::{Arrival, ExpertSource};
+use super::static_bank::BankView;
+use crate::residency::experts::ExpertId;
 use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
 use euhedral_inference_cuda::shapes::KernelArguments;
 use euhedral_inference_cuda::{CudaError, DeviceBuffer, DevicePtr, KernelOps};
@@ -40,7 +44,6 @@ pub(super) struct DecodeRoute {
     pub terminal: DevicePtr,
 }
 
-type Result<T> = std::result::Result<T, EngineError>;
 #[derive(Debug)]
 pub(super) struct Bank {
     body: DeviceBuffer,
@@ -61,8 +64,8 @@ impl Bank {
         route: DeviceBuffer,
         bank: Claim,
         aux: Claim,
-    ) -> Result<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             body,
             control,
             scales,
@@ -70,15 +73,15 @@ impl Bank {
             pool_bytes,
             _bank_claim: bank,
             _aux_claim: aux,
-        })
+        }
     }
 
     pub(super) fn bytes(&self) -> u64 {
         (self.body.bytes() + self.control.bytes() + self.scales.bytes() + self.route.bytes()) as u64
     }
 
-    pub(super) fn bank_view(&self) -> super::static_bank::BankView {
-        super::static_bank::BankView {
+    pub(super) fn bank_view(&self) -> BankView {
+        BankView {
             table: self.route.ptr(),
             arena: 0,
         }
@@ -101,9 +104,9 @@ impl Bank {
         &self,
         kernels: &mut dyn KernelOps,
         r: PrefillRoute,
-        wave: super::moe::compact_waves::Wave,
+        wave: Wave,
         first: bool,
-    ) -> std::result::Result<(), CudaError> {
+    ) -> Result<(), CudaError> {
         let mma = r.tiles.offset(16 * u64::from(wave.mma.0)).get();
         let scalar = r.tiles.offset(16 * u64::from(wave.scalar.0)).get();
         let resolved = self.control(RESOLVED_OFFSET);
@@ -132,12 +135,7 @@ impl Bank {
             .int64(r.terminal.get())
             .int32(r.layer);
         self.launch(kernels, Qwen4Kernel::CompactPrefillBind, [1, 1, 1], 32, bind)?;
-        let unpack = KernelArguments::new();
-        unpack
-            .int64(resolved)
-            .int32(wave.count)
-            .int64(self.status())
-            .int64(self.status() + 4);
+        let unpack = prefill_restore_arguments(resolved, wave.count, self.status());
         for blocks in [128, 64] {
             self.launch(
                 kernels,
@@ -214,11 +212,7 @@ impl Bank {
         Ok(())
     }
 
-    pub(super) fn guard_output(
-        &self,
-        kernels: &mut dyn KernelOps,
-        r: PrefillRoute,
-    ) -> std::result::Result<(), CudaError> {
+    pub(super) fn guard_output(&self, kernels: &mut dyn KernelOps, r: PrefillRoute) -> Result<(), CudaError> {
         let args = KernelArguments::new()
             .int64(r.output.get())
             .int64(r.terminal.get())
@@ -232,11 +226,7 @@ impl Bank {
         )
     }
 
-    pub(super) fn prepare(
-        &self,
-        kernels: &mut dyn KernelOps,
-        route: DecodeRoute,
-    ) -> std::result::Result<(), CudaError> {
+    pub(super) fn prepare(&self, kernels: &mut dyn KernelOps, route: DecodeRoute) -> Result<(), CudaError> {
         let bind = KernelArguments::new()
             .int64(self.control(0))
             .int64(self.control(TABLE_LENGTHS))
@@ -274,7 +264,7 @@ impl Bank {
         packed: DevicePtr,
         out: DevicePtr,
         scale: u32,
-    ) -> std::result::Result<(), CudaError> {
+    ) -> Result<(), CudaError> {
         let args = KernelArguments::new()
             .int64(packed.get())
             .int64(out.get())
@@ -296,21 +286,27 @@ impl Bank {
         grid: [u32; 3],
         block: u32,
         args: KernelArguments,
-    ) -> std::result::Result<(), CudaError> {
+    ) -> Result<(), CudaError> {
         kernel.launch(grid, [block, 1, 1], args).queue(kernels)
     }
 }
 
 pub(super) struct RefuseFetch;
 
-impl super::moe::source::ExpertSource for RefuseFetch {
-    fn fetch(
-        &self,
-        _: crate::residency::experts::ExpertId,
-        _: bool,
-        _: Arc<std::sync::atomic::AtomicBool>,
-        _: super::moe::source::Arrival,
-    ) -> std::result::Result<(), String> {
+impl ExpertSource for RefuseFetch {
+    fn fetch(&self, _: ExpertId, _: bool, _: Arc<AtomicBool>, _: Arrival) -> Result<(), String> {
         Err("compact serving does not own a native expert source".into())
     }
 }
+
+fn prefill_restore_arguments(resolved: u64, count: u32, status: u64) -> KernelArguments {
+    KernelArguments::new()
+        .int64(resolved)
+        .int32(count)
+        .int64(status)
+        .int64(status + 4)
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/compact_route.rs"]
+mod tests;
