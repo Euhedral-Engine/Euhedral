@@ -627,3 +627,17 @@ fn a_call_on_an_io_that_is_complete_returns_err_and_never_calls_done() {
     assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     assert!(!fixture.path("out.edrl.part").exists());
 }
+
+#[cfg(windows)]
+#[test]
+fn packaging_replaces_an_existing_unserved_output_on_windows() {
+    let run = Run::start();
+    let fixture = Fixture::new(&Checkpoint::standard());
+    let output = fixture.path("out.edrl");
+    fs::write(&output, b"previous output").unwrap();
+    let packaged = run.package(fixture.to_output()).unwrap();
+    assert_eq!(packaged.target, output);
+    assert_ne!(fs::read(&output).unwrap(), b"previous output");
+    assert!(!fixture.path("out.edrl.part").exists());
+    ArtifactGuard::hold(&output).expect("the published artifact can be served");
+}
