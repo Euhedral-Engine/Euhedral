@@ -1477,8 +1477,8 @@ fn a_shard_whose_slots_hold_all_its_records_is_assigned_them_whatever_the_whole_
 #[path = "../../../tests/unit/residency/expert_read_settlement.rs"]
 mod read_settlement;
 
-#[path = "../../../tests/unit/residency/expert_checksum.rs"]
-mod expert_checksum;
+#[path = "../../../tests/unit/residency/expert_file_read.rs"]
+mod expert_file_read;
 
 #[path = "../../../tests/unit/residency/host_tier.rs"]
 mod host_tier;

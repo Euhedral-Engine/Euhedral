@@ -137,12 +137,10 @@ pub struct FileRecordSource {
     layout: Arc<ExpertLayout>,
     port: Arc<dyn PartPort>,
     split: usize,
-    verify_records: bool,
 }
 
 impl FileRecordSource {
-    /// A source of the records of `layout`, each read as up to `split` parts. The ordinary serving path trusts the
-    /// authenticated artifact. An immutable bank can additionally require each record to match its directory CRC.
+    /// A source of the records of `layout` in the held artifact, each read as up to `split` parts.
     /// Refuses a split of 0.
     pub fn new(
         layout: Arc<ExpertLayout>,
@@ -152,18 +150,7 @@ impl FileRecordSource {
         if split == 0 {
             return Err(ExpertError::BadSplit { split });
         }
-        Ok(FileRecordSource {
-            layout,
-            port,
-            split,
-            verify_records: false,
-        })
-    }
-
-    /// Checks the exact artifact record before reporting a successful read.
-    pub(crate) fn verify_records(mut self) -> Self {
-        self.verify_records = true;
-        self
+        Ok(FileRecordSource { layout, port, split })
     }
 
     pub fn layout(&self) -> &Arc<ExpertLayout> {
@@ -279,7 +266,6 @@ impl FileRecordSource {
             layout: Arc::clone(&self.layout),
             port: Arc::clone(&self.port),
             id,
-            checksum: self.verify_records.then_some((bytes, record.crc32)),
             fills: copy_to.is_some(),
             cancel,
             finish: ClaimCell::new(Some(Finish {
@@ -328,7 +314,6 @@ struct Shared {
     layout: Arc<ExpertLayout>,
     port: Arc<dyn PartPort>,
     id: ExpertId,
-    checksum: Option<(usize, u32)>,
     /// Whether the destination is a tier slot (which a cancel does not stop reading).
     fills: bool,
     cancel: Arc<AtomicBool>,
@@ -389,7 +374,7 @@ impl Shared {
     fn settle(&self) -> Option<(Done, ReadOutcome)> {
         let mut claim = self.finish.try_claim()?;
         let Finish {
-            mut destination,
+            destination,
             copy_to,
             done,
         } = claim.take()?;
@@ -400,14 +385,6 @@ impl Shared {
             ReadOutcome::Cancelled { filled: false }
         } else if let Some(error) = self.failure.get() {
             ReadOutcome::Failed(error.clone())
-        } else if let Some((bytes, expected)) = self.checksum {
-            match destination.bytes_mut().and_then(|slot| slot.get(..bytes)) {
-                Some(record) if crc32fast::hash(record) == expected => self.complete(),
-                _ => ReadOutcome::Failed(self.read_error(&io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "expert record checksum does not match the artifact directory",
-                ))),
-            }
         } else {
             self.complete()
         };

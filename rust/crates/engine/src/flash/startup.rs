@@ -2229,11 +2229,6 @@ fn build_tables(
         let port: Arc<dyn PartPort> = Arc::new(FilePartPort::new(Arc::clone(&core.io), Arc::new(file), piece));
         let split = core.settings.memory.weight_streaming.read_split as usize;
         let source = FileRecordSource::new(Arc::clone(&layout), port, split).map_err(expert_failed)?;
-        let source = if planned.static_plan.is_some() {
-            source.verify_records()
-        } else {
-            source
-        };
         let (memory, shards) = match plan.expert_store {
             ExpertStoreMode::RamCached => {
                 let claim = boot.reservation()?.claim_expert_ram(plan.host.expert_ram)?;
