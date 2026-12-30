@@ -223,7 +223,7 @@ fn the_start_dispatches_on_the_family_the_artifact_names() {
 fn qwen4_moe_with_a_missing_tokenizer_is_refused_before_device_start() {
     let qwen4 = artifact_with(&head(3, 2));
     let settings = Settings::with_model(ModelSettings {
-        artifact: qwen4.as_ref().to_owned(),
+        artifact: qwen4.to_path_buf(),
         name: "qwen4".to_owned(),
     });
     let result = begin_start(&settings, Path::new("unused-native-library"), None);
