@@ -136,6 +136,16 @@ fn exported_qwen4_placement_reserves_transport_before_the_demand_cache() {
     let tables = artifact.tables();
     let experts = ExpertLayout::new(tables.banks(), length).unwrap();
     assert_eq!(experts.keys(), RECORDS);
+    assert_eq!(experts.banks(), 40);
+    for bank in tables.banks() {
+        assert_eq!(bank.expert_count(), 256);
+        assert!(bank.records().iter().all(|record| record.bytes == RECORD_BYTES));
+        assert!(
+            bank.records()
+                .windows(2)
+                .all(|pair| pair[0].offset + RECORD_BYTES == pair[1].offset)
+        );
+    }
     for context in [32_768, 131_072] {
         let inputs = |device_free, host| FlashPlanInputs {
             device_free,
@@ -311,6 +321,91 @@ fn exported_qwen4_placement_reserves_transport_before_the_demand_cache() {
         let transport = complete.host.expert_staging_pinned + inventory + minimum_ring;
         assert!(place(transport - 1).is_err());
         assert_eq!(place(transport).unwrap().ring.pinned_bytes(), minimum_ring);
+        let device = if context == 32_768 { 7 * GIB } else { 8 * GIB };
+        let low = HostBudget::stated(12 * GIB);
+        let low_plan = |device, budget, int8| {
+            place_upload(inputs(device, budget), tables.tensors(), true, |inputs| {
+                let plan = plan_flash_with_head(
+                    &dimensions,
+                    tables.tensors(),
+                    tables.banks(),
+                    &memory,
+                    inputs,
+                    Some(4096),
+                    int8,
+                )?;
+                let placement = native_upload(config, budget, limits(), plan)?;
+                FixedLayout::with_head(&placement.plan, tables.tensors(), int8).map_err(flash_failed)?;
+                Ok(placement)
+            })
+        };
+        let UploadPlacement { mut plan, ring, .. } = low_plan(device, low, false).unwrap();
+        let layout = FixedLayout::with_head(&plan, tables.tensors(), false).unwrap();
+        assert!(matches!(layout.home("text/output_head"), Some(Home::Host { .. })));
+        assert_eq!(layout.host_bytes(), 2 * 970 * MIB);
+        for name in ["text/layers/1/ple/key_proj", "text/layers/1/ple/value_proj"] {
+            assert!(matches!(layout.home(name), Some(Home::Device { .. })));
+        }
+        assert_eq!(plan.staging, None);
+        assert_eq!(plan.host.staged, 0);
+        check_ngram(config, |name| layout.home(name)).unwrap();
+        check_cache(&plan, &experts, 1, 8).unwrap();
+        let resident_min = minimum - (RECORDS as u64 - 16) * RECORD_BYTES;
+        let mapped_min = resident_min - 970 * MIB;
+        let fixed = plan.host.pinned() + ring.pinned_bytes() + workspace;
+        let pinned = plan.host.pinned() + ring.pinned_bytes() + inventory;
+        demand_cache(&mut plan, &experts, low.resident_bytes - fixed);
+        let ram_slots = plan.host.expert_ram_slots;
+        let records = ram_slots as u64 * RECORD_BYTES;
+        let metadata = plan.host.expert_ram - records;
+        let pageable = workspace - inventory + plan.host.expert_ram;
+        assert!(pinned + pageable <= low.resident_bytes && pinned <= low.pinnable_bytes);
+        assert_eq!(
+            plan.expert_cache.slot_count as u64,
+            16 + (device - mapped_min) / RECORD_BYTES
+        );
+        assert!(ram_slots > plan.expert_cache.slot_count);
+        eprintln!(
+            "mapped context={context} device={device} resident_min={resident_min} mapped_min={mapped_min} gpu_slots={} ram_slots={ram_slots} records={records} metadata={metadata} pinned={pinned} pageable={pageable} ring={} staging={} mapped={} slack={} active={active} inventory={inventory}",
+            plan.expert_cache.slot_count,
+            ring.pinned_bytes(),
+            plan.host.expert_staging_pinned,
+            plan.host.mapped,
+            plan.device.slack
+        );
+        assert_eq!(
+            low_plan(mapped_min, low, false).unwrap().plan.expert_cache.slot_count,
+            16
+        );
+        assert!(low_plan(mapped_min - 1, low, false).is_err());
+        assert_eq!(low_plan(resident_min, low, false).unwrap().plan.host.mapped, 970 * MIB);
+        let mapped_threshold = threshold + 970 * MIB;
+        assert!(low_plan(device, HostBudget::stated(mapped_threshold - 1), false).is_err());
+        assert!(
+            low_plan(
+                device,
+                HostBudget {
+                    pinnable_bytes: mapped_threshold - 1,
+                    ..low
+                },
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            low_plan(
+                device,
+                HostBudget {
+                    pinnable_bytes: mapped_threshold,
+                    ..low
+                },
+                false
+            )
+            .is_ok()
+        );
+        assert!(low_plan(mapped_min, low, true).is_err());
+        let int8 = low_plan(resident_min, low, true).unwrap().plan;
+        assert_eq!(int8.host.mapped, 970 * MIB);
         let (compact_cap, rows) = if context == 32768 {
             (24 * GIB, 6912)
         } else {

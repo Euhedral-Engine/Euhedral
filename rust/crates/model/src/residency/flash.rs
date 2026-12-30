@@ -28,6 +28,7 @@
 //! memory planner admits and the staging geometry.
 
 pub mod selection;
+use euhedral_inference_edrl::WeightFormat;
 pub use euhedral_inference_edrl::{ComponentGroup, ExpertBank, FlashTensor};
 use euhedral_inference_settings::{KvFormat, MemorySettings};
 
@@ -432,7 +433,7 @@ fn plan_flash_placement(
             tensor.group == ComponentGroup::OutputHead
                 && tensor.shape == [248_320, 2048]
                 && tensor.bytes == 1_017_118_720
-                && tensor.format == euhedral_inference_edrl::WeightFormat::Bf16
+                && tensor.format == WeightFormat::Bf16
                 && tensor.layout == euhedral_inference_edrl::WeightLayout::ContiguousLeV1
                 && tensor.crc32 == 2_238_813_732
         }) || inputs.mode.mtp
@@ -589,7 +590,9 @@ fn plan_flash_placement(
         .filter_map(|index| {
             let object = &objects[*index];
             let rank = offload_rank(object.group, object.bytes)?;
-            if mode.mtp && object.group == ComponentGroup::Mtp {
+            if (mode.mtp && object.group == ComponentGroup::Mtp)
+                || (int8_head && object.group == ComponentGroup::OutputHead)
+            {
                 return None;
             }
             let movable = Movable::new(&tensors[*index].name, object.bytes, rank, read_in_place(object.group))?;
@@ -614,15 +617,37 @@ fn plan_flash_placement(
     let mut chunk = prefill.unwrap_or(PREFILL_CHUNK_TOKENS);
     let base = workspace_of(chunk)?;
     let base_reserved = reserved_with(base);
+    let fits = |selection: &Selection| {
+        device_need(selection)
+            .saturating_add(base_reserved)
+            .saturating_add(minimum_cache)
+            <= free
+    };
     let mut target = 0u64;
     let selection = loop {
         let selection = select(&movable_objects, target);
-        let fits = device_need(&selection)
-            .saturating_add(base_reserved)
-            .saturating_add(minimum_cache)
-            <= free;
-        if fits {
+        if fits(&selection) {
             break selection;
+        }
+        // A native calibrated bank can use a mapped BF16 head without staging the
+        // fixed PLE projections. Keep the head resident whenever the minimum fits.
+        if target == 0
+            && config.calibrated_experts
+            && compact_bytes.is_none()
+            && !int8_head
+            && mode == FlashMode::TEXT
+            && let Some((index, (_, head))) = movable.iter().enumerate().find(|(_, (tensor, object))| {
+                object.mapped && object.name == "text/output_head" && tensors[*tensor].format == WeightFormat::Bf16
+            })
+        {
+            let mapped = Selection {
+                taken: vec![index],
+                mapped_bytes: head.bytes(),
+                ..Selection::default()
+            };
+            if fits(&mapped) {
+                break mapped;
+            }
         }
         if target >= movable_bytes {
             let everything = select(&movable_objects, movable_bytes);
