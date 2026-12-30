@@ -218,6 +218,16 @@ impl QsaShape {
     }
 
     /// The bytes of the scratch of `rows` rows.
+
+    pub(super) fn expansion_bytes(&self, weights: &QsaWeights, device: &Nvfp4Device, rows: u32) -> u64 {
+        self.linear_shapes()
+            .into_iter()
+            .zip([weights.query, weights.key, weights.value, weights.output])
+            .map(|((k, n), weight)| weight.expansion_bytes(device, rows, k, n))
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn scratch_bytes(&self, rows: u32) -> u64 {
         let mut carver = Carver::new(DevicePtr::NULL);
         self.carve(&mut carver, rows);
@@ -355,18 +365,7 @@ impl BlockBody for QsaBody {
     }
 
     fn expansion_bytes(&self, rows: u32) -> u64 {
-        self.shape
-            .linear_shapes()
-            .into_iter()
-            .zip([
-                self.weights.query,
-                self.weights.key,
-                self.weights.value,
-                self.weights.output,
-            ])
-            .map(|((k, n), weight)| weight.expansion_bytes(&self.device, rows, k, n))
-            .max()
-            .unwrap_or(0)
+        self.shape.expansion_bytes(&self.weights, &self.device, rows)
     }
 
     fn ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {

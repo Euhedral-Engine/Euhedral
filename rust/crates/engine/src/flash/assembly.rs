@@ -138,8 +138,40 @@ fn site(weights: &FixedWeights, prefix: &str, inject: bool) -> Result<HyperWeigh
 struct LayerBlock {
     attention_site: HyperWeights,
     moe_site: HyperWeights,
-    body: Arc<dyn BlockBody>,
+    body: BodySpec,
     kv_layer: Option<usize>,
+}
+
+#[derive(Debug)]
+enum BodySpec {
+    Gdn(GdnShape, GdnWeights),
+    Attention(QsaShape, QsaWeights),
+}
+
+impl BodySpec {
+    fn scratch(&self, rows: u32, device: &Nvfp4Device) -> (u64, u64) {
+        match self {
+            Self::Gdn(shape, weights) => (shape.scratch_bytes(rows), shape.expansion_bytes(weights, device, rows)),
+            Self::Attention(shape, weights) => {
+                (shape.scratch_bytes(rows), shape.expansion_bytes(weights, device, rows))
+            }
+        }
+    }
+
+    fn bind(self, state: &LayerState, device: Nvfp4Device) -> Result<Arc<dyn BlockBody>, FlashError> {
+        match (self, state) {
+            (Self::Gdn(shape, weights), LayerState::Gdn(state)) => {
+                Ok(Arc::new(GdnBody::new(shape, weights, *state, device)))
+            }
+            (Self::Attention(shape, weights), LayerState::Attention(state)) => {
+                Ok(Arc::new(QsaBody::new(shape, weights, state, device)?))
+            }
+            _ => Err(FlashError::refused(
+                OP,
+                "the layer and its sequence state have different kinds",
+            )),
+        }
+    }
 }
 
 /// What a layer's MoE block is built from, for each bucket.
@@ -174,10 +206,9 @@ struct PleBlueprint {
     table: Arc<NgramRows>,
     shape: PleShape,
     weights: PleWeights,
-    history: DevicePtr,
 }
 
-/// What [`Blueprint::new`] reads: the model's weights and tables, and the sequence's state the bodies work in.
+/// The model shapes, weights and tables used to size the execution graph.
 #[derive(Debug)]
 pub struct Ingredients<'a> {
     pub config: &'a FlashConfig,
@@ -186,7 +217,6 @@ pub struct Ingredients<'a> {
     pub padded_down: &'a PaddedDown,
     pub tables: &'a [(u32, Arc<NgramRows>)],
     pub banks: &'a [ExpertBank],
-    pub layout: &'a SequenceLayout,
     pub buckets: Buckets,
     pub device: Nvfp4Device,
     pub max_tokens: u32,
@@ -213,21 +243,12 @@ impl Blueprint {
         for layer in 0..layers {
             let ordinal = u32::try_from(layer).map_err(|_| FlashError::refused(OP, format!("layer {layer}")))?;
             let kind = config.text.layer_types[layer];
-            let state = inputs
-                .layout
-                .layer(layer)
-                .ok_or_else(|| FlashError::refused(OP, format!("the sequence state has no layer {layer}")))?;
-            let (body, kv_layer) = match (kind, state) {
-                (FlashLayerType::GatedDeltaNet, LayerState::Gdn(state)) => (
-                    Arc::new(GdnBody::new(
-                        gdn_shape(config)?,
-                        gdn_weights(inputs.weights, ordinal)?,
-                        *state,
-                        inputs.device,
-                    )) as Arc<dyn BlockBody>,
+            let (body, kv_layer) = match kind {
+                FlashLayerType::GatedDeltaNet => (
+                    BodySpec::Gdn(gdn_shape(config)?, gdn_weights(inputs.weights, ordinal)?),
                     None,
                 ),
-                (FlashLayerType::SparseAttention, LayerState::Attention(state)) => {
+                FlashLayerType::SparseAttention => {
                     let shape = QsaShape::new(
                         config.text.hidden_size,
                         &config.attention,
@@ -236,16 +257,12 @@ impl Blueprint {
                         inputs.max_tokens,
                         QSA_SCORE_BYTES,
                     )?;
-                    let body = QsaBody::new(shape, qsa_weights(inputs.weights, ordinal)?, state, inputs.device)?;
                     let place = kv_layers;
                     kv_layers += 1;
-                    (Arc::new(body) as Arc<dyn BlockBody>, Some(place))
-                }
-                _ => {
-                    return Err(FlashError::refused(
-                        OP,
-                        format!("layer {layer} is {kind:?} and its state in the sequence is another kind"),
-                    ));
+                    (
+                        BodySpec::Attention(shape, qsa_weights(inputs.weights, ordinal)?),
+                        Some(place),
+                    )
                 }
             };
             let prefix = layer_prefix(ordinal);
@@ -294,8 +311,9 @@ impl Blueprint {
                 .expansion_bytes(&self.ple.weights, &self.device, capacity),
         };
         for block in &self.blocks {
-            sizes.layer = sizes.layer.max(block.body.scratch_bytes(capacity));
-            sizes.expansion = sizes.expansion.max(block.body.expansion_bytes(capacity));
+            let (layer, expansion) = block.body.scratch(capacity, &self.device);
+            sizes.layer = sizes.layer.max(layer);
+            sizes.expansion = sizes.expansion.max(expansion);
         }
         for layer in &self.moe {
             for (_, shape) in &layer.shapes {
@@ -338,6 +356,7 @@ impl Blueprint {
     /// head go to `logits`, the n-gram records are gathered into `pool`, and the experts come from `source`.
     pub fn stages(
         self,
+        layout: &SequenceLayout,
         regions: FlashRegions,
         logits: DevicePtr,
         pool: &Arc<PinnedPool>,
@@ -354,21 +373,19 @@ impl Blueprint {
         let ple = Arc::new(PleApply::new(
             self.ple.shape,
             self.ple.weights,
-            self.ple.history,
+            layout.ple_history(),
             regions,
             self.device,
         )?);
         let mut blocks = Vec::with_capacity(self.blocks.len());
         let mut ends = Vec::with_capacity(self.blocks.len());
-        for (layer, block) in self.blocks.iter().enumerate() {
-            let mut stage = BlockStage::new(
-                self.hyper,
-                block.attention_site,
-                block.moe_site,
-                Arc::clone(&block.body),
-                regions,
-            )?
-            .with_layer(layer);
+        for (layer, block) in self.blocks.into_iter().enumerate() {
+            let state = layout
+                .layer(layer)
+                .ok_or_else(|| FlashError::refused(OP, format!("the sequence state has no layer {layer}")))?;
+            let body = block.body.bind(state, self.device)?;
+            let mut stage =
+                BlockStage::new(self.hyper, block.attention_site, block.moe_site, body, regions)?.with_layer(layer);
             if let Some(place) = block.kv_layer {
                 stage = stage.with_kv_layer(place);
             }
@@ -674,7 +691,6 @@ fn ple_blueprint(inputs: &Ingredients<'_>, hyper: &HyperShape) -> Result<PleBlue
         table,
         shape,
         weights,
-        history: inputs.layout.ple_history(),
     })
 }
 

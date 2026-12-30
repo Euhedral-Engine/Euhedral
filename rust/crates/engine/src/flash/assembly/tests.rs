@@ -52,8 +52,6 @@ fn the_ngram_ids_follow_the_configuration_and_start_from_the_end_of_sequence_con
 #[test]
 fn a_missing_weight_is_refused_naming_it_before_any_stage_exists() {
     let config = tiny();
-    let spec = sequence_spec(&config, 64).unwrap();
-    let layout = SequenceLayout::over(&spec, at(4 * ALIGNMENT)).unwrap();
     let weights = FixedWeights::empty();
     let padded = PaddedDown::none();
     let inputs = Ingredients {
@@ -62,7 +60,6 @@ fn a_missing_weight_is_refused_naming_it_before_any_stage_exists() {
         padded_down: &padded,
         tables: &[],
         banks: &[],
-        layout: &layout,
         buckets: Buckets::new(8, config.moe.num_experts, config.moe.experts_per_token).unwrap(),
         device: Nvfp4Device::with_native_route(false, 1),
         max_tokens: 64,
@@ -74,26 +71,28 @@ fn a_missing_weight_is_refused_naming_it_before_any_stage_exists() {
 #[test]
 fn a_layer_whose_state_is_of_the_other_kind_is_refused() {
     let config = tiny();
-    let mut swapped = config.clone();
-    swapped.text.layer_types.reverse();
     let spec = sequence_spec(&config, 64).unwrap();
     let layout = SequenceLayout::over(&spec, at(4 * ALIGNMENT)).unwrap();
-    let weights = FixedWeights::empty();
-    let padded = PaddedDown::none();
-    let inputs = Ingredients {
-        config: &swapped,
-        weights: &weights,
-        padded_down: &padded,
-        tables: &[],
-        banks: &[],
-        layout: &layout,
-        buckets: Buckets::new(8, config.moe.num_experts, config.moe.experts_per_token).unwrap(),
-        device: Nvfp4Device::with_native_route(false, 1),
-        max_tokens: 64,
+    let weight = Weight {
+        address: at(ALIGNMENT),
+        bytes: ALIGNMENT,
     };
-    let refusal = Blueprint::new(&inputs).unwrap_err().to_string();
-    assert!(
-        refusal.contains("layer 0") && refusal.contains("another kind"),
-        "{refusal}"
-    );
+    let linear = FixedLinear::Bf16(weight);
+    let weights = GdnWeights {
+        qkv: linear,
+        z: linear,
+        a: weight,
+        b: weight,
+        conv: weight,
+        a_log: weight,
+        dt_bias: weight,
+        norm: weight,
+        out: linear,
+    };
+    let body = BodySpec::Gdn(gdn_shape(&config).unwrap(), weights);
+    let refusal = body
+        .bind(layout.layer(1).unwrap(), Nvfp4Device::with_native_route(false, 1))
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains("different kinds"), "{refusal}");
 }
