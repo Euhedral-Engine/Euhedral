@@ -67,7 +67,6 @@ fn bank_buckets(published: bool) -> Buckets {
 
 fn chunk(tokens: &[u32], fresh: bool) -> Step {
     Step {
-        id: 0,
         tokens: tokens.to_vec(),
         score: Score::None,
         prefill: true,
@@ -245,4 +244,38 @@ fn restarting_an_identical_prompt_discards_the_cancelled_requests_offer() {
             |_, _, _, _, _| panic!("a nonresident graph armed lookahead"),
         )
         .unwrap();
+}
+
+#[test]
+fn a_new_request_can_use_the_prefill_chain_after_an_unwound_submission() {
+    use crate::flash::device::use_prefill_chain;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    for after_dispatch in [false, true] {
+        let mut slot = Some(PrefillChain::default());
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            use_prefill_chain::<_, ()>(
+                &mut slot,
+                |slot| Some(slot),
+                |_, chain| {
+                    if after_dispatch {
+                        chain.next = Some(Arc::new(LookaheadSlot::new(7936)));
+                    }
+                    panic!("injected submission unwind");
+                },
+            )
+        }));
+        assert!(failed.is_err());
+        assert!(
+            use_prefill_chain(
+                &mut slot,
+                |slot| Some(slot),
+                |_, chain| {
+                    assert!(chain.next.is_none());
+                    Ok(())
+                }
+            )
+            .is_ok()
+        );
+    }
 }

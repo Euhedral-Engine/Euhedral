@@ -3,7 +3,7 @@
 
 use std::env::current_exe;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use euhedral_inference_api_server::engine_backend::{KernelImages, start_with_images};
 use euhedral_inference_api_server::{EngineHost, StartError as EngineStartError};
@@ -90,10 +90,10 @@ pub fn start_engine_with_images(settings: &Settings, images: Option<KernelImages
         images,
     )
     .map_err(|error| start_error(&error))?;
-    Ok(started(host))
+    Ok(started(host, settings.server.shutdown_timeout))
 }
 
-fn started(host: EngineHost) -> Started {
+fn started(host: EngineHost, window: Duration) -> Started {
     Started {
         lattice: host.lattice().clone(),
         backend: host.backend(),
@@ -102,7 +102,7 @@ fn started(host: EngineHost) -> Started {
         // the engine says why it was kept.
         shutdown: Box::new(move |close| {
             match close {
-                Close::Graceful(deadline) => host.shutdown(deadline.saturating_duration_since(Instant::now())),
+                Close::Graceful(deadline) => host.shutdown_by(deadline, window),
                 Close::Forced => host.shutdown_forced(),
             }
             .map_err(|error| error.to_string())

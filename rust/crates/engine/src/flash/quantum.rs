@@ -22,7 +22,7 @@ use super::replay::Run;
 use crate::generation::CancelHandle;
 use crate::quantum::{PrepareError, encode_input_record};
 use crate::stages::sampling::{RowReadback, Selection};
-use crate::stages::{QuantumError, StageQuantum, fatal};
+use crate::stages::{QuantumError, StageQuantum, fatal, next_quantum_id};
 
 /// How the quantum's last row is read.
 #[derive(Debug)]
@@ -178,7 +178,6 @@ impl FlashQuantum {
         reason = "the fields the sequence's owner fixes for a quantum; a builder would only rename them"
     )]
     pub fn new(
-        id: u64,
         tokens: Vec<u32>,
         scoring: Scoring,
         placement: Arc<ChunkPlacement>,
@@ -220,7 +219,7 @@ impl FlashQuantum {
             replay: None,
             bank_prefill: None,
             fused_weight_combine: false,
-            id,
+            id: next_quantum_id(),
             rows,
             workspace,
             mode,

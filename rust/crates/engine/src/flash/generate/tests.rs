@@ -8,9 +8,13 @@ use std::sync::{Arc, Mutex};
 
 use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 
+use super::super::device::post_retirement;
 use super::*;
-use crate::generation::ConstraintError;
+use crate::generation::{Address, ConstraintError};
+use crate::stages::next_quantum_id;
 use euhedral_inference_model::sampling::SamplingConfig;
+
+type InlineRetirement = (Arc<Address<FlashOwner<Fake>>>, Producer<TaggedRetirement, Multi>);
 
 const VOCABULARY: usize = 8;
 
@@ -18,6 +22,9 @@ const VOCABULARY: usize = 8;
 #[derive(Default)]
 struct Device {
     begun: Vec<Step>,
+    submitted: Vec<u64>,
+    panic_submission: Option<bool>,
+    inline_retirement: Option<InlineRetirement>,
     successors: Vec<Option<(u32, Vec<u32>)>>,
     finished: usize,
     /// The cancel handle the last quantum was begun with.
@@ -72,6 +79,35 @@ impl Stepper for Fake {
             .unwrap()
             .successors
             .push(next.map(|(start, tokens)| (start, tokens.to_vec())));
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        step: &Step,
+        cancel: &CancelHandle,
+        next: Option<(u32, &[u32])>,
+        submission: &mut Submission,
+    ) -> Result<(), StartError> {
+        let panic_submission = self.device.lock().unwrap().panic_submission;
+        assert_ne!(panic_submission, Some(false), "before acceptance");
+        self.begin_prefill_chain(step, cancel, next)?;
+        let id = next_quantum_id();
+        self.device.lock().unwrap().submitted.push(id);
+        submission.expect_retirement(id);
+        let address = self.device.lock().unwrap().inline_retirement.take();
+        if let Some((address, inbox)) = address {
+            post_retirement(&address, &inbox, (), |_| {
+                TaggedRetirement(
+                    id,
+                    Retired {
+                        at: Instant::now(),
+                        result: Ok(Box::new([12])),
+                    },
+                )
+            });
+        }
+        assert_ne!(panic_submission, Some(true), "after acceptance");
         Ok(())
     }
 
@@ -162,12 +198,14 @@ impl TokenConstraint for Below {
 struct Rig {
     owner: FlashOwner<Fake>,
     producer: Producer<Message, Multi>,
+    retirements: Producer<TaggedRetirement, Multi>,
     device: Arc<Mutex<Device>>,
     log: Log,
 }
 
 fn rig(chunk: u32, capacity: u32) -> Rig {
     let queue = MpscQueue::<Message>::new(4);
+    let retirements = MpscQueue::<TaggedRetirement>::new(4);
     let device = Arc::new(Mutex::new(Device::default()));
     let limits = Limits {
         vocabulary: VOCABULARY,
@@ -182,8 +220,10 @@ fn rig(chunk: u32, capacity: u32) -> Rig {
             },
             queue.consumer(),
             limits,
-        ),
+        )
+        .with_retirements(retirements.consumer()),
         producer: queue.producer(),
+        retirements: retirements.producer(),
         device,
         log: Log::default(),
     }
@@ -218,23 +258,19 @@ impl Rig {
 
     /// The quantum in flight retires with `context` after it, and the owner takes its turn.
     fn retire(&mut self, context: &[i32]) {
-        self.retire_with_id(self.begun().last().unwrap().id, Ok(context.into()));
+        self.retire_with_id(*self.submitted().last().unwrap(), Ok(context.into()));
     }
 
     fn fail(&mut self, why: &str) {
-        self.retire_with_id(self.begun().last().unwrap().id, Err(why.to_owned()));
+        self.retire_with_id(*self.submitted().last().unwrap(), Err(why.to_owned()));
     }
 
     fn retire_with_id(&mut self, id: u64, result: Result<Box<[i32]>, String>) {
         let retired = Retired {
-            id,
             result,
             at: Instant::now(),
         };
-        assert!(
-            self.producer.offer(Message::Retired(retired)).is_ok(),
-            "the inbox refused a message"
-        );
+        self.owner.retired(Some(id), retired);
         self.owner.turn();
     }
 
@@ -249,6 +285,10 @@ impl Rig {
         row[token * 2 + 1] = 0x3F;
         row[token * 2] = 0x80;
         self.device.lock().unwrap().row = Some(row);
+    }
+
+    fn submitted(&self) -> Vec<u64> {
+        self.device.lock().unwrap().submitted.clone()
     }
 
     fn begun(&self) -> Vec<Step> {
@@ -272,7 +312,6 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
     assert_eq!(
         begun,
         vec![Step {
-            id: begun[0].id,
             tokens: vec![1, 2],
             score: Score::None,
             prefill: true,
@@ -287,7 +326,6 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
     assert_eq!(
         begun[1],
         Step {
-            id: begun[1].id,
             tokens: vec![3, 4],
             score: Score::None,
             prefill: true,
@@ -297,7 +335,6 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
     assert_eq!(
         begun[2],
         Step {
-            id: begun[2].id,
             tokens: vec![5],
             score: Score::Device,
             prefill: true,
@@ -332,7 +369,6 @@ fn decode_feeds_the_previous_token_and_the_budget_ends_it() {
     assert_eq!(
         begun[1],
         Step {
-            id: begun[1].id,
             tokens: vec![3],
             score: Score::Device,
             prefill: false,
@@ -342,7 +378,6 @@ fn decode_feeds_the_previous_token_and_the_budget_ends_it() {
     assert_eq!(
         begun[2],
         Step {
-            id: begun[2].id,
             tokens: vec![4],
             score: Score::Device,
             prefill: false,

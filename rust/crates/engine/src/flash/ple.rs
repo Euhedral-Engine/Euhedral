@@ -348,21 +348,12 @@ impl PleGatherStage {
         let ids = rows.ids().ok_or_else(|| fatal("missing n-gram ids"))?;
         let part = self.part;
         let range = part_range(ids.len(), part);
-        let plan = match reads {
-            GatherReads::Direct => self.table.split_plan_identity(ids, range),
-            GatherReads::Distinct => self.table.split_plan(ids, range),
-        }
-        .map_err(fatal)?;
+        let plan = owned_plan(&self.table, ids, range, reads)?;
         let published = rows;
         // File handles must outlive every asynchronous read, including a discarded completion.
         let keep_files = Arc::clone(&self.table);
         let done = Box::new(move |result: Result<L, String>| {
-            let publication = result.map_err(fatal).and_then(|loan| {
-                published
-                    .parts
-                    .publish(part, loan.into())
-                    .map_err(|(why, _)| fatal(format!("part {part}: {why:?}")))
-            });
+            let publication = publish_owned(&published.parts, part, result.map(Into::into));
             finish_part(published, part, publication, end);
             drop(keep_files);
         });
@@ -401,6 +392,25 @@ impl PleGatherStage {
         });
         self.table.gather_places(places, done, reads).map_err(fatal)
     }
+}
+
+fn owned_plan(
+    table: &NgramRows,
+    ids: &[u64],
+    range: Range<usize>,
+    reads: GatherReads,
+) -> Result<ngram::SplitPlan, StageError> {
+    match reads {
+        GatherReads::Direct => table.split_plan_identity(ids, range),
+        GatherReads::Distinct => table.split_plan(ids, range),
+    }
+    .map_err(fatal)
+}
+
+fn publish_owned<T>(parts: &PartSlots<T>, part: usize, result: Result<T, String>) -> Result<(), StageError> {
+    parts
+        .publish(part, result.map_err(fatal)?)
+        .map_err(|(why, _)| fatal(format!("part {part}: {why:?}")))
 }
 
 // Ordinary and prepared gathers use the same successful publication edge.

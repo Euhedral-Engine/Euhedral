@@ -15,17 +15,38 @@ use super::FlashError;
 use super::device::{DeviceStepper, OwnerAddress};
 #[cfg(test)]
 use super::generate::Limits;
-use super::generate::{FlashOwner, Message, Rejected, Stepper};
+use super::generate::{FlashOwner, Message, Rejected, Stepper, TaggedRetirement};
 use super::startup::FlashModel;
 #[cfg(test)]
 use crate::generation::Spawn;
-use crate::generation::{Address, AdmissionError, CancelHandle, Generation, GenerationRequest, Mailbox};
+use crate::generation::{
+    Address, AdmissionError, CancelHandle, Generation, GenerationRequest, Mailbox, OwnerCloseError,
+};
 
 /// Messages a retiring quantum may have queued for the owner at once: one chunk is in flight, so a few suffice.
 const INBOX: usize = 16;
 
 fn closed_error() -> AdmissionError {
     AdmissionError::Engine("the engine is closed".to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseRefusal {
+    Active,
+    Deadline,
+    OwnerUnavailable,
+    ExternalRetirement,
+}
+
+impl CloseRefusal {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Active => "a generation is running at shutdown, and its graph reads the model",
+            Self::Deadline => "the sequence owner did not release its claim during shutdown",
+            Self::OwnerUnavailable => "the sequence owner was unavailable at shutdown",
+            Self::ExternalRetirement => "Flash device or disk work has no confirmed retirement",
+        }
+    }
 }
 
 /// The engine's one sequence and the way to start requests on it.
@@ -46,8 +67,9 @@ impl FlashEngine {
     pub fn new(model: &FlashModel) -> Result<FlashEngine, FlashError> {
         let queue = MpscQueue::<Message>::new(INBOX);
         let address = OwnerAddress::new();
-        let (stepper, limits) = DeviceStepper::new(model, &address, None)?;
-        let owner = FlashOwner::new(stepper, queue.consumer(), limits);
+        let retirements = MpscQueue::<TaggedRetirement>::new(INBOX);
+        let (stepper, limits) = DeviceStepper::new(model, &address, retirements.producer(), None)?;
+        let owner = FlashOwner::new(stepper, queue.consumer(), limits).with_retirements(retirements.consumer());
         let mailbox = Arc::new(Mailbox::new(owner, queue.producer(), Generation::spawner(model.core())));
         address.set(&mailbox);
         Ok(FlashEngine {
@@ -121,18 +143,30 @@ impl<S: Stepper> FlashEngine<S> {
     /// graph's memory is not freed under it) and this says so and returns `false`. At most `bound` is waited for the
     /// claim. Drop the engine's stages (the model's) after this, before shutting the model down.
     pub fn close(self, bound: Duration) -> bool {
-        if let Some(mut owner) = self.mailbox.close_within(bound) {
-            if owner.drain_external_at_shutdown() {
-                return true;
+        match self.close_for_model(bound) {
+            Ok(()) => true,
+            Err(refusal) => {
+                log::error!("{}; the sequence stays allocated", refusal.reason());
+                false
             }
-            log::error!("Flash owner-lane work did not drain at shutdown; sequence stays allocated");
-            mem::forget(owner);
-            mem::forget(self);
-            return false;
         }
-        log::error!("a generation is running at shutdown: the sequence's device memory stays allocated");
+    }
+
+    pub(super) fn close_for_model(self, bound: Duration) -> Result<(), CloseRefusal> {
+        let refusal = match self.mailbox.close_with_withdrawal(bound) {
+            Ok(mut owner) => {
+                if owner.drain_external_at_shutdown() {
+                    return Ok(());
+                }
+                mem::forget(owner);
+                CloseRefusal::ExternalRetirement
+            }
+            Err(OwnerCloseError::Active) => CloseRefusal::Active,
+            Err(OwnerCloseError::Deadline) => CloseRefusal::Deadline,
+            Err(_) => CloseRefusal::OwnerUnavailable,
+        };
         mem::forget(self);
-        false
+        Err(refusal)
     }
 }
 

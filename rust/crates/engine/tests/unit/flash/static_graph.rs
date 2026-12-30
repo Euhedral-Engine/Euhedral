@@ -3,7 +3,6 @@ use super::*;
 #[test]
 fn only_scored_single_row_decode_uses_the_device_route() {
     let mut step = Step {
-        id: 0,
         tokens: vec![7],
         score: Score::Device,
         prefill: false,

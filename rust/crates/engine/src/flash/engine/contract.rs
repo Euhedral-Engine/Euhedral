@@ -21,6 +21,7 @@ use euhedral_inference_model::sampling::SamplingConfig;
 /// A stepper that refuses to start, or starts and never retires, and records that it was dropped.
 struct Fake {
     refuse: bool,
+    external_retired: bool,
     dropped: Arc<AtomicBool>,
 }
 
@@ -42,6 +43,10 @@ impl Stepper for Fake {
     }
 
     fn discard(&mut self) {}
+
+    fn drain_external_at_shutdown(&mut self) -> bool {
+        self.external_retired
+    }
 }
 
 impl Drop for Fake {
@@ -62,6 +67,14 @@ impl GenerationListener for Told {
 }
 
 fn engine(refuse: bool, spawn: Spawn) -> (FlashEngine<Fake>, Arc<AtomicBool>, MpscQueue<Message>) {
+    engine_with_external_retirement(refuse, true, spawn)
+}
+
+fn engine_with_external_retirement(
+    refuse: bool,
+    external_retired: bool,
+    spawn: Spawn,
+) -> (FlashEngine<Fake>, Arc<AtomicBool>, MpscQueue<Message>) {
     let queue = MpscQueue::<Message>::new(4);
     let dropped = Arc::new(AtomicBool::new(false));
     let limits = Limits {
@@ -71,6 +84,7 @@ fn engine(refuse: bool, spawn: Spawn) -> (FlashEngine<Fake>, Arc<AtomicBool>, Mp
     };
     let stepper = Fake {
         refuse,
+        external_retired,
         dropped: Arc::clone(&dropped),
     };
     (FlashEngine::over(stepper, limits, &queue, spawn), dropped, queue)
@@ -130,3 +144,6 @@ fn run_inline(work: Box<dyn FnOnce() + Send>) -> bool {
 
 #[path = "../../../tests/unit/flash/nudge.rs"]
 mod nudge;
+
+#[path = "../../../tests/unit/flash/close.rs"]
+mod close;

@@ -13,6 +13,8 @@ use euhedral_data_structures::sync::ClaimCell;
 use euhedral_inference_cuda::PinnedPool;
 use euhedral_inference_edrl::NgramLayout;
 use euhedral_io::Continuation;
+#[cfg(target_os = "linux")]
+use euhedral_io::IoDoneOwned;
 
 use super::direct;
 use crate::flash::FlashError;
@@ -510,15 +512,11 @@ impl NgramRows {
         cancel: impl Into<direct::ReadCancel>,
         publish: direct::Publish<L>,
     ) -> Result<(), String> {
-        let SplitPlan { places, first, outputs } = plan;
         #[cfg(target_os = "linux")]
         {
             let table = Arc::clone(self);
-            direct::burst::split(
+            plan.submit_linux(
                 loan,
-                places,
-                first,
-                outputs,
                 cancel,
                 move |shard, at, slot, then| {
                     table.shards[shard]
@@ -531,6 +529,7 @@ impl NgramRows {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let SplitPlan { places, first, outputs } = plan;
             direct::split(
                 loan,
                 places,
@@ -616,6 +615,21 @@ pub(super) struct SplitPlan {
     places: Vec<(usize, u64)>,
     first: Vec<usize>,
     outputs: Vec<usize>,
+}
+
+#[cfg(target_os = "linux")]
+impl SplitPlan {
+    pub(super) fn submit_linux<L: direct::GatherLoan>(
+        self,
+        loan: L,
+        cancel: impl Into<direct::ReadCancel>,
+        issue: impl FnMut(usize, u64, direct::Slot<L>, Continuation<IoDoneOwned<direct::Slot<L>>>) -> Result<(), String>
+        + Send
+        + 'static,
+        publish: direct::Publish<L>,
+    ) -> Result<(), String> {
+        direct::burst::split(loan, self.places, self.first, self.outputs, cancel, issue, publish)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

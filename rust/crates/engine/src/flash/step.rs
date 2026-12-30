@@ -475,6 +475,15 @@ impl FlashStep {
     /// Starts `quantum`, whose input record the owner has prepared, on the graph of its bucket, behind `after` (the
     /// quantum before it on the workspace, until it retires).
     pub fn start(&self, quantum: FlashQuantum, after: &[&Started]) -> Result<Started, (StepError, Box<FlashQuantum>)> {
+        self.start_at_dispatch(quantum, after, || {})
+    }
+
+    pub(super) fn start_at_dispatch(
+        &self,
+        quantum: FlashQuantum,
+        after: &[&Started],
+        dispatching: impl FnOnce(),
+    ) -> Result<Started, (StepError, Box<FlashQuantum>)> {
         let index = if quantum.static_route.is_some() && quantum.rows() == 1 && !quantum.verifies() {
             Ok(GraphIndex::Static)
         } else {
@@ -517,6 +526,7 @@ impl FlashStep {
             kind: EdgeKind::Submission,
         });
         // The graph has one compute lane, the step's home, so no hash has a lane to pick.
+        dispatching();
         let reference = entry
             .graph
             .start(quantum, external, None)

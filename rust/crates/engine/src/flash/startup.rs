@@ -33,6 +33,7 @@ use euhedral_inference_settings::{KvFormat, Qwen4ExpertRouting, Settings};
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
+use super::engine::CloseRefusal;
 use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_launches, padding};
 use super::moe::routing::DescriptorLayout;
 use super::ple::{FileShard, NgramRows, ShardBytes};
@@ -205,16 +206,37 @@ impl FlashModel {
     ///
     /// [`FlashEngine::close`]: super::engine::FlashEngine::close
     pub fn shutdown_closing(
-        mut self,
+        self,
         owner: RuntimeOwner,
         close_engine: impl FnOnce(Duration) -> bool,
         closing: Closing,
+    ) -> Result<(), EngineError> {
+        self.shutdown_model(
+            owner,
+            |bound| {
+                if close_engine(bound) {
+                    Ok(())
+                } else {
+                    Err(CloseRefusal::Active)
+                }
+            },
+            closing,
+            None,
+        )
+    }
+
+    pub(super) fn shutdown_model(
+        mut self,
+        owner: RuntimeOwner,
+        close_engine: impl FnOnce(Duration) -> Result<(), CloseRefusal>,
+        closing: Closing,
+        original_window: Option<Duration>,
     ) -> Result<(), EngineError> {
         // A graceful close decides before the lattice closes: the cache's loads end on it.
         let before = match closing {
             Closing::Within(_) => {
                 let ended = close_engine(closing.left());
-                Ok(Release::decide(ended, || {
+                Ok(Release::from_close(ended, original_window, || {
                     let static_bank = self.held.static_bank.is_some();
                     if !self.retire_static_bank(closing.left()) || !self.cache_ended(closing.left()) {
                         return false;
@@ -237,10 +259,10 @@ impl FlashModel {
         let result = owner.shutdown_with(closing, move || {
             let decided = before.unwrap_or_else(|close_engine| {
                 let ended = close_engine(Duration::ZERO);
-                if self.held.static_bank.is_some() || self.held.compact_bank.is_some() {
+                if ended.is_ok() && (self.held.static_bank.is_some() || self.held.compact_bank.is_some()) {
                     return Release::Keep("forced shutdown cannot confirm the device expert bank's final reader");
                 }
-                Release::decide(ended, || self.cache_ended(Duration::ZERO))
+                Release::from_close(ended, original_window, || self.cache_ended(Duration::ZERO))
             });
             let decided = decided
                 .after_teardown(|| self.held.cache.as_deref().is_none_or(ExpertCache::writes_retired))
@@ -249,7 +271,7 @@ impl FlashModel {
                         .as_ref()
                         .is_none_or(|allowance| allowance.released_after_shutdown())
                 });
-            conclude(decided, allocated, self, FlashModel::release, mem::forget)
+            conclude(decided, allocated, self, FlashModel::release)
         });
         counted(&result, &teardown.device_bytes, allocated);
         result
@@ -327,14 +349,20 @@ enum Release {
     Free,
     /// Nothing is freed, for the reason.
     Keep(&'static str),
+    Deadline(Option<Duration>),
 }
 
 impl Release {
-    /// Free only when the engine's sequence ended (`engine_ended`) and the cache's loads ended (`cache_ended`, asked
-    /// only then: a running graph may be waiting on a load, which the close would cut).
-    fn decide(engine_ended: bool, cache_ended: impl FnOnce() -> bool) -> Release {
-        if !engine_ended {
-            return Release::Keep("a generation is running at shutdown, and its graph reads the model");
+    /// The cache can close only after the sequence ended.
+    fn from_close(
+        ended: Result<(), CloseRefusal>,
+        original_window: Option<Duration>,
+        cache_ended: impl FnOnce() -> bool,
+    ) -> Release {
+        match ended {
+            Err(CloseRefusal::Deadline) => return Release::Deadline(original_window),
+            Err(refusal) => return Release::Keep(refusal.reason()),
+            Ok(()) => {}
         }
         if !cache_ended() {
             return Release::Keep("the expert cache did not end its loads");
@@ -368,27 +396,25 @@ fn wait_closed(cache: &ExpertCache, bound: Duration) -> bool {
     cache.close().wait(bound).is_ok()
 }
 
-/// The end of a model's shutdown, once the lattice has closed: `free` when `decided` frees, else `keep` (the model is
-/// forgotten: its `allocated` bytes stay until the process exits) and the error says why.
-fn conclude<M>(
-    decided: Release,
-    allocated: u64,
-    model: M,
-    free: impl FnOnce(M),
-    keep: impl FnOnce(M),
-) -> Result<(), EngineError> {
-    match decided {
+/// Frees a model only after the lattice closed and its readers retired. An unretired model is retained and
+/// the error names the reason and how many bytes it holds.
+fn conclude<M>(decided: Release, allocated: u64, model: M, free: impl FnOnce(M)) -> Result<(), EngineError> {
+    let why = match decided {
         Release::Free => {
             free(model);
-            Ok(())
+            return Ok(());
         }
-        Release::Keep(why) => {
-            let left = format!("{why}; {allocated} bytes of device memory stay allocated until the process exits");
-            log::error!("{left}");
-            keep(model);
-            Err(EngineError::Runtime(left))
-        }
-    }
+        Release::Keep(why) => why.to_owned(),
+        Release::Deadline(Some(window)) => format!(
+            "the sequence owner did not close within the {} ms shutdown window",
+            window.as_millis()
+        ),
+        Release::Deadline(None) => CloseRefusal::Deadline.reason().to_owned(),
+    };
+    let left = format!("{why}; {allocated} bytes of device memory stay allocated until the process exits");
+    log::error!("{left}");
+    mem::forget(model);
+    Err(EngineError::Runtime(left))
 }
 
 /// Counts a kept model's `allocated` bytes again: the owner's shutdown counted them as freed.
