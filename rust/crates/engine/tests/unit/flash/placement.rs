@@ -673,7 +673,7 @@ fn exported_qwen4_prefill_fits_the_widest_checkpoint_cut() {
 #[test]
 fn native_prefill_keeps_the_suffix_and_host_room_for_the_checkpoint() {
     let mut config = tiny_config();
-    config.text.max_position_embeddings = 4608;
+    config.text.max_position_embeddings = 4609;
     config.attention.head_dim = 256;
     config.gdn.key_head_dim = 128;
     config.gdn.value_head_dim = 128;
@@ -683,8 +683,9 @@ fn native_prefill_keeps_the_suffix_and_host_room_for_the_checkpoint() {
     base.prefill_chunk_tokens = 4096;
     base.kv_format = KvFormat::Fp8;
     base.device.slack = GIB;
-    let (_, charge) = checkpoint_at(&config, 4608, KvFormat::Fp8, 4352).unwrap();
-    for (context, host, expected) in [(4608, GIB, 4352), (4609, charge.host + MIB, 4352)] {
+    let (_, wide_checkpoint) = checkpoint_at(&config, 4609, KvFormat::Fp8, 4608).unwrap();
+    let wide_host = 2 * MIB + wide_checkpoint.host;
+    for (context, host, expected) in [(4608, GIB, 4352), (4609, wide_host - 1, 4352), (4609, wide_host, 4608)] {
         let mut plan = base.clone();
         config.text.max_position_embeddings = context;
         plan.max_context_tokens = context as usize;
