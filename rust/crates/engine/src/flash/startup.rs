@@ -263,7 +263,7 @@ impl FlashModel {
                         .as_ref()
                         .is_none_or(|allowance| allowance.released_after_shutdown())
                 });
-            conclude(decided, allocated, self, FlashModel::release, mem::forget)
+            conclude(decided, allocated, self, FlashModel::release)
         });
         counted(&result, &teardown.device_bytes, allocated);
         result
@@ -388,15 +388,9 @@ fn wait_closed(cache: &ExpertCache, bound: Duration) -> bool {
     cache.close().wait(bound).is_ok()
 }
 
-/// The end of a model's shutdown, once the lattice has closed: `free` when `decided` frees, else `keep` (the model is
-/// forgotten: its `allocated` bytes stay until the process exits) and the error says why.
-fn conclude<M>(
-    decided: Release,
-    allocated: u64,
-    model: M,
-    free: impl FnOnce(M),
-    keep: impl FnOnce(M),
-) -> Result<(), EngineError> {
+/// Frees a model only after the lattice closed and its readers retired. An unretired model is retained and
+/// the error names the reason and how many bytes it holds.
+fn conclude<M>(decided: Release, allocated: u64, model: M, free: impl FnOnce(M)) -> Result<(), EngineError> {
     let why = match decided {
         Release::Free => {
             free(model);
@@ -411,7 +405,7 @@ fn conclude<M>(
     };
     let left = format!("{why}; {allocated} bytes of device memory stay allocated until the process exits");
     log::error!("{left}");
-    keep(model);
+    mem::forget(model);
     Err(EngineError::Runtime(left))
 }
 

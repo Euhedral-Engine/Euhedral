@@ -301,33 +301,39 @@ fn a_model_is_freed_only_when_the_engine_and_the_cache_have_ended() {
 /// What a fake model did at the end of its shutdown.
 #[derive(Default)]
 struct Fate {
-    freed: bool,
-    kept: bool,
+    frees: AtomicU64,
+    drops: AtomicU64,
 }
 
-fn concluded(decided: Release) -> (Result<(), EngineError>, Fate) {
-    let mut fate = Fate::default();
-    let result = conclude(
-        decided,
-        64,
-        &mut fate,
-        |fate| fate.freed = true,
-        |fate| fate.kept = true,
-    );
+struct FakeModel(Arc<Fate>);
+
+impl Drop for FakeModel {
+    fn drop(&mut self) {
+        self.0.drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn concluded(decided: Release) -> (Result<(), EngineError>, Arc<Fate>) {
+    let fate = Arc::new(Fate::default());
+    let result = conclude(decided, 64, FakeModel(Arc::clone(&fate)), |model| {
+        model.0.frees.fetch_add(1, Ordering::Relaxed);
+    });
     (result, fate)
 }
 
 #[test]
 fn a_model_the_decision_frees_is_freed() {
     let (result, fate) = concluded(Release::Free);
-    assert!(fate.freed && !fate.kept);
+    assert_eq!(fate.frees.load(Ordering::Relaxed), 1);
+    assert_eq!(fate.drops.load(Ordering::Relaxed), 1);
     assert!(result.is_ok());
 }
 
 #[test]
-fn a_model_the_decision_keeps_is_kept_and_the_error_names_why_and_the_bytes() {
+fn a_retained_model_is_neither_freed_nor_dropped_and_the_error_names_why_and_the_bytes() {
     let (result, fate) = concluded(Release::Keep("a reason"));
-    assert!(!fate.freed && fate.kept);
+    assert_eq!(fate.frees.load(Ordering::Relaxed), 0);
+    assert_eq!(fate.drops.load(Ordering::Relaxed), 0);
     assert!(matches!(result, Err(EngineError::Runtime(left)) if left.contains("a reason") && left.contains("64")));
 }
 
