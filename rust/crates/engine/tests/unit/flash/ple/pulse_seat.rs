@@ -118,3 +118,72 @@ fn published_bytes_do_not_release_the_stage_before_the_offer_gate_settles() {
     let reoffered = graph.run(&part, &());
     assert!(reoffered.result.is_ok() && !reoffered.held);
 }
+
+struct OrdinaryPart {
+    table: NgramRows,
+    parts: Arc<PartSlots<Vec<u8>>>,
+    pending: Arc<ClaimCell<Vec<((usize, u64), Read)>>>,
+    cancel: CancelHandle,
+}
+
+impl Stage<()> for OrdinaryPart {
+    fn run(&self, (): &(), cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+        let ids = [1, 0, 1];
+        run_part(cx, 0, Some(&ids), &self.parts, |end| {
+            let plan = owned_plan(&self.table, &ids, part_range(ids.len(), 0), GatherReads::Direct)?;
+            let parts = Arc::clone(&self.parts);
+            let pending = Arc::clone(&self.pending);
+            plan.submit_linux(
+                vec![0; ids.len() * direct::WIDTH],
+                self.cancel.clone(),
+                move |shard, offset, slot, then| {
+                    pending.try_claim().unwrap().push(((shard, offset), (slot, then)));
+                    Ok(())
+                },
+                Box::new(move |result| end(publish_owned(&parts, 0, result))),
+            )
+            .map_err(fatal)
+        })
+    }
+}
+
+#[test]
+fn ordinary_identity_gather_drains_duplicate_reads_before_publish_or_cancel() {
+    for cancelled in [false, true] {
+        let graph = harness();
+        let shard: Arc<dyn ShardBytes> = Arc::new(MemoryShard(vec![0; 256]));
+        let part = OrdinaryPart {
+            table: NgramRows::fp8(vec![shard], 2, 2, 128, 1.0).unwrap(),
+            parts: Arc::new(PartSlots::new(PARTS)),
+            pending: Arc::new(ClaimCell::new(Vec::new())),
+            cancel: CancelHandle::default(),
+        };
+        assert!(graph.run(&part, &()).held);
+        let mut reads = take(&mut *part.pending.try_claim().unwrap());
+        assert_eq!(
+            reads.iter().map(|(address, _)| *address).collect::<Vec<_>>(),
+            [(0, 128), (0, 0), (0, 128)]
+        );
+        if cancelled {
+            part.cancel.cancel();
+        }
+        complete(reads.pop().unwrap().1, 31);
+        complete(reads.pop().unwrap().1, 20);
+        assert!(graph.gate_events().is_empty());
+        assert!(part.parts.get(0).is_none());
+        complete(reads.pop().unwrap().1, 12);
+        if cancelled {
+            assert!(matches!(graph.gate_events().as_slice(), [GateEvent::Failed(_)]));
+            assert!(part.parts.get(0).is_none());
+        } else {
+            assert_eq!(graph.gate_events(), [GateEvent::Released]);
+            assert!(graph.run(&part, &()).result.is_ok());
+            let records = part.parts.get(0).unwrap().as_chunks::<{ direct::WIDTH }>().0;
+            assert_eq!(
+                records,
+                &[[12; direct::WIDTH], [20; direct::WIDTH], [31; direct::WIDTH]]
+            );
+            assert!(part.pending.try_claim().unwrap().is_empty());
+        }
+    }
+}

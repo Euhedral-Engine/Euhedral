@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use euhedral_data_structures::queues::{Multi, Producer};
 use euhedral_gpu::Gpu;
 use euhedral_graph::{LaneId, Marker, QuantumOutcome};
 use euhedral_inference_cuda::{DeviceBuffer, PooledPinned, SubmitMode};
@@ -28,7 +29,7 @@ use euhedral_inference_runtime::Handoff;
 
 use super::FlashError;
 use super::assembly::{Blueprint, Ingredients, StaticStages, ngram_ids, sequence_spec};
-use super::generate::{FlashOwner, Limits, Message, Retired, Score, StartError, Step, Stepper};
+use super::generate::{FlashOwner, Limits, Retired, Score, StartError, Step, Stepper, Submission, TaggedRetirement};
 use super::moe::block::{MoeBlock, MoeStaging};
 use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
@@ -44,10 +45,10 @@ use super::replay::{Layers, Recordings};
 use super::startup::FlashModel;
 use super::step::{Buckets, FlashStep};
 use crate::frames::{Kind, transition};
-use crate::generation::{Address, CancelHandle, Turn};
+use crate::generation::{Address, CancelHandle};
 use crate::runtime::Core;
 use crate::stages::sampling::{RowReadback, Selection};
-use crate::stages::{Outcome, conclude, next_quantum_id};
+use crate::stages::{Outcome, conclude};
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::flash::buffers::FlashRegions;
 use euhedral_inference_model::flash::seq_state::{SequenceLayout, SequenceState};
@@ -378,6 +379,7 @@ impl DeviceStepper {
     pub(crate) fn new(
         model: &FlashModel,
         address: &Arc<OwnerAddress>,
+        retirements: Producer<TaggedRetirement, Multi>,
         verification: Option<VerificationSeat>,
     ) -> Result<(Self, Limits), FlashError> {
         let allow_prepared_ple = verification.is_none();
@@ -486,8 +488,9 @@ impl DeviceStepper {
 
         let seat = core.graph_seat();
         let retiring = Arc::clone(address);
+        let events = retirements.clone();
         let mut step = FlashStep::new(config, buckets, &seat, LaneId(0), &stages, move |quantum, outcome| {
-            post_retirement(&retiring, quantum, |quantum| retired(quantum, &outcome));
+            post_retirement(&retiring, &events, quantum, |quantum| retired(quantum, &outcome));
         })
         .map_err(refuse("the step"))?;
         let mut recordings = None;
@@ -503,7 +506,7 @@ impl DeviceStepper {
             };
             let retiring = Arc::clone(address);
             step.install_static_route(config, &seat, LaneId(0), &source, move |quantum, outcome| {
-                post_retirement(&retiring, quantum, |quantum| retired(quantum, &outcome));
+                post_retirement(&retiring, &retirements, quantum, |quantum| retired(quantum, &outcome));
             })
             .map_err(refuse("the device routing graph"))?;
         }
@@ -590,6 +593,7 @@ impl DeviceStepper {
         cancel: &CancelHandle,
         offer: &mut PreparedOffer,
         epoch: &Arc<()>,
+        submission: &mut Submission,
     ) -> Result<AcceptedStart, String> {
         if step.fresh || !step.prefill || cancel.is_cancelled() {
             return Err("prepared PLE needs a live successor prefill".into());
@@ -597,7 +601,7 @@ impl DeviceStepper {
         self.check_begin(step)?;
         let tracker = self.state.tracker();
         let rows = offer.admit(epoch, tracker.position(), tracker.context(), &step.tokens)?;
-        let (_, accepted) = self.launch(step, cancel, None, Some(rows), None)?;
+        let (_, accepted) = self.launch(step, cancel, None, Some(rows), None, submission)?;
         offer.accepted_as_current(&accepted);
         self.needs_reset = false;
         Ok(accepted)
@@ -613,6 +617,7 @@ impl DeviceStepper {
         verification: Option<(Arc<Selection>, Arc<Checkpoint>)>,
         prepared_ple: Option<Arc<PleRows>>,
         publication: Option<Arc<Publication>>,
+        submission: &mut Submission,
     ) -> Result<(u64, AcceptedStart), String> {
         let rows = u32::try_from(step.tokens.len()).map_err(|_| "a chunk of too many rows".to_owned())?;
         let static_route = if device_route_eligible(step, verification.is_some()) {
@@ -685,7 +690,6 @@ impl DeviceStepper {
                     (None, Score::Host) => Scoring::Host(Arc::clone(readback)),
                 };
                 let quantum = FlashQuantum::new(
-                    step.id,
                     step.tokens.clone(),
                     scoring,
                     Arc::new(placement),
@@ -754,28 +758,32 @@ impl DeviceStepper {
         };
         quantum.prepared_after(marker);
         let id = quantum.id();
-        let mut preparation = Unsettled::new(
-            Some(marker),
-            PreparedHold {
-                _retained: retained,
-                _input: quantum.take_input_staging(),
-                _quantum: None,
-            },
-        );
-        let accepted = match AcceptedStart::after(self.step.start(quantum, &[])) {
+        self.flight = Some(InFlight {
+            preparation: Some(Unsettled::new(
+                Some(marker),
+                PreparedHold {
+                    _retained: retained,
+                    _input: quantum.take_input_staging(),
+                    _quantum: None,
+                },
+            )),
+        });
+        let started = self
+            .step
+            .start_at_dispatch(quantum, &[], || submission.expect_retirement(id));
+        let accepted = match AcceptedStart::after(started) {
             Ok(accepted) => accepted,
             Err((error, quantum)) => {
-                if let Some(held) = preparation.held.as_mut() {
+                submission.refused();
+                let mut preparation = self.flight.take().and_then(|flight| flight.preparation);
+                if let Some(held) = preparation.as_mut().and_then(|preparation| preparation.held.as_mut()) {
                     held._quantum = Some(quantum);
                 }
-                self.failed_preparation = Some(preparation);
+                self.failed_preparation = preparation;
                 self.needs_reset = true;
                 return Err(error.to_string());
             }
         };
-        self.flight = Some(InFlight {
-            preparation: Some(preparation),
-        });
         Ok((id, accepted))
     }
 
@@ -865,13 +873,12 @@ impl DeviceStepper {
         }
         let staging = (Arc::clone(&verifier.selection), Arc::clone(&verifier.checkpoint));
         let step = Step {
-            id: next_quantum_id(),
             tokens: vec![anchor, proposed],
             score: Score::Device,
             prefill: false,
             fresh: false,
         };
-        let (id, _) = self.launch(&step, cancel, Some(staging), None, None)?;
+        let (id, _) = self.launch(&step, cancel, Some(staging), None, None, &mut Submission::default())?;
         if let Some(verifier) = self.verifier.as_mut() {
             verifier.progress = Some((Progress::Verifying { id, proposed }, cancel.clone()));
         }
@@ -1049,19 +1056,26 @@ fn route_failure(read: impl Fn(usize) -> u32) -> Result<(), String> {
 }
 
 /// Releases the graph's quantum before posting retirement, which may run the owner inline.
-pub(super) fn post_retirement<O: Turn<Message = Message>, Q>(
-    address: &Address<O>,
+pub(super) fn post_retirement<S: Stepper, Q>(
+    address: &Address<FlashOwner<S>>,
+    inbox: &Producer<TaggedRetirement, Multi>,
     quantum: Q,
-    event: impl FnOnce(&Q) -> Retired,
+    event: impl FnOnce(&Q) -> TaggedRetirement,
 ) {
     let event = event(&quantum);
     after_release(quantum, event, |event| {
-        address.post_from_frame(Message::Retired(event));
+        if let Some(mailbox) = address.mailbox() {
+            if inbox.offer(event).is_ok() {
+                mailbox.notify_posted_from_frame();
+            } else {
+                log::error!("the Flash retirement inbox refused an event");
+            }
+        }
     });
 }
 
 /// What a quantum's retirement tells the owner: the context after its rows, or why it did not complete.
-fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Retired {
+fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> TaggedRetirement {
     let result = match conclude(outcome, false) {
         Outcome::Completed => (|| {
             if quantum.static_route.is_some() || quantum.bank_prefill.is_some() {
@@ -1077,11 +1091,13 @@ fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Retired {
         Outcome::Cancelled => Err("the quantum was cancelled".to_owned()),
         Outcome::Failed(why) => Err(why),
     };
-    Retired {
-        id: quantum.id(),
-        result,
-        at: Instant::now(),
-    }
+    TaggedRetirement(
+        quantum.id(),
+        Retired {
+            result,
+            at: Instant::now(),
+        },
+    )
 }
 
 fn verified(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Verified {
@@ -1146,7 +1162,7 @@ impl DeviceStepper {
 impl Stepper for DeviceStepper {
     fn begin(&mut self, step: &Step, cancel: &CancelHandle) -> Result<(), String> {
         self.check_begin(step)?;
-        let _ = self.launch(step, cancel, None, None, None)?;
+        let _ = self.launch(step, cancel, None, None, None, &mut Submission::default())?;
         self.needs_reset = false;
         Ok(())
     }
@@ -1157,8 +1173,21 @@ impl Stepper for DeviceStepper {
         cancel: &CancelHandle,
         next: Option<(u32, &[u32])>,
     ) -> Result<(), StartError> {
+        self.submit(step, cancel, next, &mut Submission::default())
+    }
+
+    fn submit(
+        &mut self,
+        step: &Step,
+        cancel: &CancelHandle,
+        next: Option<(u32, &[u32])>,
+        submission: &mut Submission,
+    ) -> Result<(), StartError> {
         let Some(lookahead) = &mut self.lookahead else {
-            return self.begin(step, cancel).map_err(StartError::Refused);
+            self.check_begin(step)?;
+            self.launch(step, cancel, None, None, None, submission)?;
+            self.needs_reset = false;
+            return Ok(());
         };
         let Some(mut chain) = lookahead.chain.take() else {
             return Err(StartError::Refused("a prefill chain is already starting".into()));
@@ -1175,11 +1204,18 @@ impl Stepper for DeviceStepper {
             next,
             buckets,
             |input| match input {
-                PrefillInput::Ordinary => self.begin(step, cancel).map(|()| None),
-                PrefillInput::Prepared(offer, epoch) => self.begin_with_prepared(step, cancel, offer, epoch).map(Some),
+                PrefillInput::Ordinary => {
+                    self.check_begin(step)?;
+                    self.launch(step, cancel, None, None, None, submission)?;
+                    self.needs_reset = false;
+                    Ok(None)
+                }
+                PrefillInput::Prepared(offer, epoch) => self
+                    .begin_with_prepared(step, cancel, offer, epoch, submission)
+                    .map(Some),
                 PrefillInput::Publishing(publication) => {
                     self.check_begin(step)?;
-                    let (_, accepted) = self.launch(step, cancel, None, None, Some(publication))?;
+                    let (_, accepted) = self.launch(step, cancel, None, None, Some(publication), submission)?;
                     self.needs_reset = false;
                     Ok(Some(accepted))
                 }

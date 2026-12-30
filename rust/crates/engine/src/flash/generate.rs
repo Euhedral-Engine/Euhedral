@@ -29,7 +29,7 @@ use crate::stages::QuantumKind;
 use euhedral_inference_model::sampling::{TokenFilter, TokenSampler};
 use euhedral_inference_runtime::Handoff;
 
-use crate::stages::next_quantum_id;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// How the head's row of a quantum reaches the owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,8 +45,6 @@ pub enum Score {
 /// What one quantum is: the rows it feeds and how its last row is read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
-    /// The graph quantum's identity, assigned before the step can submit work.
-    pub id: u64,
     pub tokens: Vec<u32>,
     pub score: Score,
     pub prefill: bool,
@@ -82,6 +80,18 @@ pub trait Stepper: Send + 'static {
     ) -> Result<(), StartError> {
         self.begin(step, cancel).map_err(StartError::Refused)
     }
+    #[doc(hidden)]
+    fn submit(
+        &mut self,
+        step: &Step,
+        cancel: &CancelHandle,
+        next: Option<(u32, &[u32])>,
+        submission: &mut Submission,
+    ) -> Result<(), StartError> {
+        self.begin_prefill_chain(step, cancel, next)?;
+        submission.retirement = Some(None);
+        Ok(())
+    }
     /// The token the retired quantum's argmax chose; `None` when no logit could be selected.
     fn selected(&self) -> Option<u32>;
     /// The BF16 bytes of the retired quantum's logits row.
@@ -101,12 +111,30 @@ pub trait Stepper: Send + 'static {
 /// What the owner is told about a quantum.
 #[derive(Debug)]
 pub struct Retired {
-    /// The identity of the quantum that retired.
-    pub id: u64,
     /// The context after the quantum's rows, or why the quantum failed.
     pub result: Result<Box<[i32]>, String>,
     pub at: Instant,
 }
+
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct Submission {
+    retirement: Option<Option<u64>>,
+}
+
+impl Submission {
+    /// Once the driver enters graph admission, only refusal or retirement proves it owns no work.
+    pub(super) fn expect_retirement(&mut self, id: u64) {
+        self.retirement = Some(Some(id));
+    }
+
+    pub(super) fn refused(&mut self) {
+        self.retirement = None;
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct TaggedRetirement(pub(super) u64, pub(super) Retired);
 
 /// What is posted to the owner.
 #[derive(Debug)]
@@ -160,7 +188,7 @@ fn outcome(reason: FinishReason, prompt_tokens: usize, generated: usize, began: 
 
 /// The quantum in flight.
 struct Flight {
-    id: u64,
+    id: Option<u64>,
     rows: u32,
     start: u32,
     score: Score,
@@ -214,6 +242,7 @@ impl Run {
 pub struct FlashOwner<S: Stepper> {
     stepper: S,
     inbox: Consumer<Message, Single>,
+    retirements: Option<Consumer<TaggedRetirement, Single>>,
     limits: Limits,
     run: Option<Run>,
     finished: VecDeque<Finished>,
@@ -230,11 +259,17 @@ impl<S: Stepper> FlashOwner<S> {
         Self {
             stepper,
             inbox,
+            retirements: None,
             limits,
             run: None,
             finished: VecDeque::new(),
             watch: None,
         }
+    }
+
+    pub(super) fn with_retirements(mut self, retirements: Consumer<TaggedRetirement, Single>) -> Self {
+        self.retirements = Some(retirements);
+        self
     }
 
     /// Admits `request` and starts its first quantum. Refuses it, with the listener to tell, when a request runs, the
@@ -365,29 +400,44 @@ impl<S: Stepper> FlashOwner<S> {
         }
         let rows = tokens.len() as u32;
         let step = Step {
-            id: next_quantum_id(),
             tokens,
             score,
             fresh,
             prefill,
         };
-        run.flight = Some(Flight {
-            id: step.id,
+        let mut flight = Flight {
+            id: None,
             rows,
             start,
             score,
             last_chunk,
             prefill,
             admitted: Instant::now(),
-        });
+        };
         let next = prefill
             .then(|| run.chunks.get(run.done + 1))
             .flatten()
             .map(|next| (next.start as u32, &run.prompt[next.start..next.start + next.rows]));
-        if let Err(error) = self.stepper.begin_prefill_chain(&step, &run.cancel, next) {
-            if let Some(run) = self.run.as_mut() {
-                run.flight = None;
-            }
+        let mut submission = Submission::default();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.stepper.submit(&step, &run.cancel, next, &mut submission)
+        }));
+        if let Some(id) = submission.retirement {
+            flight.id = id;
+            run.flight = Some(flight);
+        }
+        let error = match result {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error,
+            Err(_) => StartError::Refused("Flash quantum submission panicked".into()),
+        };
+        if run.flight.is_some() {
+            let reason = match error {
+                StartError::Refused(why) => FinishReason::Failed(why),
+                StartError::Cancelled => FinishReason::Cancelled,
+            };
+            run.stop(reason);
+        } else {
             match error {
                 StartError::Refused(why) => self.fail(why),
                 StartError::Cancelled => {
@@ -399,9 +449,9 @@ impl<S: Stepper> FlashOwner<S> {
     }
 
     /// A quantum retired.
-    fn retired(&mut self, retired: Retired) {
+    pub(super) fn retired(&mut self, id: Option<u64>, retired: Retired) {
         let Some(run) = self.run.as_mut() else { return };
-        let Some(flight) = run.flight.take_if(|flight| flight.id == retired.id) else {
+        let Some(flight) = run.flight.take_if(|flight| flight.id == id) else {
             return;
         };
         if let Some(reason) = run.stop_reason() {
@@ -510,12 +560,16 @@ fn select_on_host<S: Stepper>(stepper: &S, run: &mut Run) -> Result<u32, String>
 }
 
 impl<S: Stepper> Turn for FlashOwner<S> {
+    const OPERATIONS_BEFORE_TURN: bool = true;
     type Message = Message;
     type Finished = Finished;
 
     fn turn(&mut self) {
         while let Some(Message::Retired(retired)) = self.inbox.poll() {
-            self.retired(retired);
+            self.retired(None, retired);
+        }
+        while let Some(TaggedRetirement(id, retired)) = self.retirements.as_mut().and_then(|inbox| inbox.poll()) {
+            self.retired(Some(id), retired);
         }
         // A cancel is seen at a quantum boundary: one in flight retires first.
         self.advance();

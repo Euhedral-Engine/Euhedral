@@ -71,6 +71,8 @@ pub type Spawn = Box<dyn Fn(Box<dyn FnOnce() + Send>) -> bool + Send + Sync>;
 
 /// What a mailbox drives: the state of an owner, and what it does in a turn.
 pub(crate) trait Turn: Send + 'static {
+    /// Applies pending owner operations before handling retirements.
+    const OPERATIONS_BEFORE_TURN: bool = false;
     /// What is posted to the owner.
     type Message: Send;
     /// What a turn that ended the owner's work leaves to be told once the claim is released.
@@ -274,6 +276,13 @@ impl<O: Turn> Mailbox<O> {
         }
     }
 
+    /// Hands on work a private owner inbox already accepted.
+    pub(crate) fn notify_posted_from_frame(self: &Arc<Self>) {
+        self.pending.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        self.hand_on();
+    }
+
     fn enqueue(&self, message: O::Message) -> bool {
         if self.inbox.offer(message).is_err() {
             log::error!("the owner's inbox refused a message");
@@ -307,7 +316,7 @@ impl<O: Turn> Mailbox<O> {
             };
             let held = Holding::mark(Arc::as_ptr(self).addr());
             let state = &mut *claim;
-            let Some(owner) = state.owner.as_mut() else {
+            if state.owner.is_none() {
                 // Closed: nothing will ever take a turn again. An operation posted now is answered without the owner.
                 // As in a turn, `pending` is cleared before the operations are taken and loaded after the release: one
                 // posted after the drain leaves it set, and the holder finds it.
@@ -329,9 +338,16 @@ impl<O: Turn> Mailbox<O> {
                     return false;
                 }
                 continue;
-            };
+            }
             self.pending.swap(false, Ordering::SeqCst);
+            let mut before = Vec::new();
             let turned = catch_unwind(AssertUnwindSafe(|| {
+                if O::OPERATIONS_BEFORE_TURN {
+                    Self::run_operations(state, &mut before);
+                }
+                let Some(owner) = state.owner.as_mut() else {
+                    return Vec::new();
+                };
                 owner.turn();
                 owner.take_finished()
             }));
@@ -339,10 +355,17 @@ impl<O: Turn> Mailbox<O> {
                 Ok(finished) => (finished, None),
                 Err(payload) => {
                     // The outcome the turn would have left is lost with it: the audience is told the request failed.
-                    let abandoned = catch_unwind(AssertUnwindSafe(|| owner.abandon("the owner's turn panicked")));
+                    let abandoned = catch_unwind(AssertUnwindSafe(|| {
+                        state
+                            .owner
+                            .as_mut()
+                            .map_or_else(Vec::new, |owner| owner.abandon("the owner's turn panicked"))
+                    }));
                     (abandoned.unwrap_or_default(), Some(payload))
                 }
             };
+            before.append(&mut finished);
+            let mut finished = before;
             finished.extend(self.settle_operations(state));
             // The claim goes back before `pending` is loaded, and before anyone is told: a listener that starts the
             // next request from `finished` finds the owner free.

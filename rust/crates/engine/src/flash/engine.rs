@@ -15,7 +15,7 @@ use super::FlashError;
 use super::device::{DeviceStepper, OwnerAddress};
 #[cfg(test)]
 use super::generate::Limits;
-use super::generate::{FlashOwner, Message, Rejected, Stepper};
+use super::generate::{FlashOwner, Message, Rejected, Stepper, TaggedRetirement};
 use super::startup::FlashModel;
 #[cfg(test)]
 use crate::generation::Spawn;
@@ -67,8 +67,9 @@ impl FlashEngine {
     pub fn new(model: &FlashModel) -> Result<FlashEngine, FlashError> {
         let queue = MpscQueue::<Message>::new(INBOX);
         let address = OwnerAddress::new();
-        let (stepper, limits) = DeviceStepper::new(model, &address, None)?;
-        let owner = FlashOwner::new(stepper, queue.consumer(), limits);
+        let retirements = MpscQueue::<TaggedRetirement>::new(INBOX);
+        let (stepper, limits) = DeviceStepper::new(model, &address, retirements.producer(), None)?;
+        let owner = FlashOwner::new(stepper, queue.consumer(), limits).with_retirements(retirements.consumer());
         let mailbox = Arc::new(Mailbox::new(owner, queue.producer(), Generation::spawner(model.core())));
         address.set(&mailbox);
         Ok(FlashEngine {

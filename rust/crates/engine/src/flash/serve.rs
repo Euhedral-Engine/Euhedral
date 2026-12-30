@@ -141,28 +141,27 @@ impl FlashRuntime {
     ) -> Result<(), EngineError> {
         runtime.engine.stop(closing.left());
         let bytes = runtime.allocated_device_bytes();
-        let Ok((runtime, owner)) = sole(runtime, owner, |owner| owner.close_retaining(closing)) else {
-            log::error!("{bytes} bytes of device memory stay allocated until the process exits: a handle is alive");
-            return Err(EngineError::Runtime(
-                "another handle to the runtime is alive: its device memory stays allocated until the process exits"
-                    .to_string(),
-            ));
-        };
+        let (runtime, owner) = sole(runtime, owner, closing, bytes)?;
         let FlashRuntime { model, engine } = runtime;
         model.shutdown_model(owner, |bound| engine.close_for_model(bound), closing, original_window)
     }
 }
 
-/// The runtime and the owner back when no other handle to the runtime is alive. Otherwise the owner is closed through
-/// `close` (on this thread: it closes the lattice) and the handle is forgotten, not dropped: the last holder that
-/// is a frame on the lattice must never free the weights or close the lattice, so the runtime is left allocated.
-fn sole<R, O>(runtime: Arc<R>, owner: O, close: impl FnOnce(O)) -> Result<(R, O), ()> {
+/// Takes the last runtime handle or closes its lattice and retains the shared runtime.
+fn sole<R>(
+    runtime: Arc<R>,
+    owner: RuntimeOwner,
+    closing: Closing,
+    bytes: u64,
+) -> Result<(R, RuntimeOwner), EngineError> {
     match Arc::try_unwrap(runtime) {
         Ok(runtime) => Ok((runtime, owner)),
         Err(shared) => {
-            close(owner);
+            owner.close_retaining(closing);
             mem::forget(shared);
-            Err(())
+            Err(EngineError::Runtime(format!(
+                "another handle to the runtime is alive: {bytes} bytes of device memory stay allocated until the process exits"
+            )))
         }
     }
 }
