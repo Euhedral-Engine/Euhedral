@@ -125,3 +125,42 @@ fn a_full_capacity_cache_reads_failed_records_again_and_hits_only_after_a_succes
     assert_eq!(owner.shard.pinned_slots(), 0);
     owner.shard.check_invariants();
 }
+
+#[test]
+fn an_interrupted_preload_retires_the_other_reader_before_reporting_the_first_error() {
+    let rig = Rig::new();
+    let port = FakePort::new(&rig, true);
+    let memory = arena(&rig, 3);
+    let told = Arc::new(OnceLock::new());
+    let sink = Arc::clone(&told);
+    preload::preload(
+        Arc::new(source(&rig, &port, 1)),
+        Arc::clone(&memory),
+        vec![(id(1, 0), 0), (id(1, 1), 1), (id(1, 2), 2)],
+        2,
+        Box::new(move |result| sink.set(result).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(port.held(), 2);
+    let Held { memory: part, then, .. } = locked(&port.held).remove(0).unwrap();
+    let len = part.len();
+    drop(then(IoDoneOwned {
+        buf: Some(part),
+        result: Ok(len),
+        filled: len,
+    }));
+    assert!(!memory.is_leased(0));
+    assert!(memory.is_leased(1));
+    assert!(told.get().is_none());
+    port.release(0, Fault::None);
+    assert!(!memory.is_leased(1));
+    assert_eq!(port.starts().len(), 2);
+    assert!(matches!(
+        told.get(),
+        Some(Err(ExpertError::Read {
+            kind: io::ErrorKind::Interrupted,
+            expert: 0,
+            ..
+        }))
+    ));
+}

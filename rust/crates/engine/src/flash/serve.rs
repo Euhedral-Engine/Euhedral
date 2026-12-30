@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
 use euhedral_inference_edrl::ModelFamily;
+use euhedral_inference_model::residency::flash::FlashPlan;
 #[cfg(feature = "test-oracles")]
 use euhedral_inference_runtime::Handoff;
 
@@ -254,18 +255,35 @@ fn flash_family(model: &FlashModel) -> ModelFamily {
 
 /// The startup summary: the family, the context, and where the plan puts the model.
 fn summary(model: &FlashModel) -> Vec<String> {
-    let device = &model.plan.device;
-    let host = &model.plan.host;
+    let [device, host] = placement_summary(
+        &model.plan,
+        model.compact_bank().is_some(),
+        model.admitted_pinned,
+        model.admitted_pageable(),
+    );
     vec![
         format!("Model family: {}", family_name(flash_family(model))),
+        device,
+        host,
+    ]
+}
+
+pub(super) fn placement_summary(plan: &FlashPlan, compact: bool, pinned: u64, pageable: u64) -> [String; 2] {
+    let (bank, slots) = if compact {
+        ("compact", plan.expert_cache.total_experts)
+    } else {
+        ("native", plan.expert_cache.slot_count as u64)
+    };
+    [
         format!(
-            "Context {} tokens x 1 sequence: {} MiB free on the GPU at the plan, {} MiB of experts cached on the \
-             device in {} slots, {} MiB of pinned host memory",
-            model.plan.max_context_tokens,
-            device.free / MIB,
-            device.expert_cache / MIB,
-            model.plan.expert_cache.slot_count,
-            host.pinned() / MIB,
+            "Context {} tokens x 1 sequence: {} MiB free on the GPU at the plan, {} MiB of {bank} experts on the device in {slots} slots",
+            plan.max_context_tokens,
+            plan.device.free / MIB,
+            plan.device.expert_cache / MIB,
+        ),
+        format!(
+            "Host admission: {pinned} pinned bytes, {pageable} pageable bytes, including {} bytes in {} demand cache slots",
+            plan.host.expert_ram, plan.host.expert_ram_slots,
         ),
     ]
 }

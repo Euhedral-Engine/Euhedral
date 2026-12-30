@@ -27,8 +27,9 @@ use euhedral_core::frames::FrameBox;
 use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PinnedPool, PooledPinned};
 use euhedral_inference_edrl::{
-    ArtifactGuard, DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig, FlashHeader,
-    ModelFamily, ReadPlan, TokenizerFooter, TokenizerSection, content_end, shard_name,
+    ArtifactGuard, ComponentGroup, DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig,
+    FlashHeader, FlashLayerType, FlashTensor, ModelFamily, ReadPlan, TokenizerFooter, TokenizerSection, content_end,
+    shard_name,
 };
 use euhedral_inference_settings::{KvFormat, Qwen4ExpertRouting, Settings};
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
@@ -58,6 +59,7 @@ use crate::residency::experts::{
 };
 use crate::residency::loader::{self, LoadOutcome, Ring, UploadClaims};
 use crate::runtime::{Closing, Core, RuntimeOwner, build_flash};
+use crate::stages::sampling::KEY_BYTES;
 use crate::startup::{self, read_region};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::sequence::Op;
@@ -70,6 +72,7 @@ use euhedral_inference_model::residency::consumers::Consumer;
 use euhedral_inference_model::residency::flash::{
     ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash_with_compact, plan_flash_with_head,
 };
+use euhedral_inference_model::residency::layout::PAGE_TOKENS;
 use euhedral_inference_model::residency::planner::LocationBytes;
 use euhedral_inference_model::workspace_layout::input_record_bytes;
 use euhedral_inference_runtime::{Handoff, raw_file};
@@ -137,6 +140,7 @@ pub struct FlashModel {
     core: Arc<Core>,
     held: ManuallyDrop<Held>,
     reservation: Option<PlanReservation>,
+    pub(super) admitted_pinned: u64,
     pub(super) ple_lookahead: Option<Arc<super::ple::prepared::Allowance>>,
     pub(super) prompt_checkpoint: Option<Admitted>,
 }
@@ -148,6 +152,12 @@ impl fmt::Debug for FlashModel {
 }
 
 impl FlashModel {
+    pub(super) fn admitted_pageable(&self) -> u64 {
+        self.reservation
+            .as_ref()
+            .map_or(0, |reservation| reservation.admitted().host - self.admitted_pinned)
+    }
+
     pub(super) fn has_int8_head(&self) -> bool {
         self.weights
             .output_head()
@@ -495,6 +505,7 @@ struct Boot {
     core: Arc<Core>,
     ready: Option<FlashReady>,
     reservation: Option<PlanReservation>,
+    admitted_pinned: u64,
     head_sidecar: Option<head_sidecar::HeadSidecar>,
     head_file: Option<OwnedFile>,
     compact: Option<Bound>,
@@ -562,6 +573,7 @@ fn begin(core: Arc<Core>, ready: FlashReady, kv_format: KvFormat, head_sidecar: 
         core,
         ready: Some(ready),
         reservation: None,
+        admitted_pinned: 0,
         head_sidecar,
         head_file: None,
         compact: None,
@@ -1057,6 +1069,33 @@ struct UploadPlacement {
     base_host: u64,
 }
 
+/// Retry only a calibrated placement whose embedding alone qualified for mapping. The second
+/// plan must pay for the device embedding out of the same device budget. Its transport is still
+/// checked against the original host limits.
+fn place_upload(
+    inputs: FlashPlanInputs,
+    tensors: &[FlashTensor],
+    calibrated: bool,
+    mut attempt: impl FnMut(FlashPlanInputs) -> Result<UploadPlacement, EngineError>,
+) -> Result<UploadPlacement, EngineError> {
+    let first = attempt(inputs);
+    if first.is_ok() || !calibrated {
+        return first;
+    }
+    let Some(embedding) = tensors
+        .iter()
+        .find(|tensor| tensor.group == ComponentGroup::TokenEmbedding)
+    else {
+        return first;
+    };
+    if embedding.bytes == 0 || embedding.bytes > inputs.host.pinnable_bytes {
+        return first;
+    }
+    let mut device = inputs;
+    device.host.pinnable_bytes = embedding.bytes - 1;
+    attempt(device).or(first)
+}
+
 fn native_upload(
     config: &FlashConfig,
     budget: HostBudget,
@@ -1065,7 +1104,7 @@ fn native_upload(
 ) -> Result<UploadPlacement, EngineError> {
     refuse_unserved(&plan, &budget)?;
     let workspace = if config.qwen4_moe.is_some() {
-        prefill_host_workspace(config, plan.prefill_chunk_tokens).ok_or_else(|| {
+        host_workspace(config, plan.prefill_chunk_tokens, plan.max_context_tokens).ok_or_else(|| {
             EngineError::Runtime(format!(
                 "invalid Flash host workspace at {} rows",
                 plan.prefill_chunk_tokens
@@ -1135,18 +1174,18 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 mode: FlashMode::TEXT,
             };
             let int8 = boot.head_sidecar.is_some();
-            let native = plan_flash_with_head(
-                &dimensions,
-                tables.tensors(),
-                tables.banks(),
-                &core.settings.memory,
-                inputs,
-                base_chunk,
-                int8,
-            );
-            let native = native
-                .map_err(EngineError::from)
-                .and_then(|plan| native_upload(opened.artifact.config(), transport, limits, plan));
+            let native = place_upload(inputs, tables.tensors(), dimensions.calibrated_experts, |inputs| {
+                let plan = plan_flash_with_head(
+                    &dimensions,
+                    tables.tensors(),
+                    tables.banks(),
+                    &core.settings.memory,
+                    inputs,
+                    base_chunk,
+                    int8,
+                )?;
+                native_upload(opened.artifact.config(), transport, limits, plan)
+            });
             let use_compact = use_companion(boot.compact.is_some(), native.as_ref().ok().map(|upload| &upload.plan));
             let UploadPlacement {
                 mut plan,
@@ -1154,34 +1193,36 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 base_pinned,
                 base_host,
             } = if let Some(bound) = boot.compact.as_ref().filter(|_| use_compact) {
-                let auxiliary = DEVICE_AUX_BYTES;
-                let mut plan = plan_flash_with_compact(
-                    &dimensions,
-                    tables.tensors(),
-                    tables.banks(),
-                    &core.settings.memory,
-                    inputs,
-                    LARGEST_PREFILL_CHUNK_TOKENS,
-                    int8,
-                    bound.body_bytes() + auxiliary,
-                )?;
-                plan.device.expert_cache -= auxiliary;
-                plan.device.slack += auxiliary;
-                let (base_pinned, base_host, ring) = compact_plan(
-                    core,
-                    opened.artifact.config(),
-                    &dimensions,
-                    &mut plan,
-                    stated_chunk,
-                    transport,
-                    limits,
-                )?;
-                UploadPlacement {
-                    plan,
-                    ring,
-                    base_pinned,
-                    base_host,
-                }
+                place_upload(inputs, tables.tensors(), dimensions.calibrated_experts, |inputs| {
+                    let auxiliary = DEVICE_AUX_BYTES;
+                    let mut plan = plan_flash_with_compact(
+                        &dimensions,
+                        tables.tensors(),
+                        tables.banks(),
+                        &core.settings.memory,
+                        inputs,
+                        LARGEST_PREFILL_CHUNK_TOKENS,
+                        int8,
+                        bound.body_bytes() + auxiliary,
+                    )?;
+                    plan.device.expert_cache -= auxiliary;
+                    plan.device.slack += auxiliary;
+                    let (base_pinned, base_host, ring) = compact_plan(
+                        core,
+                        opened.artifact.config(),
+                        &dimensions,
+                        &mut plan,
+                        stated_chunk,
+                        transport,
+                        limits,
+                    )?;
+                    Ok(UploadPlacement {
+                        plan,
+                        ring,
+                        base_pinned,
+                        base_host,
+                    })
+                })?
             } else {
                 boot.compact = None;
                 native?
@@ -1206,6 +1247,7 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 let mut reservation = core.account.admit_flash_with(&plan, charged.device, charged.host)?;
                 boot.prompt_checkpoint = Admitted::claim(geometry, &mut reservation)?;
                 boot.upload_ring = Some(UploadRing::admit(ring, &mut reservation)?);
+                boot.admitted_pinned = plan.host.pinned() + PINNED_DIRECTORY_BYTES + ring.pinned_bytes() + base_pinned;
                 let admitted = reservation.admitted();
                 log::info!(
                     "compact bank admitted: {} bytes on the device, {} bytes of host memory, {} prefill rows",
@@ -1244,6 +1286,7 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             });
             let config = opened.artifact.config();
             let stated_wide = stated_chunk.filter(|rows| *rows > LARGEST_PREFILL_CHUNK_TOKENS);
+            let context = plan.max_context_tokens;
             let prefill_host = if (stated_chunk.is_none() || stated_wide.is_some())
                 && indexed_prefill_shape(config)
                 && indexed_prefill_kernels(|kernel| core.qwen4_kernel_resolved(kernel))
@@ -1253,7 +1296,7 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 let resident = host.resident_bytes.saturating_sub(plan.host.resident() + route_host);
                 let limit = stated_wide.unwrap_or(MAX_INDEXED_PREFILL_CHUNK_TOKENS);
                 plan.grow_prefill(&dimensions, limit, route_device, |rows| {
-                    let (pinned, total) = prefill_host_workspace(config, rows)?;
+                    let (pinned, total) = host_workspace(config, rows, context)?;
                     (stated_wide.is_none_or(|stated| stated == rows) && pinned <= pinnable && total <= resident)
                         .then_some(total)
                 })
@@ -1268,6 +1311,13 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                      expert bank, and enough context, device memory and host workspace"
                 )));
             }
+            let workspace_pinned = if prefill_host == 0 {
+                base_pinned
+            } else {
+                host_workspace(config, plan.prefill_chunk_tokens, context)
+                    .ok_or_else(|| EngineError::Runtime("invalid widened Flash host workspace".into()))?
+                    .0
+            };
             let mut host = route_host + ring_bytes + prefill_host.max(base_host);
             if let Some(bank) = &mut static_plan {
                 let available = budget.resident_bytes.saturating_sub(plan.host.resident() + host);
@@ -1311,6 +1361,14 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             )?;
             boot.prompt_checkpoint = Admitted::claim(geometry, &mut reservation)?;
             boot.upload_ring = Some(UploadRing::admit(ring, &mut reservation)?);
+            let prepared = if lookahead.is_some() {
+                super::ple::prepared::extra_host_charge()
+                    .ok_or_else(|| EngineError::Runtime("invalid prepared gather charge".into()))?
+                    .0 as u64
+            } else {
+                0
+            };
+            boot.admitted_pinned = plan.host.pinned() + ring_bytes + route_pinned + workspace_pinned + prepared;
             boot.ple_lookahead = lookahead;
             let admitted = reservation.admitted();
             log::info!(
@@ -1368,15 +1426,16 @@ fn compact_plan(
     }
     let auxiliary = DEVICE_AUX_BYTES;
     let pinned_directory = PINNED_DIRECTORY_BYTES;
-    let base = prefill_host_workspace(config, LARGEST_PREFILL_CHUNK_TOKENS)
+    let base = host_workspace(config, LARGEST_PREFILL_CHUNK_TOKENS, plan.max_context_tokens)
         .ok_or_else(|| refuse("has an invalid host workspace extent"))?;
     let ring = limits.ring(budget, plan, pinned_directory, base)?;
     let ring_bytes = ring.pinned_bytes();
     let fixed = plan.host.pinned() + pinned_directory + ring_bytes;
     let pinned = budget.pinnable_bytes - fixed;
     let resident = budget.resident_bytes - fixed;
+    let context = plan.max_context_tokens;
     let host_charge = |rows| {
-        let (pin, total) = prefill_host_workspace(config, rows)?;
+        let (pin, total) = host_workspace(config, rows, context)?;
         (pin <= pinned && total <= resident).then_some((pin, total))
     };
     plan.grow_resident_prefill(dimensions, stated.unwrap_or(max), auxiliary, |rows| {
@@ -1462,7 +1521,7 @@ fn ple_lookahead_headroom(
     if geometry.row_width != 128 || geometry.shared_scale.is_none() {
         return None;
     }
-    let (ordinary_pinned, _) = prefill_host_workspace(config, plan.prefill_chunk_tokens)?;
+    let (ordinary_pinned, _) = host_workspace(config, plan.prefill_chunk_tokens, plan.max_context_tokens)?;
     let extra_pool_users = route_pinned.checked_add(ordinary_pinned)?;
     let room = ple_pinned_headroom(
         budget.pinnable_bytes,
@@ -1495,6 +1554,55 @@ fn ple_pinned_headroom(pinnable: u64, pool: u64, pinned: u64, mapped: u64, ordin
     let process = pinnable.saturating_sub(pinned.saturating_add(ordinary));
     let pooled = pool.saturating_sub(pinned.saturating_sub(mapped).saturating_add(ordinary));
     process.min(pooled)
+}
+
+/// The pool retains every smaller class after a short prompt, a tail or a KV growth step.
+/// Charge each loan independently even when different uses can reuse the same class.
+fn class_inventory(bytes: usize) -> Option<usize> {
+    let largest = PinnedPool::class_bytes(bytes)?;
+    largest.checked_add(largest - PinnedPool::class_bytes(1)?)
+}
+
+/// One Flash sequence holds the selection and row readbacks throughout service. Each
+/// reservation can stage one table per attention layer. Routing uses only the graph
+/// buckets, whereas the input and gather see the actual row count.
+fn host_workspace(config: &FlashConfig, rows: u64, context: usize) -> Option<(u64, u64)> {
+    let (active, total) = prefill_host_workspace(config, rows)?;
+    let moe = &config.moe;
+    let buckets = Buckets::new(rows.try_into().ok()?, moe.num_experts, moe.experts_per_token).ok()?;
+    let mut route = [0u8; usize::BITS as usize];
+    for bucket in buckets.sizes() {
+        let layout = DescriptorLayout::new(moe.num_experts, moe.experts_per_token, bucket).ok()?;
+        let mut counts = [0u8; usize::BITS as usize];
+        for bytes in layout.staging_bytes() {
+            let class = PinnedPool::class_bytes(bytes)?.ilog2() as usize;
+            counts[class] += 1;
+            route[class] = route[class].max(counts[class]);
+        }
+    }
+    let mut pinned = class_inventory(input_record_bytes(rows) as usize)?;
+    for (class, count) in route.into_iter().enumerate() {
+        pinned = pinned.checked_add((1usize << class).checked_mul(count as usize)?)?;
+    }
+    if ngram_layers(config).next().is_some() {
+        let records = (rows as usize).checked_mul(config.ngram.heads() as usize)?;
+        let width = NgramGeometry::of(config).ok()?.row_width as usize;
+        let (parts, longest) = super::ple::gather_bounds(records);
+        pinned = pinned.checked_add(parts.checked_mul(class_inventory(longest.checked_mul(width)?)?)?)?;
+    }
+    let layers = config
+        .text
+        .layer_types
+        .iter()
+        .filter(|&&kind| kind == FlashLayerType::SparseAttention)
+        .count();
+    let slots = context.div_ceil(PAGE_TOKENS as usize).checked_next_power_of_two()?;
+    let tables = layers.checked_mul(class_inventory(slots.checked_mul(16)?)?)?;
+    let readbacks = (config.text.vocab_size as usize)
+        .checked_mul(2)?
+        .checked_add(KEY_BYTES)?;
+    let pinned = pinned.checked_add(tables)?.checked_add(readbacks)? as u64;
+    Some((pinned, pinned.checked_add(total - active)?))
 }
 
 /// Pinned and total host workspace used by the widened prefill quantum. The input staging, expert route staging,
@@ -2079,6 +2187,7 @@ fn build_tables(
                 core: Arc::clone(&core),
                 held: ManuallyDrop::new(held),
                 reservation,
+                admitted_pinned: boot.admitted_pinned,
                 ple_lookahead: boot.ple_lookahead.take(),
                 prompt_checkpoint: boot.prompt_checkpoint.take(),
             };

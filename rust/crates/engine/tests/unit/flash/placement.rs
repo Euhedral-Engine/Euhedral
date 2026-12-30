@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::flash::serve::placement_summary;
 use crate::flash::static_bank::{RECORD_BYTES, RECORDS};
 use crate::residency::experts::{ExpertId, TierDirective, TierSettle};
 
@@ -261,18 +262,55 @@ fn exported_qwen4_placement_reserves_transport_before_the_demand_cache() {
                 }
             }
         }
-        let narrow = HostBudget {
-            pinnable_bytes: 512 * MIB,
-            ..ample
+        let minimum_ring = Ring::sized(8, limits().pool, 0, 8).pinned_bytes();
+        let (inventory, workspace) = host_workspace(config, 4096, context).unwrap();
+        let threshold = complete.host.pinned() + minimum_ring + inventory;
+        let active = prefill_host_workspace(config, 4096).unwrap().0;
+        let kv_tables = dimensions.sparse_attention_layers * if context == 32768 { 4096 } else { 12288 };
+        let readbacks = 496_648;
+        assert!(inventory >= active + 8 * (MIB / 2) + kv_tables + readbacks);
+        let place = |pinnable_bytes| {
+            let budget = HostBudget {
+                pinnable_bytes,
+                ..ample
+            };
+            place_upload(inputs(minimum, budget), tables.tensors(), true, |inputs| {
+                let plan = plan_flash_with_head(
+                    &dimensions,
+                    tables.tensors(),
+                    tables.banks(),
+                    &memory,
+                    inputs,
+                    Some(4096),
+                    false,
+                )?;
+                native_upload(config, budget, limits(), plan)
+            })
         };
-        let device_embedding = native(minimum, narrow);
-        assert_eq!(device_embedding.host.mapped, 0);
-        assert!(device_embedding.expert_cache.slot_count < RECORDS);
-        eprintln!(
-            "fallback context={context} pinned_limit={} device={minimum} gpu_slots={} mapped={}",
-            narrow.pinnable_bytes, device_embedding.expert_cache.slot_count, device_embedding.host.mapped
-        );
-        native_upload(config, narrow, limits(), device_embedding).unwrap();
+        for cap in [512 * MIB, 970 * MIB, threshold - 1, threshold] {
+            let UploadPlacement { mut plan, ring, .. } = place(cap).unwrap();
+            assert_eq!(plan.host.mapped, if cap == threshold { 970 * MIB } else { 0 });
+            assert_eq!(plan.expert_cache.slot_count == RECORDS, cap == threshold);
+            let pinned = plan.host.pinned() + inventory + ring.pinned_bytes();
+            assert!(pinned <= cap);
+            let fixed = pinned + workspace - inventory;
+            demand_cache(&mut plan, &experts, ample.resident_bytes - fixed);
+            let pageable = workspace - inventory + plan.host.expert_ram;
+            let ram_slots = plan.host.expert_ram_slots;
+            let records = ram_slots as u64 * RECORD_BYTES;
+            let metadata = plan.host.expert_ram - records;
+            assert_eq!(ram_slots, if cap == threshold { 0 } else { RECORDS });
+            eprintln!(
+                "fallback context={context} ram_slots={ram_slots} records={records} metadata={metadata} pinned_limit={cap} device={minimum} gpu_slots={} mapped={} threshold={threshold} pinned={pinned} pageable={pageable} ring={} staging={} active={active} inventory={inventory} tables={kv_tables} readbacks={readbacks}",
+                plan.expert_cache.slot_count,
+                plan.host.mapped,
+                ring.pinned_bytes(),
+                plan.host.expert_staging_pinned
+            );
+        }
+        let transport = complete.host.expert_staging_pinned + inventory + minimum_ring;
+        assert!(place(transport - 1).is_err());
+        assert_eq!(place(transport).unwrap().ring.pinned_bytes(), minimum_ring);
         let (compact_cap, rows) = if context == 32768 {
             (24 * GIB, 6912)
         } else {
@@ -289,17 +327,18 @@ fn exported_qwen4_placement_reserves_transport_before_the_demand_cache() {
             17_288_704_000 + DEVICE_AUX_BYTES,
         )
         .unwrap();
+        assert_eq!(compact.expert_cache.total_experts, RECORDS as u64);
         assert_eq!(compact.host.expert_ram, 0);
         assert_eq!(compact.host.expert_staging_pinned, 0);
         assert_eq!(compact.ngram, NgramMode::MappedFile);
-        let base = prefill_host_workspace(config, 4096).unwrap();
+        let base = host_workspace(config, 4096, context).unwrap();
         let ring = limits().ring(ample, &compact, PINNED_DIRECTORY_BYTES, base).unwrap();
         assert!(ring.pinned_bytes() <= limits().pool);
         let host = compact.grow_resident_prefill(&dimensions, rows, 0, |rows| {
-            prefill_host_workspace(config, rows).map(|(_, total)| total)
+            host_workspace(config, rows, context).map(|(_, total)| total)
         });
         assert_eq!(compact.prefill_chunk_tokens, rows);
-        let (pin, total) = prefill_host_workspace(config, rows).unwrap();
+        let (pin, total) = host_workspace(config, rows, context).unwrap();
         assert_eq!(total, host);
         let spec = sequence_spec(config, context as u32).unwrap();
         let width = u64::from(config.attention.num_kv_heads) * u64::from(config.attention.head_dim);
@@ -313,8 +352,9 @@ fn exported_qwen4_placement_reserves_transport_before_the_demand_cache() {
         .unwrap()
         .charges()
         .unwrap();
+        let active = prefill_host_workspace(config, rows).unwrap().0;
         eprintln!(
-            "compact context={context} device={compact_cap} rows={rows} mapped={} ring={} directory={} prefill_total={total} prefill_pinned={pin} slack={} checkpoint_host={} checkpoint_device={}",
+            "compact context={context} active={active} device={compact_cap} rows={rows} mapped={} ring={} directory={} prefill_total={total} prefill_pinned={pin} slack={} checkpoint_host={} checkpoint_device={}",
             compact.host.mapped,
             ring.pinned_bytes(),
             PINNED_DIRECTORY_BYTES,
@@ -397,4 +437,62 @@ fn device_and_pageable_expert_claims_are_independent_in_either_order() {
         drop(ram);
         assert!(account.close().is_clean());
     }
+}
+
+#[test]
+fn a_full_chunk_and_a_short_tail_leave_room_for_retained_loans_and_readbacks() {
+    let mut config = tiny_config();
+    config.text.hidden_size = 2048;
+    config.text.vocab_size = 248_320;
+    config.moe.num_experts = 256;
+    config.moe.experts_per_token = 8;
+    config.ngram.size = 3;
+    config.ngram.heads_per_ngram = 8;
+    let full = NgramRows::fp8_gather_bytes(4096 * 16, 128).unwrap().0;
+    let tail = NgramRows::fp8_gather_bytes(2048 * 16, 128).unwrap().0;
+    assert_eq!((full, tail), (8 << 20, 8 << 19));
+    let active = prefill_host_workspace(&config, 4096).unwrap();
+    let mut plan = plan_with(ExpertStoreMode::FileBacked, NgramMode::MappedFile, 2, RECORD);
+    plan.host.mapped = 970 * MIB;
+    plan.host.expert_staging_pinned = 16 * RECORD_BYTES;
+    for (context, tables) in [(32_768, 4096), (65_536, 4096), (65_537, 12288), (131_072, 12288)] {
+        let workspace = host_workspace(&config, 4096, context).unwrap();
+        let inventory = 17_547_264 + 496_648 + tables;
+        assert_eq!(workspace, (inventory, inventory + active.1 - active.0));
+        assert!(inventory >= active.0 + tail as u64 + 496_648 + tables);
+        let pinned = plan.host.pinned() + inventory + 4 * MIB;
+        let total = pinned + active.1 - active.0;
+        let place = |pinnable_bytes, resident_bytes| {
+            limits().ring(
+                HostBudget {
+                    pinnable_bytes,
+                    resident_bytes,
+                    source: BudgetSource::Explicit,
+                },
+                &plan,
+                0,
+                workspace,
+            )
+        };
+        assert!(place(pinned - 1, total).is_err());
+        assert!(place(pinned, total - 1).is_err());
+        assert_eq!(place(pinned, total).unwrap().pinned_bytes(), 4 * MIB);
+    }
+}
+
+#[test]
+fn the_startup_summary_names_the_bank_capacity_and_the_admitted_host_tiers() {
+    let mut plan = plan_with(ExpertStoreMode::RamCached, NgramMode::MappedFile, 2, RECORD);
+    plan.expert_cache.total_experts = 10_240;
+    plan.host.expert_ram_slots = 4;
+    plan.host.expert_ram = 8192;
+    let [device, host] = placement_summary(&plan, false, 1_100_000, 128_000);
+    assert!(device.contains("native experts on the device in 2 slots"));
+    assert!(host.contains("1100000 pinned bytes, 128000 pageable bytes, including 8192 bytes in 4 demand cache slots"));
+    plan.expert_cache.slot_count = 0;
+    plan.host.expert_ram_slots = 0;
+    plan.host.expert_ram = 0;
+    let [device, host] = placement_summary(&plan, true, 10_000, 256);
+    assert!(device.contains("compact experts on the device in 10240 slots"));
+    assert!(host.contains("10000 pinned bytes, 256 pageable bytes, including 0 bytes in 0 demand cache slots"));
 }
