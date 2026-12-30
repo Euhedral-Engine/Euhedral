@@ -122,6 +122,61 @@ impl HostBudget {
         Ok(Self::of(stated, available, margin, runtime_reserve))
     }
 
+    /// The pinned allowance for Dense placement. The stated weights limit takes
+    /// precedence over the total. Both must fit the same current machine sample.
+    pub fn probe_dense(
+        stated: Option<u64>,
+        weights: Option<u64>,
+        margin: Auto<ByteSize>,
+    ) -> Result<Option<u64>, PlanError> {
+        Self::dense_from_probe(probe_host_memory(), stated, weights, margin)
+    }
+
+    fn dense_from_probe(
+        host: Option<HostMemory>,
+        stated: Option<u64>,
+        weights: Option<u64>,
+        margin: Auto<ByteSize>,
+    ) -> Result<Option<u64>, PlanError> {
+        let budget = Self::checked_limits(host, stated, weights, margin)?;
+        Ok(weights.or_else(|| budget.pinned_bytes()))
+    }
+
+    fn checked_limits(
+        host: Option<HostMemory>,
+        stated: Option<u64>,
+        weights: Option<u64>,
+        margin: Auto<ByteSize>,
+    ) -> Result<Self, PlanError> {
+        let budget = Self::from_probe(host, stated, margin, 0)?;
+        if let Some(limit) = weights {
+            refuse_weights_limit_against(host, limit)?;
+        }
+        Ok(budget)
+    }
+
+    /// Rechecks both Flash limits against one current sample after opening the lanes. Pinned storage
+    /// consumes physical headroom too. With a zero host limit these bytes cover mandatory transport only.
+    pub fn probe_flash(stated: Option<u64>, weights: Option<u64>, margin: Auto<ByteSize>) -> Result<Self, PlanError> {
+        Self::flash_from_probe(probe_host_memory(), stated, weights, margin)
+    }
+
+    fn flash_from_probe(
+        host: Option<HostMemory>,
+        stated: Option<u64>,
+        weights: Option<u64>,
+        margin: Auto<ByteSize>,
+    ) -> Result<Self, PlanError> {
+        let mut budget = Self::checked_limits(host, stated, weights, margin)?;
+        let machine = budget.pinnable_bytes;
+        if stated == Some(0) {
+            budget.resident_bytes = machine;
+        }
+        let allowance = budget.resident_bytes.min(machine);
+        budget.pinnable_bytes = weights.map_or(allowance, |limit| limit.min(allowance));
+        Ok(budget)
+    }
+
     /// The pinned memory this budget allows: as stated when stated, else what the machine can spare;
     /// `None` when unknown.
     pub fn pinned_bytes(&self) -> Option<u64> {

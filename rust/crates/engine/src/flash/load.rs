@@ -131,8 +131,9 @@ impl FixedLayout {
                     return Err(FlashError::refused(
                         OP,
                         format!(
-                            "{} is placed as {other:?}, which the upload does not serve (it holds fixed objects on \
-                             the device, the embedding in pinned host memory and the n-gram tables in the file)",
+                            "{} is placed as {other:?}, which the upload does not serve (fixed weights stay on the \
+                             device unless the embedding or BF16 output head is mapped in pinned host memory, and \
+                             n-gram tables stay in the file)",
                             tensor.name
                         ),
                     ));

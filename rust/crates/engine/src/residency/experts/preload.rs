@@ -8,12 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::arena::HostArena;
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::sync::ClaimCell;
 
 use super::layout::{ExpertError, ExpertId};
-use super::source::{FileRecordSource, ReadLoad, ReadOutcome, Started};
+use super::source::{FileRecordSource, ReadLoad, ReadOutcome};
 
 /// What a preload ended with.
 pub type PreloadDone = Box<dyn FnOnce(Result<u64, ExpertError>) + Send>;
@@ -65,48 +63,54 @@ pub fn preload(
     Ok(())
 }
 
-/// Takes the chain's next record and starts it, or ends the chain.
-fn advance(fill: &Arc<Fill>) {
-    let index = fill.next.fetch_add(1, Ordering::AcqRel);
-    let Some(&(id, slot)) = fill.items.get(index).filter(|_| fill.failure.get().is_none()) else {
-        return end_chain(fill);
-    };
-    let chained = Arc::clone(fill);
-    let started = fill.arena.write(slot).and_then(|destination| {
-        fill.source.begin(ReadLoad {
-            id,
-            destination,
-            copy_to: None,
-            cancel: Arc::clone(&fill.cancel),
-            done: Box::new(move |outcome| {
-                match outcome {
-                    ReadOutcome::Complete => {
-                        let bytes = chained.source.layout().record(id).map_or(0, |record| record.bytes);
-                        chained.bytes.fetch_add(bytes, Ordering::AcqRel);
-                    }
-                    ReadOutcome::Failed(error) => {
-                        let _ = chained.failure.set(error);
-                    }
-                    ReadOutcome::Cancelled { .. } | ReadOutcome::Lost => {
-                        let _ = chained.failure.set(ExpertError::Unfinished {
-                            bank: chained.source.layout().bank_name(id.bank).to_owned(),
-                            expert: id.expert,
-                        });
-                    }
-                }
-                advance(&chained);
+impl Fill {
+    fn fail(&self, error: ExpertError) {
+        let _ = self.failure.set(error);
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    fn record(&self, id: ExpertId, outcome: ReadOutcome) {
+        match outcome {
+            ReadOutcome::Complete => {
+                let bytes = self.source.layout().record(id).map_or(0, |record| record.bytes);
+                self.bytes.fetch_add(bytes, Ordering::AcqRel);
+            }
+            ReadOutcome::Failed(error) => self.fail(error),
+            ReadOutcome::Cancelled { .. } | ReadOutcome::Lost => self.fail(ExpertError::Unfinished {
+                bank: self.source.layout().bank_name(id.bank).to_owned(),
+                expert: id.expert,
             }),
-        })
-    });
-    match started {
-        Ok(Started::Reading) => {}
-        // Every part had ended: the frame finishes the load, which continues this chain in its `done`.
-        Ok(Started::Frame(frame)) => DefaultExecutor::new().run(frame.into_box()),
-        Err(error) => {
-            let _ = fill.failure.set(error);
-            end_chain(fill);
         }
     }
+}
+
+/// A chain yields on the first outstanding read. Already completed reads use one stack frame for the whole run.
+fn advance(fill: &Arc<Fill>) {
+    while fill.failure.get().is_none() {
+        let index = fill.next.fetch_add(1, Ordering::AcqRel);
+        let Some(&(id, slot)) = fill.items.get(index) else {
+            break;
+        };
+        let chained = Arc::clone(fill);
+        let started = fill.arena.write(slot).and_then(|destination| {
+            fill.source.preload_record(ReadLoad {
+                id,
+                destination,
+                copy_to: None,
+                cancel: Arc::clone(&fill.cancel),
+                done: Box::new(move |outcome| {
+                    chained.record(id, outcome);
+                    advance(&chained);
+                }),
+            })
+        });
+        match started {
+            Ok(None) => return,
+            Ok(Some(outcome)) => fill.record(id, outcome),
+            Err(error) => fill.fail(error),
+        }
+    }
+    end_chain(fill);
 }
 
 fn end_chain(fill: &Arc<Fill>) {

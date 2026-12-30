@@ -35,6 +35,9 @@
 
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
+use std::sync::atomic::AtomicI32;
+
+use euhedral_memory::Claim;
 
 use super::arena::HostArena;
 use super::layout::{ExpertError, ExpertId, ExpertLayout, shard_of};
@@ -143,13 +146,19 @@ pub struct RamTierShard {
     prefetched: Vec<bool>,
     free: Vec<u32>,
     stats: TierStats,
+    _backing: Option<Arc<HostArena>>,
 }
 
 impl RamTierShard {
-    fn new(layout: Arc<ExpertLayout>, index: usize, shards: usize, first_slot: usize, slots: usize) -> RamTierShard {
+    fn new(
+        layout: Arc<ExpertLayout>,
+        index: usize,
+        shards: usize,
+        first_slot: usize,
+        slots: usize,
+        resident: bool,
+    ) -> RamTierShard {
         let keys = layout.keys();
-        let owned = (0..keys).filter(|&key| shard_of(key, shards) == index).count();
-        let resident = slots >= owned;
         let banks = layout.banks();
         RamTierShard {
             index,
@@ -157,6 +166,7 @@ impl RamTierShard {
             first_slot,
             slots,
             resident,
+            _backing: None,
             sampler: Box::new(SplitMix::new(0x5eed)),
             last_use: vec![0; slots],
             clock: 0,
@@ -352,6 +362,7 @@ impl RamTierShard {
             for count in &mut self.requests {
                 *count >>= 1;
             }
+            return before >> 1;
         }
         before
     }
@@ -532,6 +543,44 @@ pub struct RamTier {
 }
 
 impl RamTier {
+    /// One owner holds the entire demand cache. Charge the per-key directory and frequency counters, bank
+    /// statistics, slot bookkeeping, leases and backing storage before giving it any capacity.
+    pub(crate) fn demand_capacity(layout: &ExpertLayout, records: u64, budget: u64) -> (usize, u64) {
+        let fixed =
+            (size_of::<RamTierShard>() + size_of::<HostArena>() + size_of::<SplitMix>() + 2 * size_of::<usize>())
+                as u64
+                + layout.keys() as u64 * size_of::<(u32, i32)>() as u64
+                + layout.banks() as u64 * 5 * size_of::<u64>() as u64;
+        let per_slot =
+            (size_of::<AtomicI32>() + size_of::<u64>() + 3 * size_of::<u32>() + size_of::<State>() + size_of::<bool>())
+                as u64
+                + layout.slot_bytes() as u64;
+        let slots = (budget.saturating_sub(fixed) / per_slot)
+            .min(records)
+            .min(layout.keys() as u64);
+        if slots == 0 {
+            return (0, 0);
+        }
+        (slots as usize, fixed + slots * per_slot)
+    }
+
+    /// A demand-filled tier starts empty even when every key can fit. Its reservation follows both the
+    /// directory and the backing arena, including any I/O leases remaining after shutdown.
+    pub(crate) fn demand(layout: Arc<ExpertLayout>, slots: usize, claim: Claim) -> Result<RamTier, ExpertError> {
+        let arena = HostArena::allocate(slots, layout.slot_bytes(), Some(claim))?;
+        Ok(Self::empty(layout, arena))
+    }
+
+    pub(super) fn empty(layout: Arc<ExpertLayout>, arena: Arc<HostArena>) -> RamTier {
+        let mut shard = RamTierShard::new(layout, 0, 1, 0, arena.slots(), false);
+        shard._backing = Some(Arc::clone(&arena));
+        RamTier {
+            arena,
+            shards: vec![shard],
+            resident: false,
+        }
+    }
+
     /// A tier of about `slot_count` slots over the records of `layout`, split among `shards` shards. A tier with a slot
     /// for every record is resident (every shard is assigned its records, ready, for the preload to read in). Refuses no
     /// shard, and fewer slots than shards (each needs one).
@@ -561,7 +610,7 @@ impl RamTier {
         let mut first = 0;
         let mut list = Vec::with_capacity(shards);
         for (index, &size) in sizes.iter().enumerate() {
-            let mut shard = RamTierShard::new(Arc::clone(&layout), index, shards, first, size);
+            let mut shard = RamTierShard::new(Arc::clone(&layout), index, shards, first, size, size >= owned[index]);
             // A shard whose slots hold all its records is resident whatever the whole tier is.
             if shard.holds_all() {
                 shard.assign_resident()?;

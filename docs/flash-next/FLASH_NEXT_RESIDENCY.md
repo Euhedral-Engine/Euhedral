@@ -86,15 +86,10 @@ embedding is always `HOST_MAPPED` when the host can pin it. MTP and vision count
 
 ### Host
 
-Host memory is two budgets from the same physical memory: what the runtime may pin (the host's `MemAvailable` less 10%, at least
-4 GiB) and what it may hold as ordinary memory, which is only what the user offers through `memory.host-limit` (less the same
-margin; none when unset). Pinned memory
-is a small tier, taken in this order: the mapped embedding, staged fixed objects, and the staging slots every expert record passes
-through (`max(16, 2 x experts-per-token)` slots of one record). The routed experts are never pinned: they live in ordinary memory, in
-what the resident budget has left after the pinned part. Every record when it fits (`RAM_RESIDENT`: preloaded at startup, no artifact read
-during inference), otherwise a bounded layer-aware cache (`RAM_CACHED`), and no tier at all (`FILE_BACKED`) when it would not exceed the
-device cache. The n-gram tables are mapped read-only from the file unless every expert is resident and there is room. See
-[FLASH_NEXT_HOST_TIER.md](FLASH_NEXT_HOST_TIER.md).
+Pinned and pageable allocations share physical headroom. The mapped embedding, upload ring and expert staging
+consume pinned bytes. A Qwen4 device bank holding every expert needs no RAM cache. A partial bank uses an
+empty, demand-filled RAM cache when its capacity exceeds the device slot count. The n-gram tables remain
+file-backed. See [the host tier](FLASH_NEXT_HOST_TIER.md).
 
 ## Expert cache
 

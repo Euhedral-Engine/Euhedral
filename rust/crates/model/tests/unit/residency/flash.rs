@@ -635,7 +635,8 @@ fn the_consumers_are_what_the_plan_holds_on_each_side() {
         }
     }
     assert_eq!(device, plan.device.planned());
-    assert_eq!(host, plan.host.pinned());
+    assert!(plan.host.expert_ram > 0);
+    assert_eq!(host, plan.host.resident());
 }
 
 #[test]
@@ -852,4 +853,57 @@ fn the_compact_placement_only_uses_host_memory_for_fixed_weights() {
         assert_eq!(plan.host.expert_file, 0);
         assert_eq!(plan.ngram, NgramMode::MappedFile);
     }
+}
+
+#[test]
+fn the_expert_records_are_held_on_demand_only_for_partial_calibrated_banks() {
+    let mut calibrated = config();
+    calibrated.calibrated_experts = true;
+    let free = reserved(&calibrated, 700, 256) + 202 * MIB;
+    for (device, slots, ram, store) in [
+        (free, 200, 0, ExpertStoreMode::FileBacked),
+        (free - 1, 199, 200, ExpertStoreMode::RamCached),
+    ] {
+        let plan = plan_flash(&calibrated, &immovable(), &banks(), &memory(700), inputs(device, 256)).unwrap();
+        assert_eq!(plan.expert_cache.slot_count, slots);
+        assert_eq!(plan.expert_store, store);
+        assert_eq!(plan.host.expert_ram_slots, ram);
+        assert_eq!(plan.ngram, NgramMode::MappedFile);
+        assert_eq!(storage_of(&plan, "ngram/shard"), Some(StorageClass::FileMapped));
+    }
+}
+
+#[test]
+fn a_plan_that_holds_every_fixed_projection_can_map_just_the_calibrated_bf16_head() {
+    let mut model = config();
+    model.calibrated_experts = true;
+    let mut tensors = immovable();
+    tensors.push(tensor("text/output_head", ComponentGroup::OutputHead, 100));
+    tensors.push(tensor("text/layers/1/ple/value_proj", ComponentGroup::FixedText, 8));
+    tensors.push(tensor("text/layers/1/ple/key_proj", ComponentGroup::FixedText, 32));
+    let minimum = reserved(&model, 700, 256) + (2 + 8 + 32 + 4) * MIB;
+    let place = |free, host| {
+        let mut budget = inputs(free, 256);
+        budget.host = HostBudget::stated(host);
+        plan_flash(&model, &tensors, &banks(), &memory(700), budget)
+    };
+    let mapped = place(minimum, 114 * MIB).unwrap();
+    assert_eq!(storage_of(&mapped, "text/output_head"), Some(StorageClass::HostMapped));
+    assert_eq!(mapped.host.mapped, 110 * MIB);
+    assert_eq!(mapped.expert_cache.slot_count, 4);
+    assert_eq!(mapped.device.fixed_resident, 42 * MIB);
+    assert_eq!(mapped.staging, None);
+    assert!(matches!(
+        place(minimum, 114 * MIB - 1),
+        Err(PlanError::FlashHostTooSmall { .. })
+    ));
+    assert!(matches!(
+        place(minimum - 1, 114 * MIB),
+        Err(PlanError::FlashDeviceTooSmall { .. })
+    ));
+    let resident = place(minimum + 100 * MIB, 114 * MIB).unwrap();
+    assert_eq!(
+        storage_of(&resident, "text/output_head"),
+        Some(StorageClass::DeviceResident)
+    );
 }

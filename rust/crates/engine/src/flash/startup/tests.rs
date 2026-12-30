@@ -355,3 +355,6 @@ mod startup_qwen4;
 
 #[path = "../../../tests/unit/flash/close_reason.rs"]
 mod close_reason;
+
+#[path = "../../../tests/unit/flash/placement.rs"]
+mod placement;

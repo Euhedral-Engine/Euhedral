@@ -178,6 +178,44 @@ impl FileRecordSource {
     /// Starts reading `load.id`. Refuses an unknown id, and a slot too small for the record, before anything starts: the
     /// `done` is then dropped uncalled and the leases are let go with `load`.
     pub fn begin(&self, load: ReadLoad) -> Result<Started, ExpertError> {
+        let (shared, count) = self.submit_parts(load)?;
+        // This call's own count: if it is the last, nothing is left to call `done` but a frame.
+        if shared.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let frame = transition(
+                Kind::ExpertRead,
+                count,
+                (),
+                |_| (),
+                move |(), finished| {
+                    if finished.is_none() {
+                        shared.fail(shared.read_error(&io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "the expert load completion did not run",
+                        )));
+                    }
+                    shared.finish();
+                },
+            );
+            return Ok(Started::Frame(frame));
+        }
+        Ok(Started::Reading)
+    }
+
+    /// Returns an already settled read to the preload loop. Only outstanding reads resume the chain through
+    /// their last completion frame.
+    pub(super) fn preload_record(&self, load: ReadLoad) -> Result<Option<ReadOutcome>, ExpertError> {
+        let (shared, _) = self.submit_parts(load)?;
+        if shared.pending.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return Ok(None);
+        }
+        let (_, outcome) = shared.settle().ok_or_else(|| ExpertError::Unfinished {
+            bank: self.layout.bank_name(shared.id.bank).to_owned(),
+            expert: shared.id.expert,
+        })?;
+        Ok(Some(outcome))
+    }
+
+    fn submit_parts(&self, load: ReadLoad) -> Result<(Arc<Shared>, usize), ExpertError> {
         let ReadLoad {
             id,
             mut destination,
@@ -259,26 +297,7 @@ impl FileRecordSource {
             }
             submit(&shared, job);
         }
-        // This call's own count: if it is the last, nothing is left to call `done` but a frame.
-        if shared.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let frame = transition(
-                Kind::ExpertRead,
-                count,
-                (),
-                |_| (),
-                move |(), finished| {
-                    if finished.is_none() {
-                        shared.fail(shared.read_error(&io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "the expert load completion did not run",
-                        )));
-                    }
-                    shared.finish();
-                },
-            );
-            return Ok(Started::Frame(frame));
-        }
-        Ok(Started::Reading)
+        Ok((shared, count))
     }
 }
 
@@ -362,17 +381,18 @@ impl Shared {
 
     /// Ends the load: its outcome, the leases let go, then `done`.
     fn finish(&self) {
-        let Some(mut claim) = self.finish.try_claim() else {
-            return;
-        };
-        let Some(Finish {
+        if let Some((done, outcome)) = self.settle() {
+            done(outcome);
+        }
+    }
+
+    fn settle(&self) -> Option<(Done, ReadOutcome)> {
+        let mut claim = self.finish.try_claim()?;
+        let Finish {
             mut destination,
             copy_to,
             done,
-        }) = claim.take()
-        else {
-            return;
-        };
+        } = claim.take()?;
         drop(claim);
         let outcome = if self.leaked.load(Ordering::Acquire) || self.missing_callbacks.load(Ordering::Acquire) > 0 {
             ReadOutcome::Lost
@@ -392,7 +412,7 @@ impl Shared {
             self.complete()
         };
         drop((destination, copy_to));
-        done(outcome);
+        Some((done, outcome))
     }
 }
 
