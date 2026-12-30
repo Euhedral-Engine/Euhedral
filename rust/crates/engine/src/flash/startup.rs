@@ -941,19 +941,13 @@ fn checkpoint_geometry(
     if !core.settings.flash_prefix_single_tenant {
         return Ok((None, extra));
     }
-    let rows = u32::try_from(plan.prefill_chunk_tokens)
-        .map_err(|_| EngineError::Runtime("Flash checkpoint width exceeds 32 bits".into()))?;
-    let limit = plan
-        .max_context_tokens
-        .min(config.text.max_position_embeddings as usize);
-    let max_tokens =
-        u32::try_from(limit).map_err(|_| EngineError::Runtime("Flash checkpoint context exceeds 32 bits".into()))?;
-    let spec = sequence_spec(config, max_tokens).map_err(flash_failed)?;
-    let kv_width = u64::from(config.attention.num_kv_heads) * u64::from(config.attention.head_dim);
-    let context_words = ngram_ids(config).map_err(flash_failed)?.context_length();
-    let geometry = Geometry::new(&spec, rows, kv_width, plan.kv_format, context_words)
-        .map_err(|error| EngineError::Runtime(format!("prefix-cache.flash at {rows} rows of {max_tokens}: {error}")))?;
-    let charge = geometry.charges().map_err(|error| EngineError::Runtime(error.into()))?;
+    let (geometry, charge) = checkpoint_at(
+        config,
+        plan.max_context_tokens,
+        plan.kv_format,
+        plan.prefill_chunk_tokens,
+    )?;
+    let rows = geometry.rows;
     let cap = core.settings.prefix_cache.size.bytes();
     let available = LocationBytes {
         device: plan.device.slack,
@@ -966,6 +960,26 @@ fn checkpoint_geometry(
         charge.host
     );
     Ok((Some(geometry), total))
+}
+
+fn checkpoint_at(
+    config: &FlashConfig,
+    context: usize,
+    kv_format: KvFormat,
+    rows: u64,
+) -> Result<(Geometry, LocationBytes), EngineError> {
+    let rows =
+        u32::try_from(rows).map_err(|_| EngineError::Runtime("Flash checkpoint width exceeds 32 bits".into()))?;
+    let limit = context.min(config.text.max_position_embeddings as usize);
+    let max_tokens =
+        u32::try_from(limit).map_err(|_| EngineError::Runtime("Flash checkpoint context exceeds 32 bits".into()))?;
+    let spec = sequence_spec(config, max_tokens).map_err(flash_failed)?;
+    let kv_width = u64::from(config.attention.num_kv_heads) * u64::from(config.attention.head_dim);
+    let context_words = ngram_ids(config).map_err(flash_failed)?.context_length();
+    let geometry = Geometry::new(&spec, rows, kv_width, kv_format, context_words)
+        .map_err(|error| EngineError::Runtime(format!("prefix-cache.flash at {rows} rows of {max_tokens}: {error}")))?;
+    let charge = geometry.charges().map_err(|error| EngineError::Runtime(error.into()))?;
+    Ok((geometry, charge))
 }
 
 /// The checkpoint and all startup extras share the space left by the admitted model.
@@ -1034,6 +1048,17 @@ impl UploadLimits {
             )));
         }
         Ok(ring)
+    }
+}
+
+fn resident_budget(settings: &Settings, transport: HostBudget) -> HostBudget {
+    if settings.memory.host_limit.value().is_some_and(|size| size.bytes() == 0) {
+        HostBudget {
+            resident_bytes: 0,
+            ..transport
+        }
+    } else {
+        transport
     }
 }
 
@@ -1153,14 +1178,7 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 memory.host_margin,
             )?;
             let transport_only = memory.host_limit.value().is_some_and(|size| size.bytes() == 0);
-            let budget = if transport_only {
-                HostBudget {
-                    resident_bytes: 0,
-                    ..transport
-                }
-            } else {
-                transport
-            };
+            let budget = resident_budget(&core.settings, transport);
             let limits = UploadLimits {
                 parallelism: core.settings.host.task_parallelism,
                 pool: core.pool_bytes,
@@ -1295,11 +1313,22 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 let pinnable = host.pinnable_bytes.saturating_sub(plan.host.pinned() + route_pinned);
                 let resident = host.resident_bytes.saturating_sub(plan.host.resident() + route_host);
                 let limit = stated_wide.unwrap_or(MAX_INDEXED_PREFILL_CHUNK_TOKENS);
-                plan.grow_prefill(&dimensions, limit, route_device, |rows| {
-                    let (pinned, total) = host_workspace(config, rows, context)?;
-                    (stated_wide.is_none_or(|stated| stated == rows) && pinned <= pinnable && total <= resident)
-                        .then_some(total)
-                })
+                let checkpoint = CheckpointRoom::for_auto(&core.settings, &plan, budget, stated_chunk);
+                grow_native_prefill(
+                    &mut plan,
+                    config,
+                    &dimensions,
+                    limit,
+                    route_device,
+                    checkpoint,
+                    |rows| {
+                        let (pinned, total) = host_workspace(config, rows, context)?;
+                        if stated_wide.is_some_and(|stated| stated != rows) || pinned > pinnable || total > resident {
+                            return None;
+                        }
+                        Some((total, route_host + ring_bytes + total.max(base_host)))
+                    },
+                )
             } else {
                 0
             };
@@ -1318,27 +1347,26 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                     .ok_or_else(|| EngineError::Runtime("invalid widened Flash host workspace".into()))?
                     .0
             };
-            let mut host = route_host + ring_bytes + prefill_host.max(base_host);
+            let extra = LocationBytes {
+                device: route_device,
+                host: route_host + ring_bytes + prefill_host.max(base_host),
+            };
+            let (geometry, mut charged) = checkpoint_geometry(core, config, &plan, budget, extra)?;
             if let Some(bank) = &mut static_plan {
-                let available = budget.resident_bytes.saturating_sub(plan.host.resident() + host);
                 let runtime = plan
                     .device
                     .runtime_reserve
                     .saturating_sub(core.settings.memory.gpu_reserve.bytes());
-                let layers = Layers::admit(
-                    &config.text.layer_types,
+                let layers = replay_after_checkpoint(
+                    config,
                     runtime,
-                    available,
+                    budget.resident_bytes.saturating_sub(plan.host.resident()),
+                    charged.host,
                     core.library.exact_numerics(),
                     core.settings.kernels.graphs.captures_per_view,
                 );
-                host += bank.admit_replay(layers);
+                charged.host += bank.admit_replay(layers);
             }
-            let extra = LocationBytes {
-                device: route_device,
-                host,
-            };
-            let (geometry, charged) = checkpoint_geometry(core, config, &plan, budget, extra)?;
             if !transport_only {
                 let available = budget.resident_bytes.saturating_sub(plan.host.pinned() + charged.host);
                 demand_cache(&mut plan, &experts, available);
@@ -1400,6 +1428,122 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
     );
 }
 
+/// The configured checkpoint capacity and the host room shared by the checkpoint and startup extras.
+struct CheckpointRoom {
+    cap: u64,
+    host: u64,
+}
+
+impl CheckpointRoom {
+    fn for_auto(settings: &Settings, plan: &FlashPlan, budget: HostBudget, stated: Option<u64>) -> Option<Self> {
+        (stated.is_none() && settings.flash_prefix_single_tenant).then(|| Self {
+            cap: settings.prefix_cache.size.bytes(),
+            host: budget.resident_bytes.saturating_sub(plan.host.resident()),
+        })
+    }
+
+    fn fit(
+        &self,
+        config: &FlashConfig,
+        context: usize,
+        kv_format: KvFormat,
+        rows: u64,
+        device: u64,
+        extra: LocationBytes,
+    ) -> Option<()> {
+        let (geometry, charge) = checkpoint_at(config, context, kv_format, rows).ok()?;
+        checkpoint_placement(
+            geometry.rows,
+            self.cap,
+            LocationBytes {
+                device,
+                host: self.host,
+            },
+            extra,
+            charge,
+        )
+        .ok()?;
+        Some(())
+    }
+}
+
+fn replay_after_checkpoint(
+    config: &FlashConfig,
+    runtime: u64,
+    resident_room: u64,
+    charged_host: u64,
+    exact: bool,
+    captures_per_view: u32,
+) -> Layers {
+    Layers::admit(
+        &config.text.layer_types,
+        runtime,
+        resident_room.saturating_sub(charged_host),
+        exact,
+        captures_per_view,
+    )
+}
+
+fn grow_native_prefill(
+    plan: &mut FlashPlan,
+    config: &FlashConfig,
+    dimensions: &FlashModelConfig,
+    limit: u64,
+    route_device: u64,
+    checkpoint: Option<CheckpointRoom>,
+    host_charge: impl Fn(u64) -> Option<(u64, u64)>,
+) -> u64 {
+    let context = plan.max_context_tokens;
+    let kv_format = plan.kv_format;
+    plan.grow_prefill_with(dimensions, limit, route_device, |rows, device| {
+        let (workspace, host) = host_charge(rows)?;
+        if let Some(room) = &checkpoint {
+            room.fit(
+                config,
+                context,
+                kv_format,
+                rows,
+                device,
+                LocationBytes {
+                    device: route_device,
+                    host,
+                },
+            )?;
+        }
+        Some(workspace)
+    })
+    .unwrap_or(0)
+}
+
+fn grow_compact_prefill(
+    plan: &mut FlashPlan,
+    config: &FlashConfig,
+    dimensions: &FlashModelConfig,
+    limit: u64,
+    checkpoint: Option<CheckpointRoom>,
+    host_charge: impl Fn(u64) -> Option<u64>,
+) {
+    let context = plan.max_context_tokens;
+    let kv_format = plan.kv_format;
+    plan.grow_resident_prefill_with(dimensions, limit, DEVICE_AUX_BYTES, |rows, device| {
+        let host = host_charge(rows)?;
+        if let Some(room) = &checkpoint {
+            room.fit(
+                config,
+                context,
+                kv_format,
+                rows,
+                device,
+                LocationBytes {
+                    device: DEVICE_AUX_BYTES,
+                    host,
+                },
+            )?;
+        }
+        Some(())
+    });
+}
+
 fn compact_plan(
     core: &Core,
     config: &FlashConfig,
@@ -1424,7 +1568,6 @@ fn compact_plan(
             "requires FP8 KV, ordinary numerics and the supported compact CUDA kernels and width",
         ));
     }
-    let auxiliary = DEVICE_AUX_BYTES;
     let pinned_directory = PINNED_DIRECTORY_BYTES;
     let base = host_workspace(config, LARGEST_PREFILL_CHUNK_TOKENS, plan.max_context_tokens)
         .ok_or_else(|| refuse("has an invalid host workspace extent"))?;
@@ -1438,8 +1581,9 @@ fn compact_plan(
         let (pin, total) = host_workspace(config, rows, context)?;
         (pin <= pinned && total <= resident).then_some((pin, total))
     };
-    plan.grow_resident_prefill(dimensions, stated.unwrap_or(max), auxiliary, |rows| {
-        host_charge(rows).map(|(_, total)| total)
+    let checkpoint = CheckpointRoom::for_auto(&core.settings, plan, resident_budget(&core.settings, budget), stated);
+    grow_compact_prefill(plan, config, dimensions, stated.unwrap_or(max), checkpoint, |rows| {
+        host_charge(rows).map(|(_, total)| total + pinned_directory + ring_bytes)
     });
     if stated.is_some_and(|width| width != plan.prefill_chunk_tokens) {
         return Err(refuse("does not admit the stated prefill width"));
@@ -2124,11 +2268,6 @@ fn build_tables(
         let port: Arc<dyn PartPort> = Arc::new(FilePartPort::new(Arc::clone(&core.io), Arc::new(file), piece));
         let split = core.settings.memory.weight_streaming.read_split as usize;
         let source = FileRecordSource::new(Arc::clone(&layout), port, split).map_err(expert_failed)?;
-        let source = if planned.static_plan.is_some() {
-            source.verify_records()
-        } else {
-            source
-        };
         let (memory, shards) = match plan.expert_store {
             ExpertStoreMode::RamCached => {
                 let claim = boot.reservation()?.claim_expert_ram(plan.host.expert_ram)?;

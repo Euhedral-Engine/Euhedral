@@ -13,7 +13,6 @@ publish.workspace = true
 test-oracles = ["euhedral-inference-cuda/test-oracles"]
 
 [dependencies]
-crc32fast.workspace = true
 sha2.workspace = true
 euhedral-core.workspace = true
 euhedral-data-structures.workspace = true
@@ -32,6 +31,7 @@ smallvec.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+crc32fast.workspace = true
 euhedral-inference-engine = { path = ".", features = ["test-oracles"] }
 euhedral-gpu = { workspace = true, features = ["cuda", "fake"] }
 euhedral-graph = { workspace = true, features = ["testing"] }

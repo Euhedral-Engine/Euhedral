@@ -259,12 +259,25 @@ impl FlashPlan {
         held_device_bytes: u64,
         host_charge: impl Fn(u64) -> Option<u64>,
     ) -> u64 {
+        self.grow_prefill_with(config, max_chunk_tokens, held_device_bytes, |rows, _| host_charge(rows))
+            .unwrap_or(0)
+    }
+
+    /// Grows a complete native bank's 4,096-row prefill workspace using the same candidate contract as
+    /// [`Self::grow_resident_prefill_with`].
+    pub fn grow_prefill_with<T>(
+        &mut self,
+        config: &FlashModelConfig,
+        max_chunk_tokens: u64,
+        held_device_bytes: u64,
+        fit: impl Fn(u64, u64) -> Option<T>,
+    ) -> Option<T> {
         if self.prefill_chunk_tokens != LARGEST_PREFILL_CHUNK_TOKENS
             || self.expert_cache.slot_count as u64 != self.expert_cache.total_experts
         {
-            return 0;
+            return None;
         }
-        self.grow_resident_prefill(config, max_chunk_tokens, held_device_bytes, host_charge)
+        self.grow_resident_prefill_with(config, max_chunk_tokens, held_device_bytes, fit)
     }
 
     /// Grows the workspace after the caller has placed a complete alternate expert bank.
@@ -275,6 +288,19 @@ impl FlashPlan {
         held_device_bytes: u64,
         host_charge: impl Fn(u64) -> Option<u64>,
     ) -> u64 {
+        self.grow_resident_prefill_with(config, max_chunk_tokens, held_device_bytes, |rows, _| host_charge(rows))
+            .unwrap_or(0)
+    }
+
+    /// After the caller places a complete expert bank, chooses the widest supported growth step accepted by `fit`. The callback receives the candidate rows and
+    /// remaining device slack after the new workspace, including room for the caller's held allocations.
+    pub fn grow_resident_prefill_with<T>(
+        &mut self,
+        config: &FlashModelConfig,
+        max_chunk_tokens: u64,
+        held_device_bytes: u64,
+        fit: impl Fn(u64, u64) -> Option<T>,
+    ) -> Option<T> {
         let limit = max_chunk_tokens.min(self.max_context_tokens as u64);
         let largest = limit / PAGE_TOKENS * PAGE_TOKENS;
         let available = self.device.slack.saturating_sub(held_device_bytes);
@@ -290,15 +316,13 @@ impl FlashPlan {
                 if extra > available {
                     return None;
                 }
-                Some((tokens, workspace, extra, host_charge(tokens)?))
+                Some((tokens, workspace, extra, fit(tokens, self.device.slack - extra)?))
             });
-        let Some((tokens, workspace, extra, host)) = fitting else {
-            return 0;
-        };
+        let (tokens, workspace, extra, admitted) = fitting?;
         self.prefill_chunk_tokens = tokens;
         self.device.workspace = workspace;
         self.device.slack -= extra;
-        host
+        Some(admitted)
     }
 
     /// What the plan asks of the memory planner, by consumer: the same list the dense plan is admitted by.
@@ -629,11 +653,10 @@ fn plan_flash_placement(
         if fits(&selection) {
             break selection;
         }
-        // A native calibrated bank can use a mapped BF16 head without staging the
-        // fixed PLE projections. Keep the head resident whenever the minimum fits.
+        // Calibrated banks can use a mapped BF16 head while keeping the fixed PLE projections on the device.
+        // Keep the head resident whenever the minimum fits.
         if target == 0
             && config.calibrated_experts
-            && compact_bytes.is_none()
             && !int8_head
             && mode == FlashMode::TEXT
             && let Some((index, (_, head))) = movable.iter().enumerate().find(|(_, (tensor, object))| {

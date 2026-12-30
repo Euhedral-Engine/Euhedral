@@ -472,6 +472,60 @@ fn prefill_grows_to_the_largest_page_that_fits_after_auxiliary_allocations() {
 }
 
 #[test]
+fn prefill_candidates_include_held_bytes_in_remaining_slack() {
+    let mut config = config();
+    config.max_position_embeddings = 8192;
+    let tensors = immovable();
+    let banks = [bank(
+        "text/layers/0/experts",
+        ComponentGroup::RoutedExpert,
+        200,
+        8 * MIB,
+    )];
+    let mut base = plan_flash(&config, &tensors, &banks, &memory(700), inputs(4 * GIB, 8192)).unwrap();
+    let sizes = SequenceState::new(&config);
+    let workspace = sizes.workspace_bytes(4352).unwrap() + sizes.shared_down_padding_bytes(4352).unwrap();
+    let held = 123_136;
+    base.device.slack = workspace - base.device.workspace + held;
+
+    let mut native = base.clone();
+    let mut alternate = base.clone();
+    let fit = |rows, device| {
+        assert_eq!((rows, device), (4352, held));
+        Some("fits")
+    };
+    assert_eq!(native.grow_prefill_with(&config, 4352, held, fit), Some("fits"));
+    assert_eq!(
+        alternate.grow_resident_prefill_with(&config, 4352, held, fit),
+        Some("fits")
+    );
+    assert_eq!(native.device.slack, held);
+    assert_eq!(alternate, native);
+
+    alternate = base.clone();
+    assert_eq!(
+        alternate.grow_resident_prefill_with::<()>(&config, 4352, held, |_, _| None),
+        None
+    );
+    assert_eq!(alternate, base);
+    assert_eq!(
+        alternate.grow_prefill_with::<()>(&config, 4352, held, |_, _| None),
+        None
+    );
+    assert_eq!(alternate, base);
+    for (slots, rows) in [(199, 4096), (200, 3840)] {
+        alternate.expert_cache.slot_count = slots;
+        alternate.prefill_chunk_tokens = rows;
+        let before = alternate.clone();
+        assert_eq!(
+            alternate.grow_prefill_with(&config, 4352, held, |_, _| panic!("ineligible plan reached callback")),
+            None::<()>
+        );
+        assert_eq!(alternate, before);
+    }
+}
+
+#[test]
 fn extra_prefill_space_respects_the_context_and_keeps_partial_cache_placement() {
     let mut config = config();
     config.max_position_embeddings = 8192;
@@ -910,4 +964,67 @@ fn a_plan_that_holds_every_fixed_projection_can_map_just_the_calibrated_bf16_hea
         storage_of(&resident, "text/output_head"),
         Some(StorageClass::DeviceResident)
     );
+}
+
+#[test]
+fn the_compact_bank_can_fit_with_only_the_bf16_head_and_embedding_mapped() {
+    let mut model = config();
+    model.calibrated_experts = true;
+    model.max_position_embeddings = 131_072;
+    let mut tensors = immovable();
+    let mut head = tensor("text/output_head", ComponentGroup::OutputHead, 970);
+    head.shape = vec![248_320, 2048];
+    head.crc32 = 2_238_813_732;
+    let head_bytes = head.bytes;
+    tensors.push(head);
+    let key = "text/layers/1/ple/key_proj";
+    let value = "text/layers/1/ple/value_proj";
+    tensors.push(tensor(key, ComponentGroup::FixedText, 32));
+    tensors.push(tensor(value, ComponentGroup::FixedText, 8));
+    let settings = memory(700);
+    let banks = banks();
+    let compact_bytes = 150 * MIB;
+    let place = |device, host, int8| {
+        let mut budget = inputs(device, 131_072);
+        budget.kv_format = KvFormat::Fp8;
+        budget.host = HostBudget::stated(host);
+        plan_flash_with_compact(&model, &tensors, &banks, &settings, budget, 4096, int8, compact_bytes)
+    };
+    let host = head_bytes + 10 * MIB;
+    let minimum_resident = place(32 * GIB, host, false).unwrap().device.planned();
+    let resident = place(minimum_resident, host, false).unwrap();
+    assert_eq!(
+        storage_of(&resident, "text/output_head"),
+        Some(StorageClass::DeviceResident)
+    );
+    let minimum_mapped = minimum_resident - head_bytes;
+    for device in [minimum_resident - 1, minimum_mapped] {
+        let mapped = place(device, host, false).unwrap();
+        assert_eq!(storage_of(&mapped, "text/output_head"), Some(StorageClass::HostMapped));
+        assert_eq!(storage_of(&mapped, key), Some(StorageClass::DeviceResident));
+        assert_eq!(storage_of(&mapped, value), Some(StorageClass::DeviceResident));
+        assert_eq!(mapped.staging, None);
+        assert_eq!(mapped.host.pinned(), host);
+        assert_eq!(mapped.device.expert_cache, compact_bytes);
+        assert_eq!(mapped.prefill_chunk_tokens, 4096);
+    }
+    assert!(matches!(
+        place(minimum_mapped, host - 1, false),
+        Err(PlanError::FlashHostTooSmall { .. })
+    ));
+    assert!(matches!(
+        place(minimum_mapped - 1, host, false),
+        Err(PlanError::FlashDeviceTooSmall { .. })
+    ));
+    let minimum_int8 = place(32 * GIB, host, true).unwrap().device.planned();
+    let int8 = place(minimum_int8, host, true).unwrap();
+    assert_eq!(
+        storage_of(&int8, "text/output_head"),
+        Some(StorageClass::DeviceResident)
+    );
+    assert_eq!(
+        int8.device.fixed_resident + head_bytes - resident.device.fixed_resident,
+        INT8_HEAD_BYTES
+    );
+    assert!(place(minimum_int8 - 1, host, true).is_err());
 }

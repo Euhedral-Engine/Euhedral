@@ -29,7 +29,7 @@ jobs:
     container:
       image: local/ci-bazel:latest
     env:
-      # Match the host gate lease. Its build and tests peaked at 9.23 GiB with eight threads.
+      # The warmup peaked at 12.93 GiB. Adding 25% headroom and rounding up gives 17 GiB.
       ARBITER_ARGS: "--threads 8 --mem 17G"
       ARBITER_EST: "900"
     steps:

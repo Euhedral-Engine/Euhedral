@@ -461,6 +461,363 @@ fn exported_qwen4_placement_reserves_transport_before_the_demand_cache() {
 }
 
 #[test]
+#[ignore = "reads only the index of the exported Qwen4 fixture"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the placement proof reads only the model header and index"
+)]
+fn exported_qwen4_prefill_fits_the_widest_checkpoint_cut() {
+    use euhedral_inference_settings::{ByteSize, MemorySettings};
+    use std::env::var_os;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let path = var_os("EUHEDRAL_TEST_QWEN4_ARTIFACT").expect("Qwen4 artifact");
+    let mut file = File::open(path).unwrap();
+    let length = file.metadata().unwrap().len();
+    let artifact = FlashArtifact::open(length, |range| {
+        let mut bytes = vec![0; (range.end - range.start) as usize];
+        file.seek(SeekFrom::Start(range.start)).unwrap();
+        file.read_exact(&mut bytes).unwrap();
+        Ok(bytes)
+    })
+    .unwrap();
+    let config = artifact.config();
+    let dimensions = FlashModelConfig::from_flash(config).unwrap();
+    let memory = MemorySettings {
+        gpu_reserve: ByteSize::mib(700),
+        ..MemorySettings::default()
+    };
+    let host = HostBudget::stated(12 * GIB);
+    for (device, context, plain, shared, mapped) in [
+        (24 * GIB, 32_768, 6912, 6400, false),
+        (25 * GIB, 131_072, 6656, 6144, false),
+        (24 * GIB, 131_072, 6400, 5888, true),
+    ] {
+        let mut plan = plan_flash_with_compact(
+            &dimensions,
+            artifact.tables().tensors(),
+            artifact.tables().banks(),
+            &memory,
+            FlashPlanInputs {
+                device_free: device,
+                host,
+                max_context_tokens: context,
+                kv_format: KvFormat::Fp8,
+                mode: FlashMode::TEXT,
+            },
+            4096,
+            false,
+            17_288_704_000 + DEVICE_AUX_BYTES,
+        )
+        .unwrap();
+        plan.device.expert_cache -= DEVICE_AUX_BYTES;
+        plan.device.slack += DEVICE_AUX_BYTES;
+        let layout = FixedLayout::of(&plan, artifact.tables().tensors()).unwrap();
+        assert_eq!(
+            matches!(layout.home("text/output_head"), Some(Home::Host { .. })),
+            mapped
+        );
+        let base = host_workspace(config, 4096, context).unwrap();
+        let ring = limits().ring(host, &plan, PINNED_DIRECTORY_BYTES, base).unwrap();
+        let transport = PINNED_DIRECTORY_BYTES + ring.pinned_bytes();
+        let resident = host.resident_bytes - plan.host.resident();
+        let workspace = |rows| {
+            let (pinned, total) = host_workspace(config, rows, context)?;
+            (pinned + transport + plan.host.pinned() <= host.pinnable_bytes && total + transport <= resident)
+                .then_some(total + transport)
+        };
+        for (cap, expected) in [(None, plain), (Some(4 * GIB), shared)] {
+            let mut candidate = plan.clone();
+            grow_compact_prefill(
+                &mut candidate,
+                config,
+                &dimensions,
+                u64::from(MAX_PREFILL_ROWS),
+                cap.map(|cap| CheckpointRoom { cap, host: resident }),
+                workspace,
+            );
+            assert_eq!(
+                candidate.prefill_chunk_tokens, expected,
+                "device={device} context={context} cap={cap:?}"
+            );
+            let (geometry, charge) = checkpoint_at(config, context, KvFormat::Fp8, expected).unwrap();
+            let extra = LocationBytes {
+                device: DEVICE_AUX_BYTES,
+                host: workspace(expected).unwrap(),
+            };
+            let fits = checkpoint_placement(
+                geometry.rows,
+                4 * GIB,
+                LocationBytes {
+                    device: candidate.device.slack,
+                    host: resident,
+                },
+                extra,
+                charge,
+            );
+            assert_eq!(fits.is_ok(), cap.is_some());
+            eprintln!(
+                "compact device={device} context={context} cap={cap:?} rows={expected} slack={} checkpoint_device={}",
+                candidate.device.slack - DEVICE_AUX_BYTES,
+                charge.device
+            );
+        }
+    }
+
+    let context = 32_768;
+    let native = |device_free| {
+        plan_flash_with_head(
+            &dimensions,
+            artifact.tables().tensors(),
+            artifact.tables().banks(),
+            &memory,
+            FlashPlanInputs {
+                device_free,
+                host,
+                max_context_tokens: context,
+                kv_format: KvFormat::Fp8,
+                mode: FlashMode::TEXT,
+            },
+            Some(4096),
+            false,
+        )
+        .unwrap()
+    };
+    let roomy = native(32 * GIB);
+    let StaticChoice::Device(route) = StaticBankPlan::choose(
+        Qwen4ExpertRouting::DeviceIfResident,
+        true,
+        config,
+        artifact.tables().banks(),
+        &roomy,
+        &host,
+        memory.weight_streaming.concurrent_reads as usize,
+    ) else {
+        panic!("expected the ordinary full bank to support device routing");
+    };
+    let route = route.charge();
+    let mut wider = roomy.clone();
+    wider.grow_prefill(&dimensions, 6400, 0, |_| Some(0));
+    assert_eq!(wider.prefill_chunk_tokens, 6400);
+    let workspace_delta = wider.device.workspace - roomy.device.workspace;
+    for (route_device, route_host) in [(0, 0), (route.device, route.pinned + route.host)] {
+        let device_free = roomy.device.planned() + route_device + workspace_delta;
+        let UploadPlacement { plan, ring, .. } = native_upload(config, host, limits(), native(device_free)).unwrap();
+        assert_eq!(plan.expert_cache.slot_count, RECORDS);
+        let host_room = host.resident_bytes - plan.host.resident();
+        let workspace = |rows| host_workspace(config, rows, context).map(|(_, total)| total);
+        let extra = |rows| LocationBytes {
+            device: route_device,
+            host: route_host + ring.pinned_bytes() + workspace(rows).unwrap(),
+        };
+        let room = CheckpointRoom {
+            cap: 4 * GIB,
+            host: host_room,
+        };
+        let mut plain = plan.clone();
+        plain.grow_prefill(&dimensions, MAX_INDEXED_PREFILL_CHUNK_TOKENS, route_device, workspace);
+        assert_eq!(plain.prefill_chunk_tokens, 6400);
+        let (_, charge) = checkpoint_at(config, context, KvFormat::Fp8, 6400).unwrap();
+        assert!(
+            checkpoint_placement(
+                6400,
+                room.cap,
+                LocationBytes {
+                    device: plain.device.slack,
+                    host: host_room
+                },
+                extra(6400),
+                charge
+            )
+            .is_err()
+        );
+
+        let mut shared = plan;
+        assert_ne!(
+            grow_native_prefill(
+                &mut shared,
+                config,
+                &dimensions,
+                MAX_INDEXED_PREFILL_CHUNK_TOKENS,
+                route_device,
+                Some(CheckpointRoom {
+                    cap: room.cap,
+                    host: room.host
+                }),
+                |rows| Some((workspace(rows)?, extra(rows).host)),
+            ),
+            0
+        );
+        let rows = shared.prefill_chunk_tokens;
+        assert_eq!(rows, 5632);
+        let (geometry, charge) = checkpoint_at(config, context, KvFormat::Fp8, rows).unwrap();
+        checkpoint_placement(
+            geometry.rows,
+            room.cap,
+            LocationBytes {
+                device: shared.device.slack,
+                host: host_room,
+            },
+            extra(rows),
+            charge,
+        )
+        .unwrap();
+        eprintln!(
+            "native device={device_free} route_device={route_device} context={context} unshared=6400 shared={rows} slack={} checkpoint_device={}",
+            shared.device.slack - route_device,
+            charge.device
+        );
+    }
+}
+
+#[test]
+fn native_prefill_keeps_the_suffix_and_host_room_for_the_checkpoint() {
+    let mut config = tiny_config();
+    config.text.max_position_embeddings = 4609;
+    config.attention.head_dim = 256;
+    config.gdn.key_head_dim = 128;
+    config.gdn.value_head_dim = 128;
+    let dimensions = FlashModelConfig::from_flash(&config).unwrap();
+    let mut base = plan_with(ExpertStoreMode::FileBacked, NgramMode::MappedFile, 8, RECORD);
+    base.max_context_tokens = 4608;
+    base.prefill_chunk_tokens = 4096;
+    base.kv_format = KvFormat::Fp8;
+    base.device.slack = GIB;
+    let (_, wide_checkpoint) = checkpoint_at(&config, 4609, KvFormat::Fp8, 4608).unwrap();
+    let wide_host = 2 * MIB + wide_checkpoint.host;
+    for (context, host, expected) in [(4608, GIB, 4352), (4609, wide_host - 1, 4352), (4609, wide_host, 4608)] {
+        let mut plan = base.clone();
+        config.text.max_position_embeddings = context;
+        plan.max_context_tokens = context as usize;
+        let workspace = |rows| Some((MIB, if rows == 4608 { 2 * MIB } else { MIB }));
+        assert_eq!(
+            grow_native_prefill(&mut plan, &config, &dimensions, 4608, 0, None, workspace),
+            MIB
+        );
+        assert_eq!(plan.prefill_chunk_tokens, 4608);
+        let mut plan = base.clone();
+        plan.max_context_tokens = context as usize;
+        assert_eq!(
+            grow_native_prefill(
+                &mut plan,
+                &config,
+                &dimensions,
+                4608,
+                0,
+                Some(CheckpointRoom { cap: GIB, host }),
+                workspace
+            ),
+            MIB
+        );
+        assert_eq!(plan.prefill_chunk_tokens, expected);
+    }
+}
+
+#[test]
+fn optional_native_replay_yields_host_room_to_the_checkpoint() {
+    let mut config = tiny_config();
+    config.text.layer_types = vec![FlashLayerType::GatedDeltaNet; 40];
+    config.text.max_position_embeddings = 8192;
+    config.attention.head_dim = 256;
+    config.gdn.key_head_dim = 128;
+    config.gdn.value_head_dim = 128;
+    let (geometry, checkpoint) = checkpoint_at(&config, 8192, KvFormat::Fp8, 4096).unwrap();
+    let extra = LocationBytes { device: 0, host: MIB };
+    let replay = replay_after_checkpoint(&config, GIB, GIB, extra.host, false, 1).host_bytes();
+    assert!(replay > 0);
+    let host = extra.host + replay;
+    let charged = checkpoint_placement(
+        geometry.rows,
+        GIB,
+        LocationBytes { device: GIB, host },
+        extra,
+        checkpoint,
+    )
+    .unwrap();
+    assert_eq!(
+        replay_after_checkpoint(&config, GIB, host, extra.host, false, 1).host_bytes(),
+        replay
+    );
+    assert_eq!(
+        replay_after_checkpoint(&config, GIB, host, charged.host, false, 1).host_bytes(),
+        0
+    );
+    assert_eq!(
+        replay_after_checkpoint(&config, GIB, host + checkpoint.host, charged.host, false, 1).host_bytes(),
+        replay
+    );
+}
+
+#[test]
+fn automatic_compact_prefill_leaves_room_for_the_requested_checkpoint() {
+    let mut config = tiny_config();
+    config.text.max_position_embeddings = 8192;
+    config.attention.head_dim = 256;
+    config.gdn.key_head_dim = 128;
+    config.gdn.value_head_dim = 128;
+    let dimensions = FlashModelConfig::from_flash(&config).unwrap();
+    let mut plan = plan_with(ExpertStoreMode::FileBacked, NgramMode::MappedFile, 0, RECORD);
+    plan.max_context_tokens = 8192;
+    plan.prefill_chunk_tokens = 4096;
+    plan.kv_format = KvFormat::Fp8;
+    plan.device.slack = GIB;
+
+    use euhedral_inference_settings::{ByteSize, ModelSettings};
+
+    let (_, charge) = checkpoint_at(&config, 8192, KvFormat::Fp8, 4352).unwrap();
+    let (_, base_charge) = checkpoint_at(&config, 8192, KvFormat::Fp8, 4096).unwrap();
+    let mut settings = Settings::with_model(ModelSettings::default());
+    let budget = HostBudget::stated(GIB);
+    for (enabled, stated, cap, host, expected) in [
+        (false, None, charge.device, GIB, 4608),
+        (true, None, charge.device, GIB, 4352),
+        (true, Some(4608), charge.device, GIB, 4608),
+        (true, Some(4352), charge.device, GIB, 4352),
+        (true, None, base_charge.device - 1, GIB, 4096),
+        (true, None, GIB, charge.host + MIB, 4352),
+    ] {
+        let mut candidate = plan.clone();
+        settings.flash_prefix_single_tenant = enabled;
+        settings.prefix_cache.size = ByteSize(cap);
+        let checkpoint = CheckpointRoom::for_auto(
+            &settings,
+            &candidate,
+            HostBudget {
+                resident_bytes: host,
+                ..budget
+            },
+            stated,
+        );
+        grow_compact_prefill(
+            &mut candidate,
+            &config,
+            &dimensions,
+            stated.unwrap_or(4608),
+            checkpoint,
+            |_| Some(MIB),
+        );
+        assert_eq!(candidate.prefill_chunk_tokens, expected);
+        if enabled {
+            let (geometry, charge) = checkpoint_at(&config, 8192, KvFormat::Fp8, expected).unwrap();
+            let placed = checkpoint_placement(
+                geometry.rows,
+                cap,
+                LocationBytes {
+                    device: candidate.device.slack,
+                    host,
+                },
+                LocationBytes {
+                    device: DEVICE_AUX_BYTES,
+                    host: MIB,
+                },
+                charge,
+            );
+            assert_eq!(placed.is_ok(), cap >= charge.device);
+        }
+    }
+}
+
+#[test]
 fn a_checkpoint_fits_only_when_the_plan_covers_it_and_the_companion() {
     let charge = LocationBytes {
         device: 8192,

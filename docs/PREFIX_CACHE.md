@@ -19,9 +19,11 @@ loaded model. A separate server, model reload or restart starts without its chec
 cannot grant access.
 
 For Qwen4 MoE sharing, `prefix-cache.size` limits the device checkpoint capacity. Explicit `single-tenant` and size
-`0` conflict. Startup also refuses a slot that exceeds the device or host memory left by the model plan. The natural
-first prefill chunk determines the checkpoint width, including an explicit `batching.prefill-chunk-tokens`; the
-`prefix-cache.checkpoint-tokens` and `prefix-cache.copy-piece-bytes` settings apply to the dense cache. An eligible
+`0` conflict. The first prefill chunk determines the checkpoint width. During automatic prefill growth, startup
+chooses the widest supported chunk whose workspace and checkpoint both fit after accounting for the loaded model
+and its context. Startup refuses sharing if the checkpoint at the base width or an explicit
+`batching.prefill-chunk-tokens` exceeds the capacity or available memory. The `prefix-cache.checkpoint-tokens` and
+`prefix-cache.copy-piece-bytes` settings apply to the dense cache. An eligible
 prompt has a full first chunk and at least one later prompt token. The server checks exact processed token IDs and
 reports cached tokens only after the device has restored the checkpoint.
 
