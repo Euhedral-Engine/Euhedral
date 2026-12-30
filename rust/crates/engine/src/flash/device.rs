@@ -50,8 +50,10 @@ use crate::stages::sampling::{RowReadback, Selection};
 use crate::stages::{Outcome, conclude, next_quantum_id};
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::flash::buffers::FlashRegions;
+use euhedral_inference_model::flash::seq_state::LayerSizes;
 use euhedral_inference_model::flash::seq_state::{SequenceLayout, SequenceState};
 use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
+use euhedral_inference_model::residency::layout::flash_kv_device_bytes;
 use euhedral_inference_model::state::kv::{KvCache, KvRetained};
 use euhedral_inference_model::workspace::Workspace;
 use euhedral_inference_model::workspace_layout::WorkspaceRows;
@@ -372,6 +374,20 @@ impl Debug for DeviceStepper {
     }
 }
 
+fn check_allocation(what: &str, extents: &[u64], available: u64) -> Result<(), FlashError> {
+    let required = extents
+        .iter()
+        .try_fold(0u64, |total, &bytes| total.checked_add(bytes))
+        .ok_or_else(|| FlashError::refused(OP, format!("{what} exceed addressable memory")))?;
+    if required > available {
+        return Err(FlashError::refused(
+            OP,
+            format!("{what} need {required} bytes; the plan admits {available}"),
+        ));
+    }
+    Ok(())
+}
+
 impl DeviceStepper {
     /// Allocates the sequence's device memory over `model` and builds the graphs of every bucket. The retirement of each
     /// quantum is posted to `address`. Returns the stepper and the limits its owner admits requests by.
@@ -406,15 +422,12 @@ impl DeviceStepper {
             .ok_or_else(|| FlashError::refused(OP, "the model has no expert cache"))?;
 
         let spec = sequence_spec(config, max_tokens)?;
-        let state_buffer = DeviceBuffer::alloc(library, spec.bytes() as usize).map_err(refuse("the state"))?;
-        let layout = SequenceLayout::over(&spec, state_buffer.ptr())?;
         let blueprint = Blueprint::new(&Ingredients {
             config,
             weights: &model.weights,
             padded_down: &model.padded_down,
             tables: &model.tables,
             banks: model.artifact.tables().banks(),
-            layout: &layout,
             buckets,
             device: Nvfp4Device::new(library),
             max_tokens,
@@ -426,19 +439,41 @@ impl DeviceStepper {
             logits_rows: 1,
         };
         let region_bytes = blueprint.region_bytes();
-        if model.dimensions.calibrated_experts {
-            let workspace = Workspace::allocation_bytes(&carrier, workspace_rows, &[], 1);
-            let logits = u64::from(config.text.vocab_size) * 2;
-            let selection = size_of::<u64>() as u64;
-            let required = layout.bytes() + region_bytes + workspace + logits + selection;
-            let available = model.plan.device.workspace + model.plan.device.gdn_state + model.plan.device.indexer;
-            if required > available {
-                return Err(FlashError::refused(
-                    OP,
-                    format!("Qwen4 state and workspaces need {required} bytes; the plan admits {available}"),
-                ));
-            }
+        let workspace = Workspace::allocation_bytes(&carrier, workspace_rows, &[], 1);
+        let logits_bytes = u64::from(config.text.vocab_size) * 2;
+        let selection_bytes = size_of::<u64>() as u64;
+        let attention_layers = spec
+            .layers
+            .iter()
+            .filter(|layer| matches!(layer, LayerSizes::Attention))
+            .count();
+        let kv_width = u64::from(config.attention.num_kv_heads) * u64::from(config.attention.head_dim);
+        let kv = flash_kv_device_bytes(
+            attention_layers as u64,
+            kv_width,
+            u64::from(max_tokens),
+            model.plan.kv_format,
+        )
+        .ok_or_else(|| FlashError::refused(OP, "the complete KV cache extent overflows"))?;
+        let plan = &model.plan.device;
+        check_allocation("KV pages and tables", &[kv], plan.kv)?;
+        check_allocation(
+            "state and workspaces",
+            &[spec.bytes(), region_bytes, workspace, logits_bytes, selection_bytes],
+            plan.workspace + plan.gdn_state + plan.indexer,
+        )?;
+        if let Some(verification) = &verification {
+            check_allocation(
+                "verification state and prefix restore",
+                &[
+                    Checkpoint::bytes(&spec, config.gdn.num_value_heads),
+                    2 * selection_bytes,
+                ],
+                verification.bytes,
+            )?;
         }
+        let state_buffer = DeviceBuffer::alloc(library, spec.bytes() as usize).map_err(refuse("the state"))?;
+        let layout = SequenceLayout::over(&spec, state_buffer.ptr())?;
         let regions_buffer = DeviceBuffer::alloc(library, region_bytes as usize).map_err(refuse("the regions"))?;
         let regions = FlashRegions::over(
             regions_buffer.ptr(),
@@ -452,10 +487,8 @@ impl DeviceStepper {
             .into_iter()
             .map(|bucket| blueprint.moe_layout(bucket).map(|layout| (bucket, layout)))
             .collect::<Result<Vec<_>, _>>()?;
-        let stages = blueprint.stages(regions, logits.ptr(), &core.pool, &source)?;
+        let stages = blueprint.stages(&layout, regions, logits.ptr(), &core.pool, &source)?;
 
-        let attention_layers = layout.attention().count();
-        let kv_width = u64::from(config.attention.num_kv_heads) * u64::from(config.attention.head_dim);
         let kv = KvCache::new(
             library,
             &core.released,
@@ -509,16 +542,6 @@ impl DeviceStepper {
         }
         let verifier = if let Some(verification) = verification {
             let heads = config.gdn.num_value_heads;
-            let required = Checkpoint::bytes(&spec, heads) + 2 * size_of::<u64>() as u64;
-            if required > verification.bytes {
-                return Err(FlashError::refused(
-                    OP,
-                    format!(
-                        "verification state needs {required} bytes, reserved {}",
-                        verification.bytes
-                    ),
-                ));
-            }
             let checkpoint = Arc::new(Checkpoint::allocate(library, &spec, heads, state.layout())?);
             let selection = Arc::new(Selection::new(library, 2).map_err(refuse("the verification selection"))?);
             step.install_verifier(config, &seat, LaneId(0), &stages, move |quantum, outcome| {
@@ -1286,3 +1309,7 @@ mod static_graph_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/flash/ple/lookahead_slot.rs"]
 mod lookahead_slot_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/device_memory.rs"]
+mod memory_tests;

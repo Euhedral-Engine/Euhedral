@@ -10,7 +10,7 @@ use euhedral_inference_settings::KvFormat;
 
 use crate::error::PlanError;
 use crate::flash::qsa_sizing::indexer_layer_bytes;
-use crate::residency::layout::{PAGE_TOKENS, head_row_bytes};
+use crate::residency::layout::flash_kv_device_bytes;
 
 /// The width of the values one cache row of the sequence's KV pages holds: a token stores one key row and one value row
 /// per this many values of each KV head.
@@ -172,7 +172,7 @@ pub const LARGEST_PREFILL_CHUNK_TOKENS: u64 = 4096;
 /// The device bytes a running sequence and the execution workspaces need, from the configuration alone: what the
 /// residency plan sets aside beside the weights.
 ///
-/// - Attention keys and values live in pages of [`PAGE_TOKENS`] tokens, and
+/// - Attention keys and values live in pages of [`PAGE_TOKENS`](crate::residency::layout::PAGE_TOKENS) tokens, and
 ///   a token stores one key row and one value row per 256 values of each KV head, in every sparse-attention layer.
 /// - The indexer keeps one BF16 key of `qsa.head_dim` per `qsa.kv_heads` for every complete block of
 ///   `qsa.compress_ratio` tokens of each sparse-attention layer, and two raw tails of the incomplete block's keys.
@@ -191,16 +191,11 @@ impl<'a> SequenceState<'a> {
         Self { config }
     }
 
-    /// Key and value bytes of one sequence of `tokens` positions, in whole pages.
+    /// Key and value page bytes and the complete device page-table generations for one sequence.
     pub fn kv_bytes(&self, tokens: usize, format: KvFormat) -> Option<u64> {
         let config = self.config;
-        let pages = (tokens as u64).div_ceil(PAGE_TOKENS);
-        let rows_per_token = config.kv_heads.checked_mul(config.head_dim)? / KV_ROW_VALUES;
-        config
-            .sparse_attention_layers
-            .checked_mul(pages)?
-            .checked_mul(PAGE_TOKENS * 2 * head_row_bytes(format))?
-            .checked_mul(rows_per_token)
+        let width = config.kv_heads.checked_mul(config.head_dim)?;
+        flash_kv_device_bytes(config.sparse_attention_layers, width, tokens as u64, format)
     }
 
     /// Indexer bytes of one sequence: per sparse-attention layer, one key per complete block and the two raw tails of
