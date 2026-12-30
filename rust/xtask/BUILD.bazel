@@ -56,6 +56,7 @@ rust_binary(
         "@e//:serde_json",
         "@e//:sha2",
         "@e//:tar",
+        "@e//:tempfile",
         "@e//:zip",
     ],
     edition = "2024",
@@ -82,9 +83,6 @@ rust_test(
         allow_empty = True,
     ),
     crate = ":xtask",
-    deps = [
-        "@e//:tempfile",
-    ],
     edition = "2024",
     lint_config = ":lints",
     tags = ["windows"],

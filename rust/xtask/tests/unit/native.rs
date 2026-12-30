@@ -802,3 +802,67 @@ fn the_pinned_build_needs_every_place_and_refuses_unknown_arguments() {
     assert!(error.contains("--prefix"), "{error}");
     assert!(parse_pinned(&["--force-download"]).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn runtime_library_is_refreshed_when_the_previous_install_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let replacement = fixture.path().join("replacement");
+    let installed = fixture.path().join("runtime.so");
+    for (path, bytes) in [(&source, b"old"), (&replacement, b"new")] {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    install_runtime_file(&source, fixture.path(), "runtime.so").unwrap();
+    assert_eq!(fs::metadata(&installed).unwrap().permissions().mode() & 0o777, 0o444);
+    install_runtime_file(&replacement, fixture.path(), "runtime.so").unwrap();
+    assert_eq!(fs::read(&installed).unwrap(), b"new");
+    assert_eq!(fs::metadata(&installed).unwrap().permissions().mode() & 0o777, 0o444);
+}
+
+#[test]
+fn refreshing_a_runtime_library_preserves_an_existing_hard_link() {
+    let fixture = tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let alias = fixture.path().join("alias");
+    let installed = fixture.path().join("runtime.so");
+    fs::write(&source, b"new").unwrap();
+    fs::write(&alias, b"old").unwrap();
+    fs::hard_link(&alias, &installed).unwrap();
+
+    install_runtime_file(&source, fixture.path(), "runtime.so").unwrap();
+    assert_eq!(fs::read(&installed).unwrap(), b"new");
+    assert_eq!(fs::read(&alias).unwrap(), b"old");
+    assert_eq!(fs::read(&source).unwrap(), b"new");
+    assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn failed_runtime_library_copy_preserves_the_installed_library() {
+    let fixture = tempdir().unwrap();
+    let source = fixture.path().join("missing");
+    let installed = fixture.path().join("runtime.so");
+    fs::write(&installed, b"old").unwrap();
+
+    assert!(install_runtime_file(&source, fixture.path(), "runtime.so").is_err());
+    assert_eq!(fs::read(&installed).unwrap(), b"old");
+    assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn refused_runtime_library_replacement_preserves_the_destination() {
+    let fixture = tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let installed = fixture.path().join("runtime.so");
+    fs::write(&source, b"new").unwrap();
+    fs::create_dir(&installed).unwrap();
+    fs::write(installed.join("marker"), b"old").unwrap();
+
+    assert!(install_runtime_file(&source, fixture.path(), "runtime.so").is_err());
+    assert_eq!(fs::read(installed.join("marker")).unwrap(), b"old");
+    assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 2);
+}
