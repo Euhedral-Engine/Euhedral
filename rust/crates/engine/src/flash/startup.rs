@@ -33,7 +33,7 @@ use euhedral_inference_settings::{KvFormat, Qwen4ExpertRouting, Settings};
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
-use super::compact_boot::{self, Bound, DEVICE_AUX_BYTES, PINNED_DIRECTORY_BYTES};
+use super::compact_boot::{self, Bound, DEVICE_AUX_BYTES, PINNED_DIRECTORY_BYTES, UploadRing};
 use super::compact_route::{Bank as CompactBank, MAX_PREFILL_ROWS};
 use super::engine::CloseRefusal;
 use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_launches, padding};
@@ -474,7 +474,7 @@ struct Boot {
     head_sidecar: Option<head_sidecar::HeadSidecar>,
     head_file: Option<OwnedFile>,
     compact: Option<Bound>,
-    compact_ring: Option<Ring>,
+    compact_ring: Option<UploadRing>,
     compact_bank: Option<Arc<CompactBank>>,
     ple_lookahead: Option<Arc<super::ple::prepared::Allowance>>,
 }
@@ -962,8 +962,8 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             check_ngram(opened.artifact.config(), |name| layout.home(name))?;
             if boot.compact.is_some() {
                 let (host, ring) = compact_plan(core, opened.artifact.config(), &dimensions, &mut plan, stated_chunk)?;
-                boot.compact_ring = Some(ring);
-                let reservation = core.account.admit_flash_with(&plan, DEVICE_AUX_BYTES, host)?;
+                let mut reservation = core.account.admit_flash_with(&plan, DEVICE_AUX_BYTES, host)?;
+                boot.compact_ring = Some(UploadRing::admit(ring, &mut reservation)?);
                 let admitted = reservation.admitted();
                 log::info!(
                     "compact bank admitted: {} bytes on the device, {} bytes of host memory, {} prefill rows",
@@ -1156,7 +1156,7 @@ fn compact_plan(
 
 fn publish_compact(mut boot: Boot, planned: Planned) {
     let (Some(compact), Some(reservation), Some(ring)) =
-        (boot.compact.take(), boot.reservation.take(), boot.compact_ring)
+        (boot.compact.take(), boot.reservation.take(), boot.compact_ring.take())
     else {
         return boot.fail(EngineError::Runtime(
             "the compact startup has no admitted owner".to_owned(),
@@ -1171,7 +1171,8 @@ fn publish_compact(mut boot: Boot, planned: Planned) {
         ring,
         Arc::new(move || ready.as_ref().is_none_or(|value| value.is_abandoned())),
         Box::new(move |result| match result {
-            Ok((bank, reservation)) => {
+            Ok((bank, reservation, shared_ring)) => {
+                boot.compact_ring = Some(shared_ring);
                 boot.compact_bank = Some(bank);
                 boot.reservation = Some(reservation);
                 allocate(boot, planned);
@@ -1432,13 +1433,16 @@ struct Memory {
 }
 
 fn fixed_upload_ring(
-    compact: Option<Ring>,
+    compact: Option<UploadRing>,
     parallelism: u32,
     pool_bytes: u64,
     host_pinned_bytes: u64,
     lanes: usize,
-) -> Ring {
-    compact.unwrap_or_else(|| Ring::sized(parallelism, pool_bytes, host_pinned_bytes, lanes))
+) -> (Ring, Option<Claim>) {
+    match compact {
+        Some(upload) => (upload.ring, Some(upload.claim)),
+        None => (Ring::sized(parallelism, pool_bytes, host_pinned_bytes, lanes), None),
+    }
 }
 
 /// Step 4: allocates, each after its claim: a claim larger than the plan's fails here, naming its consumer.
@@ -1448,7 +1452,7 @@ fn allocate(boot: Boot, planned: Planned) {
         |boot, planned| {
             let core = Arc::clone(&boot.core);
             let compact = boot.compact_bank.is_some();
-            let ring = fixed_upload_ring(
+            let (ring, ring_claim) = fixed_upload_ring(
                 boot.compact_ring.take(),
                 core.settings.host.task_parallelism,
                 core.pool_bytes,
@@ -1458,9 +1462,7 @@ fn allocate(boot: Boot, planned: Planned) {
             let reservation = boot.reservation()?;
             let Planned { plan, layout, .. } = planned;
             let mut claims = vec![reservation.claim(Consumer::Weights, layout.device_bytes())?];
-            if compact {
-                claims.push(reservation.claim(Consumer::HostWeights, ring.pinned_bytes())?);
-            }
+            claims.extend(ring_claim);
             let arena = DeviceBuffer::alloc(&core.library, sized(layout.device_bytes(), "the weight arena")?)?;
             let host = match layout.host_bytes() {
                 0 => None,

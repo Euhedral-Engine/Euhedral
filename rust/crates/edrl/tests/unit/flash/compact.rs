@@ -141,7 +141,7 @@ fn public_encoding_round_trips_interleaved_short_and_long_expert_records() {
     config.text.num_layers = BANKS as u32;
     config.text.layer_types = (0..BANKS)
         .map(|layer| {
-            if layer % 4 == 3 {
+            if layer & 3 == 3 {
                 FlashLayerType::SparseAttention
             } else {
                 FlashLayerType::GatedDeltaNet

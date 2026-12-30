@@ -61,10 +61,46 @@ fn flash_continues_to_the_index_only_for_the_held_artifact() {
 
 #[test]
 fn compact_and_fixed_uploads_reuse_one_ring_even_when_the_full_host_budget_is_larger() {
+    use euhedral_inference_edrl::tiny_flash::TinyFlash;
+    use euhedral_inference_model::residency::accounting::MemoryAccount;
+    use euhedral_inference_settings::MemorySettings;
+
+    let mut config = tiny_config();
+    config.attention.head_dim = 256;
+    config.qsa.head_dim = 128;
+    config.gdn.key_head_dim = 128;
+    config.gdn.value_head_dim = 128;
+    let fixture = TinyFlash::new(config);
+    let plan = plan_flash_with_compact(
+        &FlashModelConfig::from_flash(&fixture.config).unwrap(),
+        &fixture.tensors,
+        &fixture.banks,
+        &MemorySettings::default(),
+        FlashPlanInputs {
+            kv_format: KvFormat::Fp8,
+            device_free: 24 << 30,
+            host: HostBudget::stated(0),
+            max_context_tokens: 256,
+            mode: FlashMode::TEXT,
+        },
+        4096,
+        false,
+        1 << 20,
+    )
+    .unwrap();
+
     let compact = Ring::sized(8, 64 << 20, 8 << 20, 8);
-    let ordinary = fixed_upload_ring(None, 8, 64 << 20, 64 << 20, 8);
-    assert!(ordinary.piece_bytes > compact.piece_bytes);
-    let fixed = fixed_upload_ring(Some(compact), 8, 64 << 20, 64 << 20, 8);
+    let account = MemoryAccount::open(24 << 30);
+    let mut reservation = account.admit_flash_with(&plan, 0, compact.pinned_bytes()).unwrap();
+    assert_eq!(reservation.admitted().host, compact.pinned_bytes());
+    let uploaded = UploadRing::admit(compact, &mut reservation).unwrap();
+    assert!(UploadRing::admit(compact, &mut reservation).is_err());
+    let (ordinary, claim) = fixed_upload_ring(None, 8, 64 << 20, 64 << 20, 8);
+    assert!(claim.is_none() && ordinary.piece_bytes > compact.piece_bytes);
+    let (fixed, claim) = fixed_upload_ring(Some(uploaded), 8, 64 << 20, 64 << 20, 8);
     assert_eq!(fixed, compact);
-    assert_eq!(fixed.pinned_bytes(), 8 << 20);
+    assert_eq!(claim.as_ref().unwrap().bytes(), fixed.pinned_bytes());
+    drop(claim);
+    drop(reservation);
+    assert!(account.close().is_clean());
 }

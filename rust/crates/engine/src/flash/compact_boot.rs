@@ -11,6 +11,7 @@ use euhedral_inference_edrl::{CompactExpertIndex, FlashArtifact};
 use euhedral_inference_model::residency::accounting::PlanReservation;
 use euhedral_inference_model::residency::consumers::Consumer;
 use euhedral_io::{OpenSpec, OwnedFile};
+use euhedral_memory::Claim;
 
 use super::compact_route::{Bank, PROOF_OFFSET};
 use crate::error::EngineError;
@@ -119,22 +120,34 @@ fn directory(index: &CompactExpertIndex, host: &mut [u8]) -> usize {
     cursor
 }
 
-type Published = Box<dyn FnOnce(Result<(Arc<Bank>, PlanReservation), EngineError>) + Send + Sync>;
+pub(super) struct UploadRing {
+    pub ring: Ring,
+    pub claim: Claim,
+}
+
+impl UploadRing {
+    pub(super) fn admit(ring: Ring, reservation: &mut PlanReservation) -> Result<Self, EngineError> {
+        let claim = reservation.claim(Consumer::HostWeights, ring.pinned_bytes())?;
+        Ok(Self { ring, claim })
+    }
+}
+
+type Published = Box<dyn FnOnce(Result<(Arc<Bank>, PlanReservation, UploadRing), EngineError>) + Send + Sync>;
 
 /// Starts the existing async loader for the contiguous physical bank. Marker confirmation gates directory publication.
 pub(super) fn publish(
     core: Arc<Core>,
     bound: Bound,
     mut reservation: PlanReservation,
-    ring: Ring,
+    shared_ring: UploadRing,
     abandoned: Arc<dyn Fn() -> bool + Send + Sync>,
     done: Published,
 ) {
+    let ring = shared_ring.ring;
     let preparation = (|| {
         let bank_claim = reservation.claim(Consumer::ExpertCache, bound.body_bytes())?;
         let scratch_claim = reservation.claim(Consumer::Scratch, DEVICE_AUX_BYTES)?;
         let upload_claim = reservation.claim(Consumer::HostWeights, PINNED_DIRECTORY_BYTES)?;
-        let ring_claim = reservation.claim(Consumer::HostWeights, ring.pinned_bytes())?;
         let body = DeviceBuffer::alloc(&core.library, bound.body_bytes() as usize)?;
         let control = DeviceBuffer::alloc(&core.library, CONTROL_BYTES)?;
         let scales = DeviceBuffer::alloc(&core.library, SCALE_BYTES)?;
@@ -147,25 +160,17 @@ pub(super) fn publish(
             control,
             scales,
             route,
-            [bank_claim, scratch_claim, upload_claim, ring_claim],
+            [bank_claim, scratch_claim, upload_claim],
             bytes,
             directory_bytes,
             loans,
         ))
     })();
-    let (
-        body,
-        control,
-        scales,
-        route,
-        [bank_claim, scratch_claim, upload_claim, ring_claim],
-        bytes,
-        directory_bytes,
-        loans,
-    ) = match preparation {
-        Ok(ready) => ready,
-        Err(error) => return done(Err(error)),
-    };
+    let (body, control, scales, route, [bank_claim, scratch_claim, upload_claim], bytes, directory_bytes, loans) =
+        match preparation {
+            Ok(ready) => ready,
+            Err(error) => return done(Err(error)),
+        };
     let start = CompactExpertIndex::INDEX_BYTES as u64;
     let pool_bytes = bound.index.pool_bytes();
     let mut offset = 0;
@@ -209,7 +214,7 @@ pub(super) fn publish(
                     bank_claim,
                     scratch_claim,
                     upload_claim,
-                    ring_claim,
+                    shared_ring,
                     bytes,
                     reservation,
                     done,
@@ -224,7 +229,7 @@ pub(super) fn publish(
                     bank_claim,
                     scratch_claim,
                     upload_claim,
-                    ring_claim,
+                    shared_ring,
                     bytes,
                     reservation,
                     done,
@@ -234,12 +239,11 @@ pub(super) fn publish(
                         Ok(stats) => stats,
                         Err(error) => {
                             if outcome.arena.is_none() {
-                                mem::forget((bank_claim, ring_claim));
+                                mem::forget((bank_claim, shared_ring));
                             }
                             return done(Err(error));
                         }
                     };
-                    drop(ring_claim);
                     let Some(body) = outcome.arena else {
                         return done(Err(failed("compact expert body did not retire")));
                     };
@@ -279,6 +283,7 @@ pub(super) fn publish(
                                 bank_claim,
                                 scratch_claim,
                                 upload_claim,
+                                shared_ring,
                                 bytes,
                                 reservation,
                                 done,
@@ -293,6 +298,7 @@ pub(super) fn publish(
                                 bank_claim,
                                 scratch_claim,
                                 upload_claim,
+                                shared_ring,
                                 bytes,
                                 reservation,
                                 done,
@@ -322,7 +328,7 @@ pub(super) fn publish(
                                     stats.bytes,
                                     stats.elapsed.as_secs_f64(),
                                 );
-                                done(Ok((Arc::new(bank), reservation)));
+                                done(Ok((Arc::new(bank), reservation, shared_ring)));
                             },
                         ),
                     );
