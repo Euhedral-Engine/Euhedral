@@ -577,6 +577,7 @@ fn the_command_reads_the_allocation_and_writes_the_artifact() {
     )
     .unwrap();
     let out = fixture.dir.path().join("mixed.edrl");
+    fs::write(&out, b"previous output").unwrap();
     let request = Request {
         allocation,
         sources: artifacts.clone(),
@@ -586,6 +587,7 @@ fn the_command_reads_the_allocation_and_writes_the_artifact() {
         copy_buffer_mib: Some(1),
     };
     let assembled = call(|done| run(&fixture.world.io, &fixture.world.host, request, 100, done)).unwrap();
+    let _held = ArtifactGuard::hold(&out).expect("successful assembly releases the output claim");
     let written = fixture.table(&out);
     let total: u64 = written.table().entries().iter().map(|entry| entry.bytes()).sum();
     assert_eq!(assembled.resident_bytes, total);
@@ -641,5 +643,42 @@ fn a_copy_buffer_that_does_not_fit_is_refused() {
     };
     let error = call(|done| run(&fixture.world.io, &fixture.world.host, request, 100, done)).unwrap_err();
     assert!(error.to_string().contains("copy buffer"), "{error}");
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn assembling_refuses_a_served_output_alias_before_reading_the_allocation() {
+    let fixture = Fixture::new();
+    let served = fixture.dir.path().join("served.edrl");
+    let out = fixture.dir.path().join("alias.edrl");
+    fs::write(&served, b"served").unwrap();
+    fs::hard_link(&served, &out).unwrap();
+    let request = Request {
+        allocation: fixture.dir.path().join("missing-allocation.json"),
+        sources: BTreeMap::new(),
+        base: BASE,
+        out: out.clone(),
+        draft_depth: None,
+        copy_buffer_mib: None,
+    };
+
+    let guard = ArtifactGuard::hold(&served).unwrap();
+    let held = run(
+        &fixture.world.io,
+        &fixture.world.host,
+        request.clone(),
+        100,
+        Arc::new(|_| panic!("no callback when setup is refused")),
+    )
+    .unwrap_err();
+    assert!(matches!(held, AssembleError::Guard(GuardError::Held { .. })), "{held}");
+    assert_eq!(fs::read(&served).unwrap(), b"served");
+    assert!(!fixture.dir.path().join("alias.edrl.part").exists());
+
+    drop(guard);
+    let setup = call(|done| run(&fixture.world.io, &fixture.world.host, request, 100, done)).unwrap_err();
+    assert!(setup.to_string().contains("missing-allocation.json"), "{setup}");
+    ArtifactGuard::hold(&out).expect("setup failure releases the output claim before reporting");
     fixture.world.finish();
 }

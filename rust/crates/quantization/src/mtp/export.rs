@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_inference_edrl::{ModelMetadata, TensorDataType, TensorEntry, WeightFormat, WeightLayout};
+use euhedral_inference_edrl::{ModelMetadata, TensorDataType, TensorEntry, WeightFormat, WeightLayout, WriteClaim};
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_runtime::HostRuntime;
 use euhedral_io::{AsyncIo, OwnedFile};
@@ -27,7 +27,7 @@ use super::layout::{
     POST_ATTENTION_NORM, PROJECTIONS, QUERY_KEY_GATE_VALUE, QUERY_NORM,
 };
 use super::nvfp4::{self, Nvfp4Error};
-use crate::assemble::{ArtifactFile, AssembleError, Piece, View, write};
+use crate::assemble::{ArtifactFile, AssembleError, Piece, View, write_claimed};
 use crate::checkpoint::objects::{Config, Qwen38Objects};
 use crate::checkpoint::safetensors::Safetensors;
 use crate::checkpoint::writer::{DEFAULT_BUFFER_BYTES, bytes_source, write_file};
@@ -382,6 +382,10 @@ pub fn export(
     host: &Arc<HostRuntime>,
     copy_buffer_bytes: usize,
 ) -> Result<(), ExportError> {
+    if copy_buffer_bytes == 0 {
+        return Err(AssembleError::invalid("the copy buffer must be at least one byte").into());
+    }
+    let claim = WriteClaim::take(&settings.out).map_err(AssembleError::from)?;
     let base = call(|done| ArtifactFile::open(io, &settings.artifact, true, done))?;
     // Refused before any work: the artifact the writer would refuse after it.
     if base.tokenizer().is_none() {
@@ -425,12 +429,25 @@ pub fn export(
             done,
         )
     })?;
-    let written = assemble(settings, io, host, copy_buffer_bytes, &base, built.entries, &payloads);
+    let written = assemble(
+        settings,
+        io,
+        host,
+        copy_buffer_bytes,
+        &base,
+        built.entries,
+        &payloads,
+        claim,
+    );
     let removed = then_call_unlink(io, &payloads);
     written.and(removed)
 }
 
 /// Writes the artifact from the payload file, which is then closed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the output claim and the prepared inputs move into the writer"
+)]
 fn assemble(
     settings: &Settings,
     io: &Arc<AsyncIo>,
@@ -439,12 +456,13 @@ fn assemble(
     base: &ArtifactFile,
     entries: Vec<TensorEntry>,
     payloads: &Path,
+    claim: WriteClaim,
 ) -> Result<(), ExportError> {
     let file = Arc::new(call(|done| {
         open_read(io, payloads, Next::new(move |opened| done(opened)))
     })?);
     let composite = view(base, base.metadata().clone(), entries, (&file, payloads))?;
-    call(|done| write(io, host, &composite, &settings.out, copy_buffer_bytes, done))
+    call(|done| write_claimed(io, host, &composite, &settings.out, copy_buffer_bytes, claim, done))
 }
 
 /// Removes `path` (a file that is not there is removed already), waiting for it.
