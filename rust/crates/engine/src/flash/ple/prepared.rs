@@ -266,7 +266,13 @@ impl Source {
             let end: GatherEnd = Box::new(move |result| {
                 gate.settle(result.map_err(|error| format!("{error:?}")));
             });
-            if let Err(error) = gather.start_split_with_loan(Arc::clone(&rows), end, read_cancel.clone(), loan) {
+            if let Err(error) = gather.start_split_with_loan(
+                Arc::clone(&rows),
+                end,
+                read_cancel.clone(),
+                loan,
+                super::GatherReads::Distinct,
+            ) {
                 if ordinal == 0 {
                     return None;
                 }

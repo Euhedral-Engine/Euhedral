@@ -47,7 +47,7 @@ use std::fmt::{self, Formatter};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
@@ -71,13 +71,23 @@ pub type Spawn = Box<dyn Fn(Box<dyn FnOnce() + Send>) -> bool + Send + Sync>;
 
 /// What a mailbox drives: the state of an owner, and what it does in a turn.
 pub(crate) trait Turn: Send + 'static {
+    /// Applies pending owner operations before handling retirements.
+    const OPERATIONS_BEFORE_TURN: bool = false;
     /// What is posted to the owner.
     type Message: Send;
     /// What a turn that ended the owner's work leaves to be told once the claim is released.
     type Finished;
 
+    /// Captures the inputs eligible before queued operations are applied.
+    fn capture_turn_inputs(&mut self) {}
+
     /// Takes in what arrived and does what follows from it.
     fn turn(&mut self);
+
+    /// Whether the owner retained inbox work for the next turn.
+    fn wants_turn(&self) -> bool {
+        false
+    }
 
     /// The outcomes waiting to be told: the last turn's, if it ended the owner's work, and the refusals of requests
     /// begun by operations posted while the claim was held.
@@ -113,6 +123,17 @@ enum Operation<O: Turn> {
     Run(Work<O>),
     /// Takes the owner out if it is idle and replies with it.
     Close(Reply<Option<O>>),
+    /// Takes the owner only if the caller still accepts the hand-off.
+    WithdrawableClose(Arc<Handoff<Result<O, OwnerCloseError>>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerCloseError {
+    Active,
+    Closed,
+    Contended,
+    Reentrant,
+    Deadline,
 }
 
 /// The answering end of a one-shot reply. Dropped unanswered (the operation never ran: the owner is gone, or the
@@ -153,6 +174,15 @@ impl<R> Drop for Reply<R> {
 struct State<O: Turn> {
     owner: Option<O>,
     operations: Consumer<Operation<O>, Single>,
+}
+
+impl<O: Turn> State<O> {
+    fn take_idle_owner(&mut self) -> Result<O, OwnerCloseError> {
+        if self.owner.as_ref().is_some_and(|owner| !owner.idle()) {
+            return Err(OwnerCloseError::Active);
+        }
+        self.owner.take().ok_or(OwnerCloseError::Closed)
+    }
 }
 
 /// A panic's payload.
@@ -209,6 +239,8 @@ pub(crate) struct Mailbox<O: Turn> {
     /// the claim.
     #[cfg(test)]
     closed_gap: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    before_turn_gap: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl<O: Turn> fmt::Debug for Mailbox<O> {
@@ -237,6 +269,8 @@ impl<O: Turn> Mailbox<O> {
             looked: OnceLock::new(),
             #[cfg(test)]
             closed_gap: OnceLock::new(),
+            #[cfg(test)]
+            before_turn_gap: OnceLock::new(),
         }
     }
 
@@ -252,6 +286,13 @@ impl<O: Turn> Mailbox<O> {
         if self.enqueue(message) {
             self.hand_on();
         }
+    }
+
+    /// Hands on work a private owner inbox already accepted.
+    pub(crate) fn notify_posted_from_frame(self: &Arc<Self>) {
+        self.pending.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        self.hand_on();
     }
 
     fn enqueue(&self, message: O::Message) -> bool {
@@ -287,7 +328,7 @@ impl<O: Turn> Mailbox<O> {
             };
             let held = Holding::mark(Arc::as_ptr(self).addr());
             let state = &mut *claim;
-            let Some(owner) = state.owner.as_mut() else {
+            if state.owner.is_none() {
                 // Closed: nothing will ever take a turn again. An operation posted now is answered without the owner.
                 // As in a turn, `pending` is cleared before the operations are taken and loaded after the release: one
                 // posted after the drain leaves it set, and the holder finds it.
@@ -309,20 +350,44 @@ impl<O: Turn> Mailbox<O> {
                     return false;
                 }
                 continue;
-            };
+            }
             self.pending.swap(false, Ordering::SeqCst);
+            let mut before = Vec::new();
             let turned = catch_unwind(AssertUnwindSafe(|| {
+                if O::OPERATIONS_BEFORE_TURN {
+                    if let Some(owner) = state.owner.as_mut() {
+                        owner.capture_turn_inputs();
+                    }
+                    Self::run_operations(state, &mut before);
+                    #[cfg(test)]
+                    if let Some(gap) = self.before_turn_gap.get() {
+                        gap();
+                    }
+                }
+                let Some(owner) = state.owner.as_mut() else {
+                    return Vec::new();
+                };
                 owner.turn();
+                if owner.wants_turn() {
+                    self.pending.store(true, Ordering::SeqCst);
+                }
                 owner.take_finished()
             }));
             let (mut finished, failure) = match turned {
                 Ok(finished) => (finished, None),
                 Err(payload) => {
                     // The outcome the turn would have left is lost with it: the audience is told the request failed.
-                    let abandoned = catch_unwind(AssertUnwindSafe(|| owner.abandon("the owner's turn panicked")));
+                    let abandoned = catch_unwind(AssertUnwindSafe(|| {
+                        state
+                            .owner
+                            .as_mut()
+                            .map_or_else(Vec::new, |owner| owner.abandon("the owner's turn panicked"))
+                    }));
                     (abandoned.unwrap_or_default(), Some(payload))
                 }
             };
+            before.append(&mut finished);
+            let mut finished = before;
             finished.extend(self.settle_operations(state));
             // The claim goes back before `pending` is loaded, and before anyone is told: a listener that starts the
             // next request from `finished` finds the owner free.
@@ -387,9 +452,13 @@ impl<O: Turn> Mailbox<O> {
                         }
                     }
                 }
-                Operation::Close(reply) => {
-                    let idle = state.owner.as_ref().is_some_and(O::idle);
-                    reply.answer(if idle { state.owner.take() } else { None });
+                Operation::Close(reply) => reply.answer(state.take_idle_owner().ok()),
+                Operation::WithdrawableClose(reply) => {
+                    reply.deliver(state.take_idle_owner(), |returned| {
+                        if let Ok(owner) = returned {
+                            state.owner = Some(owner);
+                        }
+                    });
                 }
             }
         }
@@ -590,22 +659,45 @@ impl<O: Turn> Mailbox<O> {
     /// next to take the claim ran the request. `None` when a request is in flight, it is taken already, or `bound`
     /// passed; the mailbox is closed from here on. For threads outside the lattice.
     pub(crate) fn close_within(self: &Arc<Self>, bound: Duration) -> Option<O> {
+        match self.try_close_owner() {
+            Err(OwnerCloseError::Contended) => {
+                let (reply, cell) = Reply::new();
+                self.post_operation(Operation::Close(reply));
+                cell.wait(bound).ok().flatten().flatten()
+            }
+            result => result.ok(),
+        }
+    }
+
+    /// Hands the idle owner to its closer, or keeps it in the mailbox when the caller's deadline expires.
+    pub(crate) fn close_with_withdrawal(self: &Arc<Self>, bound: Duration) -> Result<O, OwnerCloseError> {
+        let start = Instant::now();
+        match self.try_close_owner() {
+            Err(OwnerCloseError::Contended) => {}
+            result => return result,
+        }
+        if bound.saturating_sub(start.elapsed()).is_zero() {
+            return Err(OwnerCloseError::Deadline);
+        }
+        let reply = Handoff::new();
+        self.post_operation(Operation::WithdrawableClose(Arc::clone(&reply)));
+        match reply.wait(bound.saturating_sub(start.elapsed())) {
+            Ok(result) => result,
+            Err(_) => reply.abandon().unwrap_or(Err(OwnerCloseError::Deadline)),
+        }
+    }
+
+    fn try_close_owner(self: &Arc<Self>) -> Result<O, OwnerCloseError> {
         if Holding::by_this_thread(Arc::as_ptr(self).addr()) {
-            return None;
+            return Err(OwnerCloseError::Reentrant);
         }
         let Some(mut claim) = self.owner.try_claim() else {
-            let (reply, cell) = Reply::new();
-            self.post_operation(Operation::Close(reply));
-            return cell.wait(bound).ok().flatten().flatten();
+            return Err(OwnerCloseError::Contended);
         };
         let held = Holding::mark(Arc::as_ptr(self).addr());
         let state = &mut *claim;
         let finished = self.settle_operations(state);
-        let owner = if state.owner.as_ref().is_some_and(O::idle) {
-            state.owner.take()
-        } else {
-            None
-        };
+        let owner = state.take_idle_owner();
         self.delivering.fetch_add(finished.len(), Ordering::SeqCst);
         claim.release_seq_cst();
         drop(held);
@@ -615,6 +707,11 @@ impl<O: Turn> Mailbox<O> {
             resume_unwind(payload);
         }
         owner
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_before_turn_gap(&self, gap: impl Fn() + Send + Sync + 'static) {
+        assert!(self.before_turn_gap.set(Box::new(gap)).is_ok(), "one hook");
     }
 
     /// Test hook: `gap` runs in a drive that found the owner closed, between draining the operations and releasing.

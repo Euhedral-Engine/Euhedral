@@ -85,6 +85,7 @@ impl From<prepared::Loan> for GatheredPart {
 /// quantum leaves the context as it was.
 #[derive(Debug)]
 pub struct PleRows {
+    pub(super) first_scored_qwen4_prefill: bool,
     context: Box<[i32]>,
     hashed: OnceLock<Hashed>,
     first_context: OnceLock<Box<[i32]>>,
@@ -98,6 +99,7 @@ impl PleRows {
     /// The hand-over for a quantum whose sequence carried `context`.
     pub fn new(context: Box<[i32]>) -> Self {
         Self {
+            first_scored_qwen4_prefill: false,
             context,
             hashed: OnceLock::new(),
             first_context: OnceLock::new(),
@@ -216,10 +218,15 @@ impl Stage<FlashQuantum> for PleGatherStage {
         let reads = wide_prefill_reads(quantum.rows, self.table.encoding());
         run_part(cx, self.part, rows.ids(), &rows.parts, |end| {
             if self.split
-                && matches!(reads, GatherReads::Distinct)
+                && (matches!(reads, GatherReads::Distinct)
+                    || first_prefill_uses_owned_reads(
+                        cfg!(target_os = "linux"),
+                        rows.first_scored_qwen4_prefill,
+                        quantum.rows,
+                    ))
                 && rows.ids().is_some_and(|ids| direct::fits(quantum.rows, ids.len()))
             {
-                return self.start_split(Arc::clone(rows), end, quantum.cancel.clone());
+                return self.start_split(Arc::clone(rows), end, quantum.cancel.clone(), reads);
             }
             self.start_reads(Arc::clone(rows), end, reads)
         })
@@ -233,6 +240,12 @@ impl Stage<FlashQuantum> for PleGatherStage {
         start_held(gate.hold(), |end| self.start(Arc::clone(&quantum.ple), end));
         false
     }
+}
+
+// Compare within the largest ordinary FP8 loan class. Each of eight parts has two 128-byte records per token.
+fn first_prefill_uses_owned_reads(linux_burst: bool, first_scored_prefill: bool, rows: usize) -> bool {
+    let largest = LARGEST_PREFILL_CHUNK_TOKENS as usize;
+    linux_burst && first_scored_prefill && rows > largest / 2 && rows <= largest
 }
 
 fn wide_prefill_reads(rows: usize, encoding: NgramEncoding) -> GatherReads {
@@ -309,13 +322,19 @@ impl PleGatherStage {
         self.start_reads(rows, end, GatherReads::Direct)
     }
 
-    fn start_split(&self, rows: Arc<PleRows>, end: GatherEnd, cancel: CancelHandle) -> Result<(), StageError> {
+    fn start_split(
+        &self,
+        rows: Arc<PleRows>,
+        end: GatherEnd,
+        cancel: CancelHandle,
+        reads: GatherReads,
+    ) -> Result<(), StageError> {
         let ids = rows.ids().ok_or_else(|| fatal("missing n-gram ids"))?;
         let part = self.part;
         let range = part_range(ids.len(), part);
         let bytes = range.len() * direct::WIDTH;
         let loan = self.pool.acquire(bytes).map_err(fatal)?;
-        self.start_split_with_loan(rows, end, cancel.into(), loan)
+        self.start_split_with_loan(rows, end, cancel.into(), loan, reads)
     }
 
     fn start_split_with_loan<L: direct::GatherLoan + Into<GatheredPart> + 'static>(
@@ -324,20 +343,17 @@ impl PleGatherStage {
         end: GatherEnd,
         cancel: direct::ReadCancel,
         loan: L,
+        reads: GatherReads,
     ) -> Result<(), StageError> {
         let ids = rows.ids().ok_or_else(|| fatal("missing n-gram ids"))?;
         let part = self.part;
-        let plan = self.table.split_plan(ids, part_range(ids.len(), part)).map_err(fatal)?;
+        let range = part_range(ids.len(), part);
+        let plan = owned_plan(&self.table, ids, range, reads)?;
         let published = rows;
         // File handles must outlive every asynchronous read, including a discarded completion.
         let keep_files = Arc::clone(&self.table);
         let done = Box::new(move |result: Result<L, String>| {
-            let publication = result.map_err(fatal).and_then(|loan| {
-                published
-                    .parts
-                    .publish(part, loan.into())
-                    .map_err(|(why, _)| fatal(format!("part {part}: {why:?}")))
-            });
+            let publication = publish_owned(&published.parts, part, result.map(Into::into));
             finish_part(published, part, publication, end);
             drop(keep_files);
         });
@@ -376,6 +392,25 @@ impl PleGatherStage {
         });
         self.table.gather_places(places, done, reads).map_err(fatal)
     }
+}
+
+fn owned_plan(
+    table: &NgramRows,
+    ids: &[u64],
+    range: Range<usize>,
+    reads: GatherReads,
+) -> Result<ngram::SplitPlan, StageError> {
+    match reads {
+        GatherReads::Direct => table.split_plan_identity(ids, range),
+        GatherReads::Distinct => table.split_plan(ids, range),
+    }
+    .map_err(fatal)
+}
+
+fn publish_owned<T>(parts: &PartSlots<T>, part: usize, result: Result<T, String>) -> Result<(), StageError> {
+    parts
+        .publish(part, result.map_err(fatal)?)
+        .map_err(|(why, _)| fatal(format!("part {part}: {why:?}")))
 }
 
 // Ordinary and prepared gathers use the same successful publication edge.
@@ -779,3 +814,7 @@ eager!(PleApply);
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/ple/short_owned.rs"]
+mod short_owned;

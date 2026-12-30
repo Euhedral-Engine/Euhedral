@@ -25,6 +25,7 @@ fn inline_owner_hand_on_follows_ple_row_release_for_retirement_and_cancel() {
         let prior = Arc::downgrade(&rows);
         let seen = Arc::new(AtomicUsize::new(0));
         let inline = Arc::clone(&seen);
+        let id = rig.submitted()[0];
         let mailbox = Arc::new(Mailbox::new(
             rig.owner,
             rig.producer,
@@ -40,9 +41,14 @@ fn inline_owner_hand_on_follows_ple_row_release_for_retirement_and_cancel() {
         ));
         let address = Address::new();
         address.set(&mailbox);
-        post_retirement(&address, rows, |rows| Retired {
-            result: Ok(rows.next_context().unwrap().into()),
-            at: Instant::now(),
+        post_retirement(&address, &rig.retirements, rows, |rows| {
+            TaggedRetirement(
+                id,
+                Retired {
+                    result: Ok(rows.next_context().unwrap().into()),
+                    at: Instant::now(),
+                },
+            )
         });
         assert!(seen.load(Ordering::Relaxed) > 0);
         let device = rig.device.lock().unwrap();

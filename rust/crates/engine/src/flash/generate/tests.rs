@@ -8,9 +8,13 @@ use std::sync::{Arc, Mutex};
 
 use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 
+use super::super::device::post_retirement;
 use super::*;
-use crate::generation::ConstraintError;
+use crate::generation::{Address, ConstraintError};
+use crate::stages::next_quantum_id;
 use euhedral_inference_model::sampling::SamplingConfig;
+
+type InlineRetirement = (Arc<Address<FlashOwner<Fake>>>, Producer<TaggedRetirement, Multi>);
 
 const VOCABULARY: usize = 8;
 
@@ -18,6 +22,9 @@ const VOCABULARY: usize = 8;
 #[derive(Default)]
 struct Device {
     begun: Vec<Step>,
+    submitted: Vec<u64>,
+    panic_submission: Option<bool>,
+    inline_retirement: Option<InlineRetirement>,
     successors: Vec<Option<(u32, Vec<u32>)>>,
     finished: usize,
     /// The cancel handle the last quantum was begun with.
@@ -72,6 +79,35 @@ impl Stepper for Fake {
             .unwrap()
             .successors
             .push(next.map(|(start, tokens)| (start, tokens.to_vec())));
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        step: &Step,
+        cancel: &CancelHandle,
+        next: Option<(u32, &[u32])>,
+        submission: &mut Submission,
+    ) -> Result<(), StartError> {
+        let panic_submission = self.device.lock().unwrap().panic_submission;
+        assert_ne!(panic_submission, Some(false), "before acceptance");
+        self.begin_prefill_chain(step, cancel, next)?;
+        let id = next_quantum_id();
+        self.device.lock().unwrap().submitted.push(id);
+        submission.expect_retirement(id);
+        let address = self.device.lock().unwrap().inline_retirement.take();
+        if let Some((address, inbox)) = address {
+            post_retirement(&address, &inbox, (), |_| {
+                TaggedRetirement(
+                    id,
+                    Retired {
+                        at: Instant::now(),
+                        result: Ok(Box::new([12])),
+                    },
+                )
+            });
+        }
+        assert_ne!(panic_submission, Some(true), "after acceptance");
         Ok(())
     }
 
@@ -162,12 +198,14 @@ impl TokenConstraint for Below {
 struct Rig {
     owner: FlashOwner<Fake>,
     producer: Producer<Message, Multi>,
+    retirements: Producer<TaggedRetirement, Multi>,
     device: Arc<Mutex<Device>>,
     log: Log,
 }
 
 fn rig(chunk: u32, capacity: u32) -> Rig {
     let queue = MpscQueue::<Message>::new(4);
+    let retirements = MpscQueue::<TaggedRetirement>::new(4);
     let device = Arc::new(Mutex::new(Device::default()));
     let limits = Limits {
         vocabulary: VOCABULARY,
@@ -182,8 +220,10 @@ fn rig(chunk: u32, capacity: u32) -> Rig {
             },
             queue.consumer(),
             limits,
-        ),
+        )
+        .with_retirements(retirements.consumer()),
         producer: queue.producer(),
+        retirements: retirements.producer(),
         device,
         log: Log::default(),
     }
@@ -218,26 +258,19 @@ impl Rig {
 
     /// The quantum in flight retires with `context` after it, and the owner takes its turn.
     fn retire(&mut self, context: &[i32]) {
-        let retired = Retired {
-            result: Ok(context.into()),
-            at: Instant::now(),
-        };
-        assert!(
-            self.producer.offer(Message::Retired(retired)).is_ok(),
-            "the inbox refused a message"
-        );
-        self.owner.turn();
+        self.retire_with_id(*self.submitted().last().unwrap(), Ok(context.into()));
     }
 
     fn fail(&mut self, why: &str) {
+        self.retire_with_id(*self.submitted().last().unwrap(), Err(why.to_owned()));
+    }
+
+    fn retire_with_id(&mut self, id: u64, result: Result<Box<[i32]>, String>) {
         let retired = Retired {
-            result: Err(why.to_owned()),
+            result,
             at: Instant::now(),
         };
-        assert!(
-            self.producer.offer(Message::Retired(retired)).is_ok(),
-            "the inbox refused a message"
-        );
+        self.owner.retired(Some(id), retired);
         self.owner.turn();
     }
 
@@ -252,6 +285,10 @@ impl Rig {
         row[token * 2 + 1] = 0x3F;
         row[token * 2] = 0x80;
         self.device.lock().unwrap().row = Some(row);
+    }
+
+    fn submitted(&self) -> Vec<u64> {
+        self.device.lock().unwrap().submitted.clone()
     }
 
     fn begun(&self) -> Vec<Step> {
@@ -271,8 +308,9 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
     let mut rig = rig(2, 64);
     rig.select(7);
     rig.start(request(&rig, &[1, 2, 3, 4, 5], 1, &[]));
+    let begun = rig.begun();
     assert_eq!(
-        rig.begun(),
+        begun,
         vec![Step {
             tokens: vec![1, 2],
             score: Score::None,
@@ -398,10 +436,10 @@ fn a_sampled_request_with_top_k_one_takes_the_largest_logit() {
 #[test]
 fn a_sampled_request_draws_the_same_tokens_for_the_same_seed() {
     let mut drawn = Vec::new();
-    for _ in 0..2 {
+    for seed in [9, 9, 12] {
         let mut rig = rig(8, 64);
         let mut asked = request(&rig, &[1], 3, &[]);
-        asked.sampling = SamplingConfig::new(1.0, 0, 1.0, 9, false).unwrap();
+        asked.sampling = SamplingConfig::new(1.0, 0, 1.0, seed, false).unwrap();
         // Every logit equal: the draw alone chooses.
         rig.device.lock().unwrap().row = Some(vec![0u8; VOCABULARY * 2]);
         rig.start(asked);
@@ -414,6 +452,7 @@ fn a_sampled_request_draws_the_same_tokens_for_the_same_seed() {
         drawn.push(tokens);
     }
     assert_eq!(drawn[0], drawn[1], "one seed drew different tokens");
+    assert_ne!(drawn[0], drawn[2], "the draw ignored the request's seed");
 }
 
 #[test]
@@ -662,18 +701,6 @@ fn an_idle_owner_answers_a_shutdown_at_once() {
     assert!(FlashOwner::<Fake>::into_barrier(finished.into_iter().next().unwrap()).is_ok());
 }
 
-#[test]
-fn an_abandoned_turn_fails_the_request_and_frees_the_owner() {
-    let mut rig = rig(8, 64);
-    rig.start(request(&rig, &[1], 5, &[]));
-    for finished in rig.owner.abandon("the turn panicked") {
-        FlashOwner::<Fake>::deliver(finished);
-    }
-    assert_eq!(rig.device.lock().unwrap().discarded, 1);
-    assert!(rig.log.lock().unwrap().last().unwrap().starts_with("finished Failed"));
-    assert!(rig.owner.idle());
-}
-
 #[path = "../../../tests/unit/flash/static_retirement_owner.rs"]
 mod static_retirement_owner;
 
@@ -683,3 +710,6 @@ mod inline_retirement_tests;
 #[cfg(test)]
 #[path = "../../../tests/unit/flash/ple/owner_chain.rs"]
 mod owner_chain;
+
+#[path = "../../../tests/unit/flash/retirement.rs"]
+mod retirement;

@@ -2,19 +2,19 @@ use super::*;
 
 #[test]
 fn flash_teardown_frees_expert_backing_only_after_confirmed_device_writes() {
-    let unconfirmed = Release::decide(true, || true).after_teardown(|| false);
+    let unconfirmed = Release::from_close(Ok(()), None, || true).after_teardown(|| false);
     assert!(matches!(
         unconfirmed,
         Release::Keep("the device did not confirm every expert write")
     ));
 
-    let retired = Release::decide(true, || true).after_teardown(|| true);
+    let retired = Release::from_close(Ok(()), None, || true).after_teardown(|| true);
     assert!(matches!(retired, Release::Free));
 }
 
 #[test]
 fn late_disk_quarantine_prevents_confirmed_model_release() {
-    let before_close = Release::decide(true, || true).after_teardown(|| true);
+    let before_close = Release::from_close(Ok(()), None, || true).after_teardown(|| true);
     assert_eq!(
         before_close.after_disk_teardown(|| false),
         Release::Keep("the disk did not return every prepared PLE slot")

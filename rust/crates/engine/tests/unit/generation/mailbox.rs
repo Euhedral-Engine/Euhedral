@@ -1171,3 +1171,16 @@ fn a_frame_event_is_still_handled_once_when_the_drive_offer_is_refused() {
     address.post_from_frame(5);
     assert_eq!(mailbox.with(|probe| probe.handled.clone()), Some(vec![5]));
 }
+
+#[test]
+fn a_retirement_handoff_that_lost_its_closer_leaves_the_owner_available() {
+    let (mailbox, _address, mut handoffs) = queued(Probe::new);
+    let reply = Handoff::new();
+    assert!(reply.abandon().is_none());
+
+    mailbox.post_operation(Operation::WithdrawableClose(reply));
+    run_frames(&mut handoffs);
+
+    assert!(mailbox.idle_now());
+    assert!(mailbox.close_with_withdrawal(Duration::ZERO).is_ok());
+}
