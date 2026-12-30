@@ -192,3 +192,34 @@ fn flash_rechecks_both_limits_after_the_machine_loses_headroom() {
         (GIB, fresh - 4 * GIB)
     );
 }
+
+#[test]
+fn dense_and_flash_rechecks_use_the_current_headroom_for_both_stated_limits() {
+    let probe = |available, stated, weights| HostBudget::dense_from_probe(host(available), stated, weights, Auto::Auto);
+    let initial = 20 * GIB;
+    let fresh = initial - GIB / 2;
+    for (stated, weights, setting) in [
+        (Some(initial), None, HOST_LIMIT),
+        (None, Some(initial), HOST_WEIGHTS_LIMIT),
+        (Some(GIB), Some(initial), HOST_WEIGHTS_LIMIT),
+    ] {
+        assert_eq!(probe(initial, stated, weights), Ok(Some(initial)));
+        assert_eq!(
+            probe(fresh, stated, weights),
+            Err(PlanError::HostLimitBeyondAvailable {
+                setting,
+                available: fresh,
+                stated: initial
+            })
+        );
+        assert!(HostBudget::flash_from_probe(host(initial), stated, weights, Auto::Auto).is_ok());
+        assert!(HostBudget::flash_from_probe(host(fresh), stated, weights, Auto::Auto).is_err());
+    }
+    assert_eq!(probe(initial, None, None), Ok(Some(initial - 4 * GIB)));
+    assert_eq!(probe(fresh, None, None), Ok(Some(fresh - 4 * GIB)));
+    assert_eq!(probe(fresh, Some(fresh), None), Ok(Some(fresh)));
+    assert_eq!(probe(fresh, None, Some(fresh)), Ok(Some(fresh)));
+    assert_eq!(probe(fresh, Some(fresh), Some(GIB)), Ok(Some(GIB)));
+    assert_eq!(probe(fresh, Some(0), Some(fresh)), Ok(Some(fresh)));
+    assert_eq!(HostBudget::dense_from_probe(None, None, None, Auto::Auto), Ok(None));
+}

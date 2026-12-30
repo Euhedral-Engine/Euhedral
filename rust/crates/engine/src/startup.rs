@@ -86,23 +86,13 @@ pub(crate) fn pinned_pool_bytes(settings: &Settings, total: Option<u64>) -> u64 
         .map_or_else(|| budget::default_pinned_pool_bytes(total), |size| size.bytes())
 }
 
-/// Refuses a stated `memory.host-weights-limit` larger than what the machine can spare, naming both values. The
-/// stated `memory.host-limit` is refused by [`HostBudget::probe`].
-pub(crate) fn check_host_weights_limit(settings: &Settings) -> Result<(), PlanError> {
-    match settings.memory.host_weights_limit.value() {
-        Some(limit) => budget::refuse_host_weights_limit(limit.bytes()),
-        None => Ok(()),
-    }
-}
-
-/// The pinned host memory the load may use: `memory.host-weights-limit`, else `budget`'s (`memory.host-limit` as
-/// stated, else what the machine can spare less `memory.host-margin`). `None` when the machine does not report what it
-/// can spare and neither limit is set: nothing may spill to the host then.
-pub(crate) fn host_pinned_bytes(settings: &Settings, budget: &HostBudget) -> Option<u64> {
-    match settings.memory.host_weights_limit.value() {
-        Some(limit) => Some(limit.bytes()),
-        None => budget.pinned_bytes(),
-    }
+/// The allowance for placement, checked before CUDA starts and again with the lanes open.
+pub(crate) fn host_pinned_bytes(settings: &Settings) -> Result<Option<u64>, PlanError> {
+    HostBudget::probe_dense(
+        settings.memory.host_limit.value().map(|size| size.bytes()),
+        settings.memory.host_weights_limit.value().map(|size| size.bytes()),
+        settings.memory.host_margin,
+    )
 }
 
 /// The startup in flight: the shared parts, the hand-off to send, and what it needs to go on.
@@ -799,7 +789,8 @@ fn open_lanes(startup: Startup, artifact: Artifact, ends: HashMap<String, Arc<[u
             let core = &startup.core;
             let compute = Plan::lane_width(artifact.speculation == Speculation::Dflash2);
             core.open_lanes(first, compute)?;
-            let inputs = device_inputs(core)?;
+            let mut inputs = device_inputs(core)?;
+            inputs.host_pinned_bytes = host_pinned_bytes(&core.settings)?;
             let (sizing, settings) = sized_settings(&artifact.config, &artifact.table, &core.settings, inputs, first)?;
             Ok((inputs, sizing.sequences, settings))
         },
@@ -882,7 +873,7 @@ fn allocate(startup: Startup, artifact: Artifact, plan: ResidencyPlan, ends: Has
             let ring = Ring::sized(
                 core.settings.host.task_parallelism,
                 core.pool_bytes,
-                core.host_pinned_bytes.unwrap_or(u64::MAX),
+                plan.host_budget_bytes.unwrap_or(u64::MAX),
                 core.transfer_lanes(),
             );
             // Every allocation takes its claim before it allocates: one larger than the plan fails here, naming its consumer.

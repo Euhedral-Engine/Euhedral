@@ -63,7 +63,6 @@ use euhedral_inference_model::config::{ArtifactProfile, ModelConfig, Speculation
 use euhedral_inference_model::error::PlanError;
 use euhedral_inference_model::kernels::kernel_sources;
 use euhedral_inference_model::residency::accounting::{MemoryAccount, PlanReservation};
-use euhedral_inference_model::residency::budget::HostBudget;
 use euhedral_inference_model::residency::consumers::Consumer;
 use euhedral_inference_model::residency::planner::{
     LocationBytes, PlanInputs, ResidencyPlan, TierSummary, forced_rows_of, pass_rows_limit, resolve_prefill_chunk,
@@ -1737,12 +1736,7 @@ fn build_core(
     }
     // Before anything is opened: a stated count the passes cannot hold is refused.
     check_stated_sequences(&settings.batching)?;
-    let host_budget = HostBudget::probe(
-        settings.memory.host_limit.value().map(|size| size.bytes()),
-        settings.memory.host_margin,
-        0,
-    )?;
-    startup::check_host_weights_limit(settings)?;
+    let host_pinned_bytes = startup::host_pinned_bytes(settings)?;
     let library = CudaLibrary::load(library_path)?;
     let runtime = |what: &str, error: &dyn fmt::Display| EngineError::Runtime(format!("{what}: {error}"));
 
@@ -1782,7 +1776,6 @@ fn build_core(
     let pool_bytes = startup::pinned_pool_bytes(settings, probe_host_memory().map(|memory| memory.total));
     let pool = PinnedPool::new(&library, pool_bytes);
     let teardown = Teardown::with_cancel_bound(Arc::clone(&host), Arc::clone(&tasks), cancel_bound);
-    let host_pinned_bytes = startup::host_pinned_bytes(settings, &host_budget);
     let account = MemoryAccount::open(library.free_bytes().unwrap_or(0));
     Ok(Arc::new(Core {
         settings: settings.clone(),
