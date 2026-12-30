@@ -263,7 +263,7 @@ impl FlashPlan {
             .unwrap_or(0)
     }
 
-    /// Grows a complete native bank's prefill workspace using the same candidate contract as
+    /// Grows a complete native bank's 4,096-row prefill workspace using the same candidate contract as
     /// [`Self::grow_resident_prefill_with`].
     pub fn grow_prefill_with<T>(
         &mut self,
@@ -292,7 +292,7 @@ impl FlashPlan {
             .unwrap_or(0)
     }
 
-    /// Chooses the widest supported growth step accepted by `fit`. The callback receives the candidate rows and
+    /// After the caller places a complete expert bank, chooses the widest supported growth step accepted by `fit`. The callback receives the candidate rows and
     /// remaining device slack after the new workspace, including room for the caller's held allocations.
     pub fn grow_resident_prefill_with<T>(
         &mut self,

@@ -472,6 +472,60 @@ fn prefill_grows_to_the_largest_page_that_fits_after_auxiliary_allocations() {
 }
 
 #[test]
+fn prefill_candidates_include_held_bytes_in_remaining_slack() {
+    let mut config = config();
+    config.max_position_embeddings = 8192;
+    let tensors = immovable();
+    let banks = [bank(
+        "text/layers/0/experts",
+        ComponentGroup::RoutedExpert,
+        200,
+        8 * MIB,
+    )];
+    let mut base = plan_flash(&config, &tensors, &banks, &memory(700), inputs(4 * GIB, 8192)).unwrap();
+    let sizes = SequenceState::new(&config);
+    let workspace = sizes.workspace_bytes(4352).unwrap() + sizes.shared_down_padding_bytes(4352).unwrap();
+    let held = 123_136;
+    base.device.slack = workspace - base.device.workspace + held;
+
+    let mut native = base.clone();
+    let mut alternate = base.clone();
+    let fit = |rows, device| {
+        assert_eq!((rows, device), (4352, held));
+        Some("fits")
+    };
+    assert_eq!(native.grow_prefill_with(&config, 4352, held, fit), Some("fits"));
+    assert_eq!(
+        alternate.grow_resident_prefill_with(&config, 4352, held, fit),
+        Some("fits")
+    );
+    assert_eq!(native.device.slack, held);
+    assert_eq!(alternate, native);
+
+    alternate = base.clone();
+    assert_eq!(
+        alternate.grow_resident_prefill_with::<()>(&config, 4352, held, |_, _| None),
+        None
+    );
+    assert_eq!(alternate, base);
+    assert_eq!(
+        alternate.grow_prefill_with::<()>(&config, 4352, held, |_, _| None),
+        None
+    );
+    assert_eq!(alternate, base);
+    for (slots, rows) in [(199, 4096), (200, 3840)] {
+        alternate.expert_cache.slot_count = slots;
+        alternate.prefill_chunk_tokens = rows;
+        let before = alternate.clone();
+        assert_eq!(
+            alternate.grow_prefill_with(&config, 4352, held, |_, _| panic!("ineligible plan reached callback")),
+            None::<()>
+        );
+        assert_eq!(alternate, before);
+    }
+}
+
+#[test]
 fn extra_prefill_space_respects_the_context_and_keeps_partial_cache_placement() {
     let mut config = config();
     config.max_position_embeddings = 8192;
