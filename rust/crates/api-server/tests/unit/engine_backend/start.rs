@@ -6,7 +6,7 @@ use euhedral_inference_settings::ModelSettings;
 
 use euhedral_inference_edrl::{FOOTER_BYTES, TOKENIZER_ENTRIES, TokenizerFooter, TokenizerSection, TokenizerTexts};
 use serde_json::{Value, json};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 use test_support::{QWEN_SPECIAL_TOKENS, qwen_tokenizer_files};
 
 use super::*;
@@ -195,10 +195,10 @@ fn a_driver_problem_carries_the_install_hint() {
 }
 
 /// A temporary file holding `bytes`, removed when dropped.
-fn artifact_with(bytes: &[u8]) -> NamedTempFile {
+fn artifact_with(bytes: &[u8]) -> TempPath {
     let mut file = NamedTempFile::new().expect("a temporary file");
     file.write_all(bytes).expect("the file is written");
-    file
+    file.into_temp_path()
 }
 
 /// The first bytes of an artifact: the magic, the container version, the architecture.
@@ -214,16 +214,16 @@ fn the_start_dispatches_on_the_family_the_artifact_names() {
     let dense = artifact_with(&head(2, 0));
     let flash = artifact_with(&head(3, 1));
     let qwen4 = artifact_with(&head(3, 2));
-    assert_eq!(family_at(dense.path()).expect("dense"), ModelFamily::DenseV2);
-    assert_eq!(family_at(flash.path()).expect("flash"), ModelFamily::FlashNextV3);
-    assert_eq!(family_at(qwen4.path()).expect("Qwen4"), ModelFamily::Qwen4MoeV3);
+    assert_eq!(held_family_at(dense.as_ref()).expect("dense"), ModelFamily::DenseV2);
+    assert_eq!(held_family_at(flash.as_ref()).expect("flash"), ModelFamily::FlashNextV3);
+    assert_eq!(held_family_at(qwen4.as_ref()).expect("Qwen4"), ModelFamily::Qwen4MoeV3);
 }
 
 #[test]
 fn qwen4_moe_with_a_missing_tokenizer_is_refused_before_device_start() {
     let qwen4 = artifact_with(&head(3, 2));
     let settings = Settings::with_model(ModelSettings {
-        artifact: qwen4.path().to_owned(),
+        artifact: qwen4.as_ref().to_owned(),
         name: "qwen4".to_owned(),
     });
     let result = begin_start(&settings, Path::new("unused-native-library"), None);
@@ -236,14 +236,16 @@ fn qwen4_moe_with_a_missing_tokenizer_is_refused_before_device_start() {
 #[test]
 fn an_artifact_of_a_family_this_engine_does_not_serve_is_refused_naming_it() {
     let unknown = artifact_with(&head(3, 9));
-    let refused = family_at(unknown.path())
+    let refused = held_family_at(unknown.as_ref())
         .expect_err("an unknown architecture")
         .to_string();
     assert!(refused.contains("architecture 9"), "{refused}");
     assert!(refused.contains("qwen4_exp (1) and qwen4_moe (2)"), "{refused}");
     assert!(refused.contains(ARTIFACT_KEY), "{refused}");
     let older = artifact_with(&head(1, 0));
-    let refused = family_at(older.path()).expect_err("an unknown version").to_string();
+    let refused = held_family_at(older.as_ref())
+        .expect_err("an unknown version")
+        .to_string();
     assert!(refused.contains("version 1"), "{refused}");
     assert!(refused.contains("3: qwen4_exp and qwen4_moe"), "{refused}");
 }
@@ -251,7 +253,7 @@ fn an_artifact_of_a_family_this_engine_does_not_serve_is_refused_naming_it() {
 #[test]
 fn an_artifact_too_short_to_name_its_family_is_refused() {
     let short = artifact_with(&[0x51, 0x57]);
-    let refused = family_at(short.path()).expect_err("a short file").to_string();
+    let refused = held_family_at(short.as_ref()).expect_err("a short file").to_string();
     assert!(refused.contains("cannot be read"), "{refused}");
 }
 
@@ -266,4 +268,30 @@ fn a_flash_engine_whose_runtime_is_gone_refuses_requests_and_reports_nothing() {
     assert_eq!(engine.sequences(), 1);
     assert_eq!(engine.speculation(), Speculation::Off);
     assert_eq!(engine.report(), EngineReport::default());
+}
+
+fn held_family_at(path: &Path) -> Result<ModelFamily, StartError> {
+    let (_guard, mut file) = open_start_artifact(path)?;
+    family_at(&mut file, path)
+}
+
+#[test]
+fn startup_holds_the_artifact_across_family_and_tokenizer_reads() {
+    use euhedral_inference_edrl::WriteClaim;
+
+    let artifact = artifact_with(&head(3, 2));
+    let (guard, mut file) = open_start_artifact(artifact.as_ref()).unwrap();
+    assert_eq!(
+        family_at(&mut file, artifact.as_ref()).unwrap(),
+        ModelFamily::Qwen4MoeV3
+    );
+    assert!(WriteClaim::take(artifact.as_ref()).is_err());
+    assert!(
+        read_artifact_section_from(&mut file).is_err(),
+        "the fixture intentionally has no footer"
+    );
+    assert!(WriteClaim::take(artifact.as_ref()).is_err());
+    drop(file);
+    drop(guard);
+    assert!(WriteClaim::take(artifact.as_ref()).is_ok());
 }

@@ -4,6 +4,7 @@
 use std::error::Error;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -12,9 +13,10 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_inference_api_protocol::output_grammar::{end_ids, token_bytes};
 use euhedral_inference_api_protocol::template::{CONTROL_TOKENS, check_template_source};
+use euhedral_inference_edrl::{ArtifactGuard, DETECT_BYTES};
 use euhedral_inference_engine::error::EngineError;
 use euhedral_inference_engine::flash::serve::FlashRuntime;
-use euhedral_inference_engine::flash::start::{ModelFamily, family_at as family_of_file, family_name};
+use euhedral_inference_engine::flash::start::{ModelFamily, family_name, family_of};
 use euhedral_inference_engine::flash::startup::{FlashModel, FlashReady, start as start_flash};
 use euhedral_inference_engine::generation::{
     AdmissionError, CancelHandle, GenerationRequest as EngineRequest, Speculation,
@@ -23,7 +25,9 @@ use euhedral_inference_engine::prefix::PrefixCacheStats;
 use euhedral_inference_engine::runtime::{EngineRuntime, ReadyHandoff, RuntimeOwner};
 use euhedral_inference_engine::{Composite, KernelImages};
 use euhedral_inference_settings::{Settings, variable_name};
-use euhedral_inference_tokenizer::{TokenStream, Tokenizer, TokenizerSection, chat_template, read_artifact_section};
+use euhedral_inference_tokenizer::{
+    TokenStream, Tokenizer, TokenizerSection, chat_template, read_artifact_section_from,
+};
 
 use euhedral_inference_tokenizer::qwen4::{self, THINK_END_ID};
 use euhedral_inference_tokenizer::template::{Protocol, TemplateInput, TemplateOptions};
@@ -305,11 +309,33 @@ fn artifact_problem(path: &Path) -> Option<String> {
     }
 }
 
-/// The family of the artifact at `path`, from its first bytes: the dispatch of the start. An artifact that is not a
-/// family this engine serves is refused here, naming what the file is, before the card is touched.
-fn family_at(path: &Path) -> Result<ModelFamily, StartError> {
-    family_of_file(path)
-        .map_err(|error| StartError::Setup(format!("{ARTIFACT_KEY} ({}): {error}", variable_name(ARTIFACT_KEY))))
+/// Holds the artifact before opening the file used for both family and tokenizer reads.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the artifact is opened once before starting the engine"
+)]
+fn open_start_artifact(path: &Path) -> Result<(ArtifactGuard, File), StartError> {
+    let guard = ArtifactGuard::hold(path).map_err(|error| StartError::Setup(error.to_string()))?;
+    let file =
+        File::open(path).map_err(|error| StartError::Setup(format!("{} cannot be read ({error})", path.display())))?;
+    guard
+        .admit(&file)
+        .map_err(|error| StartError::Setup(error.to_string()))?;
+    Ok((guard, file))
+}
+
+/// Reads the family from the same held file that supplies the tokenizer.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "startup reads the artifact header before opening the device"
+)]
+fn family_at(file: &mut File, path: &Path) -> Result<ModelFamily, StartError> {
+    let mut header = [0; DETECT_BYTES];
+    let family = file
+        .read_exact(&mut header)
+        .map_err(|error| EngineError::Runtime(format!("{} cannot be read ({error})", path.display())))
+        .and_then(|()| family_of(&header));
+    family.map_err(|error| StartError::Setup(format!("{ARTIFACT_KEY} ({}): {error}", variable_name(ARTIFACT_KEY))))
 }
 
 /// An engine that is loading. It holds the engine's owner: finish it with [`wait`](EngineStarting::wait) or poll it
@@ -318,6 +344,7 @@ pub struct EngineStarting {
     pending: Pending,
     tokenizer: Tokenizer,
     settings: Settings,
+    _artifact_guard: ArtifactGuard,
 }
 
 /// The start of one family that has not ended.
@@ -446,14 +473,14 @@ pub fn begin_start_with_images(
     if let Some(problem) = artifact_problem(&settings.model.artifact) {
         return Err(StartError::Setup(problem));
     }
-    let family = family_at(&settings.model.artifact)?;
+    let (artifact_guard, mut file) = open_start_artifact(&settings.model.artifact)?;
+    let family = family_at(&mut file, &settings.model.artifact)?;
     if settings.qwen4_int8_output_head.is_some() && family != ModelFamily::Qwen4MoeV3 {
         return Err(StartError::Setup(
             "the INT8 output head requires the supported Qwen4 artifact".into(),
         ));
     }
-    let section =
-        read_artifact_section(&settings.model.artifact).map_err(|error| StartError::Tokenizer(error.to_string()))?;
+    let section = read_artifact_section_from(&mut file).map_err(|error| StartError::Tokenizer(error.to_string()))?;
     let tokenizer = tokenizer_for_family(family, &section)?;
     let pending = match family {
         ModelFamily::DenseV2 => {
@@ -481,6 +508,7 @@ pub fn begin_start_with_images(
         pending,
         tokenizer,
         settings: settings.clone(),
+        _artifact_guard: artifact_guard,
     })
 }
 
