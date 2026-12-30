@@ -109,14 +109,14 @@ impl FlashRuntime {
     /// Stops the engine within `window`, as the dense engine's `shutdown_within` does: cancels the running request,
     /// closes the sequence, closes the lattice through `owner` and frees the model's memory. Every wait ends at the
     /// window; what has not ended by then is forced. Nothing is freed (the device memory stays allocated until the
-    /// process exits, and the reason and the bytes are logged, and the refusal is returned) when a request did not end,
+    /// process exits and the returned error gives the reason and bytes when another handle remains) when a request did not end,
     /// the expert cache's loads did not end, or another handle to the runtime is alive. Call it on the thread that
     /// started the engine.
     pub fn shutdown(runtime: Arc<FlashRuntime>, owner: RuntimeOwner, window: Duration) -> Result<(), EngineError> {
         FlashRuntime::shutdown_closing(runtime, owner, Closing::within(window), Some(window))
     }
 
-    /// Shuts down by the server's existing deadline and reports the window the server originally allowed.
+    /// Shuts down by the server's existing deadline, returning a shared-runtime refusal for the server to report.
     pub fn shutdown_by(
         runtime: Arc<FlashRuntime>,
         owner: RuntimeOwner,

@@ -565,14 +565,17 @@ impl<S: Stepper> Turn for FlashOwner<S> {
     type Finished = Finished;
 
     fn turn(&mut self) {
-        while let Some(Message::Retired(retired)) = self.inbox.poll() {
+        if let Some(Message::Retired(retired)) = self.inbox.poll() {
             self.retired(None, retired);
-        }
-        while let Some(TaggedRetirement(id, retired)) = self.retirements.as_mut().and_then(|inbox| inbox.poll()) {
+        } else if let Some(TaggedRetirement(id, retired)) = self.retirements.as_mut().and_then(|inbox| inbox.poll()) {
             self.retired(Some(id), retired);
         }
         // A cancel is seen at a quantum boundary: one in flight retires first.
         self.advance();
+    }
+
+    fn wants_turn(&self) -> bool {
+        !self.inbox.is_empty() || self.retirements.as_ref().is_some_and(|inbox| !inbox.is_empty())
     }
 
     fn take_finished(&mut self) -> Vec<Finished> {

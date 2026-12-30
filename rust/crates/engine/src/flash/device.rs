@@ -17,6 +17,7 @@
 use std::convert::Infallible;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::mem::{forget, size_of};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -289,15 +290,19 @@ impl PrefillChain {
             .or_else(|| next.map(|_| Arc::new(Publication::default())));
         let accepted = if let Some(offer) = &mut offer {
             offer.predecessor_committed();
-            match start(PrefillInput::Prepared(offer, &self.epoch)) {
-                Ok(accepted) => accepted,
-                Err(error) => {
+            match catch_unwind(AssertUnwindSafe(|| start(PrefillInput::Prepared(offer, &self.epoch)))) {
+                Ok(Ok(accepted)) => accepted,
+                Ok(Err(error)) => {
                     offer.cancel();
                     return Err(if cancel.is_cancelled() {
                         StartError::Cancelled
                     } else {
                         error.into()
                     });
+                }
+                Err(panic) => {
+                    offer.cancel();
+                    resume_unwind(panic);
                 }
             }
         } else if let Some(publication) = &publication {
@@ -322,6 +327,27 @@ impl PrefillChain {
             );
         }
         Ok(())
+    }
+}
+
+fn use_prefill_chain<T, R>(
+    owner: &mut T,
+    slot: impl Fn(&mut T) -> Option<&mut Option<PrefillChain>>,
+    start: impl FnOnce(&mut T, &mut PrefillChain) -> Result<R, StartError>,
+) -> Result<R, StartError> {
+    let Some(mut chain) = slot(owner).and_then(Option::take) else {
+        return Err(StartError::Refused("a prefill chain is already starting".into()));
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| start(owner, &mut chain)));
+    if result.is_err() {
+        chain.clear();
+    }
+    if let Some(slot) = slot(owner) {
+        *slot = Some(chain);
+    }
+    match result {
+        Ok(result) => result,
+        Err(panic) => resume_unwind(panic),
     }
 }
 
@@ -376,7 +402,7 @@ impl Debug for DeviceStepper {
 impl DeviceStepper {
     /// Allocates the sequence's device memory over `model` and builds the graphs of every bucket. The retirement of each
     /// quantum is posted to `address`. Returns the stepper and the limits its owner admits requests by.
-    pub(crate) fn new(
+    pub(super) fn new(
         model: &FlashModel,
         address: &Arc<OwnerAddress>,
         retirements: Producer<TaggedRetirement, Multi>,
@@ -1185,64 +1211,64 @@ impl Stepper for DeviceStepper {
     ) -> Result<(), StartError> {
         let Some(lookahead) = &mut self.lookahead else {
             self.check_begin(step)?;
-            self.launch(step, cancel, None, None, None, submission)?;
+            let _ = self.launch(step, cancel, None, None, None, submission)?;
             self.needs_reset = false;
             return Ok(());
-        };
-        let Some(mut chain) = lookahead.chain.take() else {
-            return Err(StartError::Refused("a prefill chain is already starting".into()));
         };
         let position = if step.fresh { 0 } else { self.state.tracker().position() };
         let buckets = self.buckets;
         let gather = Arc::clone(&lookahead.gather);
         let allowance = Arc::clone(&lookahead.allowance);
         let request = cancel.clone();
-        let result = chain.begin(
-            step,
-            position,
-            cancel,
-            next,
-            buckets,
-            |input| match input {
-                PrefillInput::Ordinary => {
-                    self.check_begin(step)?;
-                    self.launch(step, cancel, None, None, None, submission)?;
-                    self.needs_reset = false;
-                    Ok(None)
-                }
-                PrefillInput::Prepared(offer, epoch) => self
-                    .begin_with_prepared(step, cancel, offer, epoch, submission)
-                    .map(Some),
-                PrefillInput::Publishing(publication) => {
-                    self.check_begin(step)?;
-                    let (_, accepted) = self.launch(step, cancel, None, None, Some(publication), submission)?;
-                    self.needs_reset = false;
-                    Ok(Some(accepted))
-                }
-            },
-            move |context, slot, epoch, start, tokens| {
-                if let Some(offer) = gather.prepare(
-                    &allowance,
-                    SuccessorSpan { context, start, tokens },
-                    GatherLifetime {
-                        epoch,
-                        request_cancel: &request,
-                        cancel: slot.cancel.clone(),
-                        publication: Arc::new(Publication::default()),
+        use_prefill_chain(
+            self,
+            |owner| owner.lookahead.as_mut().map(|lookahead| &mut lookahead.chain),
+            |owner, chain| {
+                chain.begin(
+                    step,
+                    position,
+                    cancel,
+                    next,
+                    buckets,
+                    |input| match input {
+                        PrefillInput::Ordinary => {
+                            owner.check_begin(step)?;
+                            let _ = owner.launch(step, cancel, None, None, None, submission)?;
+                            owner.needs_reset = false;
+                            Ok(None)
+                        }
+                        PrefillInput::Prepared(offer, epoch) => owner
+                            .begin_with_prepared(step, cancel, offer, epoch, submission)
+                            .map(Some),
+                        PrefillInput::Publishing(publication) => {
+                            owner.check_begin(step)?;
+                            let (_, accepted) =
+                                owner.launch(step, cancel, None, None, Some(publication), submission)?;
+                            owner.needs_reset = false;
+                            Ok(Some(accepted))
+                        }
                     },
-                ) {
-                    if request.is_cancelled() {
-                        offer.cancel();
-                    } else {
-                        slot.publish(offer);
-                    }
-                }
+                    move |context, slot, epoch, start, tokens| {
+                        if let Some(offer) = gather.prepare(
+                            &allowance,
+                            SuccessorSpan { context, start, tokens },
+                            GatherLifetime {
+                                epoch,
+                                request_cancel: &request,
+                                cancel: slot.cancel.clone(),
+                                publication: Arc::new(Publication::default()),
+                            },
+                        ) {
+                            if request.is_cancelled() {
+                                offer.cancel();
+                            } else {
+                                slot.publish(offer);
+                            }
+                        }
+                    },
+                )
             },
-        );
-        if let Some(lookahead) = &mut self.lookahead {
-            lookahead.chain = Some(chain);
-        }
-        result
+        )
     }
 
     fn selected(&self) -> Option<u32> {

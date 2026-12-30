@@ -14,6 +14,8 @@ use crate::generation::{Address, ConstraintError};
 use crate::stages::next_quantum_id;
 use euhedral_inference_model::sampling::SamplingConfig;
 
+type InlineRetirement = (Arc<Address<FlashOwner<Fake>>>, Producer<TaggedRetirement, Multi>);
+
 const VOCABULARY: usize = 8;
 
 /// What the fake device saw and what it will answer.
@@ -22,7 +24,7 @@ struct Device {
     begun: Vec<Step>,
     submitted: Vec<u64>,
     panic_submission: Option<bool>,
-    inline_retirement: Option<(Arc<Address<FlashOwner<Fake>>>, Producer<TaggedRetirement, Multi>)>,
+    inline_retirement: Option<InlineRetirement>,
     successors: Vec<Option<(u32, Vec<u32>)>>,
     finished: usize,
     /// The cancel handle the last quantum was begun with.

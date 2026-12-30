@@ -81,8 +81,8 @@ fn a_shared_runtime_keeps_its_bytes_and_closes_with_the_requested_policy() {
         0,
         "the close reported before returning its error"
     );
-    assert_eq!(teardown.close_by(Closing::Forced), Ended::Forced);
     assert!(host.admit().is_none());
+    assert_eq!(teardown.close_by(Closing::Forced), Ended::Forced);
     assert_eq!(teardown.device_bytes.load(Ordering::Acquire), 64);
     drop(other);
     assert_eq!(drops.load(Ordering::Acquire), 0);

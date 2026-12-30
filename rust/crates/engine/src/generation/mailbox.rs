@@ -81,6 +81,11 @@ pub(crate) trait Turn: Send + 'static {
     /// Takes in what arrived and does what follows from it.
     fn turn(&mut self);
 
+    /// Whether the owner retained inbox work for the next turn.
+    fn wants_turn(&self) -> bool {
+        false
+    }
+
     /// The outcomes waiting to be told: the last turn's, if it ended the owner's work, and the refusals of requests
     /// begun by operations posted while the claim was held.
     fn take_finished(&mut self) -> Vec<Self::Finished>;
@@ -349,6 +354,9 @@ impl<O: Turn> Mailbox<O> {
                     return Vec::new();
                 };
                 owner.turn();
+                if owner.wants_turn() {
+                    self.pending.store(true, Ordering::SeqCst);
+                }
                 owner.take_finished()
             }));
             let (mut finished, failure) = match turned {

@@ -166,3 +166,68 @@ fn an_inline_retirement_observes_the_accepted_flight_before_the_next_request_sta
     ));
     assert_eq!(device.lock().unwrap().committed, [vec![12], vec![12]]);
 }
+
+#[test]
+fn a_stop_posted_during_token_delivery_precedes_the_next_tagged_retirement() {
+    use std::thread;
+
+    use crate::generation::Mailbox;
+
+    struct StopOnToken {
+        log: Recorder,
+        stop: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl GenerationListener for StopOnToken {
+        fn prefill_done(&mut self, at: Instant) {
+            self.log.prefill_done(at);
+        }
+
+        fn token(&mut self, id: u32, at: Instant) {
+            self.log.token(id, at);
+            if let Some(stop) = self.stop.take() {
+                thread::spawn(stop).join().unwrap();
+            }
+        }
+
+        fn quantum(&mut self, event: QuantumEvent) {
+            self.log.quantum(event);
+        }
+
+        fn finished(&mut self, outcome: GenerationOutcome) {
+            self.log.finished(outcome);
+        }
+    }
+
+    let rig = rig(8, 64);
+    rig.select(7);
+    let mut request = request(&rig, &[1], 2, &[]);
+    let address = Address::new();
+    let device = Arc::clone(&rig.device);
+    let mailbox = Arc::new(Mailbox::new(rig.owner, rig.producer, Box::new(|_| true)));
+    address.set(&mailbox);
+    device.lock().unwrap().inline_retirement = Some((Arc::clone(&address), rig.retirements.clone()));
+    let stopper = Arc::clone(&mailbox);
+    let next_device = Arc::clone(&device);
+    let idle = Handoff::new();
+    let report = Arc::clone(&idle);
+    request.listener = Box::new(StopOnToken {
+        log: Recorder(Arc::clone(&rig.log)),
+        stop: Some(Box::new(move || {
+            report.send(stopper.stopping().unwrap());
+            next_device.lock().unwrap().inline_retirement = Some((address, rig.retirements));
+        })),
+    });
+
+    assert!(matches!(
+        mailbox.try_with(|owner| owner.begin(request, CancelHandle::default())),
+        Ok(Some(Ok(())))
+    ));
+    mailbox.drive();
+
+    let log = rig.log.lock().unwrap();
+    assert_eq!(log.iter().filter(|entry| entry.starts_with("token ")).count(), 1);
+    assert_eq!(log.last().unwrap(), "finished Cancelled 1");
+    assert_eq!(device.lock().unwrap().committed, [vec![12]]);
+    assert!(idle.take().unwrap().take().is_some());
+}

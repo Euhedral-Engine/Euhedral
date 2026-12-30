@@ -119,10 +119,12 @@ fn published_bytes_do_not_release_the_stage_before_the_offer_gate_settles() {
     assert!(reoffered.result.is_ok() && !reoffered.held);
 }
 
+type OrdinaryRead = ((usize, u64), Read);
+
 struct OrdinaryPart {
     table: NgramRows,
     parts: Arc<PartSlots<Vec<u8>>>,
-    pending: Arc<ClaimCell<Vec<((usize, u64), Read)>>>,
+    pending: Arc<ClaimCell<Vec<OrdinaryRead>>>,
     cancel: CancelHandle,
 }
 

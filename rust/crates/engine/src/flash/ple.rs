@@ -394,7 +394,6 @@ impl PleGatherStage {
     }
 }
 
-// Ordinary and prepared gathers use the same successful publication edge.
 fn owned_plan(
     table: &NgramRows,
     ids: &[u64],
@@ -414,6 +413,7 @@ fn publish_owned<T>(parts: &PartSlots<T>, part: usize, result: Result<T, String>
         .map_err(|(why, _)| fatal(format!("part {part}: {why:?}")))
 }
 
+// Ordinary and prepared gathers use the same successful publication edge.
 fn finish_part(rows: Arc<PleRows>, part: usize, result: Result<(), StageError>, end: GatherEnd) {
     let publication = rows.publication.get().cloned();
     let context = publication.as_ref().and_then(|_| rows.next_context()?.try_into().ok());
