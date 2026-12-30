@@ -1,6 +1,6 @@
 # Prefix cache
 
-A request that starts with tokens an earlier request already processed prefills only what follows them. The engine
+A request that starts with tokens an earlier request already processed can prefill only what follows them. The dense engine
 keeps the sequence state that prefill produced in a pinned host arena, finds it again by the token prefix it covers,
 and copies it back into a fresh sequence before the first prefill quantum. Nothing in the HTTP API changes, and the
 cache takes no device memory: the context length and the weight residency are those of an engine without it.
@@ -12,6 +12,20 @@ cache takes no device memory: the context length and the weight residency are th
 | `prefix-cache.size` | 4GiB | Pinned host memory for the cache. 0 turns it off. Memory that cannot be pinned turns it off with a warning, and the engine serves as before. |
 | `prefix-cache.checkpoint-tokens` | 2048 | Prompt tokens between stored checkpoints. A positive multiple of 256, the checkpoint granule, and of the prefill chunk. |
 | `prefix-cache.copy-piece-bytes` | 16MiB | The most bytes one copy between a sequence and the arena moves. A checkpoint is copied in groups of pieces, each group holding at most this many bytes and running in its own frame chained behind the one before (a single piece larger than this is a group of its own), so one long copy never holds a transfer lane for its whole length; only the last group reports to the cache. Only the Rust engine reads it. |
+
+The Qwen4 MoE server can enable one resident checkpoint with `prefix-cache.flash: single-tenant` (default `off`).
+Enable it only when all users of that server may share prompt history. A checkpoint belongs to that server and the
+loaded model. A separate server, model reload or restart starts without its checkpoints. Request fields and headers
+cannot grant access.
+
+For Qwen4 MoE sharing, `prefix-cache.size` limits the device checkpoint capacity. Explicit `single-tenant` and size
+`0` conflict. Startup also refuses a slot that exceeds the device or host memory left by the model plan. The natural
+first prefill chunk determines the checkpoint width, including an explicit `batching.prefill-chunk-tokens`; the
+`prefix-cache.checkpoint-tokens` and `prefix-cache.copy-piece-bytes` settings apply to the dense cache. An eligible
+prompt has a full first chunk and at least one later prompt token. The server checks exact processed token IDs and
+reports cached tokens only after the device has restored the checkpoint.
+
+## Dense cache
 
 The arena is one allocation, 2 MiB aligned with `MADV_HUGEPAGE` and `MADV_COLLAPSE`, registered with `cudaHostRegister`:
 the routine that allocates the host-backed weight arena ([NVFP4_RESIDENCY.md](quantization/NVFP4_RESIDENCY.md)), because per-tensor

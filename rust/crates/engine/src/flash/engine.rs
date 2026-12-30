@@ -10,12 +10,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use euhedral_data_structures::queues::MpscQueue;
+#[cfg(feature = "test-oracles")]
+use euhedral_inference_runtime::Handoff;
 
 use super::FlashError;
 use super::device::{DeviceStepper, OwnerAddress};
 #[cfg(test)]
 use super::generate::Limits;
 use super::generate::{FlashOwner, Message, Rejected, Stepper, TaggedRetirement};
+use super::prefix_geometry::Slot;
 use super::startup::FlashModel;
 #[cfg(test)]
 use crate::generation::Spawn;
@@ -65,10 +68,14 @@ impl<S: Stepper> Debug for FlashEngine<S> {
 impl FlashEngine {
     /// Allocates the sequence's device memory and the owner over it. Refuses with the allocation that failed.
     pub fn new(model: &FlashModel) -> Result<FlashEngine, FlashError> {
+        Self::with_checkpoint(model, None)
+    }
+
+    pub(super) fn with_checkpoint(model: &FlashModel, checkpoint: Option<Slot>) -> Result<FlashEngine, FlashError> {
         let queue = MpscQueue::<Message>::new(INBOX);
         let address = OwnerAddress::new();
         let retirements = MpscQueue::<TaggedRetirement>::new(INBOX);
-        let (stepper, limits) = DeviceStepper::new(model, &address, retirements.producer(), None)?;
+        let (stepper, limits) = DeviceStepper::new(model, &address, retirements.producer(), None, checkpoint)?;
         let owner = FlashOwner::new(stepper, queue.consumer(), limits).with_retirements(retirements.consumer());
         let mailbox = Arc::new(Mailbox::new(owner, queue.producer(), Generation::spawner(model.core())));
         address.set(&mailbox);
@@ -76,6 +83,14 @@ impl FlashEngine {
             mailbox,
             _address: address,
         })
+    }
+    #[cfg(feature = "test-oracles")]
+    pub(super) fn refuse_next_preparation(&self) -> Option<Arc<Handoff<bool>>> {
+        self.mailbox
+            .try_with(FlashOwner::refuse_next_preparation)
+            .ok()
+            .flatten()
+            .flatten()
     }
 }
 
@@ -98,9 +113,18 @@ impl<S: Stepper> FlashEngine<S> {
     /// returns `Ok`; a refusal then reaches the listener as a failed outcome. If no worker takes the owner's turn,
     /// the caller drives it and the listener may be told before `generate` returns.
     pub fn generate(&self, request: GenerationRequest, cancel: CancelHandle) -> Result<(), AdmissionError> {
-        let mut begin = Some((request, cancel));
+        self.generate_scoped(request, cancel, None)
+    }
+
+    pub(super) fn generate_scoped(
+        &self,
+        request: GenerationRequest,
+        cancel: CancelHandle,
+        scope: Option<Arc<()>>,
+    ) -> Result<(), AdmissionError> {
+        let mut begin = Some((request, cancel, scope));
         let inline = self.mailbox.try_with(|owner| match begin.take() {
-            Some((request, cancel)) => owner.begin(request, cancel),
+            Some((request, cancel, scope)) => owner.begin_scoped(request, cancel, scope),
             None => Ok(()),
         });
         match inline {
@@ -116,12 +140,12 @@ impl<S: Stepper> FlashEngine<S> {
             }
             Ok(None) => Err(closed_error()),
             Err(_) => {
-                let Some((request, cancel)) = begin else {
+                let Some((request, cancel, scope)) = begin else {
                     return Err(closed_error());
                 };
                 self.mailbox.defer(move |owner| match owner {
                     Some(owner) => {
-                        if let Err(rejected) = owner.begin(request, cancel) {
+                        if let Err(rejected) = owner.begin_scoped(request, cancel, scope) {
                             owner.reject(rejected);
                         }
                         Vec::new()

@@ -32,7 +32,9 @@ use euhedral_inference_settings::KvFormat;
 
 use super::FlashError;
 use super::assembly::{Blueprint, Ingredients, StaticStages, ngram_ids, sequence_spec};
-use super::generate::{FlashOwner, Limits, Retired, Score, StartError, Step, Stepper, Submission, TaggedRetirement};
+use super::generate::{
+    CheckpointRetired, FlashOwner, Limits, Retired, Score, StartError, Step, Stepper, Submission, TaggedRetirement,
+};
 use super::moe::block::{MoeBlock, MoeStaging};
 use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
@@ -42,6 +44,7 @@ use super::ple::{
     publication::Publication,
 };
 use super::prefix::{Checkpoint, Choices, Progress, Repaired, Settled, Verified};
+use super::prefix_geometry::Slot;
 use super::quantum::{FlashQuantum, Scoring};
 use super::release_handoff::{AcceptedStart, after_release};
 use super::replay::{Layers, Recordings};
@@ -51,7 +54,7 @@ use crate::frames::{Kind, transition};
 use crate::generation::{Address, CancelHandle};
 use crate::runtime::Core;
 use crate::stages::sampling::{RowReadback, Selection};
-use crate::stages::{Outcome, conclude};
+use crate::stages::{Outcome, conclude, next_quantum_id};
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::flash::buffers::FlashRegions;
 use euhedral_inference_model::flash::seq_state::LayerSizes;
@@ -370,6 +373,24 @@ impl Drop for PrefillChain {
     }
 }
 
+struct PromptCopies {
+    slot: Slot,
+    address: Arc<OwnerAddress>,
+    inbox: Producer<TaggedRetirement, Multi>,
+    pending: Option<PromptCopy>,
+    failed: Option<Unsettled<KvRetained>>,
+}
+
+struct PromptCopy {
+    id: u64,
+    restore: bool,
+    began: Instant,
+    scope: Arc<()>,
+    retained: Unsettled<KvRetained>,
+    #[cfg(feature = "test-oracles")]
+    tail_slot: u32,
+}
+
 /// One sequence's device memory, graphs and quantum builder.
 pub struct DeviceStepper {
     core: Arc<Core>,
@@ -391,7 +412,10 @@ pub struct DeviceStepper {
     flight: Option<InFlight>,
     lookahead: Option<Lookahead>,
     verifier: Option<Verifier>,
+    prompt_copies: Option<PromptCopies>,
     needs_reset: bool,
+    #[cfg(feature = "test-oracles")]
+    refuse_preparation: Option<Arc<Handoff<bool>>>,
     failed_preparation: Option<Unsettled<PreparedHold>>,
     failed_repair: Option<Unsettled<InFlight>>,
     // Freed after the graphs and the state that address them.
@@ -473,6 +497,7 @@ impl DeviceStepper {
         address: &Arc<OwnerAddress>,
         retirements: Producer<TaggedRetirement, Multi>,
         verification: Option<VerificationSeat>,
+        checkpoint: Option<Slot>,
     ) -> Result<(Self, Limits), FlashError> {
         let allow_prepared_ple = verification.is_none();
         let core = Arc::clone(model.core());
@@ -595,6 +620,13 @@ impl DeviceStepper {
         let selection = Arc::new(Selection::new(library, 1).map_err(refuse("the selection"))?);
         let readback = Arc::new(RowReadback::new(library, 1, vocabulary).map_err(refuse("the row readback"))?);
 
+        let prompt_copies = checkpoint.map(|slot| PromptCopies {
+            slot,
+            address: Arc::clone(address),
+            inbox: retirements.clone(),
+            pending: None,
+            failed: None,
+        });
         let seat = core.graph_seat();
         let retiring = Arc::clone(address);
         let events = retirements.clone();
@@ -644,6 +676,11 @@ impl DeviceStepper {
             capacity: max_tokens,
             chunk: max_rows,
         };
+        if let Some(copies) = &prompt_copies {
+            core.teardown
+                .device_bytes
+                .fetch_add(copies.slot.bytes(), Ordering::Release);
+        }
         let stepper = Self {
             core,
             step,
@@ -674,7 +711,10 @@ impl DeviceStepper {
                     })
                 }),
             verifier,
+            prompt_copies,
             needs_reset: false,
+            #[cfg(feature = "test-oracles")]
+            refuse_preparation: None,
             failed_preparation: None,
             failed_repair: None,
             _logits: logits,
@@ -707,6 +747,16 @@ impl DeviceStepper {
         offer.accepted_as_current(&accepted);
         self.needs_reset = false;
         Ok(accepted)
+    }
+
+    #[cfg(feature = "test-oracles")]
+    pub(super) fn refuse_next_preparation(&mut self) -> Option<Arc<Handoff<bool>>> {
+        if self.refuse_preparation.is_some() {
+            return None;
+        }
+        let retired = Handoff::new();
+        self.refuse_preparation = Some(Arc::clone(&retired));
+        Some(retired)
     }
 
     /// Builds the quantum of `step` for the request `cancel` ends, and starts it. The owner lane's one submission
@@ -766,6 +816,8 @@ impl DeviceStepper {
         let (workspace, config) = (&self.workspace, &self.config);
         let verifies = verification.is_some();
         let (selection, readback) = (&self.selection, &self.readback);
+        #[cfg(feature = "test-oracles")]
+        let refused = self.refuse_preparation.take();
         let mut prepared = None;
         let mut entered = false;
         let submit = core.lane_table().submit_ops(core.owner_lane(), false, |lane| {
@@ -788,6 +840,10 @@ impl DeviceStepper {
                 let placement = state
                     .begin_chunk(rows, lane, &core.pool, &mut retained)
                     .map_err(|error| error.to_string())?;
+                #[cfg(feature = "test-oracles")]
+                if refused.is_some() {
+                    return Err("the preparation proof refused after reserving the cache rows".into());
+                }
                 let mode = SubmitMode {
                     pdl: false,
                     row_exact: false,
@@ -847,6 +903,10 @@ impl DeviceStepper {
         let (result, marker) = match submit {
             Ok(submitted) => submitted,
             Err(error) => {
+                #[cfg(feature = "test-oracles")]
+                if let Some(refused) = refused {
+                    refused.send(false);
+                }
                 self.failed_preparation = Unsettled::after_submit_error(
                     entered,
                     || self.fence_after_owner_error(),
@@ -860,6 +920,21 @@ impl DeviceStepper {
                 return Err(format!("preparing the quantum: {error}"));
             }
         };
+        #[cfg(feature = "test-oracles")]
+        if let Some(refused) = refused {
+            let tasks = Arc::clone(&core.tasks);
+            let check = Arc::clone(&tasks);
+            tasks.after(
+                marker,
+                transition(
+                    Kind::FlashPrefixRepair,
+                    0,
+                    (),
+                    move |()| check.confirmed(marker),
+                    move |(), confirmed| refused.send(confirmed == Some(true)),
+                ),
+            );
+        }
         let mut quantum = match (result, prepared) {
             (Ok(()), Some(quantum)) => quantum,
             (result, prepared) => {
@@ -935,6 +1010,14 @@ impl DeviceStepper {
         let confirmed = |marker| self.core.tasks.confirmed(marker);
         if Unsettled::reap(&mut self.failed_preparation, confirmed) {
             self.state.discard();
+        }
+        if let Some(copies) = &mut self.prompt_copies {
+            if Unsettled::reap(&mut copies.failed, confirmed) {
+                self.state.discard();
+            }
+            if copies.failed.is_some() || copies.pending.is_some() {
+                return Err("Flash prompt checkpoint work has not retired".into());
+            }
         }
         if Unsettled::reap(&mut self.failed_repair, confirmed) {
             self.abort_verification();
@@ -1202,7 +1285,7 @@ fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> TaggedRetirement
         Outcome::Cancelled => Err("the quantum was cancelled".to_owned()),
         Outcome::Failed(why) => Err(why),
     };
-    TaggedRetirement(
+    TaggedRetirement::Quantum(
         quantum.id(),
         Retired {
             result,
@@ -1381,6 +1464,177 @@ impl Stepper for DeviceStepper {
             .map_err(|error| error.to_string())
     }
 
+    fn checkpoint(&mut self, scope: &Arc<()>, prompt: &[u32], restore: bool) -> Result<Option<u64>, String> {
+        if self.prompt_copies.is_none() {
+            return Ok(None);
+        }
+        self.reap_external_failure()?;
+        let core = &self.core;
+        let state = &mut self.state;
+        let Some(copies) = &mut self.prompt_copies else {
+            return Ok(None);
+        };
+        let slot = &mut copies.slot;
+        let rows = slot.geometry.rows;
+        if prompt.len() != rows as usize {
+            if restore {
+                slot.counters.skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(None);
+        }
+        let same = slot.key.matches(scope, prompt);
+        if restore {
+            slot.counters.lookups.fetch_add(1, Ordering::Relaxed);
+            if !same {
+                return Ok(None);
+            }
+        } else {
+            if same || state.tracker().position() != rows {
+                return Ok(None);
+            }
+            if slot.key.replace(prompt) {
+                slot.counters.live.store(false, Ordering::Relaxed);
+                slot.counters.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+            slot.context.copy_from_slice(state.tracker().context());
+        }
+
+        let id = next_quantum_id();
+        let began = Instant::now();
+        let mut retained = KvRetained::default();
+        let mut entered = false;
+        #[cfg(feature = "test-oracles")]
+        let mut tail_slot = 0;
+        let submitted = catch_unwind(AssertUnwindSafe(|| {
+            core.lane_table().submit_ops(core.owner_lane(), false, |lane| {
+                entered = true;
+                let result = (|| {
+                    let slot_index = if restore {
+                        state
+                            .reset(lane, &self.fresh_context)
+                            .map_err(|error| error.to_string())?;
+                        let placement = state
+                            .begin_chunk(rows, lane, &core.pool, &mut retained)
+                            .map_err(|error| error.to_string())?;
+                        placement.at(0)?.tail_slot ^ 1
+                    } else {
+                        state.committed_tail_slot()
+                    };
+                    #[cfg(feature = "test-oracles")]
+                    {
+                        tail_slot = slot_index;
+                    }
+                    slot.queue(state, slot_index, restore, lane)
+                })();
+                Ok::<_, Infallible>(result)
+            })
+        }));
+        let (queued, marker) = match submitted {
+            Ok(Ok(value)) => value,
+            error => {
+                copies.failed = Unsettled::after_submit_error(
+                    entered,
+                    || {
+                        if core.gpu.poisoned().is_some() {
+                            return None;
+                        }
+                        core.lane_table()
+                            .submit_ops(core.owner_lane(), false, |_| Ok::<_, Infallible>(()))
+                            .ok()
+                            .map(|(_, marker)| marker)
+                    },
+                    retained,
+                );
+                slot.counters.failed.fetch_add(1, Ordering::Relaxed);
+                return Err(match error {
+                    Ok(Err(error)) => format!("submitting Flash prompt checkpoint: {error}"),
+                    _ => "Flash prompt checkpoint submission panicked".into(),
+                });
+            }
+        };
+        copies.pending = Some(PromptCopy {
+            id,
+            restore,
+            began,
+            scope: Arc::clone(scope),
+            retained: Unsettled::new(Some(marker), retained),
+            #[cfg(feature = "test-oracles")]
+            tail_slot,
+        });
+        let address = Arc::clone(&copies.address);
+        let inbox = copies.inbox.clone();
+        let tasks = Arc::clone(&core.tasks);
+        let check = Arc::clone(&tasks);
+        let task = transition(
+            Kind::FlashPrefixRepair,
+            0,
+            queued,
+            move |_| check.confirmed(marker),
+            move |result, confirmed| {
+                let event = TaggedRetirement::Checkpoint(CheckpointRetired {
+                    id,
+                    confirmed: confirmed == Some(true),
+                    result,
+                });
+                if let Some(mailbox) = address.mailbox() {
+                    if inbox.offer(event).is_ok() {
+                        mailbox.notify_posted_from_frame();
+                    } else {
+                        log::error!("the Flash retirement inbox refused a prompt checkpoint");
+                    }
+                }
+            },
+        );
+        let _ = tasks.after(marker, task);
+        Ok(Some(id))
+    }
+
+    fn settle_checkpoint(&mut self, event: CheckpointRetired, publish: bool) -> Result<u32, String> {
+        let Some(copies) = &mut self.prompt_copies else {
+            return Err("Flash prompt checkpoint is disabled".into());
+        };
+        let Some(copy) = copies.pending.take_if(|copy| copy.id == event.id) else {
+            return Err("Flash prompt checkpoint retirement has no matching copy".into());
+        };
+        let slot = &mut copies.slot;
+        if !event.confirmed || self.core.gpu.poisoned().is_some() {
+            copies.failed = Some(copy.retained);
+            slot.counters.failed.fetch_add(1, Ordering::Relaxed);
+            return Err("Flash prompt checkpoint did not receive device confirmation".into());
+        }
+        copy.retained.release();
+        if !publish || event.result.is_err() {
+            if copy.restore {
+                self.state.discard();
+            }
+            if event.result.is_err() {
+                slot.counters.failed.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(0);
+        }
+        let elapsed = copy.began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        if copy.restore {
+            let rows = self.state.commit(&slot.context).map_err(|error| error.to_string())?;
+            self.needs_reset = false;
+            #[cfg(feature = "test-oracles")]
+            slot.counters.restored_tail.store(copy.tail_slot + 1, Ordering::Release);
+            slot.counters.hits.fetch_add(1, Ordering::Relaxed);
+            slot.counters.restore_nanos.fetch_add(elapsed, Ordering::Relaxed);
+            slot.counters
+                .restored_tokens
+                .fetch_add(u64::from(rows), Ordering::Relaxed);
+            Ok(rows)
+        } else {
+            slot.key.publish(&copy.scope);
+            #[cfg(feature = "test-oracles")]
+            slot.counters.captured_tail.store(copy.tail_slot + 1, Ordering::Release);
+            slot.counters.live.store(true, Ordering::Relaxed);
+            slot.counters.captures.fetch_add(1, Ordering::Relaxed);
+            slot.counters.capture_nanos.fetch_add(elapsed, Ordering::Relaxed);
+            Ok(0)
+        }
+    }
+
     fn finish_request(&mut self) {
         if let Some(chain) = self.lookahead.as_mut().and_then(|lookahead| lookahead.chain.as_mut()) {
             chain.clear();
@@ -1403,7 +1657,13 @@ impl Stepper for DeviceStepper {
         if let Some(chain) = self.lookahead.as_mut().and_then(|lookahead| lookahead.chain.as_mut()) {
             chain.clear();
         }
-        if self.failed_preparation.is_some() || self.failed_repair.is_some() {
+        if self.failed_preparation.is_some()
+            || self.failed_repair.is_some()
+            || self
+                .prompt_copies
+                .as_ref()
+                .is_some_and(|copy| copy.failed.is_some() || copy.pending.is_some())
+        {
             return;
         }
         if !self

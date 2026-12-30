@@ -14,6 +14,7 @@
 //! refused before the device is touched, naming the object.
 
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::mem::{self, ManuallyDrop};
 use std::ops::Range;
@@ -33,12 +34,14 @@ use euhedral_inference_settings::{KvFormat, Qwen4ExpertRouting, Settings};
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
+use super::assembly::{ngram_ids, sequence_spec};
 use super::compact_boot::{self, Bound, DEVICE_AUX_BYTES, PINNED_DIRECTORY_BYTES, UploadRing};
 use super::compact_route::{Bank as CompactBank, MAX_PREFILL_ROWS};
 use super::engine::CloseRefusal;
 use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_launches, padding};
 use super::moe::routing::DescriptorLayout;
 use super::ple::{FileShard, NgramRows, ShardBytes};
+use super::prefix_geometry::{Admitted, Geometry};
 use super::replay::Layers;
 use super::start::{check_settings, family_of};
 use super::static_bank::populate::{self, PublishedBank};
@@ -67,6 +70,7 @@ use euhedral_inference_model::residency::consumers::Consumer;
 use euhedral_inference_model::residency::flash::{
     ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash_with_compact, plan_flash_with_head,
 };
+use euhedral_inference_model::residency::planner::LocationBytes;
 use euhedral_inference_model::workspace_layout::input_record_bytes;
 use euhedral_inference_runtime::{Handoff, raw_file};
 
@@ -134,6 +138,7 @@ pub struct FlashModel {
     held: ManuallyDrop<Held>,
     reservation: Option<PlanReservation>,
     pub(super) ple_lookahead: Option<Arc<super::ple::prepared::Allowance>>,
+    pub(super) prompt_checkpoint: Option<Admitted>,
 }
 
 impl fmt::Debug for FlashModel {
@@ -431,6 +436,25 @@ fn counted(result: &Result<(), EngineError>, device_bytes: &AtomicU64, allocated
 /// anything was allocated, when the artifact or the plan is what failed). Keep the owner until the engine is done:
 /// [`FlashModel::shutdown`] takes it.
 pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration>) -> (RuntimeOwner, FlashReady) {
+    start_with_artifact(settings, library, close_timeout, None)
+}
+
+/// Starts a Flash model whose tokenizer was read from `opened`. The engine admits only that file.
+pub fn start_over_artifact(
+    settings: &Settings,
+    library: &Path,
+    close_timeout: Option<Duration>,
+    opened: &File,
+) -> (RuntimeOwner, FlashReady) {
+    start_with_artifact(settings, library, close_timeout, Some(opened))
+}
+
+fn start_with_artifact(
+    settings: &Settings,
+    library: &Path,
+    close_timeout: Option<Duration>,
+    opened: Option<&File>,
+) -> (RuntimeOwner, FlashReady) {
     let ready: FlashReady = Handoff::new();
     // The settings are refused before the runtime is built: nothing is opened or allocated for a start that cannot serve them.
     let kv_format = match check_settings(settings) {
@@ -452,7 +476,7 @@ pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration
             return (RuntimeOwner::idle(), ready);
         }
     };
-    match build_flash(settings, library, close_timeout) {
+    match build_flash(settings, library, close_timeout, opened) {
         Ok(core) => {
             let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
             begin(core, Arc::clone(&ready), kv_format, sidecar);
@@ -477,6 +501,7 @@ struct Boot {
     compact_ring: Option<UploadRing>,
     compact_bank: Option<Arc<CompactBank>>,
     ple_lookahead: Option<Arc<super::ple::prepared::Allowance>>,
+    prompt_checkpoint: Option<Admitted>,
 }
 
 impl Boot {
@@ -543,6 +568,7 @@ fn begin(core: Arc<Core>, ready: FlashReady, kv_format: KvFormat, head_sidecar: 
         compact_ring: None,
         compact_bank: None,
         ple_lookahead: None,
+        prompt_checkpoint: None,
     };
     if boot.head_sidecar.is_some() {
         boot.then(open_head);
@@ -731,6 +757,11 @@ fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Ve
                     "the artifact is a dense model, not a Flash-Next one".to_string(),
                 ));
             }
+            if boot.core.settings.flash_prefix_single_tenant && family != ModelFamily::Qwen4MoeV3 {
+                return Err(EngineError::Runtime(
+                    "prefix-cache.flash=single-tenant requires a Qwen4 MoE artifact".into(),
+                ));
+            }
             if boot.head_sidecar.is_some() && family != ModelFamily::Qwen4MoeV3 {
                 return Err(EngineError::Runtime(
                     "the INT8 output head requires the supported Qwen4 artifact".into(),
@@ -887,6 +918,61 @@ fn lanes(boot: Boot, opened: Opened) {
     );
 }
 
+/// Sizes the checkpoint only against the final plan. Explicit sharing cannot displace admitted weights or live context.
+fn checkpoint_geometry(
+    core: &Core,
+    config: &FlashConfig,
+    plan: &FlashPlan,
+    extra: LocationBytes,
+) -> Result<(Option<Geometry>, LocationBytes), EngineError> {
+    if !core.settings.flash_prefix_single_tenant {
+        return Ok((None, extra));
+    }
+    let rows = u32::try_from(plan.prefill_chunk_tokens)
+        .map_err(|_| EngineError::Runtime("Flash checkpoint width exceeds 32 bits".into()))?;
+    let limit = plan
+        .max_context_tokens
+        .min(config.text.max_position_embeddings as usize);
+    let max_tokens =
+        u32::try_from(limit).map_err(|_| EngineError::Runtime("Flash checkpoint context exceeds 32 bits".into()))?;
+    let spec = sequence_spec(config, max_tokens).map_err(flash_failed)?;
+    let kv_width = u64::from(config.attention.num_kv_heads) * u64::from(config.attention.head_dim);
+    let context_words = ngram_ids(config).map_err(flash_failed)?.context_length();
+    let geometry = Geometry::new(&spec, rows, kv_width, plan.kv_format, context_words)
+        .map_err(|error| EngineError::Runtime(format!("prefix-cache.flash at {rows} rows of {max_tokens}: {error}")))?;
+    let charge = geometry.charges().map_err(|error| EngineError::Runtime(error.into()))?;
+    let cap = core.settings.prefix_cache.size.bytes();
+    if charge.device > cap {
+        return Err(EngineError::Runtime(format!(
+            "prefix-cache.flash at {rows} rows needs {} device bytes; prefix-cache.size is {cap}",
+            charge.device,
+        )));
+    }
+    let device_room = plan.device.slack.saturating_sub(extra.device);
+    let host_room = core
+        .host_budget
+        .resident_bytes
+        .saturating_sub(plan.host.resident().saturating_add(extra.host));
+    if charge.device > device_room || charge.host > host_room {
+        return Err(EngineError::Runtime(format!(
+            "prefix-cache.flash at {rows} rows needs {} device and {} host bytes; the plan leaves {device_room} device and {host_room} host bytes",
+            charge.device, charge.host,
+        )));
+    }
+    log::info!(
+        "Flash prefix checkpoint: {rows} rows; {} device and {} host bytes",
+        charge.device,
+        charge.host
+    );
+    Ok((
+        Some(geometry),
+        LocationBytes {
+            device: extra.device + charge.device,
+            host: extra.host + charge.host,
+        },
+    ))
+}
+
 /// Step 3b: plans the placement against the device (`device_free`, as the lanes left it) and the host, checks everything
 /// the later steps rely on, and admits the plan. Allocates nothing on the device.
 fn plan(boot: Boot, opened: Opened, device_free: u64) {
@@ -962,7 +1048,13 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             check_ngram(opened.artifact.config(), |name| layout.home(name))?;
             if boot.compact.is_some() {
                 let (host, ring) = compact_plan(core, opened.artifact.config(), &dimensions, &mut plan, stated_chunk)?;
-                let mut reservation = core.account.admit_flash_with(&plan, DEVICE_AUX_BYTES, host)?;
+                let extra = LocationBytes {
+                    device: DEVICE_AUX_BYTES,
+                    host,
+                };
+                let (geometry, charged) = checkpoint_geometry(core, opened.artifact.config(), &plan, extra)?;
+                let mut reservation = core.account.admit_flash_with(&plan, charged.device, charged.host)?;
+                boot.prompt_checkpoint = Admitted::claim(geometry, &mut reservation)?;
                 boot.compact_ring = Some(UploadRing::admit(ring, &mut reservation)?);
                 let admitted = reservation.admitted();
                 log::info!(
@@ -1043,9 +1135,21 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 );
                 host += bank.admit_replay(layers);
             }
-            let headroom = ple_lookahead_headroom(core, config, &plan, static_plan.is_some(), route_pinned, host);
-            let (reservation, lookahead) =
-                super::ple::prepared::Allowance::admit_optional(&core.account, &plan, route_device, host, headroom)?;
+            let extra = LocationBytes {
+                device: route_device,
+                host,
+            };
+            let (geometry, charged) = checkpoint_geometry(core, config, &plan, extra)?;
+            let headroom =
+                ple_lookahead_headroom(core, config, &plan, static_plan.is_some(), route_pinned, charged.host);
+            let (mut reservation, lookahead) = super::ple::prepared::Allowance::admit_optional(
+                &core.account,
+                &plan,
+                charged.device,
+                charged.host,
+                headroom,
+            )?;
+            boot.prompt_checkpoint = Admitted::claim(geometry, &mut reservation)?;
             boot.ple_lookahead = lookahead;
             let admitted = reservation.admitted();
             log::info!(
@@ -1864,6 +1968,7 @@ fn build_tables(
                 held: ManuallyDrop::new(held),
                 reservation,
                 ple_lookahead: boot.ple_lookahead.take(),
+                prompt_checkpoint: boot.prompt_checkpoint.take(),
             };
             if let Some(static_plan) = static_plan {
                 populate_static_model(boot, model, experts, static_plan);

@@ -434,7 +434,7 @@ fn engine_state(page: &mut Page<'_>, model: &str, context_tokens: usize, engine:
 fn prefix_cache(page: &mut Page<'_>, cache: &PrefixCacheReport) {
     page.gauge(
         "euhedral_prefix_capacity_bytes",
-        "Pinned arena bytes",
+        "Checkpoint storage capacity in bytes",
         cache.capacity_bytes as f64,
     );
     page.counter(
@@ -485,12 +485,12 @@ fn prefix_cache(page: &mut Page<'_>, cache: &PrefixCacheReport) {
     );
     page.counter(
         "euhedral_prefix_skipped_total",
-        "Checkpoints not stored for lack of room",
+        "Skipped checkpoint opportunities",
         cache.skipped as f64,
     );
     page.gauge(
         "euhedral_prefix_used_bytes",
-        "Pinned arena bytes in use",
+        "Checkpoint storage in use in bytes",
         cache.used_bytes as f64,
     );
 }

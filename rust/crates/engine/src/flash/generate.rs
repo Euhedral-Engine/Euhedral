@@ -100,6 +100,18 @@ pub trait Stepper: Send + 'static {
     fn commit(&mut self, next_context: &[i32]) -> Result<(), String>;
     /// Drops what a failed or cancelled quantum reserved.
     fn discard(&mut self);
+    /// Attempts the first-chunk checkpoint for a server-authorized request.
+    #[doc(hidden)]
+    fn checkpoint(&mut self, _scope: &Arc<()>, _prompt: &[u32], _restore: bool) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+
+    /// Retires a matched copy. Returns the number of restored rows published to the sequence.
+    #[doc(hidden)]
+    fn settle_checkpoint(&mut self, _event: CheckpointRetired, _publish: bool) -> Result<u32, String> {
+        Ok(0)
+    }
+
     /// Releases request-local input work after the final owner turn.
     fn finish_request(&mut self) {}
     /// Proves outstanding external submissions have stopped before shutdown releases their memory.
@@ -134,7 +146,18 @@ impl Submission {
 }
 
 #[derive(Debug)]
-pub(super) struct TaggedRetirement(pub(super) u64, pub(super) Retired);
+pub(super) enum TaggedRetirement {
+    Quantum(u64, Retired),
+    Checkpoint(CheckpointRetired),
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct CheckpointRetired {
+    pub(super) id: u64,
+    pub(super) confirmed: bool,
+    pub(super) result: Result<(), String>,
+}
 
 /// What is posted to the owner.
 #[derive(Debug)]
@@ -213,6 +236,9 @@ struct Run {
     cancel: CancelHandle,
     began: Instant,
     generated: u32,
+    scope: Option<Arc<()>>,
+    copy: Option<u64>,
+    cached_prompt_tokens: u32,
     /// The positions committed.
     position: u32,
     /// The token the next decode feeds.
@@ -243,7 +269,8 @@ pub struct FlashOwner<S: Stepper> {
     stepper: S,
     inbox: Consumer<Message, Single>,
     retirements: Option<Consumer<TaggedRetirement, Single>>,
-    turn_retirement: Option<(Option<u64>, Retired)>,
+    turn_message: Option<Retired>,
+    turn_retirement: Option<TaggedRetirement>,
     limits: Limits,
     run: Option<Run>,
     finished: VecDeque<Finished>,
@@ -261,6 +288,7 @@ impl<S: Stepper> FlashOwner<S> {
             stepper,
             inbox,
             retirements: None,
+            turn_message: None,
             turn_retirement: None,
             limits,
             run: None,
@@ -278,6 +306,15 @@ impl<S: Stepper> FlashOwner<S> {
     /// prompt is empty, too long or outside the vocabulary, the request speculates (no drafter is loaded) or the
     /// sampler cannot be made.
     pub fn begin(&mut self, request: GenerationRequest, cancel: CancelHandle) -> Result<(), Rejected> {
+        self.begin_scoped(request, cancel, None)
+    }
+
+    pub(super) fn begin_scoped(
+        &mut self,
+        request: GenerationRequest,
+        cancel: CancelHandle,
+        scope: Option<Arc<()>>,
+    ) -> Result<(), Rejected> {
         let GenerationRequest {
             prompt,
             max_tokens,
@@ -337,13 +374,63 @@ impl<S: Stepper> FlashOwner<S> {
             cancel,
             began: Instant::now(),
             generated: 0,
+            scope,
+            copy: None,
+            cached_prompt_tokens: 0,
             position: 0,
             pending: None,
             flight: None,
             stopping: None,
         });
+        if self.start_checkpoint(true) {
+            return Ok(());
+        }
         self.advance();
         Ok(())
+    }
+
+    fn start_checkpoint(&mut self, restore: bool) -> bool {
+        let Some(run) = self.run.as_mut() else { return false };
+        let Some(scope) = run.scope.as_ref() else { return false };
+        let Some(chunk) = run.chunks.first().filter(|chunk| !chunk.scores) else {
+            return false;
+        };
+        if run.cancel.is_cancelled() {
+            return false;
+        }
+        match self.stepper.checkpoint(scope, &run.prompt[..chunk.rows], restore) {
+            Ok(copy) => {
+                run.copy = copy;
+                copy.is_some()
+            }
+            Err(error) => {
+                self.fail(error);
+                true
+            }
+        }
+    }
+
+    fn checkpoint_retired(&mut self, event: CheckpointRetired) {
+        let Some(run) = self.run.as_mut() else { return };
+        if run.copy != Some(event.id) {
+            return;
+        }
+        run.copy = None;
+        let stopping = run.stop_reason();
+        let result = self.stepper.settle_checkpoint(event, stopping.is_none());
+        if let Some(reason) = stopping {
+            return self.end(reason);
+        }
+        match result {
+            Ok(0) => {}
+            Ok(restored) if run.chunks.first().is_some_and(|chunk| chunk.rows == restored as usize) => {
+                run.cached_prompt_tokens = restored;
+                run.position = restored;
+                run.done = 1;
+            }
+            Ok(restored) => self.fail(format!("Flash prompt checkpoint ended at an unexpected row {restored}")),
+            Err(error) => self.fail(error),
+        }
     }
 
     /// Tells the audience of a request that was refused after it was posted.
@@ -354,7 +441,7 @@ impl<S: Stepper> FlashOwner<S> {
     /// Starts the next quantum of the request, or ends it.
     fn advance(&mut self) {
         let Some(run) = self.run.as_mut() else { return };
-        if run.flight.is_some() {
+        if run.flight.is_some() || run.copy.is_some() {
             return;
         }
         if let Some(reason) = run.stop_reason() {
@@ -489,6 +576,9 @@ impl<S: Stepper> FlashOwner<S> {
                 // A prompt with nothing to generate.
                 run.stopping = Some(FinishReason::Length);
             }
+            if flight.prefill && run.done == 1 && !flight.last_chunk && self.start_checkpoint(false) {
+                return;
+            }
             return self.advance();
         }
         if flight.last_chunk {
@@ -525,7 +615,8 @@ impl<S: Stepper> FlashOwner<S> {
     fn end(&mut self, reason: FinishReason) {
         let Some(run) = self.run.take() else { return };
         self.stepper.finish_request();
-        let told = outcome(reason, run.prompt_tokens, run.generated as usize, run.began);
+        let mut told = outcome(reason, run.prompt_tokens, run.generated as usize, run.began);
+        told.cached_prompt_tokens = run.cached_prompt_tokens as usize;
         self.finished.push_back(Finished::Outcome(run.listener, told));
     }
 
@@ -537,6 +628,16 @@ impl<S: Stepper> FlashOwner<S> {
             told.push(Finished::Idle(idle));
         }
         told
+    }
+}
+
+#[cfg(feature = "test-oracles")]
+impl FlashOwner<super::device::DeviceStepper> {
+    pub(super) fn refuse_next_preparation(&mut self) -> Option<Arc<Handoff<bool>>> {
+        if !self.idle() {
+            return None;
+        }
+        self.stepper.refuse_next_preparation()
     }
 }
 
@@ -568,19 +669,20 @@ impl<S: Stepper> Turn for FlashOwner<S> {
 
     fn capture_turn_inputs(&mut self) {
         // Queue order is observed before shutdown operations drain. A later arrival belongs to the next turn.
-        self.turn_retirement = if let Some(Message::Retired(retired)) = self.inbox.poll() {
-            Some((None, retired))
-        } else {
-            self.retirements
-                .as_mut()
-                .and_then(|inbox| inbox.poll())
-                .map(|TaggedRetirement(id, retired)| (Some(id), retired))
-        };
+        self.turn_message = self.inbox.poll().map(|Message::Retired(retired)| retired);
+        if self.turn_message.is_none() {
+            self.turn_retirement = self.retirements.as_mut().and_then(|inbox| inbox.poll());
+        }
     }
 
     fn turn(&mut self) {
-        if let Some((id, retired)) = self.turn_retirement.take() {
-            self.retired(id, retired);
+        if let Some(retired) = self.turn_message.take() {
+            self.retired(None, retired);
+        }
+        match self.turn_retirement.take() {
+            Some(TaggedRetirement::Quantum(id, retired)) => self.retired(Some(id), retired),
+            Some(TaggedRetirement::Checkpoint(retired)) => self.checkpoint_retired(retired),
+            None => {}
         }
         // A cancel is seen at a quantum boundary: one in flight retires first.
         self.advance();
@@ -598,7 +700,7 @@ impl<S: Stepper> Turn for FlashOwner<S> {
     fn abandon(&mut self, why: &str) -> Vec<Finished> {
         if let Some(run) = self.run.as_mut() {
             run.stop(FinishReason::Failed(why.to_owned()));
-            if run.flight.is_none() {
+            if run.flight.is_none() && run.copy.is_none() {
                 self.stepper.discard();
             }
             self.advance();

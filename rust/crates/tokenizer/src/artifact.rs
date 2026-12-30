@@ -53,6 +53,16 @@ pub fn read_artifact_tokenizer(path: &Path) -> Result<Tokenizer, ArtifactTokeniz
 )]
 pub fn read_artifact_section(path: &Path) -> Result<TokenizerSection, ArtifactTokenizerError> {
     let mut file = File::open(path).map_err(|error| fail("cannot open the artifact", &error))?;
+    read_artifact_section_from(&mut file)
+}
+
+/// Reads a tokenizer section from an already opened artifact, regardless of the file's current cursor.
+/// Call on a thread that may wait, before the engine starts.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "blocking I/O at startup: the tokenizer section is read once, before the engine starts"
+)]
+pub fn read_artifact_section_from(file: &mut File) -> Result<TokenizerSection, ArtifactTokenizerError> {
     let length = file
         .metadata()
         .map_err(|error| fail("cannot read the artifact's size", &error))?
@@ -62,7 +72,7 @@ pub fn read_artifact_section(path: &Path) -> Result<TokenizerSection, ArtifactTo
         .range(Region::TokenizerFooter)
         .ok_or_else(|| fail("no tokenizer footer", &"the read plan names none"))?;
     let footer_bytes =
-        read_range(&mut file, footer_range).map_err(|error| fail("cannot read the tokenizer footer", &error))?;
+        read_range(file, footer_range).map_err(|error| fail("cannot read the tokenizer footer", &error))?;
     let footer_bytes: [u8; FOOTER_BYTES] = footer_bytes
         .as_slice()
         .try_into()
@@ -73,6 +83,6 @@ pub fn read_artifact_section(path: &Path) -> Result<TokenizerSection, ArtifactTo
     let range = footer
         .body_range(length)
         .map_err(|error| fail("bad tokenizer section", &error))?;
-    let body = read_range(&mut file, range).map_err(|error| fail("cannot read the tokenizer section", &error))?;
+    let body = read_range(file, range).map_err(|error| fail("cannot read the tokenizer section", &error))?;
     TokenizerSection::parse(body, &footer).map_err(|error| fail("bad tokenizer section", &error))
 }

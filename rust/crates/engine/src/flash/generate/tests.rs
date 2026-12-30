@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 
 use super::super::device::post_retirement;
+use super::super::prefix_geometry::Key;
 use super::*;
 use crate::generation::{Address, ConstraintError};
 use crate::stages::next_quantum_id;
@@ -38,6 +39,9 @@ struct Device {
     selected: Option<u32>,
     /// The BF16 row the host reads: the token with the largest logit.
     row: Option<Vec<u8>>,
+    checkpoint: Option<Key>,
+    checkpoint_rows: Option<usize>,
+    copy: Option<(u64, bool, Arc<()>)>,
 }
 
 struct Fake {
@@ -98,7 +102,7 @@ impl Stepper for Fake {
         let address = self.device.lock().unwrap().inline_retirement.take();
         if let Some((address, inbox)) = address {
             post_retirement(&address, &inbox, (), |_| {
-                TaggedRetirement(
+                TaggedRetirement::Quantum(
                     id,
                     Retired {
                         at: Instant::now(),
@@ -109,6 +113,40 @@ impl Stepper for Fake {
         }
         assert_ne!(panic_submission, Some(true), "after acceptance");
         Ok(())
+    }
+
+    fn checkpoint(&mut self, scope: &Arc<()>, prompt: &[u32], restore: bool) -> Result<Option<u64>, String> {
+        let mut device = self.device.lock().unwrap();
+        let rows = device.checkpoint_rows.unwrap_or(2);
+        let Some(key) = &mut device.checkpoint else {
+            return Ok(None);
+        };
+        if prompt.len() != rows || restore != key.matches(scope, prompt) {
+            return Ok(None);
+        }
+        if !restore {
+            key.replace(prompt);
+        }
+        let id = next_quantum_id();
+        assert!(device.copy.replace((id, restore, Arc::clone(scope))).is_none());
+        Ok(Some(id))
+    }
+
+    fn settle_checkpoint(&mut self, event: CheckpointRetired, publish: bool) -> Result<u32, String> {
+        let mut device = self.device.lock().unwrap();
+        let (id, restore, scope) = device.copy.take().unwrap();
+        assert_eq!(event.id, id);
+        if !event.confirmed {
+            return Err("prompt copy has no device confirmation".into());
+        }
+        if !publish || event.result.is_err() {
+            return Ok(0);
+        }
+        if restore {
+            return Ok(device.checkpoint_rows.unwrap_or(2) as u32);
+        }
+        device.checkpoint.as_mut().unwrap().publish(&scope);
+        Ok(0)
     }
 
     fn finish_request(&mut self) {
@@ -713,3 +751,6 @@ mod owner_chain;
 
 #[path = "../../../tests/unit/flash/retirement.rs"]
 mod retirement;
+
+#[path = "../../../tests/unit/flash/prompt_checkpoint.rs"]
+mod prompt_checkpoint;

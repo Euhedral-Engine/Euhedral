@@ -41,6 +41,7 @@ pub mod moe;
 pub mod plan;
 pub mod ple;
 pub mod prefix;
+mod prefix_geometry;
 pub mod qsa;
 pub mod quantum;
 mod release_handoff;

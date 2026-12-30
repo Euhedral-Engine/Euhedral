@@ -68,6 +68,8 @@ pub struct Settings {
     pub context: ContextSettings,
     /// The prompt prefix cache.
     pub prefix_cache: PrefixCacheSettings,
+    /// Whether the Flash server may share one prompt checkpoint within its trusted lifetime.
+    pub flash_prefix_single_tenant: bool,
     /// Whether the load drafts.
     pub speculation: SpeculationSettings,
     /// How sequences share passes.
@@ -91,6 +93,7 @@ impl Settings {
             server: ServerSettings::default(),
             context: ContextSettings::default(),
             prefix_cache: PrefixCacheSettings::default(),
+            flash_prefix_single_tenant: false,
             speculation: SpeculationSettings::default(),
             batching: BatchingSettings::default(),
             memory: MemorySettings::default(),
@@ -219,7 +222,7 @@ impl Default for ContextSettings {
 /// The prompt prefix cache (`prefix-cache`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefixCacheSettings {
-    /// Host memory for shared prompt prefixes; 0 disables the cache.
+    /// Pinned host memory for dense checkpoints, or the device capacity limit for an enabled Flash checkpoint.
     pub size: ByteSize,
     /// Tokens between stored checkpoints; a positive multiple of 512.
     pub checkpoint_tokens: u32,

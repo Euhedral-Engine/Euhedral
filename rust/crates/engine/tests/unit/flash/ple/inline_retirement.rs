@@ -42,7 +42,7 @@ fn inline_owner_hand_on_follows_ple_row_release_for_retirement_and_cancel() {
         let address = Address::new();
         address.set(&mailbox);
         post_retirement(&address, &rig.retirements, rows, |rows| {
-            TaggedRetirement(
+            TaggedRetirement::Quantum(
                 id,
                 Retired {
                     result: Ok(rows.next_context().unwrap().into()),

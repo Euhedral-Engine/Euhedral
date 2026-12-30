@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
+use std::fs::File;
 use std::iter;
 use std::mem::{self, ManuallyDrop};
 use std::num::NonZeroUsize;
@@ -1213,7 +1214,7 @@ impl EngineRuntime {
         close_timeout: Option<Duration>,
         composite: Composite,
     ) -> (RuntimeOwner, ReadyHandoff) {
-        Self::start_composite_with(settings, library, close_timeout, composite, None, build_core)
+        Self::start_composite_with(settings, library, close_timeout, composite, None, None, build_core)
     }
 
     /// [`start_composite`](EngineRuntime::start_composite) loading prebuilt kernel images instead of compiling the
@@ -1226,7 +1227,26 @@ impl EngineRuntime {
         composite: Composite,
         images: Option<KernelImages>,
     ) -> (RuntimeOwner, ReadyHandoff) {
-        Self::start_composite_with(settings, library, close_timeout, composite, images, build_core)
+        Self::start_composite_with(settings, library, close_timeout, composite, images, None, build_core)
+    }
+
+    /// Starts a dense model whose tokenizer was read from `opened`. The engine admits only that file.
+    pub fn start_over_artifact(
+        settings: &Settings,
+        library: &Path,
+        close_timeout: Option<Duration>,
+        opened: &File,
+        images: Option<KernelImages>,
+    ) -> (RuntimeOwner, ReadyHandoff) {
+        Self::start_composite_with(
+            settings,
+            library,
+            close_timeout,
+            Composite::default(),
+            images,
+            Some(opened),
+            build_core,
+        )
     }
 
     fn start_composite_with(
@@ -1235,6 +1255,7 @@ impl EngineRuntime {
         close_timeout: Option<Duration>,
         composite: Composite,
         images: Option<KernelImages>,
+        opened: Option<&File>,
         build: CoreBuilder,
     ) -> (RuntimeOwner, ReadyHandoff) {
         let composite = if composite.is_empty() {
@@ -1256,7 +1277,15 @@ impl EngineRuntime {
             )));
             return (RuntimeOwner { teardown: None }, ready);
         }
-        match build(settings, library, close_timeout, &composite, images, ModuleSet::Dense) {
+        match build(
+            settings,
+            library,
+            close_timeout,
+            &composite,
+            images,
+            ModuleSet::Dense,
+            opened,
+        ) {
             Ok(core) => {
                 let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
                 startup::run(core, Arc::clone(&ready), composite);
@@ -1645,14 +1674,16 @@ pub(crate) fn build_flash(
     settings: &Settings,
     library_path: &Path,
     close_timeout: Option<Duration>,
+    opened: Option<&File>,
 ) -> Result<Arc<Core>, EngineError> {
-    build_flash_with(settings, library_path, close_timeout, build_core)
+    build_flash_with(settings, library_path, close_timeout, opened, build_core)
 }
 
 fn build_flash_with(
     settings: &Settings,
     library_path: &Path,
     close_timeout: Option<Duration>,
+    opened: Option<&File>,
     build: CoreBuilder,
 ) -> Result<Arc<Core>, EngineError> {
     let modules = if settings.qwen4_compact_expert_bank.is_some() {
@@ -1667,6 +1698,7 @@ fn build_flash_with(
         &Composite::default(),
         None,
         modules,
+        opened,
     )
 }
 
@@ -1677,6 +1709,7 @@ type CoreBuilder = fn(
     &Composite,
     Option<KernelImages>,
     ModuleSet,
+    Option<&File>,
 ) -> Result<Arc<Core>, EngineError>;
 
 /// Builds the core and holds each file the composite serves.
@@ -1687,11 +1720,18 @@ fn build_core(
     composite: &Composite,
     images: Option<KernelImages>,
     modules: ModuleSet,
+    opened: Option<&File>,
 ) -> Result<Arc<Core>, EngineError> {
     let started = Instant::now();
     // First, before the engine's own opens of the artifact: it holds every file it serves for its life, and each later
     // open of one is checked against the hold (`admit_held`).
     let mut guards = hold_artifacts(&settings.model.artifact, composite)?;
+    if let Some(opened) = opened {
+        guards
+            .first()
+            .ok_or_else(|| EngineError::Runtime("there is no hold on the model artifact".into()))?
+            .admit(opened)?;
+    }
     if matches!(modules, ModuleSet::FlashCompact)
         && let Some(companion) = &settings.qwen4_compact_expert_bank
     {

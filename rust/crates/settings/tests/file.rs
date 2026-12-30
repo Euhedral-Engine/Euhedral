@@ -495,3 +495,20 @@ fn speculation_mode_reads_its_four_values_and_refuses_anything_else() {
     }
     assert!(problems(&format!("{MODEL}speculation:\n  mode: eagle\n"))[0].contains("artifact, mtp, dflash2 or none"));
 }
+
+#[test]
+fn flash_prefix_sharing_requires_explicit_mode_and_nonzero_capacity() {
+    let defaults = load(MODEL).unwrap();
+    assert!(!defaults.flash_prefix_single_tenant);
+    let on = load(&format!(
+        "{MODEL}prefix-cache:\n  flash: single-tenant\n  size: 256MiB\n"
+    ))
+    .unwrap();
+    assert!(on.flash_prefix_single_tenant);
+    let off = load(&format!("{MODEL}prefix-cache:\n  flash: off\n  size: 0\n")).unwrap();
+    assert!(!off.flash_prefix_single_tenant);
+    let refused = problems(&format!("{MODEL}prefix-cache:\n  flash: single-tenant\n  size: 0\n"));
+    assert!(refused[0].contains("prefix-cache.size"));
+    assert!(refused[0].contains("prefix-cache.flash is single-tenant"));
+    assert!(problems(&format!("{MODEL}prefix-cache:\n  flash: true\n"))[0].contains("off or single-tenant"));
+}
