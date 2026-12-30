@@ -171,7 +171,7 @@ pub fn export(source: &Path, output: &Path) -> io::Result<u64> {
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut pending = tempfile::NamedTempFile::new_in(directory)?;
-    let _pending_claim = WriteClaim::take(pending.path()).map_err(io::Error::other)?;
+    let mut pending_claim = WriteClaim::take(pending.path()).map_err(io::Error::other)?;
     pending.write_all(&index)?;
     let mut raw = vec![0; RECORD_BYTES];
     let mut encoded = Vec::with_capacity(RECORD_BYTES);
@@ -205,6 +205,9 @@ pub fn export(source: &Path, output: &Path) -> io::Result<u64> {
     if pending.as_file().metadata()?.len() != file_bytes {
         return Err(invalid("written companion length differs from the planned extent"));
     }
+    pending_claim
+        .prepare_replace(pending.path())
+        .map_err(io::Error::other)?;
     publish(pending, output)?;
     Ok(file_bytes)
 }

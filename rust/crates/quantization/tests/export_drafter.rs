@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use checkpoint_support::{Spec, World, bf16, safetensors};
 use euhedral_inference_edrl::tiny::TinyArtifact;
-use euhedral_inference_edrl::{WeightFormat, WeightLayout};
+use euhedral_inference_edrl::{ArtifactGuard, WeightFormat, WeightLayout};
 use euhedral_inference_quantization::assemble::{ArtifactFile, AssembleError, Done};
 use euhedral_inference_quantization::mtp::export::{ExportError, Settings, export};
 use euhedral_inference_quantization::mtp::nvfp4;
@@ -310,7 +310,9 @@ fn check(fixture: &Fixture, out: &Path, held: &[(&str, Vec<f32>)]) {
 fn without_parameters_the_checkpoints_mtp_weights_are_written_in_the_converters_order() {
     let fixture = Fixture::new();
     let out = fixture.dir.path().join("out.edrl");
+    fs::write(&out, b"previous output").unwrap();
     fixture.export(None, &out).unwrap();
+    let _held = ArtifactGuard::hold(&out).expect("successful export releases the output claim");
     check(&fixture, &out, &fixture.checkpoint.objects);
     assert_eq!(fixture.left(), ["base.edrl", "model", "out.edrl"]);
     fixture.world.finish();
@@ -384,5 +386,40 @@ fn a_checkpoint_without_the_drafter_is_refused() {
     let out = fixture.dir.path().join("out.edrl");
     assert!(fixture.export(None, &out).is_err());
     assert_eq!(fixture.left(), ["base.edrl", "model"]);
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn exporting_refuses_a_served_output_alias_before_reading_the_source() {
+    use std::os::unix::fs::symlink;
+
+    use euhedral_inference_edrl::GuardError;
+
+    let fixture = Fixture::new();
+    let served = fixture.dir.path().join("served.edrl");
+    let output = fixture.dir.path().join("alias.edrl");
+    fs::write(&served, b"served").unwrap();
+    symlink(&served, &output).unwrap();
+    let mut settings = fixture.settings(None, &output);
+    settings.artifact = fixture.dir.path().join("missing-base.edrl");
+
+    let guard = ArtifactGuard::hold(&served).unwrap();
+    let held = export(&settings, &fixture.world.io, &fixture.world.host, 1024).unwrap_err();
+    assert!(
+        matches!(
+            held,
+            ExportError::Artifact(AssembleError::Guard(GuardError::Held { .. }))
+        ),
+        "{held}"
+    );
+    assert_eq!(fs::read(&served).unwrap(), b"served");
+    assert_eq!(fs::read_link(&output).unwrap(), served);
+    assert!(!fixture.dir.path().join("alias.edrl.mtp-payloads").exists());
+
+    drop(guard);
+    let setup = export(&settings, &fixture.world.io, &fixture.world.host, 1024).unwrap_err();
+    assert!(setup.to_string().contains("missing-base.edrl"), "{setup}");
+    ArtifactGuard::hold(&output).expect("setup failure releases the output claim before returning");
     fixture.world.finish();
 }

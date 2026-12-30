@@ -1005,6 +1005,15 @@ impl Job {
                     part: part.clone(),
                     out: out.clone(),
                 };
+                let Some(claim) = self.end.claim.as_mut() else {
+                    return self.fail_written(
+                        &cleanup,
+                        PackageError::Closed("the output claim was not retained through packaging".into()),
+                    );
+                };
+                if let Err(error) = claim.prepare_replace(&out) {
+                    return self.fail_written(&cleanup, error.into());
+                }
                 let move_failure = |error| PackageError::Io {
                     what: "cannot move the output into place",
                     source: error,

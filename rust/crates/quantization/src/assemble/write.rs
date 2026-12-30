@@ -54,6 +54,21 @@ pub fn write(
     if copy_buffer_bytes == 0 {
         return Err(AssembleError::invalid("the copy buffer must be at least one byte"));
     }
+    let claim = WriteClaim::take(out)?;
+    write_claimed(io, host, view, out, copy_buffer_bytes, claim, done)
+}
+
+/// Writes using the destination claim held through preparation.
+pub(crate) fn write_claimed(
+    io: &Arc<AsyncIo>,
+    host: &Arc<HostRuntime>,
+    view: &View,
+    out: &Path,
+    copy_buffer_bytes: usize,
+    claim: WriteClaim,
+    done: Done<()>,
+) -> Result<(), AssembleError> {
+    claim.revalidate(out)?;
     let named = |source: EdrlError| AssembleError::Artifact {
         path: out.display().to_string(),
         source,
@@ -110,8 +125,6 @@ pub fn write(
         .collect();
     let largest = jobs.iter().map(|job| job.bytes).max().unwrap_or(0);
     let buffer = usize::try_from(largest).map_or(copy_buffer_bytes, |largest| largest.min(copy_buffer_bytes));
-    // Before a file is made: a running engine that holds the output refuses the run.
-    let claim = WriteClaim::take(out)?;
     let mut part: OsString = out.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
@@ -302,14 +315,14 @@ impl Writing {
         let Writing {
             io, part, done, claim, ..
         } = self;
-        drop(claim);
         let pending = Handoff::new();
-        pending.send(error);
+        pending.send((error, claim));
         let (reported, held) = (Arc::clone(&pending), Arc::clone(&done));
         let removed = io.unlink(
             &part,
             Box::new(move |removal| {
-                if let Some(error) = reported.take() {
+                if let Some((error, claim)) = reported.take() {
+                    drop(claim);
                     held(Err(match removal {
                         Ok(()) => error,
                         Err(source) if source.kind() == ErrorKind::NotFound => error,
@@ -322,8 +335,9 @@ impl Writing {
             }),
         );
         if removed.is_err()
-            && let Some(error) = pending.take()
+            && let Some((error, claim)) = pending.take()
         {
+            drop(claim);
             done(Err(CheckpointError::io(
                 format!("{error}; the .part file was not removed"),
                 IoError::other("the I/O engine is closed"),
@@ -467,7 +481,10 @@ impl Writing {
     }
 
     /// Renames the finished `.part` file to its final name.
-    fn rename(self) {
+    fn rename(mut self) {
+        if let Err(error) = self.claim.prepare_replace(&self.target) {
+            return self.fail(error.into());
+        }
         let io = Arc::clone(&self.io);
         let (part, target) = (self.part.clone(), self.target.clone());
         let cell = Handoff::new();

@@ -157,13 +157,12 @@ fn same_file(first: &File, second: &File) -> io::Result<bool> {
 
 /// A writer's exclusive lock on the artifact it is about to replace, held until it is dropped.
 ///
-/// On Windows an exclusive lock would also stop the writer's own other handles on the file (it reads and renames the
-/// target through them), and the engine's guard already stops a write there at its open; so the claim only proves, at
-/// its taking, that no engine holds the file, and holds nothing.
+/// On Windows the engine's guard already stops a replacement through its share mode. The writer checks for the lock
+/// without holding it across its own later opens and rename. It retains a handle to compare the file's identity.
 #[derive(Debug)]
 pub struct WriteClaim {
-    /// The locked file; `None` where there is nothing to hold: the target is not there, or the platform holds nothing.
     _file: Option<File>,
+    missing: bool,
 }
 
 impl WriteClaim {
@@ -175,36 +174,97 @@ impl WriteClaim {
         reason = "no-wait, blocking I/O: one open and one lock before the writer's first frame"
     )]
     pub fn take(target: &Path) -> Result<WriteClaim, GuardError> {
-        // A directory is no artifact and has nothing to lock (Windows refuses to open one without backup semantics):
-        // it is left unclaimed on every platform, and the writer's own open or rename says what is wrong.
+        // A directory cannot be served. The writer's own open or rename determines its error.
         if target.is_dir() {
-            return Ok(WriteClaim { _file: None });
+            return Ok(WriteClaim {
+                _file: None,
+                missing: false,
+            });
         }
         let file = match open_for_claim(target) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(WriteClaim { _file: None }),
-            Err(source) => {
-                return Err(GuardError::Lock {
-                    path: target.to_path_buf(),
-                    source,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(WriteClaim {
+                    _file: None,
+                    missing: true,
                 });
             }
+            Err(source) => return Err(lock_error(target, source)),
         };
-        match file.try_lock() {
-            Ok(()) => Ok(WriteClaim {
-                _file: if cfg!(windows) { None } else { Some(file) },
-            }),
-            Err(TryLockError::WouldBlock) => Err(GuardError::Held {
-                path: target.to_path_buf(),
-            }),
-            Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => {
-                Ok(WriteClaim { _file: None })
-            }
-            Err(TryLockError::Error(source)) => Err(GuardError::Lock {
-                path: target.to_path_buf(),
-                source,
-            }),
+        let locked = lock_for_write(target, &file)?;
+        if cfg!(windows) && locked {
+            file.unlock().map_err(|source| lock_error(target, source))?;
         }
+        Ok(WriteClaim {
+            _file: Some(file),
+            missing: false,
+        })
+    }
+
+    /// Confirms that the path still names the file claimed before preparation, or is still absent.
+    /// Windows also checks the current engine lock before the writer proceeds.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "no-wait, blocking I/O: one destination identity check before writing or publishing"
+    )]
+    pub fn revalidate(&self, target: &Path) -> Result<(), GuardError> {
+        let changed = || {
+            lock_error(
+                target,
+                io::Error::other("the output changed while the writer was preparing it"),
+            )
+        };
+        if target.is_dir() {
+            return if self._file.is_none() && !self.missing {
+                Ok(())
+            } else {
+                Err(changed())
+            };
+        }
+        let current = match open_for_claim(target) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return if self.missing { Ok(()) } else { Err(changed()) };
+            }
+            Err(source) => return Err(lock_error(target, source)),
+        };
+        let Some(held) = &self._file else {
+            return Err(changed());
+        };
+        if !same_file(held, &current).map_err(|source| lock_error(target, source))? {
+            return Err(changed());
+        }
+        if cfg!(windows) {
+            lock_for_write(target, &current)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the claimed destination immediately before replacement. Windows releases the identity handle so
+    /// the platform can replace the destination. Unix retains its exclusive inode lock until publication ends.
+    pub fn prepare_replace(&mut self, target: &Path) -> Result<(), GuardError> {
+        self.revalidate(target)?;
+        #[cfg(windows)]
+        drop(self._file.take());
+        Ok(())
+    }
+}
+
+fn lock_error(target: &Path, source: io::Error) -> GuardError {
+    GuardError::Lock {
+        path: target.to_path_buf(),
+        source,
+    }
+}
+
+fn lock_for_write(target: &Path, file: &File) -> Result<bool, GuardError> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Err(GuardError::Held {
+            path: target.to_path_buf(),
+        }),
+        Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => Ok(false),
+        Err(TryLockError::Error(source)) => Err(lock_error(target, source)),
     }
 }
 
