@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 
 use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_cuda::{DeviceBuffer, PinnedPool, PooledPinned};
+use euhedral_inference_engine::flash::moe::block::{MoeBlock, MoeStaging};
 use euhedral_inference_engine::flash::moe::ops::{
     ExpertGeometry, ExpertItems, expert_combine, expert_down, expert_gate_up, moe_finish, router, swiglu, swiglu_padded,
 };
@@ -409,3 +410,541 @@ fn shared_swiglu_and_finish_match_the_host_reference_with_and_without_routed_pai
         "finish without pairs",
     );
 }
+
+#[test]
+#[ignore = "needs a GPU and the native library"]
+fn a_moe_block_uses_the_layout_of_its_staging() {
+    let _light = common::light();
+    let Some(rig) = rig() else { return };
+    let pool = PinnedPool::new(&rig.library, 1 << 20);
+    let layout = DescriptorLayout::new(8, 2, 4).unwrap();
+    let mismatched = DescriptorLayout::new(8, 4, 2).unwrap();
+    let staging = MoeStaging::new(&pool, layout).unwrap();
+    assert_eq!(layout.max_active(), mismatched.max_active());
+    let error = MoeBlock::new(staging, &mismatched).unwrap_err().to_string();
+    assert!(error.contains(&format!("{layout:?}")));
+    assert!(error.contains(&format!("{mismatched:?}")));
+    let staging = MoeStaging::new(&pool, layout).unwrap();
+    let block = MoeBlock::new(staging, &layout).unwrap();
+    assert_eq!(block.plan().width(), layout.max_active());
+}
+
+mod retirement {
+    use std::ffi::c_void;
+    use std::mem::{forget, transmute};
+    use std::num::NonZeroUsize;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use euhedral_gpu::cuda::CudaQueue;
+    use euhedral_gpu::{Lane, LaneStream};
+    use euhedral_graph::{
+        ControlError, FailureDomain, LaneControl, LaneId, LanePool, Marker, QuantumOutcome, QueueId, RetireSlot, Stage,
+        StageCx, StageError, StageGraph, StageId, Submitted, Timeline,
+    };
+    use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, PinnedBuffer, SubmitMode};
+    use euhedral_inference_edrl::tiny_flash::tiny_config;
+    use euhedral_inference_engine::flash::load::FixedLinear;
+    use euhedral_inference_engine::flash::moe::block::BlockPlan;
+    use euhedral_inference_engine::flash::moe::expert::MoeExpert;
+    use euhedral_inference_engine::flash::moe::host::{MoeHost, MoeWork};
+    use euhedral_inference_engine::flash::moe::layer::{MoeLayer, MoeShape, MoeWeights};
+    use euhedral_inference_engine::flash::moe::ops::ExpertGeometry;
+    use euhedral_inference_engine::flash::moe::routing::{DescriptorLayout, Routing};
+    use euhedral_inference_engine::flash::moe::source::{Arrival, ExpertSource, HeldExpert};
+    use euhedral_inference_engine::flash::plan::{DensePlan, NodeKind};
+    use euhedral_inference_engine::residency::experts::ExpertId;
+    use euhedral_inference_engine::stages::{LaneTable, Launch, StageQuantum, Unmarked, await_failed, run_eager};
+    use euhedral_inference_model::flash::buffers::{FlashRegions, StreamShape, Weight};
+    use euhedral_inference_model::formats::flash_nvfp4::{Nvfp4Device, Nvfp4Weight};
+    use euhedral_inference_runtime::Handoff;
+    use euhedral_memory::cuda::{CuDevicePtr, CuResult, CuStream};
+
+    use crate::common;
+    use crate::linear_gpu::empty;
+    use crate::typed::{self, Typed};
+
+    const HOME: LaneId = LaneId(0);
+    const EXPERT: LaneId = LaneId(1);
+    const RECORD: [u8; 4] = [0xd3, 0x8f, 0x10, 0x59];
+    const FAILED: &str = "expert stopped after the record read";
+    const GUARD: Duration = Duration::from_secs(20);
+
+    type HostAddress = unsafe extern "system" fn(*mut c_void, i32, CuDevicePtr) -> CuResult;
+    type WaitValue = unsafe extern "system" fn(CuStream, CuDevicePtr, u32, u32) -> CuResult;
+
+    struct Gate<'a> {
+        typed: &'a Typed,
+        flag: Arc<PinnedBuffer>,
+        record: Arc<DeviceBuffer>,
+        output: Arc<DeviceBuffer>,
+    }
+
+    impl Gate<'_> {
+        fn hold(&self) {
+            let driver = &self.typed.gpu.device().driver;
+            let address = driver.symbol(c"cuPointerGetAttribute");
+            let wait = driver.symbol(c"cuStreamWaitValue32_v2");
+            assert!(
+                !address.is_null(),
+                "CUDA could not resolve the mapped host address function"
+            );
+            assert!(
+                !wait.is_null(),
+                "CUDA could not resolve the stream memory wait function"
+            );
+            // SAFETY: these exact driver symbols use the CUDA ABI declared by HostAddress and WaitValue.
+            let (address, wait) = unsafe {
+                (
+                    transmute::<*mut c_void, HostAddress>(address),
+                    transmute::<*mut c_void, WaitValue>(wait),
+                )
+            };
+            self.typed
+                .lane(EXPERT.0)
+                .submit(|stream| {
+                    const DEVICE_POINTER: i32 = 3;
+                    let mut device_flag: CuDevicePtr = 0;
+                    // SAFETY: submission has made the context current. The live pinned word stays mapped
+                    // until after the release and drain, including when the test unwinds.
+                    let status = unsafe {
+                        address(
+                            (&mut device_flag as *mut CuDevicePtr).cast(),
+                            DEVICE_POINTER,
+                            self.flag.as_ptr().addr() as CuDevicePtr,
+                        )
+                    };
+                    assert_eq!(status, 0, "CUDA could not resolve the gate word’s device address");
+                    assert_ne!(device_flag, 0, "the gate word has no device address");
+                    let raw = stream.raw_stream().unwrap().as_raw();
+                    // SAFETY: this is the live device alias of the pinned word. GEQ waits until
+                    // the host stores one. No CUDA work or callback has to run to open the gate.
+                    let status = unsafe { wait(raw, device_flag, 1, 0) };
+                    assert_eq!(status, 0, "CUDA refused the expert lane gate");
+                    Ok(())
+                })
+                .expect("the expert gate was submitted");
+        }
+
+        fn open(&self) {
+            self.flag.word(0).store(1, Ordering::Release);
+        }
+    }
+
+    impl Drop for Gate<'_> {
+        fn drop(&mut self) {
+            self.open();
+            if self.typed.library.synchronize().is_err() {
+                // A failed fence cannot establish that the queued accesses stopped.
+                forget(Arc::clone(&self.flag));
+                forget(Arc::clone(&self.record));
+                forget(Arc::clone(&self.output));
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct ObservedHome {
+        lane: Arc<CudaQueue>,
+        awaited: Handoff<Marker>,
+        armed: Handoff<()>,
+    }
+
+    impl Timeline for ObservedHome {
+        fn id(&self) -> QueueId {
+            self.lane.id()
+        }
+
+        fn completed(&self) -> u64 {
+            self.lane.completed()
+        }
+
+        fn issued(&self) -> u64 {
+            self.lane.issued()
+        }
+
+        fn name(&self) -> &str {
+            self.lane.name()
+        }
+
+        fn control(&self) -> Option<&dyn LaneControl> {
+            Some(self)
+        }
+
+        fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
+            self.lane.failure_domain()
+        }
+    }
+
+    impl LaneControl for ObservedHome {
+        fn await_marker(&self, marker: Marker) -> Result<(), ControlError> {
+            LaneControl::await_marker(&*self.lane, marker)?;
+            self.awaited.send(marker);
+            Ok(())
+        }
+
+        fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError> {
+            LaneControl::notify_retired(&*self.lane, slot)?;
+            self.armed.send(());
+            Ok(())
+        }
+
+        fn confirm_retired(&self, status: i32) -> Option<ControlError> {
+            LaneControl::confirm_retired(&*self.lane, status)
+        }
+    }
+
+    struct Lease {
+        record: Arc<DeviceBuffer>,
+        expert: Arc<CudaQueue>,
+        submitted: Arc<AtomicU64>,
+        dropped: Arc<Handoff<(u64, u64)>>,
+    }
+
+    impl HeldExpert for Lease {
+        fn device_address(&self) -> u64 {
+            self.record.ptr().get()
+        }
+
+        fn ready(&self) -> Option<Marker> {
+            None
+        }
+
+        fn fence_after(&mut self, _: Marker) {
+            panic!("the failed expert must return its lease at retirement");
+        }
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.dropped
+                .send((self.submitted.load(Ordering::Acquire), self.expert.completed()));
+        }
+    }
+
+    struct UnusedSource;
+
+    impl ExpertSource for UnusedSource {
+        fn fetch(&self, _: ExpertId, _: bool, _: Arc<AtomicBool>, _: Arrival) -> Result<(), String> {
+            Err("the test already holds the slot".to_owned())
+        }
+    }
+
+    fn layer(library: &Arc<CudaLibrary>, layout: DescriptorLayout) -> (DeviceBuffer, DeviceBuffer, Arc<MoeLayer>) {
+        let geometry = ExpertGeometry::new(128, 128, 0, 4096).unwrap();
+        let shape = MoeShape::new(layout, geometry, 192).unwrap();
+        let device = Nvfp4Device::with_native_route(false, 8);
+        let stream = StreamShape::new(128, 2).unwrap();
+        let spare = empty(library, 4096);
+        let weight = || Weight {
+            address: spare.ptr(),
+            bytes: 4096,
+        };
+        let nvfp4 = || {
+            FixedLinear::Nvfp4(Nvfp4Weight {
+                weight: weight(),
+                sd4: false,
+            })
+        };
+        let weights = MoeWeights {
+            router: weight(),
+            shared_gate: nvfp4(),
+            shared_up: nvfp4(),
+            shared_down: nvfp4(),
+            shared_down_padded: None,
+            shared_expert_gate: weight(),
+        };
+        let sizes = MoeLayer::scratch_sizes(&shape, &weights, &device);
+        let rows = layout.max_rows();
+        let regions = empty(library, FlashRegions::bytes(rows, stream, sizes) as usize);
+        let flash = FlashRegions::over(regions.ptr(), rows, stream, sizes).unwrap();
+        let layer = MoeLayer::new(0, 0, shape, weights, flash, device, Arc::new(UnusedSource)).unwrap();
+        // Hold the layer's weights and scratch through graph shutdown.
+        (spare, regions, Arc::new(layer))
+    }
+
+    struct Quantum {
+        lanes: LaneTable,
+        plan: Arc<BlockPlan>,
+        failed: Unmarked,
+        cancel: Arc<AtomicBool>,
+        record: DevicePtr,
+        slot: [AtomicU32; 2],
+        output: Arc<DeviceBuffer>,
+        submitted: Arc<AtomicU64>,
+        abandoned: Arc<Handoff<(u64, Option<u64>)>>,
+        await_expert: bool,
+    }
+
+    impl StageQuantum for Quantum {
+        fn lanes(&self) -> &LaneTable {
+            &self.lanes
+        }
+
+        fn submit_mode(&self) -> SubmitMode {
+            SubmitMode {
+                pdl: false,
+                row_exact: false,
+                prompt: false,
+            }
+        }
+
+        fn failed_markers(&self) -> &Unmarked {
+            &self.failed
+        }
+
+        fn check_prepared(&self) -> Result<(), StageError> {
+            Ok(())
+        }
+    }
+
+    struct ReadRecord<'a>(&'a [Marker]);
+
+    impl Launch<Quantum> for ReadRecord<'_> {
+        fn waits(&self, _: &Quantum) -> Vec<Marker> {
+            self.0.to_vec()
+        }
+
+        fn launch(&self, quantum: &Quantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+            kernels
+                .copy_device_to_device(quantum.output.ptr(), quantum.record, RECORD.len() as u64)
+                .map_err(|error| StageError::Fatal(error.to_string()))?;
+            Err(StageError::Fatal(FAILED.to_owned()))
+        }
+    }
+
+    impl MoeHost for Quantum {
+        fn verifies(&self) -> bool {
+            false
+        }
+
+        fn block_plan(&self) -> Result<&Arc<BlockPlan>, StageError> {
+            Ok(&self.plan)
+        }
+
+        fn cancel_flag(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.cancel)
+        }
+
+        fn rows(&self) -> usize {
+            1
+        }
+
+        fn check_staging(&self, _: &DescriptorLayout) -> Result<(), StageError> {
+            Ok(())
+        }
+
+        fn take_routing(&self) -> Result<Box<Routing>, StageError> {
+            unreachable!("the test publishes routing before it starts the graph")
+        }
+
+        fn give_back(&self, _: Box<Routing>) {
+            unreachable!("the test publishes routing before it starts the graph");
+        }
+
+        fn router_pick(&self, _: usize) -> (i32, u16) {
+            unreachable!("the test publishes routing before it starts the graph")
+        }
+
+        fn put_word(&self, word: usize, value: u32) {
+            self.slot[word].store(value, Ordering::Relaxed);
+        }
+
+        fn await_unmarked(&self, home: &dyn Timeline) {
+            assert_eq!(home.id(), self.lanes.get(HOME).unwrap().id());
+            let marker = self.failed.latest(EXPERT).expect("the failed expert left no marker");
+            self.submitted.store(marker, Ordering::Release);
+            if self.await_expert {
+                await_failed(self, Some(home));
+            }
+            self.abandoned.send((marker, self.failed.latest(EXPERT)));
+        }
+
+        fn queue(
+            &self,
+            cx: &StageCx<'_>,
+            _: &MoeLayer,
+            waits: &[Marker],
+            work: MoeWork,
+        ) -> Result<Submitted, StageError> {
+            assert!(matches!(work, MoeWork::Expert { index: 0, .. }));
+            assert_eq!(cx.lane, Some(EXPERT));
+            let [lo, hi] = self.slot.each_ref().map(|word| u64::from(word.load(Ordering::Relaxed)));
+            assert_eq!(lo | (hi << 32), self.record.get());
+            run_eager(&ReadRecord(waits), self, cx)
+        }
+    }
+
+    struct Pass;
+
+    impl Stage<Quantum> for Pass {
+        fn run(&self, _: &Quantum, _: &StageCx<'_>) -> Result<Submitted, StageError> {
+            Ok(Submitted::done())
+        }
+    }
+
+    fn retiring_expert_keeps_its_slot_until_the_reader_stops(typed: &Typed, await_expert: bool) {
+        let host = typed::host();
+        let layout = DescriptorLayout::new(3, 2, 1).unwrap();
+        let (_weights, _regions, layer) = layer(&typed.library, layout);
+        let record = Arc::new(empty(&typed.library, RECORD.len()));
+        let output = Arc::new(empty(&typed.library, RECORD.len()));
+        typed::upload_to(&typed.table, typed.lane(HOME.0), &record, 0, &RECORD);
+        typed::upload_to(&typed.table, typed.lane(HOME.0), &output, 0, &[0xa1; RECORD.len()]);
+
+        let plan = Arc::new(BlockPlan::new(layout.max_active()));
+        let mut routing = Routing::new(layout);
+        routing.plan(1, |pair| pair as i32, |_| 0x3f80).unwrap();
+        plan.publish(&routing).unwrap();
+        let submitted = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(Handoff::empty());
+        let expert = typed.lane(EXPERT.0);
+        plan.hold(
+            0,
+            Box::new(Lease {
+                record: Arc::clone(&record),
+                expert: Arc::clone(expert),
+                submitted: Arc::clone(&submitted),
+                dropped: Arc::clone(&dropped),
+            }),
+        );
+        let retired = Arc::new(Handoff::empty());
+        let abandoned = Arc::new(Handoff::empty());
+        let graph_plan = DensePlan::with_moe(&tiny_config(), 2).unwrap();
+        let target = NodeKind::MoeExpert(0, 0);
+        let stage_id = StageId(graph_plan.index_of(target).unwrap());
+        let stages = graph_plan
+            .nodes()
+            .iter()
+            .map(|node| -> Arc<dyn Stage<Quantum>> {
+                if node.kind == target {
+                    Arc::new(MoeExpert::new(Arc::clone(&layer), 0))
+                } else {
+                    Arc::new(Pass)
+                }
+            })
+            .collect();
+        let home = Arc::new(ObservedHome {
+            lane: Arc::clone(typed.lane(HOME.0)),
+            awaited: Handoff::empty(),
+            armed: Handoff::empty(),
+        });
+        let mut runtime = typed.runtime();
+        runtime.lanes = Arc::new(LanePool::new(vec![home.clone(), expert.clone()]).unwrap());
+        let graph = StageGraph::new(
+            graph_plan.spec_on(HOME, &[EXPERT]).unwrap(),
+            stages,
+            runtime,
+            host.lattice(),
+            NonZeroUsize::MIN,
+            {
+                let retired = Arc::clone(&retired);
+                let dropped = Arc::clone(&dropped);
+                move |_, outcome| retired.send((outcome, dropped.is_set()))
+            },
+        )
+        .unwrap();
+        let gate = Gate {
+            typed,
+            flag: Arc::new(PinnedBuffer::alloc(&typed.library, size_of::<u32>()).unwrap()),
+            record: Arc::clone(&record),
+            output: Arc::clone(&output),
+        };
+        gate.flag.word(0).store(0, Ordering::Relaxed);
+        gate.hold();
+        assert!(
+            graph
+                .start(
+                    Quantum {
+                        lanes: typed.table.clone(),
+                        plan: Arc::clone(&plan),
+                        failed: Unmarked::new(2),
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        record: record.ptr(),
+                        slot: [AtomicU32::new(0), AtomicU32::new(0)],
+                        output: Arc::clone(&output),
+                        submitted,
+                        abandoned: Arc::clone(&abandoned),
+                        await_expert,
+                    },
+                    [],
+                    Some(0)
+                )
+                .is_ok()
+        );
+        let (marker, kept) = abandoned.wait(GUARD).expect("the failed expert was never abandoned");
+        assert!(expert.completed() < marker, "the expert's record read escaped its gate");
+        assert_eq!(kept, (!await_expert).then_some(marker));
+
+        // Without the handoff, retirement can release the slot while the reader is still behind the gate.
+        // Keep both buffers in this scope until the negative control has drained.
+        let drained = Arc::new(Handoff::empty());
+        let notify = Arc::clone(&drained);
+        assert!(graph.on_complete(Box::new(move || notify.send(()))).is_ok());
+        graph.complete_gracefully();
+        home.armed.wait(GUARD).expect("home never armed quantum retirement");
+        let expected = Marker::new(expert.id(), EXPERT, marker);
+        if await_expert {
+            assert_eq!(
+                home.awaited.take(),
+                Some(expected),
+                "home discarded the failed expert marker"
+            );
+            assert!(
+                !dropped.is_set() && !drained.is_set(),
+                "the graph returned the slot or drained while the expert lane was gated"
+            );
+            gate.open();
+        } else {
+            assert!(
+                !home.awaited.is_set(),
+                "the control unexpectedly joined the expert lane"
+            );
+        }
+        let (outcome, released_at_retirement) = retired.wait(GUARD).expect("the failed quantum never retired");
+        assert!(
+            released_at_retirement,
+            "the lease was still held in the retirement callback"
+        );
+        let (read_marker, completed) = dropped.wait(GUARD).expect("retirement never returned the slot lease");
+        assert_eq!(read_marker, marker);
+        assert_eq!(
+            completed >= marker,
+            await_expert,
+            "lease release relative to the actual queued reader"
+        );
+        assert_eq!(
+            outcome,
+            QuantumOutcome::Failed {
+                stage: stage_id,
+                error: StageError::Fatal(FAILED.to_owned())
+            },
+        );
+        drained
+            .wait(GUARD)
+            .expect("graceful close never drained the failed expert graph");
+        // Opening the gate on drop lets the negative control's queued read complete.
+        drop(gate);
+        assert_eq!(typed.download(output.ptr(), RECORD.len()), RECORD);
+        host.close();
+        drop(plan);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU and the native library"]
+    fn a_failed_expert_on_another_lane_returns_its_slot_after_its_reader_stops() {
+        let _light = common::light();
+        let Some(path) = test_support::require_property("euhedral.cuda.library") else {
+            return;
+        };
+        let library = CudaLibrary::load(&PathBuf::from(path)).unwrap();
+        let typed = Typed::plain(&library, 2, 16);
+        retiring_expert_keeps_its_slot_until_the_reader_stops(&typed, true);
+        retiring_expert_keeps_its_slot_until_the_reader_stops(&typed, false);
+    }
+}
+
+#[path = "../../unit/flash/step_moe_ownership.rs"]
+mod step_moe_ownership;

@@ -11,7 +11,7 @@
 //! copies from and to the staging memory have retired.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use euhedral_graph::StageError;
 use euhedral_inference_cuda::{CudaError, PinnedBuffer, PinnedPool, PooledPinned};
@@ -25,6 +25,7 @@ use euhedral_inference_runtime::Handoff;
 /// The experts of one planned block and the leases of those that arrived.
 #[derive(Debug)]
 pub struct BlockPlan {
+    live_quantum: AtomicBool,
     rows: AtomicU32,
     pairs: AtomicU32,
     active: AtomicU32,
@@ -33,8 +34,8 @@ pub struct BlockPlan {
     item_starts: Box<[AtomicU32]>,
     pair_starts: Box<[AtomicU32]>,
     held: Box<[Handoff<Box<dyn HeldExpert>>]>,
-    /// The leases of submissions that failed after queueing work: only retirement, when the device has stopped,
-    /// empties them.
+    /// Leases of submissions that may have queued work. Release requires the retirement of their readers, either
+    /// before publishing the next layer or when the quantum retires.
     queued: Box<[Handoff<Box<dyn HeldExpert>>]>,
 }
 
@@ -43,6 +44,7 @@ impl BlockPlan {
     pub fn new(max_active: u32) -> Self {
         let width = max_active as usize;
         Self {
+            live_quantum: AtomicBool::new(false),
             rows: AtomicU32::new(0),
             pairs: AtomicU32::new(0),
             active: AtomicU32::new(0),
@@ -55,14 +57,24 @@ impl BlockPlan {
         }
     }
 
+    pub(in crate::flash) fn claim_quantum(&self) -> bool {
+        self.live_quantum
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    pub(in crate::flash) fn release_quantum(&self) {
+        self.live_quantum.store(false, Ordering::Release);
+    }
+
     /// The most experts the plan holds.
     pub fn width(&self) -> u32 {
         self.experts.len() as u32
     }
 
-    /// Publishes the grouping of a block, and gives back the leases a block before it left behind. A block of no rows
-    /// is published by [`BlockPlan::publish_none`]. A routing that names more experts than the plan holds is refused, and
-    /// the plan then names none.
+    /// Publishes the grouping of a block and returns the previous block's leases after its readers retire.
+    /// [`BlockPlan::publish_none`] publishes a block of no rows. A routing that names more experts than this plan holds
+    /// is refused and clears the plan.
     pub fn publish(&self, routing: &Routing) -> Result<(), FlashError> {
         self.release_all();
         self.grouped.store(0, Ordering::Relaxed);
@@ -126,24 +138,22 @@ impl BlockPlan {
 
     /// The first work item of the `index`-th active expert and how many it has.
     pub fn items(&self, index: u32) -> Option<(u32, u32)> {
-        (index < self.active()).then(|| {
-            let first = self.item_starts[index as usize].load(Ordering::Relaxed);
-            (
-                first,
-                self.item_starts[index as usize + 1]
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(first),
-            )
-        })
+        if index >= self.active() {
+            return None;
+        }
+        let first = self.item_starts[index as usize].load(Ordering::Relaxed);
+        let end = self.item_starts[index as usize + 1].load(Ordering::Relaxed);
+        end.checked_sub(first).map(|count| (first, count))
     }
 
     /// The first pair and row count owned by an active expert.
     pub fn expert_pairs(&self, index: u32) -> Option<(u32, u32)> {
-        (index < self.active()).then(|| {
-            let begin = self.pair_starts[index as usize].load(Ordering::Relaxed);
-            let end = self.pair_starts[index as usize + 1].load(Ordering::Relaxed);
-            (begin, end - begin)
-        })
+        if index >= self.active() {
+            return None;
+        }
+        let first = self.pair_starts[index as usize].load(Ordering::Relaxed);
+        let end = self.pair_starts[index as usize + 1].load(Ordering::Relaxed);
+        end.checked_sub(first).map(|count| (first, count))
     }
 
     /// Stores the lease of the `index`-th active expert for its expert stage. A lease that cannot be stored (no such
@@ -198,7 +208,7 @@ impl BlockPlan {
             .any(|slots| slots.get(index as usize).is_some_and(Handoff::is_set))
     }
 
-    /// Drops every lease still held.
+    /// Drops every lease still held. The caller must cover their last queued readers before using this operation.
     pub fn release_all(&self) {
         self.held.iter().chain(&self.queued).for_each(|slot| drop(slot.take()));
     }
@@ -280,7 +290,8 @@ impl MoeStaging {
     }
 }
 
-/// What a quantum carries for its layers' MoE blocks.
+/// The state for one live quantum's MoE layers. The step claims it on submission and releases it when the quantum
+/// retires.
 #[derive(Debug)]
 pub struct MoeBlock {
     plan: Arc<BlockPlan>,
@@ -288,13 +299,19 @@ pub struct MoeBlock {
 }
 
 impl MoeBlock {
-    /// The block state of `staging`, whose plan holds up to `layout.max_active()` experts.
+    /// Builds a block with the capacity of `staging`. The caller's layout must match the staging layout.
     pub fn new(staging: MoeStaging, layout: &DescriptorLayout) -> Result<Self, FlashError> {
-        if layout.max_active() == 0 {
-            return Err(FlashError::refused("moe block", "a layout of no experts".to_owned()));
+        if staging.layout() != layout {
+            return Err(FlashError::refused(
+                "moe block",
+                format!(
+                    "the caller requested {layout:?}, but the staging has {:?}",
+                    staging.layout()
+                ),
+            ));
         }
         Ok(Self {
-            plan: Arc::new(BlockPlan::new(layout.max_active())),
+            plan: Arc::new(BlockPlan::new(staging.layout().max_active())),
             staging,
         })
     }
