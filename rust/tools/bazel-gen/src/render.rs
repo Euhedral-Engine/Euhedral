@@ -132,6 +132,7 @@ const RUST_DATA: &[(&str, &str)] = &[
 ];
 
 /// A BUILD attribute value.
+#[derive(Clone)]
 enum Value {
     Text(String),
     List(Vec<String>),
@@ -144,6 +145,7 @@ fn quote(text: &str) -> String {
     format!("\"{text}\"")
 }
 
+#[derive(Clone)]
 struct Rule {
     kind: &'static str,
     attrs: BTreeMap<&'static str, Value>,
@@ -556,11 +558,28 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         }
     };
     let normal: Vec<&Dep> = package.deps.iter().filter(|dep| !dep.dev).collect();
-    let dev: Vec<&Dep> = package.deps.iter().filter(|dep| dep.dev).collect();
-    let all: Vec<&Dep> = package.deps.iter().collect();
+    // The server and its tests must agree on the identity of the engine types they exchange.
+    let engine = package.name == "euhedral-inference-engine";
+    let api = package.name == "euhedral-inference-api-server";
+    let mut test_deps = package.deps.clone();
+    if api {
+        for dep in &mut test_deps {
+            if dep.label == "//rust/crates/engine:euhedral_inference_engine" {
+                dep.label.push_str("_oracles");
+            }
+        }
+    }
+    let dev: Vec<&Dep> = test_deps.iter().filter(|dep| dep.dev).collect();
+    let all: Vec<&Dep> = test_deps.iter().collect();
     let lib_label = package.lib.as_ref().map(|_| format!(":{}", package.lib_name()));
 
     let lib_dep = lib_label.as_deref();
+    let test_name = if engine || api {
+        format!("{}_oracles", package.lib_name())
+    } else {
+        package.lib_name()
+    };
+    let test_label = format!(":{test_name}");
 
     let mut rules: Vec<(Option<String>, Rule)> = Vec::new();
     let common = |rule: &mut Rule| {
@@ -637,13 +656,39 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
         if let Some(found) = deps(None, &normal) {
             rule.set("deps", found);
         }
-        rules.push((Some("The library.".to_owned()), rule));
+        if engine || api {
+            claim(&test_name)?;
+            let mut oracles = rule.clone();
+            oracles
+                .text("name", &test_name)
+                .set("testonly", Value::Raw("True".to_owned()));
+            if engine {
+                rule.attrs.remove("crate_features");
+                let features = package
+                    .features
+                    .iter()
+                    .filter(|feature| *feature != "test-oracles")
+                    .cloned();
+                rule.list("crate_features", features.collect());
+            } else {
+                let regular: Vec<&Dep> = test_deps.iter().filter(|dep| !dep.dev).collect();
+                if let Some(found) = deps(None, &regular) {
+                    oracles.set("deps", found);
+                }
+            }
+            rules.push((Some("The library.".to_owned()), rule));
+            rules.push((
+                Some("The test library with engine fault injection and probes.".to_owned()),
+                oracles,
+            ));
+        } else {
+            rules.push((Some("The library.".to_owned()), rule));
+        }
 
         claim("unit_test")?;
         let mut rule = Rule::new("rust_test", "unit_test");
         common(&mut rule);
-        rule.text("crate", &format!(":{}", package.lib_name()))
-            .set("compile_data", unit_test_files());
+        rule.text("crate", &test_label).set("compile_data", unit_test_files());
         if reads_tokenizer_files(&package.name, "unit_test") {
             rule.list("data", tokenizer_labels()).set("env", tokenizer_env());
         }
@@ -657,7 +702,7 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
 
         claim("doc_test")?;
         let mut rule = Rule::new("rust_doc_test", "doc_test");
-        rule.text("crate", &format!(":{}", package.lib_name()));
+        rule.text("crate", &test_label);
         if let Some(found) = deps(None, &dev) {
             rule.set("deps", found);
         }
@@ -812,7 +857,7 @@ fn package_file(workspace: &Workspace, package: &Package, layout_data: &[String]
             format!(" + {}", labels_at(&data, 0))
         };
         rule.set("data", Value::Raw(format!("{data_files_text}{labels}")));
-        if let Some(found) = deps(lib_dep, &all) {
+        if let Some(found) = deps(lib_dep.map(|_| test_label.as_str()), &all) {
             rule.set("deps", found);
         }
         rules.push((None, rule));

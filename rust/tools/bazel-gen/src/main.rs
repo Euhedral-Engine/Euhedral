@@ -5,8 +5,8 @@
 //! cargo run -p bazel-gen -- -mode=diff   write nothing; fail and name the stale files
 //! ```
 //!
-//! One feature world: every member carries the features `cargo test --workspace` gives it (its defaults, the features
-//! its dependents and its own dev-dependencies ask for, and what those enable). Targets come from the metadata, never
+//! Members carry the features `cargo test --workspace` gives them, except that only test targets can link the engine
+//! with its fault injection and probes. Targets come from the metadata, never
 //! from guesses: a library, its unit tests and doctests, each integration test, each binary and its unit tests.
 //! Anything the generator does not model stops it with a message.
 

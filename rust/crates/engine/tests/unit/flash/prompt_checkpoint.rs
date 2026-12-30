@@ -204,3 +204,33 @@ fn a_prompt_with_an_earlier_first_chunk_prefills_from_zero() {
     assert_eq!(first.tokens.len(), 7680);
     assert!(first.fresh);
 }
+
+#[test]
+fn a_matching_checkpoint_skips_only_an_unscored_first_chunk() {
+    for rows in [2048, 4096, 7936] {
+        for suffix in [0, 17] {
+            let mut rig = rig(rows, 8192);
+            let scope = Arc::new(());
+            let mut key = Key::new(vec![1; rows as usize].into());
+            key.publish(&scope);
+            {
+                let mut device = rig.device.lock().unwrap();
+                device.checkpoint_rows = Some(rows as usize);
+                device.checkpoint = Some(key);
+            }
+            let prompt = request(&rig, &vec![1; rows as usize + suffix], 1, &[]);
+            rig.owner
+                .begin_scoped(prompt, CancelHandle::default(), Some(scope))
+                .unwrap();
+            if suffix > 0 {
+                let id = pending(&rig);
+                assert!(rig.begun().is_empty());
+                retire_copy(&mut rig, copy_event(id, true));
+            }
+            let scored = rig.begun().pop().unwrap();
+            assert_ne!(scored.score, Score::None);
+            assert_eq!(scored.fresh, suffix == 0);
+            assert_eq!(scored.tokens.len(), if suffix == 0 { rows as usize } else { suffix });
+        }
+    }
+}

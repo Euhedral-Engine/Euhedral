@@ -76,21 +76,7 @@ impl ArtifactGuard {
             const FILE_SHARE_READ: u32 = 0x1;
             options.share_mode(FILE_SHARE_READ);
         }
-        let file = options.open(path).map_err(|source| {
-            #[cfg(windows)]
-            {
-                const ERROR_SHARING_VIOLATION: i32 = 32;
-                if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
-                    return GuardError::Held {
-                        path: path.to_path_buf(),
-                    };
-                }
-            }
-            GuardError::Open {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
+        let file = options.open(path).map_err(|source| open_error(path, source))?;
         Self::lock_opened(path, file)
     }
 
@@ -200,12 +186,9 @@ impl WriteClaim {
                     missing: true,
                 });
             }
-            Err(source) => return Err(lock_error(target, source)),
+            Err(source) => return Err(open_error(target, source)),
         };
-        let locked = lock_for_write(target, &file)?;
-        if cfg!(windows) && locked {
-            file.unlock().map_err(|source| lock_error(target, source))?;
-        }
+        lock_for_write(target, &file)?;
         Ok(WriteClaim {
             _file: Some(file),
             missing: false,
@@ -277,7 +260,7 @@ impl WriteClaim {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return if self.missing { Ok(()) } else { Err(changed()) };
             }
-            Err(source) => return Err(lock_error(target, source)),
+            Err(source) => return Err(open_error(target, source)),
         };
         self.admit(target, &current)?;
         if cfg!(windows) {
@@ -307,6 +290,22 @@ fn regular_temporary(path: &Path) -> Result<(), GuardError> {
     Ok(())
 }
 
+fn open_error(path: &Path, source: io::Error) -> GuardError {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            return GuardError::Held {
+                path: path.to_path_buf(),
+            };
+        }
+    }
+    GuardError::Open {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
 fn lock_error(target: &Path, source: io::Error) -> GuardError {
     GuardError::Lock {
         path: target.to_path_buf(),
@@ -314,13 +313,17 @@ fn lock_error(target: &Path, source: io::Error) -> GuardError {
     }
 }
 
-fn lock_for_write(target: &Path, file: &File) -> Result<bool, GuardError> {
+fn lock_for_write(target: &Path, file: &File) -> Result<(), GuardError> {
     match file.try_lock() {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            #[cfg(windows)]
+            file.unlock().map_err(|source| lock_error(target, source))?;
+            Ok(())
+        }
         Err(TryLockError::WouldBlock) => Err(GuardError::Held {
             path: target.to_path_buf(),
         }),
-        Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => Ok(false),
+        Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
         Err(TryLockError::Error(source)) => Err(lock_error(target, source)),
     }
 }

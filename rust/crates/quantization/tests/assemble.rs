@@ -626,7 +626,7 @@ fn an_output_name_that_cannot_be_opened_is_refused_before_any_file_is_made() {
     let out = fixture.dir.path().join("loop.edrl");
     symlink(&out, &out).unwrap();
     let error = fixture.write(&composite, &out, 1 << 20).unwrap_err().to_string();
-    assert!(error.contains("cannot lock") && error.contains("loop.edrl"), "{error}");
+    assert!(error.contains("cannot open") && error.contains("loop.edrl"), "{error}");
     assert!(!fixture.dir.path().join("loop.edrl.part").exists());
     assert_eq!(fs::read_link(&out).unwrap(), out);
     fixture.world.finish();
