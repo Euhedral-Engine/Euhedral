@@ -243,6 +243,7 @@ pub struct FlashOwner<S: Stepper> {
     stepper: S,
     inbox: Consumer<Message, Single>,
     retirements: Option<Consumer<TaggedRetirement, Single>>,
+    turn_retirement: Option<(Option<u64>, Retired)>,
     limits: Limits,
     run: Option<Run>,
     finished: VecDeque<Finished>,
@@ -260,6 +261,7 @@ impl<S: Stepper> FlashOwner<S> {
             stepper,
             inbox,
             retirements: None,
+            turn_retirement: None,
             limits,
             run: None,
             finished: VecDeque::new(),
@@ -564,11 +566,21 @@ impl<S: Stepper> Turn for FlashOwner<S> {
     type Message = Message;
     type Finished = Finished;
 
+    fn capture_turn_inputs(&mut self) {
+        // Queue order is observed before shutdown operations drain. A later arrival belongs to the next turn.
+        self.turn_retirement = if let Some(Message::Retired(retired)) = self.inbox.poll() {
+            Some((None, retired))
+        } else {
+            self.retirements
+                .as_mut()
+                .and_then(|inbox| inbox.poll())
+                .map(|TaggedRetirement(id, retired)| (Some(id), retired))
+        };
+    }
+
     fn turn(&mut self) {
-        if let Some(Message::Retired(retired)) = self.inbox.poll() {
-            self.retired(None, retired);
-        } else if let Some(TaggedRetirement(id, retired)) = self.retirements.as_mut().and_then(|inbox| inbox.poll()) {
-            self.retired(Some(id), retired);
+        if let Some((id, retired)) = self.turn_retirement.take() {
+            self.retired(id, retired);
         }
         // A cancel is seen at a quantum boundary: one in flight retires first.
         self.advance();

@@ -78,6 +78,9 @@ pub(crate) trait Turn: Send + 'static {
     /// What a turn that ended the owner's work leaves to be told once the claim is released.
     type Finished;
 
+    /// Captures the inputs eligible before queued operations are applied.
+    fn capture_turn_inputs(&mut self) {}
+
     /// Takes in what arrived and does what follows from it.
     fn turn(&mut self);
 
@@ -236,6 +239,8 @@ pub(crate) struct Mailbox<O: Turn> {
     /// the claim.
     #[cfg(test)]
     closed_gap: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    before_turn_gap: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl<O: Turn> fmt::Debug for Mailbox<O> {
@@ -264,6 +269,8 @@ impl<O: Turn> Mailbox<O> {
             looked: OnceLock::new(),
             #[cfg(test)]
             closed_gap: OnceLock::new(),
+            #[cfg(test)]
+            before_turn_gap: OnceLock::new(),
         }
     }
 
@@ -348,7 +355,14 @@ impl<O: Turn> Mailbox<O> {
             let mut before = Vec::new();
             let turned = catch_unwind(AssertUnwindSafe(|| {
                 if O::OPERATIONS_BEFORE_TURN {
+                    if let Some(owner) = state.owner.as_mut() {
+                        owner.capture_turn_inputs();
+                    }
                     Self::run_operations(state, &mut before);
+                    #[cfg(test)]
+                    if let Some(gap) = self.before_turn_gap.get() {
+                        gap();
+                    }
                 }
                 let Some(owner) = state.owner.as_mut() else {
                     return Vec::new();
@@ -693,6 +707,11 @@ impl<O: Turn> Mailbox<O> {
             resume_unwind(payload);
         }
         owner
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_before_turn_gap(&self, gap: impl Fn() + Send + Sync + 'static) {
+        assert!(self.before_turn_gap.set(Box::new(gap)).is_ok(), "one hook");
     }
 
     /// Test hook: `gap` runs in a drive that found the owner closed, between draining the operations and releasing.

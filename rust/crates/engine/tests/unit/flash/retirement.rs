@@ -231,3 +231,62 @@ fn a_stop_posted_during_token_delivery_precedes_the_next_tagged_retirement() {
     assert_eq!(device.lock().unwrap().committed, [vec![12]]);
     assert!(idle.take().unwrap().take().is_some());
 }
+
+#[test]
+fn a_retirement_posted_after_the_turn_snapshot_observes_the_preceding_stop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use crate::generation::Mailbox;
+
+    for stopped in [true, false] {
+        let mut rig = rig(8, 64);
+        rig.select(7);
+        rig.start(request(&rig, &[1], 1, &[7]));
+        let id = rig.submitted()[0];
+        let mailbox = Arc::new(Mailbox::new(rig.owner, rig.producer, Box::new(|_| true)));
+        let target = Arc::downgrade(&mailbox);
+        let once = AtomicBool::new(false);
+        let idle = Handoff::new();
+        let report = Arc::clone(&idle);
+        mailbox.on_before_turn_gap(move || {
+            if once.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let target = target.upgrade().unwrap();
+            let inbox = rig.retirements.clone();
+            let report = Arc::clone(&report);
+            thread::spawn(move || {
+                if stopped {
+                    report.send(target.stopping().unwrap());
+                }
+                assert!(
+                    inbox
+                        .offer(TaggedRetirement(
+                            id,
+                            Retired {
+                                at: Instant::now(),
+                                result: Ok(Box::new([31])),
+                            }
+                        ))
+                        .is_ok()
+                );
+                target.notify_posted_from_frame();
+            })
+            .join()
+            .unwrap();
+        });
+
+        mailbox.drive();
+
+        let log = rig.log.lock().unwrap();
+        if stopped {
+            assert_eq!(*log, ["finished Cancelled 0"]);
+            assert!(idle.take().unwrap().take().is_some());
+            assert!(rig.device.lock().unwrap().committed.is_empty());
+        } else {
+            assert_eq!(log.last().unwrap(), "finished Stop 1");
+            assert_eq!(rig.device.lock().unwrap().committed, [vec![31]]);
+        }
+    }
+}
