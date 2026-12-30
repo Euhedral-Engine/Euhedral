@@ -176,3 +176,25 @@ fn a_held_file_refuses_a_delete_a_rename_and_a_write() {
     assert!(OpenOptions::new().write(true).open(&path).is_err(), "write");
     assert_eq!(fs::read(&path).unwrap(), b"bytes", "reads stay open");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_writer_can_revalidate_an_alias_of_the_claimed_inode_but_not_a_replacement() {
+    let (directory, path) = artifact();
+    let alias = directory.path().join("alias.edrl");
+    fs::hard_link(&path, &alias).unwrap();
+    let claim = WriteClaim::take(&path).unwrap();
+    claim.revalidate(&alias).unwrap();
+
+    let replacement = directory.path().join("replacement.edrl");
+    fs::write(&replacement, b"bytes").unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert!(
+        claim
+            .revalidate(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("output changed")
+    );
+    claim.revalidate(&alias).unwrap();
+}

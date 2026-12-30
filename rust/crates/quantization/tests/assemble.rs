@@ -682,3 +682,84 @@ fn assembling_refuses_a_served_output_alias_before_reading_the_allocation() {
     ArtifactGuard::hold(&out).expect("setup failure releases the output claim before reporting");
     fixture.world.finish();
 }
+
+#[cfg(unix)]
+#[test]
+fn assembly_leaves_a_served_file_installed_during_preparation_intact() {
+    let fixture = Fixture::new();
+    let allocation = fixture.dir.path().join("allocation.json");
+    fs::write(&allocation, b"{\"objects\":{}}").unwrap();
+    let sources = fixture.two();
+
+    for previous in [false, true] {
+        let out = fixture.dir.path().join(format!("target-{previous}.edrl"));
+        if previous {
+            fs::write(&out, b"original").unwrap();
+        }
+        let driven = World::driven();
+        let outcome = Handoff::new();
+        let reporter = Arc::clone(&outcome);
+        let request = Request {
+            allocation: allocation.clone(),
+            sources: sources.clone(),
+            base: BASE,
+            out: out.clone(),
+            draft_depth: None,
+            copy_buffer_mib: None,
+        };
+        run(
+            &driven.io,
+            &driven.host,
+            request,
+            100,
+            Arc::new(move |result| reporter.send(result)),
+        )
+        .unwrap();
+
+        let replacement = fixture.dir.path().join("replacement.edrl");
+        fs::write(&replacement, b"new served file").unwrap();
+        let served = ArtifactGuard::hold(&replacement).unwrap();
+        fs::rename(replacement, &out).unwrap();
+        let refusal = driven.drive_until(&outcome).unwrap_err();
+        assert!(refusal.to_string().contains("output changed"), "{refusal}");
+        assert_eq!(fs::read(&out).unwrap(), b"new served file");
+        served.admit(&fs::File::open(&out).unwrap()).unwrap();
+        assert!(!fixture.dir.path().join(format!("target-{previous}.edrl.part")).exists());
+        driven.finish();
+    }
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn assembly_refuses_to_publish_over_a_served_file_installed_during_writing() {
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("output.edrl");
+    let part = fixture.dir.path().join("output.edrl.part");
+    let driven = World::driven();
+    let outcome = Handoff::new();
+    let reporter = Arc::clone(&outcome);
+    write(
+        &driven.io,
+        &driven.host,
+        &composite,
+        &out,
+        1 << 20,
+        Arc::new(move |result| reporter.send(result)),
+    )
+    .unwrap();
+    driven.drive_step();
+    assert!(part.exists() && !out.exists());
+
+    fs::write(&out, b"new served file").unwrap();
+    let served = ArtifactGuard::hold(&out).unwrap();
+    let refusal = driven.drive_until(&outcome).unwrap_err();
+    assert!(refusal.to_string().contains("output changed"), "{refusal}");
+    assert_eq!(fs::read(&out).unwrap(), b"new served file");
+    served.admit(&fs::File::open(&out).unwrap()).unwrap();
+    assert!(!part.exists());
+    driven.finish();
+    fixture.world.finish();
+}

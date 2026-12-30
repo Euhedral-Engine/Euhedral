@@ -68,6 +68,7 @@ pub(crate) fn write_claimed(
     claim: WriteClaim,
     done: Done<()>,
 ) -> Result<(), AssembleError> {
+    claim.revalidate(out)?;
     let named = |source: EdrlError| AssembleError::Artifact {
         path: out.display().to_string(),
         source,
@@ -481,6 +482,9 @@ impl Writing {
 
     /// Renames the finished `.part` file to its final name.
     fn rename(self) {
+        if let Err(error) = self.claim.revalidate(&self.target) {
+            return self.fail(error.into());
+        }
         let io = Arc::clone(&self.io);
         let (part, target) = (self.part.clone(), self.target.clone());
         let cell = Handoff::new();

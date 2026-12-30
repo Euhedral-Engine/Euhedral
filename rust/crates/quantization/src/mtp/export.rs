@@ -417,6 +417,7 @@ pub fn export(
         }
         None => build(&shapes, &Values::Checkpoint(&objects))?,
     };
+    claim.revalidate(&settings.out).map_err(AssembleError::from)?;
     let payloads = payloads_path(&settings.out);
     let size = built.bytes.len() as u64;
     call(|done| {
