@@ -91,3 +91,7 @@ fn a_refused_start_or_failed_read_fails_the_held_part_once() {
         assert!(part.published.get(0).is_none());
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "pulse_seat.rs"]
+mod pulse_seat;

@@ -26,6 +26,46 @@ pub(super) fn fits(rows: usize, records: usize) -> bool {
     rows <= MAX_ROWS && records == rows * HEADS
 }
 
+/// A gather may be canceled by either its request or its speculative offer.
+#[derive(Clone)]
+pub(super) struct ReadCancel {
+    request: CancelHandle,
+    offer: Option<CancelHandle>,
+}
+
+impl From<CancelHandle> for ReadCancel {
+    fn from(request: CancelHandle) -> Self {
+        Self { request, offer: None }
+    }
+}
+
+impl ReadCancel {
+    pub(super) fn prepared(request: CancelHandle, offer: CancelHandle) -> Self {
+        Self {
+            request,
+            offer: Some(offer),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.request.is_cancelled() || self.offer.as_ref().is_some_and(CancelHandle::is_cancelled)
+    }
+}
+
+/// A split loan can prevent further work if an accepted slot is never returned.
+pub(super) trait GatherLoan: IoMemory + Sync {
+    fn quarantine(&self);
+}
+
+impl GatherLoan for euhedral_inference_cuda::PooledPinned {
+    fn quarantine(&self) {}
+}
+
+#[cfg(test)]
+impl GatherLoan for Vec<u8> {
+    fn quarantine(&self) {}
+}
+
 pub(super) type Publish<L> = Box<dyn FnOnce(Result<L, String>) + Send>;
 
 /// Created only by the single ordered issuer. No view into the allocation is
@@ -64,16 +104,16 @@ struct Group<L> {
     failure: OnceLock<String>,
     discarded: AtomicBool,
     finish: ClaimCell<Option<Finish<L>>>,
-    cancel: CancelHandle,
+    cancel: ReadCancel,
 }
 #[cfg(any(not(target_os = "linux"), test))]
-struct Arrival<L: IoMemory + Sync> {
+struct Arrival<L: GatherLoan> {
     group: Arc<Group<L>>,
     output: usize,
     settled: bool,
 }
 #[cfg(any(not(target_os = "linux"), test))]
-impl<L: IoMemory + Sync> Drop for Arrival<L> {
+impl<L: GatherLoan> Drop for Arrival<L> {
     fn drop(&mut self) {
         if !self.settled {
             // A refusal can drop its callback before returning the more specific error to the issuer.
@@ -83,7 +123,7 @@ impl<L: IoMemory + Sync> Drop for Arrival<L> {
     }
 }
 
-impl<L: IoMemory + Sync> Group<L> {
+impl<L: GatherLoan> Group<L> {
     fn fail(&self, index: usize, why: String) {
         let _ = self.failure.set(format!("row {index}: {why}"));
     }
@@ -107,6 +147,9 @@ impl<L: IoMemory + Sync> Group<L> {
             publish,
         } = claim.take().expect("one completion per part");
         drop(claim);
+        if Arc::strong_count(&owner) != 1 {
+            owner.quarantine();
+        }
         let joined = (|| {
             if let Some(why) = self.failure.get() {
                 return Err(why.clone());
@@ -154,7 +197,7 @@ fn complete_slot<L: IoMemory + Sync>(output: usize, identity: usize, done: IoDon
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
-fn complete<L: IoMemory + Sync>(mut arrival: Arrival<L>, done: IoDoneOwned<Slot<L>>) -> impl FnOnce(Option<()>) + Send {
+fn complete<L: GatherLoan>(mut arrival: Arrival<L>, done: IoDoneOwned<Slot<L>>) -> impl FnOnce(Option<()>) + Send {
     let status = complete_slot(arrival.output, arrival.group.identity, done);
     move |ran| {
         match ran {
@@ -198,12 +241,12 @@ fn validate_map(reads: usize, bytes: usize, first: &[usize], outputs: &[usize]) 
     clippy::expect_used,
     reason = "the issuer holds the last arrival until it installs the plan"
 )]
-pub(super) fn split<L: IoMemory + Sync>(
+pub(super) fn split<L: GatherLoan>(
     mut loan: L,
     places: Vec<(usize, u64)>,
     first: Vec<usize>,
     outputs: Vec<usize>,
-    cancel: CancelHandle,
+    cancel: impl Into<ReadCancel>,
     mut issue: impl FnMut(usize, u64, Slot<L>, Continuation<IoDoneOwned<Slot<L>>>) -> Result<(), String>,
     publish: Publish<L>,
 ) -> Result<(), String> {
@@ -217,7 +260,7 @@ pub(super) fn split<L: IoMemory + Sync>(
         failure: OnceLock::new(),
         discarded: AtomicBool::new(false),
         finish: ClaimCell::new(None),
-        cancel,
+        cancel: cancel.into(),
     });
     let mut unissued = reads;
     for (index, (shard, offset)) in places.into_iter().enumerate() {

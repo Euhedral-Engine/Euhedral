@@ -33,10 +33,19 @@ fn deliver((mut slot, then): Read, fault: Fault) {
 }
 
 fn held(count: usize, fault: Fault) -> (Arc<Pending>, Arc<Answer>, Arc<AtomicUsize>) {
+    let trigger = CancelHandle::default();
+    held_with_cancel(count, fault, trigger.clone(), trigger.into())
+}
+
+fn held_with_cancel(
+    count: usize,
+    fault: Fault,
+    trigger: CancelHandle,
+    read_cancel: ReadCancel,
+) -> (Arc<Pending>, Arc<Answer>, Arc<AtomicUsize>) {
     let pending = Arc::new(Pending::new(Vec::new()));
     let answer = Arc::new(Answer::new());
     let issued = Arc::new(AtomicUsize::new(0));
-    let trigger = CancelHandle::default();
     let (queue, send, accepted, cancel) = (
         Arc::clone(&pending),
         Arc::clone(&answer),
@@ -48,7 +57,7 @@ fn held(count: usize, fault: Fault) -> (Arc<Pending>, Arc<Answer>, Arc<AtomicUsi
         (0..count).map(|i| (0, i as u64)).collect(),
         Vec::new(),
         Vec::new(),
-        trigger.clone(),
+        read_cancel,
         move |_, index, slot, then| {
             assert_eq!(index as usize, accepted.load(Ordering::Relaxed));
             if index == 38 && fault == Fault::Refused {
@@ -160,4 +169,27 @@ fn a_broken_ring_slot_keeps_the_loan_before_and_after_error_publication() {
     assert_eq!(owner.strong_count(), 1);
     drop(slot);
     assert_eq!(owner.strong_count(), 0);
+}
+
+#[test]
+fn either_prepared_cancel_stops_refills_and_waits_for_accepted_reads() {
+    for cancel_request in [true, false] {
+        let request = CancelHandle::default();
+        let offer = CancelHandle::default();
+        let read_cancel = ReadCancel::prepared(request.clone(), offer.clone());
+        let (pending, answer, issued) = held_with_cancel(67, Fault::None, offer.clone(), read_cancel);
+        assert_eq!(issued.load(Ordering::Relaxed), 32);
+        if cancel_request {
+            request.cancel();
+        } else {
+            offer.cancel();
+        }
+        for _ in 0..31 {
+            deliver(pop(&pending).unwrap(), Fault::None);
+            assert!(answer.get().is_none());
+        }
+        deliver(pop(&pending).unwrap(), Fault::None);
+        assert_eq!(issued.load(Ordering::Relaxed), 32);
+        assert!(answer.get().unwrap().is_err());
+    }
 }

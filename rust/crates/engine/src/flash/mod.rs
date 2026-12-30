@@ -41,6 +41,7 @@ pub mod ple;
 pub mod prefix;
 pub mod qsa;
 pub mod quantum;
+mod release_handoff;
 mod replay;
 pub mod serve;
 pub mod start;

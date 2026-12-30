@@ -40,7 +40,7 @@ use super::replay::Layers;
 use super::start::{check_settings, family_of};
 use super::static_bank::populate::{self, PublishedBank};
 use super::static_bank::{StaticBankPlan, StaticChoice, UPLOAD_BYTES};
-use super::step::{MAX_INDEXED_PREFILL_CHUNK_TOKENS, indexed_prefill_kernels, indexed_prefill_shape};
+use super::step::{Buckets, MAX_INDEXED_PREFILL_CHUNK_TOKENS, indexed_prefill_kernels, indexed_prefill_shape};
 use super::{FlashError, head_sidecar};
 use crate::error::EngineError;
 use crate::frames::{Kind, transition};
@@ -56,6 +56,7 @@ use crate::startup::{self, read_region};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::sequence::Op;
 use euhedral_inference_model::flash_config::{FlashModelConfig, LARGEST_PREFILL_CHUNK_TOKENS};
+use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 use euhedral_inference_model::residency::accounting::PlanReservation;
 use euhedral_inference_model::residency::budget::DiskReadPiece;
 use euhedral_inference_model::residency::budget::{BudgetSource, HostBudget};
@@ -128,6 +129,7 @@ pub struct FlashModel {
     core: Arc<Core>,
     held: ManuallyDrop<Held>,
     reservation: Option<PlanReservation>,
+    pub(super) ple_lookahead: Option<Arc<super::ple::prepared::Allowance>>,
 }
 
 impl fmt::Debug for FlashModel {
@@ -232,7 +234,13 @@ impl FlashModel {
                 }
                 Release::decide(ended, || self.cache_ended(Duration::ZERO))
             });
-            let decided = decided.after_teardown(|| self.held.cache.as_deref().is_none_or(ExpertCache::writes_retired));
+            let decided = decided
+                .after_teardown(|| self.held.cache.as_deref().is_none_or(ExpertCache::writes_retired))
+                .after_disk_teardown(|| {
+                    self.ple_lookahead
+                        .as_ref()
+                        .is_none_or(|allowance| allowance.released_after_shutdown())
+                });
             conclude(decided, allocated, self, FlashModel::release, mem::forget)
         });
         counted(&result, &teardown.device_bytes, allocated);
@@ -288,10 +296,12 @@ impl FlashModel {
         let Self {
             held,
             reservation,
+            ple_lookahead,
             core,
             ..
         } = self;
         drop(ManuallyDrop::into_inner(held));
+        drop(ple_lookahead);
         drop(reservation);
         let report = core.account.close();
         core.teardown.leaked_bytes.store(report.bytes(), Ordering::Release);
@@ -327,6 +337,14 @@ impl Release {
     fn after_teardown(self, expert_writes_retired: impl FnOnce() -> bool) -> Release {
         if matches!(self, Release::Free) && !expert_writes_retired() {
             Release::Keep("the device did not confirm every expert write")
+        } else {
+            self
+        }
+    }
+
+    fn after_disk_teardown(self, disk_slots_retired: impl FnOnce() -> bool) -> Release {
+        if matches!(self, Release::Free) && !disk_slots_retired() {
+            Release::Keep("the disk did not return every prepared PLE slot")
         } else {
             self
         }
@@ -419,10 +437,12 @@ struct Boot {
     reservation: Option<PlanReservation>,
     head_sidecar: Option<head_sidecar::HeadSidecar>,
     head_file: Option<OwnedFile>,
+    ple_lookahead: Option<Arc<super::ple::prepared::Allowance>>,
 }
 
 impl Boot {
     fn fail(mut self, error: EngineError) {
+        drop(self.ple_lookahead.take());
         if let Some(ready) = self.ready.take() {
             ready.send(Err(error));
         }
@@ -480,6 +500,7 @@ fn begin(core: Arc<Core>, ready: FlashReady, kv_format: KvFormat, head_sidecar: 
         reservation: None,
         head_sidecar,
         head_file: None,
+        ple_lookahead: None,
     };
     if boot.head_sidecar.is_some() {
         boot.then(open_head);
@@ -897,7 +918,10 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 );
                 host += bank.admit_replay(layers);
             }
-            let reservation = core.account.admit_flash_with(&plan, route_device, host)?;
+            let headroom = ple_lookahead_headroom(core, config, &plan, static_plan.is_some(), route_pinned, host);
+            let (reservation, lookahead) =
+                super::ple::prepared::Allowance::admit_optional(&core.account, &plan, route_device, host, headroom)?;
+            boot.ple_lookahead = lookahead;
             let admitted = reservation.admitted();
             log::info!(
                 "memory admitted: {} bytes on the device, {} bytes of host memory, {:?} KV cache, {} prefill rows",
@@ -924,6 +948,74 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             );
         },
     );
+}
+
+fn ple_lookahead_headroom(
+    core: &Core,
+    config: &FlashConfig,
+    plan: &FlashPlan,
+    static_bank: bool,
+    route_pinned: u64,
+    ordinary_host: u64,
+) -> Option<(usize, usize)> {
+    if !cfg!(target_os = "linux")
+        || plan.prefill_chunk_tokens != MAX_INDEXED_PREFILL_CHUNK_TOKENS
+        || plan.kv_format != KvFormat::Fp8
+        || plan.ngram != NgramMode::MappedFile
+        || config.ngram.heads() != 16
+        || ngram_layers(config).next().is_none()
+    {
+        return None;
+    }
+    let rows = u32::try_from(plan.prefill_chunk_tokens).ok()?;
+    if !supports_lookahead_prefill(
+        config,
+        rows,
+        static_bank,
+        Nvfp4Device::new(&core.library).supports_native(),
+        core.library.exact_numerics(),
+        |kernel| core.qwen4_kernel_resolved(kernel),
+    ) {
+        return None;
+    }
+    let geometry = NgramGeometry::of(config).ok()?;
+    if geometry.row_width != 128 || geometry.shared_scale.is_none() {
+        return None;
+    }
+    let (ordinary_pinned, _) = prefill_host_workspace(config, plan.prefill_chunk_tokens)?;
+    let extra_pool_users = route_pinned.checked_add(ordinary_pinned)?;
+    let room = ple_pinned_headroom(
+        core.host_budget.pinnable_bytes,
+        core.pool_bytes,
+        plan.host.pinned(),
+        plan.host.mapped,
+        extra_pool_users,
+    );
+    let host_room = core
+        .host_budget
+        .resident_bytes
+        .saturating_sub(plan.host.resident().checked_add(ordinary_host)?);
+    Some((usize::try_from(room).ok()?, usize::try_from(host_room).ok()?))
+}
+
+fn supports_lookahead_prefill(
+    config: &FlashConfig,
+    rows: u32,
+    static_bank: bool,
+    native: bool,
+    exact: bool,
+    resolved: impl Fn(Qwen4Kernel) -> bool,
+) -> bool {
+    Buckets::for_graph(rows, config, static_bank, native, exact, resolved)
+        .and_then(|buckets| buckets.uses_bank(rows, true, false))
+        .unwrap_or(false)
+}
+
+fn ple_pinned_headroom(pinnable: u64, pool: u64, pinned: u64, mapped: u64, ordinary: u64) -> u64 {
+    // Fixed mapped weights have their own arena. They count against the process but do not occupy the buffer pool.
+    let process = pinnable.saturating_sub(pinned.saturating_add(ordinary));
+    let pooled = pool.saturating_sub(pinned.saturating_sub(mapped).saturating_add(ordinary));
+    process.min(pooled)
 }
 
 /// Pinned and total host workspace used by the widened prefill quantum. The input staging, expert route staging,
@@ -1469,6 +1561,7 @@ fn build_tables(
                 core: Arc::clone(&core),
                 held: ManuallyDrop::new(held),
                 reservation,
+                ple_lookahead: boot.ple_lookahead.take(),
             };
             if let Some(static_plan) = static_plan {
                 populate_static_model(boot, model, experts, static_plan);

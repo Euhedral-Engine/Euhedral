@@ -14,6 +14,8 @@
 mod direct;
 mod file_shard;
 mod ngram;
+pub(super) mod prepared;
+pub(super) mod publication;
 
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -49,8 +51,33 @@ struct Hashed {
 
 /// One part of the gather: the pinned records of its rows. The rows are those of [`part_range`].
 #[derive(Debug)]
-pub struct GatheredPart {
-    loan: PooledPinned,
+pub struct GatheredPart(GatheredLoan);
+
+#[derive(Debug)]
+enum GatheredLoan {
+    Ordinary(PooledPinned),
+    Prepared(prepared::Loan),
+}
+
+impl GatheredPart {
+    fn loan(&self) -> &PooledPinned {
+        match &self.0 {
+            GatheredLoan::Ordinary(loan) => loan,
+            GatheredLoan::Prepared(loan) => loan.pinned(),
+        }
+    }
+}
+
+impl From<PooledPinned> for GatheredPart {
+    fn from(loan: PooledPinned) -> Self {
+        Self(GatheredLoan::Ordinary(loan))
+    }
+}
+
+impl From<prepared::Loan> for GatheredPart {
+    fn from(loan: prepared::Loan) -> Self {
+        Self(GatheredLoan::Prepared(loan))
+    }
 }
 
 /// What the stages of one quantum's n-gram embedding hand to one another. Built with the context the sequence carried
@@ -62,6 +89,9 @@ pub struct PleRows {
     hashed: OnceLock<Hashed>,
     first_context: OnceLock<Box<[i32]>>,
     parts: PartSlots<GatheredPart>,
+    prepared: Option<Box<[Arc<prepared::PartGate>; PARTS]>>,
+    prepared_seat: Option<Arc<prepared::Seat>>,
+    pub(super) publication: OnceLock<Arc<publication::Publication>>,
 }
 
 impl PleRows {
@@ -72,6 +102,9 @@ impl PleRows {
             hashed: OnceLock::new(),
             first_context: OnceLock::new(),
             parts: PartSlots::new(PARTS),
+            prepared: None,
+            prepared_seat: None,
+            publication: OnceLock::new(),
         }
     }
 
@@ -118,6 +151,12 @@ impl PleIdsStage {
 
 impl Stage<FlashQuantum> for PleIdsStage {
     fn run(&self, quantum: &FlashQuantum, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+        if quantum.ple.prepared.is_some() {
+            if quantum.verifies() || !gather_in_frame(quantum.bank_prefill.is_some(), quantum.rows) {
+                return Err(fatal("prepared PLE attached to an ineligible quantum"));
+            }
+            return Ok(Submitted::done());
+        }
         self.hash(&quantum.ple, &quantum.tokens, quantum.rows)?;
         if quantum.verifies() {
             let (_, first_context) = self
@@ -166,6 +205,9 @@ fn gather_in_frame(resident_prompt: bool, rows: usize) -> bool {
 
 impl Stage<FlashQuantum> for PleGatherStage {
     fn run(&self, quantum: &FlashQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+        if let Some(prepared) = &quantum.ple.prepared {
+            return run_prepared_part(cx, self.part, &quantum.ple.parts, &prepared[self.part]);
+        }
         if !gather_in_frame(quantum.bank_prefill.is_some(), quantum.rows) {
             // The gate released after the part was published.
             return Ok(Submitted::done());
@@ -184,7 +226,7 @@ impl Stage<FlashQuantum> for PleGatherStage {
     }
 
     fn pass_gate(&self, quantum: &FlashQuantum, gate: GateRef<'_>) -> bool {
-        if gather_in_frame(quantum.bank_prefill.is_some(), quantum.rows) {
+        if quantum.ple.prepared.is_some() || gather_in_frame(quantum.bank_prefill.is_some(), quantum.rows) {
             // Let each part issue its reads on its own frame, outside the ID stage's fan-out.
             return true;
         }
@@ -198,6 +240,23 @@ fn wide_prefill_reads(rows: usize, encoding: NgramEncoding) -> GatherReads {
         NgramEncoding::Fp8 { .. } if rows as u64 > LARGEST_PREFILL_CHUNK_TOKENS => GatherReads::Distinct,
         _ => GatherReads::Direct,
     }
+}
+
+fn run_prepared_part<T>(
+    cx: &StageCx<'_>,
+    part: usize,
+    parts: &PartSlots<T>,
+    gate: &prepared::PartGate,
+) -> Result<Submitted, StageError> {
+    if let Some(outcome) = gate.outcome() {
+        return match outcome {
+            Ok(()) if parts.get(part).is_some() => Ok(Submitted::done()),
+            Ok(()) => Err(fatal("prepared PLE settled without published bytes")),
+            Err(error) => Err(fatal(error)),
+        };
+    }
+    start_held(cx.hold(), |end| gate.subscribe(end).map_err(fatal));
+    Err(StageError::Held)
 }
 
 // A release offers this frame again. Publication precedes release, so only the first run starts a read.
@@ -239,6 +298,10 @@ fn start_held(gate: Gate, start: impl FnOnce(GatherEnd) -> Result<(), StageError
 pub type GatherEnd = Box<dyn FnOnce(Result<(), StageError>) + Send>;
 
 impl PleGatherStage {
+    pub(super) fn supports_prepared(&self) -> bool {
+        self.split
+    }
+
     /// Starts reading this part's records of `rows`' ids and returns at once; `end` runs, as the work of a frame, when
     /// the part is published (a part of no rows ends at once, in this call), or with what failed. Refuses a start before
     /// the ids and a part published twice, starting nothing: `end` is then dropped unrun.
@@ -252,20 +315,33 @@ impl PleGatherStage {
         let range = part_range(ids.len(), part);
         let bytes = range.len() * direct::WIDTH;
         let loan = self.pool.acquire(bytes).map_err(fatal)?;
-        let published = Arc::clone(&rows);
+        self.start_split_with_loan(rows, end, cancel.into(), loan)
+    }
+
+    fn start_split_with_loan<L: direct::GatherLoan + Into<GatheredPart> + 'static>(
+        &self,
+        rows: Arc<PleRows>,
+        end: GatherEnd,
+        cancel: direct::ReadCancel,
+        loan: L,
+    ) -> Result<(), StageError> {
+        let ids = rows.ids().ok_or_else(|| fatal("missing n-gram ids"))?;
+        let part = self.part;
+        let plan = self.table.split_plan(ids, part_range(ids.len(), part)).map_err(fatal)?;
+        let published = rows;
         // File handles must outlive every asynchronous read, including a discarded completion.
         let keep_files = Arc::clone(&self.table);
-        let done = Box::new(move |result: Result<PooledPinned, String>| {
+        let done = Box::new(move |result: Result<L, String>| {
             let publication = result.map_err(fatal).and_then(|loan| {
                 published
                     .parts
-                    .publish(part, GatheredPart { loan })
+                    .publish(part, loan.into())
                     .map_err(|(why, _)| fatal(format!("part {part}: {why:?}")))
             });
-            end(publication);
+            finish_part(published, part, publication, end);
             drop(keep_files);
         });
-        self.table.split_reads(ids, range, loan, cancel, done).map_err(fatal)
+        self.table.submit_split(plan, loan, cancel, done).map_err(fatal)
     }
 
     fn start_reads(&self, rows: Arc<PleRows>, end: GatherEnd, reads: GatherReads) -> Result<(), StageError> {
@@ -274,13 +350,14 @@ impl PleGatherStage {
             .ok_or_else(|| fatal(format!("part {} ran before the n-gram ids", self.part)))?;
         let range = part_range(ids.len(), self.part);
         if range.is_empty() {
-            end(Ok(()));
+            super::release_handoff::after_release(rows, Ok(()), end);
             return Ok(());
         }
         let bytes = range.len() * self.table.record_bytes() as usize;
         let mut loan = self.pool.acquire(bytes).map_err(fatal)?;
         let part = self.part;
-        let published = Arc::clone(&rows);
+        let places = self.table.places(ids, range).map_err(fatal)?;
+        let published = rows;
         let done: GatherDone = Box::new(move |records| {
             let result = records.map_err(fatal).and_then(|records| {
                 let Some(slot) = loan.buffer_mut().as_mut_slice().get_mut(..records.len()) else {
@@ -292,14 +369,25 @@ impl PleGatherStage {
                 slot.copy_from_slice(&records);
                 published
                     .parts
-                    .publish(part, GatheredPart { loan })
+                    .publish(part, GatheredPart::from(loan))
                     .map_err(|(why, _)| fatal(format!("part {part} of the gather: {why:?}")))
             });
-            end(result);
+            finish_part(published, part, result, end);
         });
-        // The ids were read above, and `gather` takes the places it needs from them before it returns.
-        self.table.gather_with_reads(ids, range, done, reads).map_err(fatal)
+        self.table.gather_places(places, done, reads).map_err(fatal)
     }
+}
+
+// Ordinary and prepared gathers use the same successful publication edge.
+fn finish_part(rows: Arc<PleRows>, part: usize, result: Result<(), StageError>, end: GatherEnd) {
+    let publication = rows.publication.get().cloned();
+    let context = publication.as_ref().and_then(|_| rows.next_context()?.try_into().ok());
+    super::release_handoff::after_release(rows, result, |result| {
+        if let (Ok(()), Some(publication)) = (&result, publication) {
+            publication.part_published(part, context);
+        }
+        end(result);
+    });
 }
 
 /// The sizes of the embedding, checked against the table and the streams.
@@ -621,7 +709,7 @@ impl PleApply {
                 let (destination, bytes) = self.upload_extent(rows, range);
                 Op::Upload {
                     destination,
-                    source: part.loan.buffer(),
+                    source: part.loan().buffer(),
                     offset: 0,
                     bytes,
                 }

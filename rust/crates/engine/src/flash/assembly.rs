@@ -435,6 +435,10 @@ pub struct FlashStages {
 }
 
 impl FlashStages {
+    pub(super) fn prepared_ple(&self) -> Option<super::ple::prepared::Source> {
+        super::ple::prepared::Source::new(&self.ple_ids, &self.gathers)
+    }
+
     /// The head stage, whose row a quantum reads back.
     pub fn head(&self) -> &Arc<HeadStage> {
         &self.head
