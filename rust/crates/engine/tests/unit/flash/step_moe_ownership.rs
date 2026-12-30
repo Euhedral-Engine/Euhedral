@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use euhedral_graph::{Gate, LaneId, QuantumOutcome, Stage, StageCx, StageError, StageId, Submitted};
+use euhedral_graph::{Gate, GraphError, LaneId, QuantumOutcome, Stage, StageCx, StageError, StageId, Submitted};
 use euhedral_inference_cuda::flash_error::FlashError;
 use euhedral_inference_cuda::{PinnedPool, SubmitMode};
 use euhedral_inference_edrl::tiny_flash::tiny_config;
@@ -26,13 +26,23 @@ use crate::{common, linear_gpu, typed};
 const GUARD: Duration = Duration::from_secs(20);
 
 struct EmbedGate {
+    watched: Arc<MoeBlock>,
     hold_next: AtomicBool,
     waiting: Handoff<Gate>,
 }
 
+impl EmbedGate {
+    fn wait(&self, missing_gate: &str) -> Gate {
+        self.waiting.wait(GUARD).unwrap_or_else(|error| {
+            drop(self.waiting.abandon());
+            panic!("{missing_gate}: {error}");
+        })
+    }
+}
+
 impl Stage<FlashQuantum> for EmbedGate {
-    fn run(&self, _: &FlashQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
-        if self.hold_next.swap(false, Ordering::AcqRel) {
+    fn run(&self, quantum: &FlashQuantum, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+        if Arc::ptr_eq(quantum.moe_block(), &self.watched) && self.hold_next.swap(false, Ordering::AcqRel) {
             self.waiting.send(cx.hold());
             return Err(StageError::Held);
         }
@@ -80,14 +90,15 @@ fn flash_dispatch_returns_moe_block_ownership_on_refusal_and_retirement() {
     );
     let layout = DescriptorLayout::new(3, 2, 1).unwrap();
     let pool = PinnedPool::new(&rig.library, 1 << 20);
-    let block = Arc::new(MoeBlock::new(MoeStaging::new(&pool, layout).unwrap(), &layout).unwrap());
-    let quantum = || {
+    let block_for = || Arc::new(MoeBlock::new(MoeStaging::new(&pool, layout).unwrap(), &layout).unwrap());
+    let block = block_for();
+    let quantum = |moe: &Arc<MoeBlock>| {
         FlashQuantum::new(
             vec![0],
             Scoring::None,
             Arc::new(ChunkPlacement::new(0, 0, KvFormat::Fp8, Vec::new()).unwrap()),
             Arc::new(PleRows::new(Box::new([]))),
-            Arc::clone(&block),
+            Arc::clone(moe),
             Arc::clone(&workspace),
             SubmitMode {
                 pdl: false,
@@ -101,6 +112,7 @@ fn flash_dispatch_returns_moe_block_ownership_on_refusal_and_retirement() {
         .unwrap()
     };
     let controlled = Arc::new(EmbedGate {
+        watched: Arc::clone(&block),
         hold_next: AtomicBool::new(false),
         waiting: Handoff::empty(),
     });
@@ -115,44 +127,51 @@ fn flash_dispatch_returns_moe_block_ownership_on_refusal_and_retirement() {
         move |quantum, outcome| notify.send((quantum, outcome)),
     )
     .unwrap();
-    let (mut predecessor, old, old_refusal) = {
+    let (old, old_refusal) = {
         controlled.hold_next.store(true, Ordering::Release);
-        let accepted = step.start(quantum(), &[]).unwrap();
-        let gate = controlled
-            .waiting
-            .wait(GUARD)
-            .expect("the admitted Flash step never held embed");
-        let (error, refused) = step.start(quantum(), &[]).unwrap_err();
+        let accepted = step.start(quantum(&block), &[]).unwrap();
+        let gate = controlled.wait("the admitted Flash step never held embed");
+        let (error, refused) = step.start(quantum(&block), &[]).unwrap_err();
         assert!(error.to_string().contains("another live quantum"));
         assert!(Arc::ptr_eq(refused.moe_block(), &block));
+        // Started pins its quantum, including when every GPU stage is a stub.
+        let serial = accepted.serial;
+        drop(accepted);
         gate.release();
         let (retired, outcome) = retired.wait(GUARD).expect("the first Flash step never retired");
         assert_eq!(outcome, QuantumOutcome::Completed);
-        (accepted, retired, refused)
+        assert_eq!(retired.id(), serial);
+        (retired, refused)
     };
 
-    // The invalid external edge makes the graph refuse after the step claimed the block.
+    // Retain a different block's predecessor to exercise graph refusal without
+    // holding a reference that prevents the tested block from retiring.
+    let other = block_for();
+    let mut predecessor = step.start(quantum(&other), &[]).unwrap();
     predecessor.sink = StageId(usize::MAX);
-    let (error, refused) = step.start(quantum(), &[&predecessor]).unwrap_err();
-    assert!(matches!(error, StepError::Graph(_)));
+    let (error, refused) = step.start(quantum(&block), &[&predecessor]).unwrap_err();
+    assert!(matches!(
+        error,
+        StepError::Graph(GraphError::UnknownStage(StageId(usize::MAX)))
+    ));
     assert!(Arc::ptr_eq(refused.moe_block(), &block));
     controlled.hold_next.store(true, Ordering::Release);
     let accepted = step.start(*refused, &[]).unwrap();
-    let gate = controlled
-        .waiting
-        .wait(GUARD)
-        .expect("the reacquired Flash step never held embed");
+    let gate = controlled.wait("the reacquired Flash step never held embed");
     drop(old);
     drop(old_refusal);
-    let (error, refused) = step.start(quantum(), &[]).unwrap_err();
+    let (error, refused) = step.start(quantum(&block), &[]).unwrap_err();
     assert!(error.to_string().contains("another live quantum"));
     drop(refused);
-    gate.release();
-    assert_eq!(
-        retired.wait(GUARD).expect("the retried Flash step never retired").1,
-        QuantumOutcome::Completed
-    );
+    let serial = accepted.serial;
     drop(accepted);
+    gate.release();
+    let (retried, outcome) = retired.wait(GUARD).expect("the retried Flash step never retired");
+    assert_eq!(outcome, QuantumOutcome::Completed);
+    assert_eq!(retried.id(), serial);
     drop(predecessor);
+    let (retired, outcome) = retired.wait(GUARD).expect("the separate predecessor never retired");
+    assert_eq!(outcome, QuantumOutcome::Completed);
+    assert!(Arc::ptr_eq(retired.moe_block(), &other));
     host.close();
 }
