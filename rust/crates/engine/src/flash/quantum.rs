@@ -163,6 +163,7 @@ pub struct FlashQuantum {
     pub(crate) prepared: Option<Marker>,
     pub(crate) ple: Arc<PleRows>,
     pub(crate) moe: Arc<MoeBlock>,
+    owns_moe: bool,
     pub(crate) placement: Arc<ChunkPlacement>,
     /// The cancel of the quantum's request: its MoE stages fetch and run no further expert once it is set.
     pub(crate) cancel: CancelHandle,
@@ -235,6 +236,7 @@ impl FlashQuantum {
             prepared: None,
             ple,
             moe,
+            owns_moe: false,
             placement,
             cancel,
         })
@@ -281,6 +283,21 @@ impl FlashQuantum {
     /// The hand-over of the n-gram embedding.
     pub fn ple_rows(&self) -> &Arc<PleRows> {
         &self.ple
+    }
+
+    pub(super) fn claim_moe(&mut self) -> bool {
+        if self.owns_moe || !self.moe.plan().claim_quantum() {
+            return false;
+        }
+        self.owns_moe = true;
+        true
+    }
+
+    pub(super) fn release_moe(&mut self) {
+        if self.owns_moe {
+            self.moe.plan().release_quantum();
+            self.owns_moe = false;
+        }
     }
 
     /// The hand-over of the mixture-of-experts stages.
@@ -332,6 +349,12 @@ impl FlashQuantum {
     /// The marker of the work that uploaded the input record ([`FlashQuantum::prepare`]).
     pub fn prepared_after(&mut self, marker: Marker) {
         self.prepared = Some(marker);
+    }
+}
+
+impl Drop for FlashQuantum {
+    fn drop(&mut self) {
+        self.release_moe();
     }
 }
 

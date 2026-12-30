@@ -96,8 +96,8 @@ pub trait MoeHost: Send + Sync {
     /// Orders `home`, the lane the quantum retires on, behind the work that failed after it was queued on any lane.
     fn await_unmarked(&self, home: &dyn Timeline);
 
-    /// Queues `work` of `layer` behind the markers `waits`. `Err(Retry)` means that nothing was queued: the expert stage
-    /// keeps the lease in its slot for the retry, and any other error that work may have been queued.
+    /// Queues `work` of `layer` behind the markers `waits`. `Err(Retry)` means that nothing was queued. Any other
+    /// error means work may have been queued.
     fn queue(
         &self,
         cx: &StageCx<'_>,

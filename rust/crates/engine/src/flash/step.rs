@@ -453,7 +453,10 @@ impl FlashStep {
             seat.runtime.clone(),
             &seat.lattice,
             seat.partitions,
-            move |quantum, outcome| retire(quantum, outcome),
+            move |mut quantum, outcome| {
+                quantum.release_moe();
+                retire(quantum, outcome);
+            },
         )?;
         Ok(BucketGraph {
             bucket,
@@ -480,7 +483,7 @@ impl FlashStep {
 
     pub(super) fn start_at_dispatch(
         &self,
-        quantum: FlashQuantum,
+        mut quantum: FlashQuantum,
         after: &[&Started],
         dispatching: impl FnOnce(),
     ) -> Result<Started, (StepError, Box<FlashQuantum>)> {
@@ -525,12 +528,18 @@ impl FlashStep {
             to_stage: edge.to_stage,
             kind: EdgeKind::Submission,
         });
+        if !quantum.claim_moe() {
+            return Err((
+                FlashError::refused(OP, "the MoE block belongs to another live quantum").into(),
+                Box::new(quantum),
+            ));
+        }
         // The graph has one compute lane, the step's home, so no hash has a lane to pick.
         dispatching();
-        let reference = entry
-            .graph
-            .start(quantum, external, None)
-            .map_err(|refused| (refused.error.into(), Box::new(refused.quantum)))?;
+        let reference = entry.graph.start(quantum, external, None).map_err(|mut refused| {
+            refused.quantum.release_moe();
+            (refused.error.into(), Box::new(refused.quantum))
+        })?;
         Ok(Started {
             serial,
             reference,
