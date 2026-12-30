@@ -874,11 +874,25 @@ fn discarding_an_assembly_step_releases_both_claims_and_reports_closure_once() {
 #[test]
 fn a_competing_writer_cannot_truncate_or_publish_the_first_writers_temporary_file() {
     let fixture = Fixture::new();
-    let sources = fixture.open(&fixture.two()).unwrap();
-    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let artifacts = fixture.two();
+    let competitor = fixture.open(&artifacts).unwrap();
+    let competing_view = view(&competitor, &allocation(&[]), None).unwrap();
     let out = fixture.dir.path().join("out.edrl");
     let part = fixture.dir.path().join("out.edrl.part");
     let driven = World::driven();
+    // Each writer's source handles belong to its own I/O completion port on Windows.
+    let opened = Handoff::new();
+    let sender = Arc::clone(&opened);
+    SourceSet::open(
+        &driven.io,
+        &artifacts,
+        BASE,
+        100,
+        Arc::new(move |result| sender.send(result)),
+    )
+    .unwrap();
+    let sources = driven.drive_until(&opened).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
     let outcome = Handoff::new();
     let reporter = Arc::clone(&outcome);
     write(
@@ -897,7 +911,7 @@ fn a_competing_writer_cannot_truncate_or_publish_the_first_writers_temporary_fil
     driven.drive_step();
     let written = fs::read(&part).unwrap();
     assert!(!written.is_empty());
-    assert!(fixture.write(&composite, &out, 1 << 20).is_err());
+    assert!(fixture.write(&competing_view, &out, 1 << 20).is_err());
     assert!(!out.exists());
     assert_eq!(fs::read(&part).unwrap(), written);
     driven.drive_until(&outcome).unwrap();

@@ -38,12 +38,9 @@ fn two_engines_hold_one_file_together() {
     WriteClaim::take(&path).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_file_a_writer_has_claimed_is_not_held_by_an_engine() {
-    // On Windows a claim holds nothing, so only the Unix lock is observable.
-    if cfg!(windows) {
-        return;
-    }
     let (_directory, path) = artifact();
     let _claim = WriteClaim::take(&path).unwrap();
     let refusal = ArtifactGuard::hold(&path).unwrap_err();
@@ -150,17 +147,12 @@ fn an_open_of_a_path_no_guard_holds_is_refused_by_path() {
     assert!(refusal.to_string().contains(&other.display().to_string()));
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
 #[test]
-fn a_deleted_held_file_stays_readable_through_the_guard_name() {
-    use std::io::Read;
-
+fn a_guard_reports_a_file_open_for_writing_as_held() {
     let (_directory, path) = artifact();
-    let guard = ArtifactGuard::hold(&path).unwrap();
-    fs::remove_file(&path).unwrap();
-    let mut text = String::new();
-    (&guard.file).read_to_string(&mut text).unwrap();
-    assert_eq!(text, "bytes");
+    let _writer = OpenOptions::new().write(true).open(&path).unwrap();
+    assert!(matches!(ArtifactGuard::hold(&path), Err(GuardError::Held { path: held }) if held == path));
 }
 
 #[cfg(windows)]

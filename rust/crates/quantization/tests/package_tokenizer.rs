@@ -608,6 +608,23 @@ fn a_checkpoint_directory_gives_the_tokenizer_a_package_would_carry() {
     assert!(error.to_string().contains("generation_config.json"), "{error}");
 }
 
+#[test]
+fn a_refused_first_host_step_returns_closed_and_never_calls_done() {
+    let run = Run::driven();
+    let fixture = Fixture::new(&Checkpoint::standard());
+    run.host.close();
+    let (sender, receiver) = mpsc::channel();
+    let refused = package_tokenizer(
+        Arc::clone(&run.io),
+        Arc::clone(&run.host),
+        fixture.to_output(),
+        Box::new(move |_| sender.send(()).unwrap()),
+    );
+    assert!(matches!(refused, Err(PackageError::Closed(_))), "{refused:?}");
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    assert!(!fixture.path("out.edrl.part").exists());
+}
+
 // Mutant caught: a call that is refused at once and still reports through `done` (and returns `Ok`).
 #[test]
 fn a_call_on_an_io_that_is_complete_returns_err_and_never_calls_done() {

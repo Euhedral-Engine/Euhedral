@@ -76,9 +76,20 @@ impl ArtifactGuard {
             const FILE_SHARE_READ: u32 = 0x1;
             options.share_mode(FILE_SHARE_READ);
         }
-        let file = options.open(path).map_err(|source| GuardError::Open {
-            path: path.to_path_buf(),
-            source,
+        let file = options.open(path).map_err(|source| {
+            #[cfg(windows)]
+            {
+                const ERROR_SHARING_VIOLATION: i32 = 32;
+                if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                    return GuardError::Held {
+                        path: path.to_path_buf(),
+                    };
+                }
+            }
+            GuardError::Open {
+                path: path.to_path_buf(),
+                source,
+            }
         })?;
         Self::lock_opened(path, file)
     }
