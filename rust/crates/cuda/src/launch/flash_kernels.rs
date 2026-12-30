@@ -72,11 +72,24 @@ pub enum Qwen4Kernel {
     BankDownScalar = 60,
     HeadInt8 = 61,
     FusedWeightCombine = 62,
+    CompactPrefillBind = 63,
+    CompactPrefillRestore = 64,
+    CompactPrefillFinish = 65,
+    CompactPrefillGateMma = 66,
+    CompactPrefillGateScalar = 67,
+    CompactPrefillDownMma = 68,
+    CompactPrefillDownScalar = 69,
+    CompactPrefillGuard = 70,
+    CompactDecodeBind = 71,
+    CompactDecodeRestore = 72,
+    CompactDecodeFinish = 73,
+    CompactDecodeGate = 74,
+    CompactDecodeDown = 75,
 }
 
 impl Qwen4Kernel {
     /// Every kernel the engine launches from the table.
-    pub const ALL: [Qwen4Kernel; 63] = [
+    pub const ALL: [Qwen4Kernel; 76] = [
         Qwen4Kernel::LinearBf16,
         Qwen4Kernel::GroupedRmsNorm,
         Qwen4Kernel::ScaledSilu,
@@ -140,6 +153,19 @@ impl Qwen4Kernel {
         Qwen4Kernel::BankDownScalar,
         Qwen4Kernel::HeadInt8,
         Qwen4Kernel::FusedWeightCombine,
+        Qwen4Kernel::CompactPrefillBind,
+        Qwen4Kernel::CompactPrefillRestore,
+        Qwen4Kernel::CompactPrefillFinish,
+        Qwen4Kernel::CompactPrefillGateMma,
+        Qwen4Kernel::CompactPrefillGateScalar,
+        Qwen4Kernel::CompactPrefillDownMma,
+        Qwen4Kernel::CompactPrefillDownScalar,
+        Qwen4Kernel::CompactPrefillGuard,
+        Qwen4Kernel::CompactDecodeBind,
+        Qwen4Kernel::CompactDecodeRestore,
+        Qwen4Kernel::CompactDecodeFinish,
+        Qwen4Kernel::CompactDecodeGate,
+        Qwen4Kernel::CompactDecodeDown,
     ];
 
     /// The kernel's index in the table.
@@ -213,6 +239,19 @@ impl Qwen4Kernel {
             Qwen4Kernel::BankDownScalar => "euhedral_q4_bank_down_scalar",
             Qwen4Kernel::HeadInt8 => "euhedral_q4_head_int8",
             Qwen4Kernel::FusedWeightCombine => "euhedral_q4_fused_weight_ordered_combine_bf16",
+            Qwen4Kernel::CompactPrefillBind => "euhedral_q4_compact_prefill_bind",
+            Qwen4Kernel::CompactPrefillRestore => "euhedral_q4_compact_prefill_restore",
+            Qwen4Kernel::CompactPrefillFinish => "euhedral_q4_compact_prefill_finish",
+            Qwen4Kernel::CompactPrefillGateMma => "euhedral_q4_compact_prefill_gate_mma",
+            Qwen4Kernel::CompactPrefillGateScalar => "euhedral_q4_compact_prefill_gate_scalar",
+            Qwen4Kernel::CompactPrefillDownMma => "euhedral_q4_compact_prefill_down_mma",
+            Qwen4Kernel::CompactPrefillDownScalar => "euhedral_q4_compact_prefill_down_scalar",
+            Qwen4Kernel::CompactPrefillGuard => "euhedral_q4_compact_prefill_guard",
+            Qwen4Kernel::CompactDecodeBind => "euhedral_q4_compact_decode_bind",
+            Qwen4Kernel::CompactDecodeRestore => "euhedral_q4_compact_decode_restore",
+            Qwen4Kernel::CompactDecodeFinish => "euhedral_q4_compact_decode_finish",
+            Qwen4Kernel::CompactDecodeGate => "euhedral_q4_compact_decode_gate",
+            Qwen4Kernel::CompactDecodeDown => "euhedral_q4_compact_decode_down",
         }
     }
 

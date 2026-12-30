@@ -123,7 +123,8 @@ when `XDG_CACHE_HOME` is unset. Use an absolute, user-owned cache directory with
 access. The `euhedral` directory and its cache subdirectories must be private (mode `0700`).
 If storage is unavailable or an entry is damaged, startup compiles from the installed sources.
 Changes to the sources, headers, compiler, options or GPU target select fresh entries.
-You can delete `flash-kernels` while the engine is stopped to reclaim space.
+You can delete `flash-kernels` while the engine is stopped to reclaim space. A Flash start with the compact expert
+companion uses the cache for both ordinary and compact modules.
 
 Before anything loads, the server reads and validates the settings file and unpacks its native files into the native cache, then checks the files
 the settings name (the artifact, and the tokenizer it carries), the NVIDIA driver and a GPU it drives. It reports every

@@ -139,6 +139,7 @@ impl PromptArithmetic {
 #[derive(Debug)]
 pub struct FlashQuantum {
     pub(super) prompt_arithmetic: PromptArithmetic,
+    pub(super) compact: Option<Arc<super::compact_route::Bank>>,
     pub(super) static_route: Option<super::static_bank::BankView>,
     pub(super) fused_weight_combine: bool,
     pub(super) bank_prefill: Option<super::static_bank::BankView>,
@@ -213,6 +214,7 @@ impl FlashQuantum {
         };
         Ok(Self {
             prompt_arithmetic: PromptArithmetic::Ordinary,
+            compact: None,
             static_route: None,
             replay: None,
             bank_prefill: None,

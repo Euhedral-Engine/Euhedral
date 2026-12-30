@@ -940,3 +940,102 @@ impl MoeLayer {
         Ok(list)
     }
 }
+
+impl MoeLayer {
+    pub(super) fn compact_prefill_ops(
+        &self,
+        native: BankView,
+        compact: &crate::flash::compact_route::Bank,
+        plan: &super::block::BlockPlan,
+        rows: u32,
+        kernels: &mut dyn euhedral_inference_cuda::KernelOps,
+    ) -> Result<(), FlashError> {
+        if rows == 0
+            || rows > crate::flash::compact_route::MAX_PREFILL_ROWS
+            || rows != plan.rows()
+            || rows > self.shape.layout.max_rows()
+            || !self.device.supports_native()
+        {
+            return Err(FlashError::refused(LAYER, "compact prefill scope changed"));
+        }
+        let waves = super::compact_waves::plan(rows, plan.active(), plan.pairs(), |i| {
+            let key = plan.expert(i)?;
+            let (first, rows) = plan.expert_pairs(i)?;
+            Some((key, first, rows))
+        })
+        .map_err(|error| FlashError::refused(LAYER, error))?;
+        let Some(calibrated) = self.shape.calibrated else {
+            return Err(FlashError::refused(LAYER, "missing compact prefill calibration"));
+        };
+        let scratch = &self.scratch;
+        let layout = self.shape.layout;
+        let [gate, down] = calibrated.scale_bits;
+        let route = crate::flash::compact_route::PrefillRoute {
+            tiles: scratch.descriptor.offset(layout.items_offset() as u64),
+            pairs: scratch.descriptor.offset(layout.pairs_offset() as u64),
+            packed: scratch.gathered,
+            scratch: scratch.calibrated,
+            output: scratch.experts,
+            terminal: native
+                .table
+                .offset(crate::flash::static_bank::UPLOAD_BYTES as u64 + 4 * u64::from(self.index())),
+            layer: self.index(),
+            rows,
+            pair_count: plan.pairs(),
+            gate,
+            down,
+        };
+        let finish = self.indexed_finish_ops(rows, plan.pairs())?;
+        let refuse = |error: euhedral_inference_cuda::CudaError| FlashError::refused(LAYER, error.to_string());
+        for (index, wave) in waves.as_slice().iter().copied().enumerate() {
+            compact.wave(kernels, route, wave, index == 0).map_err(refuse)?;
+        }
+        compact.guard_output(kernels, route).map_err(refuse)?;
+        euhedral_inference_model::flash::sequence::queue_all(&finish, kernels).map_err(refuse)?;
+        Ok(())
+    }
+    pub(super) fn compact_static_ops(
+        &self,
+        route: BankView,
+        compact: &crate::flash::compact_route::Bank,
+        kernels: &mut dyn euhedral_inference_cuda::KernelOps,
+    ) -> Result<(), FlashError> {
+        let ordinary = self.static_ops(route)?;
+        let [_, gather, pack_gate, _, pack_down, _, weight] = ordinary.as_slice() else {
+            return Err(FlashError::refused(LAYER, "stock singleton stage shape changed"));
+        };
+        let Some(calibrated) = self.shape.calibrated else {
+            return Err(FlashError::refused(LAYER, "missing compact calibration"));
+        };
+        let (ids, weights) = self.router_outputs();
+        let scratch = &self.scratch;
+        let terminal = route
+            .table
+            .offset(crate::flash::static_bank::UPLOAD_BYTES as u64 + 4 * u64::from(self.index()));
+        let [gate, down] = calibrated.scale_bits;
+        let refused = |error: euhedral_inference_cuda::CudaError| FlashError::refused(LAYER, error.to_string());
+        compact
+            .prepare(
+                kernels,
+                crate::flash::compact_route::DecodeRoute {
+                    layer: self.index(),
+                    ids,
+                    weights,
+                    desc: scratch.descriptor,
+                    terminal,
+                },
+            )
+            .map_err(refused)?;
+        gather.queue(kernels).map_err(refused)?;
+        pack_gate.queue(kernels).map_err(refused)?;
+        compact
+            .project(kernels, true, scratch.calibrated, scratch.calibrated.offset(1152), gate)
+            .map_err(refused)?;
+        pack_down.queue(kernels).map_err(refused)?;
+        compact
+            .project(kernels, false, scratch.calibrated, scratch.experts, down)
+            .map_err(refused)?;
+        weight.queue(kernels).map_err(refused)?;
+        Ok(())
+    }
+}

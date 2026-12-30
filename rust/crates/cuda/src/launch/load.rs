@@ -302,6 +302,8 @@ pub enum ModuleSet {
     Complete,
     /// The Flash engine skips Trellis, grouped Q3/Q4/Q5, and drafter modules.
     Flash,
+    /// Flash with the architecture-specific compact expert modules.
+    FlashCompact,
 }
 
 /// Where the kernel sources and the compiler are.
@@ -665,7 +667,7 @@ fn resolve(
     let mut single_row_bf16 = [None, None, None];
     if gpu.arch() == (12, 0)
         && architecture_target
-        && matches!(sources.modules, ModuleSet::Flash)
+        && matches!(sources.modules, ModuleSet::Flash | ModuleSet::FlashCompact)
         && let Some((_, Compiled::Module(module))) = modules.iter().find(|(id, _)| *id == Module::Qwen4)
     {
         for (slot, symbol) in single_row_bf16
@@ -735,11 +737,15 @@ fn lookup_failure(error: GpuError) -> Result<Unavailable, LoadError> {
 
 /// Why this engine cannot use the module on this device.
 fn module_gate(module: Module, modules: ModuleSet, architecture_target: bool) -> Option<Unavailable> {
-    if matches!(modules, ModuleSet::Flash)
+    if matches!(modules, ModuleSet::Flash | ModuleSet::FlashCompact)
         && matches!(
             module,
             Module::Trellis | Module::TrellisFp8 | Module::Q3 | Module::Q45 | Module::Q3Mx | Module::Dflash
         )
+    {
+        return Some(Unavailable::ExcludedModule);
+    }
+    if matches!(modules, ModuleSet::Flash) && matches!(module, Module::Qwen4CompactPrefill | Module::Qwen4CompactDecode)
     {
         return Some(Unavailable::ExcludedModule);
     }

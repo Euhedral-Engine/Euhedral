@@ -73,6 +73,7 @@ pub struct Buckets {
     experts_per_token: u32,
     indexed_prefill: bool,
     resident_prefill: bool,
+    compact_prompt: bool,
 }
 
 impl Buckets {
@@ -100,6 +101,7 @@ impl Buckets {
             experts_per_token,
             indexed_prefill: false,
             resident_prefill: false,
+            compact_prompt: false,
         })
     }
 
@@ -152,6 +154,16 @@ impl Buckets {
         self
     }
 
+    /// All ordinary prompt buckets need the resident table when there is no native cache.
+    /// One-token decode continues to enter the separate static graph.
+    pub(super) fn compact_prompts(mut self) -> Result<Self, FlashError> {
+        if !self.resident_prefill || self.max_rows > super::compact_route::MAX_PREFILL_ROWS {
+            return Err(FlashError::refused(OP, "compact prompt graph was not admitted"));
+        }
+        self.compact_prompt = true;
+        Ok(self)
+    }
+
     fn indexed(&self, config: &FlashConfig, bucket: u32) -> bool {
         let rows = u64::from(bucket);
         self.indexed_prefill
@@ -164,6 +176,13 @@ impl Buckets {
 
     /// Only prompt chunks can exceed the middle bucket. Decode takes one row and verification takes two.
     pub(super) fn uses_bank(&self, rows: u32, prefill: bool, verification: bool) -> Result<bool, FlashError> {
+        if self.compact_prompt {
+            self.bucket_for(rows)?;
+            if verification || (!prefill && rows != 1) {
+                return Err(FlashError::refused(OP, "unsupported compact prompt or decode"));
+            }
+            return Ok(prefill);
+        }
         let resident = self.resident_prefill && rows > MIDDLE_BUCKET;
         if resident && (!prefill || verification) {
             return Err(FlashError::refused(
@@ -226,6 +245,9 @@ impl Buckets {
                 OP,
                 format!("{bucket} rows is not one of the buckets {:?}", self.sizes()),
             ));
+        }
+        if self.compact_prompt {
+            return DensePlan::with_resident_prefill(config);
         }
         let width = self.expert_width(bucket);
         if bucket == 1 && config.qwen4_moe.is_some() && (2..=8).contains(&width) {

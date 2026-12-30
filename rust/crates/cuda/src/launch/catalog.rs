@@ -25,6 +25,8 @@ pub enum Module {
     TrellisFp8,
     Embedding,
     Qwen4,
+    Qwen4CompactPrefill,
+    Qwen4CompactDecode,
     Elementwise,
     Norm,
     Sampling,
@@ -52,6 +54,8 @@ impl Module {
             Module::TrellisFp8 => "trellis_fp8/kernels.cu",
             Module::Embedding => "embedding/kernels.cu",
             Module::Qwen4 => "qwen4/kernels.cu",
+            Module::Qwen4CompactPrefill => "qwen4/compact/prefill.cu",
+            Module::Qwen4CompactDecode => "qwen4/compact/decode.cu",
             Module::Elementwise => "elementwise/kernels.cu",
             Module::Norm => "norm/kernels.cu",
             Module::Sampling => "sampling/kernels.cu",
@@ -70,7 +74,14 @@ impl Module {
     /// Whether the module needs the architecture-specific target (`sm_XYa`), which exists on compute capability 12.x
     /// only; on another device its kernels are unavailable.
     pub const fn architecture_specific(self) -> bool {
-        matches!(self, Module::TrellisFp8 | Module::Nvfp4Native | Module::Q3Mx)
+        matches!(
+            self,
+            Module::TrellisFp8
+                | Module::Nvfp4Native
+                | Module::Q3Mx
+                | Module::Qwen4CompactPrefill
+                | Module::Qwen4CompactDecode
+        )
     }
 }
 
@@ -230,7 +241,7 @@ pub static KERNELS: [KernelSpec; SPECS.len()] = SPECS;
 /// The number of entries of the shared linear table.
 const LINEAR_TABLE_LEN: usize = 11;
 /// The number of entries of the Flash-Next table.
-const QWEN4_TABLE_LEN: usize = 63;
+const QWEN4_TABLE_LEN: usize = 76;
 
 /// The dynamic shared memory of `euhedral_dflash_attention_tc_bf16`: the expression of the kernel's
 /// shared size, whose terms are the kernel's `attentionShared` layout (`dflash/kernels.cu`): 32
@@ -239,7 +250,7 @@ const QWEN4_TABLE_LEN: usize = 63;
 /// reads each entry's size as one word.
 const DFLASH_ATTENTION_SHARED_BYTES: u32 = 32 * 276 * 4 + 2 * 32 * 280 * 2 + 16 * 136 * 2 + 64 * 4;
 
-const SPECS: [KernelSpec; 273] = [
+const SPECS: [KernelSpec; 286] = [
     spec(
         Family::LinearTable,
         "euhedral_trellis_prepass",
@@ -653,6 +664,97 @@ const SPECS: [KernelSpec; 273] = [
         Family::Qwen4Table,
         "euhedral_q4_fused_weight_ordered_combine_bf16",
         Module::Qwen4,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_prefill_bind",
+        Module::Qwen4CompactPrefill,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_prefill_restore",
+        Module::Qwen4CompactPrefill,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_prefill_finish",
+        Module::Qwen4CompactPrefill,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_prefill_gate_mma",
+        Module::Qwen4CompactPrefill,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_prefill_gate_scalar",
+        Module::Qwen4CompactPrefill,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_prefill_down_mma",
+        Module::Qwen4CompactPrefill,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_prefill_down_scalar",
+        Module::Qwen4CompactPrefill,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_prefill_guard",
+        Module::Qwen4CompactPrefill,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_decode_bind",
+        Module::Qwen4CompactDecode,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_decode_restore",
+        Module::Qwen4CompactDecode,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_decode_finish",
+        Module::Qwen4CompactDecode,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_decode_gate",
+        Module::Qwen4CompactDecode,
+        0,
+        false,
+    ),
+    spec(
+        Family::Qwen4Table,
+        "euhedral_q4_compact_decode_down",
+        Module::Qwen4CompactDecode,
         0,
         false,
     ),

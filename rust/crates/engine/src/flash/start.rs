@@ -101,6 +101,11 @@ pub fn check_settings(settings: &Settings) -> Result<(usize, KvFormat), EngineEr
             "model.qwen4-int8-output-head requires speculation.mode=none".into(),
         ));
     }
+    if settings.qwen4_compact_expert_bank.is_some() && settings.speculation.mode != SpeculationMode::None {
+        return Err(EngineError::Runtime(
+            "model.qwen4-compact-expert-bank requires speculation.mode=none".into(),
+        ));
+    }
     one_sequence(&settings.batching)?;
     no_single_term(&settings.kernels)?;
     no_chunked_recurrence(&settings.kernels)?;

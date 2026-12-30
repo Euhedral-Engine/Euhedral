@@ -373,6 +373,7 @@ pub struct DeviceStepper {
     step: FlashStep,
     recordings: Option<Arc<Recordings>>,
     static_route: Option<super::static_bank::BankView>,
+    compact: Option<Arc<super::compact_route::Bank>>,
     qwen4: bool,
     fused_weight_combine: bool,
     state: SequenceState,
@@ -432,8 +433,19 @@ impl DeviceStepper {
             .map_err(|_| FlashError::refused(OP, format!("a context of {} tokens", model.plan.max_context_tokens)))?;
         let max_rows = u32::try_from(model.plan.prefill_chunk_tokens)
             .map_err(|_| FlashError::refused(OP, format!("a chunk of {} tokens", model.plan.prefill_chunk_tokens)))?;
-        let static_route = model.static_bank_view();
-        let fused_weight_combine = static_route.is_some()
+        let compact = model.compact_bank();
+        if compact.is_some() && (verification.is_some() || max_rows > super::compact_route::MAX_PREFILL_ROWS) {
+            return Err(FlashError::refused(
+                OP,
+                "compact serving requires an ordinary supported prefill width",
+            ));
+        }
+        let static_route = compact
+            .as_ref()
+            .map(|bank| bank.bank_view())
+            .or_else(|| model.static_bank_view());
+        let fused_weight_combine = compact.is_none()
+            && static_route.is_some()
             && model.plan.kv_format == euhedral_inference_settings::KvFormat::Fp8
             && max_rows == super::moe::layer::FUSED_WEIGHT_COMBINE_ROWS
             && core.qwen4_kernel_resolved(super::kernels::Qwen4Kernel::FusedWeightCombine);
@@ -445,9 +457,18 @@ impl DeviceStepper {
             library.exact_numerics(),
             |kernel| core.qwen4_kernel_resolved(kernel),
         )?;
-        let source: Arc<dyn ExpertSource> = model
-            .shared_cache()
-            .ok_or_else(|| FlashError::refused(OP, "the model has no expert cache"))?;
+        let buckets = if compact.is_some() {
+            buckets.compact_prompts()?
+        } else {
+            buckets
+        };
+        let source: Arc<dyn ExpertSource> = if compact.is_some() {
+            Arc::new(super::compact_route::RefuseFetch)
+        } else {
+            model
+                .shared_cache()
+                .ok_or_else(|| FlashError::refused(OP, "the model has no expert cache"))?
+        };
 
         let spec = sequence_spec(config, max_tokens)?;
         let blueprint = Blueprint::new(&Ingredients {
@@ -558,7 +579,9 @@ impl DeviceStepper {
                 .static_bank_plan()
                 .filter(|_| verification.is_none())
                 .map_or_else(Layers::default, |plan| plan.replay);
-            recordings = Recordings::new(replay, &core.gpu, bank, &workspace);
+            if compact.is_none() {
+                recordings = Recordings::new(replay, &core.gpu, bank, &workspace);
+            }
             let source = StaticStages {
                 stages: &stages,
                 replay,
@@ -597,6 +620,7 @@ impl DeviceStepper {
             step,
             recordings,
             static_route,
+            compact,
             qwen4: config.qwen4_moe.is_some(),
             fused_weight_combine,
             state,
@@ -669,6 +693,14 @@ impl DeviceStepper {
         submission: &mut Submission,
     ) -> Result<(u64, AcceptedStart), String> {
         let rows = u32::try_from(step.tokens.len()).map_err(|_| "a chunk of too many rows".to_owned())?;
+        if self.compact.is_some()
+            && (verification.is_some() || (!step.prefill && (rows != 1 || !device_route_eligible(step, false))))
+        {
+            return Err(format!(
+                "unsupported compact quantum: {rows} rows, prefill={}",
+                step.prefill
+            ));
+        }
         let static_route = if device_route_eligible(step, verification.is_some()) {
             self.static_route
         } else {
@@ -753,6 +785,7 @@ impl DeviceStepper {
                 .map_err(|error| error.to_string())?;
                 prepared = Some(quantum);
                 let quantum = prepared.as_mut().ok_or("missing prepared Flash quantum")?;
+                quantum.compact = self.compact.clone();
                 quantum.static_route = static_route;
                 if static_route.is_some() {
                     quantum.replay = self.recordings.as_ref().map(Recordings::begin);

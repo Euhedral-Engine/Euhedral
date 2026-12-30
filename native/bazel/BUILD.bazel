@@ -42,6 +42,8 @@ kernel_images(
         "trellis_fp8/kernels.cu",
         "embedding/kernels.cu",
         "qwen4/kernels.cu",
+        "qwen4/compact/prefill.cu",
+        "qwen4/compact/decode.cu",
         "elementwise/kernels.cu",
         "norm/kernels.cu",
         "sampling/kernels.cu",
