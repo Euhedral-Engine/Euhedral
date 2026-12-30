@@ -35,6 +35,7 @@ use euhedral_graph::{LaneId, Marker, Timeline};
 use euhedral_inference_cuda::{ArenaRange, DeviceBuffer, DevicePtr, HostWeightsArena, PooledPinned};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 use euhedral_io::{IoDoneOwned, OwnedFile};
+use euhedral_memory::Claim;
 
 use crate::error::EngineError;
 use crate::frames::{Kind, Task, transition};
@@ -368,6 +369,14 @@ pub struct LoadOutcome {
     /// The host arena, when the plan holds weights there; every byte of it is written on success.
     pub host: Option<Arc<HostWeightsArena>>,
     pub result: Result<LoadStats, EngineError>,
+    pub(crate) claims: Option<UploadClaims>,
+}
+
+/// Ownership of the destination and pinned loans while an admitted compact upload is in flight.
+#[derive(Debug)]
+pub(crate) struct UploadClaims {
+    pub arena: Claim,
+    pub ring: Claim,
 }
 
 type Done = Box<dyn FnOnce(LoadOutcome) + Send + Sync>;
@@ -389,6 +398,7 @@ struct Shared {
     abandoned: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     completed_pieces: AtomicUsize,
     upload_unconfirmed: AtomicBool,
+    claims: Option<UploadClaims>,
     uploaded: AtomicU64,
     read_in_place: AtomicU64,
     started: Instant,
@@ -457,23 +467,40 @@ impl Drop for Shared {
                 pinned_growth: self.core.pool.allocated_bytes().saturating_sub(self.pinned_at_start),
             }),
         };
-        let arena = if self.upload_unconfirmed.load(Ordering::Acquire) {
-            if self.abandoned.is_some() {
+        let (arena, claims) = retire_upload_storage(
+            arena,
+            self.claims.take(),
+            self.upload_unconfirmed.load(Ordering::Acquire),
+            |arena| {
                 self.core
                     .teardown
                     .device_bytes
                     .fetch_add(arena.bytes() as u64, Ordering::Release);
-            }
-            mem::forget(arena);
-            None
-        } else {
-            Some(arena)
-        };
+            },
+        );
         done(LoadOutcome {
             arena,
             host: self.host.take(),
+            claims,
             result,
         });
+    }
+}
+
+fn retire_upload_storage<T>(
+    arena: T,
+    claims: Option<UploadClaims>,
+    unconfirmed: bool,
+    retain: impl FnOnce(&T),
+) -> (Option<T>, Option<UploadClaims>) {
+    if unconfirmed {
+        if claims.is_some() {
+            retain(&arena);
+        }
+        mem::forget((arena, claims));
+        (None, None)
+    } else {
+        (Some(arena), claims)
     }
 }
 
@@ -519,10 +546,11 @@ pub(crate) fn start(
     arena: DeviceBuffer,
     host: Option<Arc<HostWeightsArena>>,
     loans: Vec<PooledPinned>,
+    claims: Option<UploadClaims>,
     done: impl FnOnce(LoadOutcome) + Send + Sync + 'static,
 ) {
     start_inner(
-        core, files, file_of, names, pieces, chains, arena, host, loans, None, done,
+        core, files, file_of, names, pieces, chains, arena, host, loans, claims, None, done,
     );
 }
 
@@ -538,6 +566,7 @@ pub(crate) fn start_cancellable(
     arena: DeviceBuffer,
     host: Option<Arc<HostWeightsArena>>,
     loans: Vec<PooledPinned>,
+    claims: Option<UploadClaims>,
     abandoned: Arc<dyn Fn() -> bool + Send + Sync>,
     done: impl FnOnce(LoadOutcome) + Send + Sync + 'static,
 ) {
@@ -551,6 +580,7 @@ pub(crate) fn start_cancellable(
         arena,
         host,
         loans,
+        claims,
         Some(abandoned),
         done,
     );
@@ -567,6 +597,7 @@ fn start_inner(
     arena: DeviceBuffer,
     host: Option<Arc<HostWeightsArena>>,
     loans: Vec<PooledPinned>,
+    claims: Option<UploadClaims>,
     abandoned: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     done: impl FnOnce(LoadOutcome) + Send + Sync + 'static,
 ) {
@@ -584,6 +615,7 @@ fn start_inner(
         abandoned,
         completed_pieces: AtomicUsize::new(0),
         upload_unconfirmed: AtomicBool::new(false),
+        claims,
         uploaded: AtomicU64::new(0),
         read_in_place: AtomicU64::new(0),
         started: Instant::now(),
@@ -859,7 +891,7 @@ fn copy_frame(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinne
 }
 
 fn quarantine_upload(shared: &Shared, loan: PooledPinned) {
-    if shared.abandoned.is_some() {
+    if shared.claims.is_some() {
         shared
             .core
             .teardown

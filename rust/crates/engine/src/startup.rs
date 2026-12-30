@@ -1131,7 +1131,7 @@ fn load(
         );
     };
     loader::start(
-        &core, files, file_of, names, pieces, chains, arena, host_arena, loans, done,
+        &core, files, file_of, names, pieces, chains, arena, host_arena, loans, None, done,
     );
 }
 
@@ -1157,7 +1157,7 @@ fn assemble(
         |startup, inputs| {
             let (artifact, plan, ends, ring, claims, staging, workspace, sequences, outcome) = inputs.take()
                 .ok_or_else(|| EngineError::Runtime("the dense startup's uploaded weights are missing".to_string()))?;
-            let LoadOutcome { arena, host, result } = outcome;
+            let LoadOutcome { arena, host, result, .. } = outcome;
             let stats = result?;
             let arena = arena.ok_or_else(|| EngineError::Runtime("the weight upload arena was quarantined".to_string()))?;
             let core = &startup.core;

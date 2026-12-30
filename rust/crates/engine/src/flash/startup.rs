@@ -53,7 +53,7 @@ use crate::residency::expert_cache::{
 use crate::residency::experts::{
     ExpertError, ExpertLayout, ExpertStore, FilePartPort, FileRecordSource, HostArena, PartPort, RamTier,
 };
-use crate::residency::loader::{self, LoadOutcome, Ring};
+use crate::residency::loader::{self, LoadOutcome, Ring, UploadClaims};
 use crate::runtime::{Closing, Core, RuntimeOwner, build_flash};
 use crate::startup::{self, read_region};
 use euhedral_inference_model::flash::buffers::Weight;
@@ -1425,6 +1425,7 @@ fn flash_failed(error: FlashError) -> EngineError {
 struct Memory {
     ring: Ring,
     loans: Vec<PooledPinned>,
+    upload_claims: Option<UploadClaims>,
     arena: DeviceBuffer,
     host: Option<Arc<HostWeightsArena>>,
     expert_memory: Option<DeviceBuffer>,
@@ -1461,8 +1462,17 @@ fn allocate(boot: Boot, planned: Planned) {
             );
             let reservation = boot.reservation()?;
             let Planned { plan, layout, .. } = planned;
-            let mut claims = vec![reservation.claim(Consumer::Weights, layout.device_bytes())?];
-            claims.extend(ring_claim);
+            let arena_claim = reservation.claim(Consumer::Weights, layout.device_bytes())?;
+            let mut claims = Vec::new();
+            let upload_claims = if let Some(ring) = ring_claim {
+                Some(UploadClaims {
+                    arena: arena_claim,
+                    ring,
+                })
+            } else {
+                claims.push(arena_claim);
+                None
+            };
             let arena = DeviceBuffer::alloc(&core.library, sized(layout.device_bytes(), "the weight arena")?)?;
             let host = match layout.host_bytes() {
                 0 => None,
@@ -1504,6 +1514,7 @@ fn allocate(boot: Boot, planned: Planned) {
             Ok::<_, EngineError>(Memory {
                 ring,
                 loans,
+                upload_claims,
                 arena,
                 host,
                 expert_memory,
@@ -1527,6 +1538,7 @@ fn load(mut boot: Boot, planned: Planned, memory: Memory) {
     let Memory {
         ring,
         loans,
+        upload_claims,
         arena,
         host,
         expert_memory,
@@ -1567,7 +1579,19 @@ fn load(mut boot: Boot, planned: Planned, memory: Memory) {
         };
         assemble(boot, planned, kept, outcome);
     };
-    loader::start(&core, files, file_of, names, pieces, chains, arena, host, loans, done);
+    loader::start(
+        &core,
+        files,
+        file_of,
+        names,
+        pieces,
+        chains,
+        arena,
+        host,
+        loans,
+        upload_claims,
+        done,
+    );
 }
 
 /// What the load leaves in place.
@@ -1582,11 +1606,19 @@ fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
     boot.stage(
         Some((planned, kept, outcome)),
         |boot, inputs| {
-            let (planned, kept, outcome) = inputs
+            let (planned, mut kept, outcome) = inputs
                 .take()
                 .ok_or_else(|| EngineError::Runtime("the Flash startup's uploaded weights are missing".to_string()))?;
-            let LoadOutcome { arena, host, result } = outcome;
+            let LoadOutcome {
+                arena,
+                host,
+                result,
+                claims,
+            } = outcome;
             result?;
+            if let Some(UploadClaims { arena, ring }) = claims {
+                kept.claims.extend([arena, ring]);
+            }
             let arena =
                 arena.ok_or_else(|| EngineError::Runtime("the weight upload arena was quarantined".to_string()))?;
             let host_base = match &host {

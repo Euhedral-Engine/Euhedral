@@ -16,7 +16,7 @@ use euhedral_memory::Claim;
 use super::compact_route::{Bank, PROOF_OFFSET};
 use crate::error::EngineError;
 use crate::frames::{Kind, transition};
-use crate::residency::loader::{self, Check, LoadOutcome, Piece, Ring, Target};
+use crate::residency::loader::{self, Check, LoadOutcome, Piece, Ring, Target, UploadClaims};
 use crate::runtime::Core;
 use crate::startup;
 
@@ -199,6 +199,10 @@ pub(super) fn publish(
         body,
         None,
         loans,
+        Some(UploadClaims {
+            arena: bank_claim,
+            ring: shared_ring.claim,
+        }),
         cancel,
         move |outcome: LoadOutcome| {
             let tasks = Arc::clone(&owner.tasks);
@@ -211,10 +215,8 @@ pub(super) fn publish(
                     control,
                     scales,
                     route,
-                    bank_claim,
                     scratch_claim,
                     upload_claim,
-                    shared_ring,
                     bytes,
                     reservation,
                     done,
@@ -226,10 +228,8 @@ pub(super) fn publish(
                     control,
                     scales,
                     route,
-                    bank_claim,
                     scratch_claim,
                     upload_claim,
-                    shared_ring,
                     bytes,
                     reservation,
                     done,
@@ -237,15 +237,21 @@ pub(super) fn publish(
                       ready| {
                     let stats = match outcome.result {
                         Ok(stats) => stats,
-                        Err(error) => {
-                            if outcome.arena.is_none() {
-                                mem::forget((bank_claim, shared_ring));
-                            }
-                            return done(Err(error));
-                        }
+                        Err(error) => return done(Err(error)),
                     };
-                    let Some(body) = outcome.arena else {
-                        return done(Err(failed("compact expert body did not retire")));
+                    let (
+                        Some(body),
+                        Some(UploadClaims {
+                            arena: bank_claim,
+                            ring: ring_claim,
+                        }),
+                    ) = (outcome.arena, outcome.claims)
+                    else {
+                        return done(Err(failed("compact expert upload did not retire")));
+                    };
+                    let shared_ring = UploadRing {
+                        ring,
+                        claim: ring_claim,
                     };
                     if ready.is_none() || abandoned() {
                         return done(Err(failed("compact publication was abandoned")));

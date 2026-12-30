@@ -217,3 +217,48 @@ fn the_checks_of_the_p2e2_tensors_exist_before_any_piece_is_read() {
     assert!(validations[2].is_none());
     assert!(p2e2_validations(&[]).is_empty());
 }
+
+#[test]
+fn admitted_uploads_keep_device_and_ring_claims_only_when_retirement_is_uncertain() {
+    use euhedral_memory::{LocationId, LocationKind, LocationSpec, OwnerSpec, Planner, Priority, Scope};
+
+    for (phase, arena_bytes) in [("compact expert body", 32), ("fixed weights", 64)] {
+        for unconfirmed in [false, true] {
+            let planner = Planner::new([
+                LocationSpec {
+                    kind: LocationKind::Device { ordinal: 0 },
+                    capacity: arena_bytes,
+                    reserve: 0,
+                },
+                LocationSpec {
+                    kind: LocationKind::HostPinned,
+                    capacity: 8,
+                    reserve: 0,
+                },
+            ]);
+            let owner = planner.open_owner(OwnerSpec::new("upload storage", Priority(0), Scope::Plan(0)));
+            let claims = UploadClaims {
+                arena: planner.claim(owner, LocationId(0), arena_bytes, phase).unwrap(),
+                ring: planner.claim(owner, LocationId(1), 8, phase).unwrap(),
+            };
+            let mut retained = 0;
+            let (arena, claims) = retire_upload_storage(arena_bytes, Some(claims), unconfirmed, |bytes| {
+                retained += bytes;
+            });
+            if unconfirmed {
+                assert!(arena.is_none() && claims.is_none());
+                assert_eq!(retained, arena_bytes);
+                let held = planner.snapshot();
+                assert_eq!(held.used(LocationId(0)), arena_bytes);
+                assert_eq!(held.used(LocationId(1)), 8);
+            } else {
+                assert_eq!(arena, Some(arena_bytes));
+                assert_eq!(retained, 0);
+                drop(claims.unwrap());
+                let released = planner.snapshot();
+                assert_eq!(released.used(LocationId(0)), 0);
+                assert_eq!(released.used(LocationId(1)), 0);
+            }
+        }
+    }
+}
