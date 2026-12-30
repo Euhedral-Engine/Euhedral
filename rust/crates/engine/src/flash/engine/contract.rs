@@ -61,7 +61,7 @@ impl GenerationListener for Told {
     }
 }
 
-fn engine(refuse: bool) -> (FlashEngine<Fake>, Arc<AtomicBool>, MpscQueue<Message>) {
+fn engine(refuse: bool, spawn: Spawn) -> (FlashEngine<Fake>, Arc<AtomicBool>, MpscQueue<Message>) {
     let queue = MpscQueue::<Message>::new(4);
     let dropped = Arc::new(AtomicBool::new(false));
     let limits = Limits {
@@ -73,10 +73,6 @@ fn engine(refuse: bool) -> (FlashEngine<Fake>, Arc<AtomicBool>, MpscQueue<Messag
         refuse,
         dropped: Arc::clone(&dropped),
     };
-    let spawn: Spawn = Box::new(|work| {
-        work();
-        true
-    });
     (FlashEngine::over(stepper, limits, &queue, spawn), dropped, queue)
 }
 
@@ -94,7 +90,7 @@ fn request(told: &Arc<Mutex<Vec<String>>>) -> GenerationRequest {
 
 #[test]
 fn a_first_quantum_that_cannot_start_is_told_to_the_listener() {
-    let (engine, _, _queue) = engine(true);
+    let (engine, _, _queue) = engine(true, Box::new(run_inline));
     let told = Arc::new(Mutex::new(Vec::new()));
     assert!(engine.generate(request(&told), CancelHandle::default()).is_ok());
     let told = told.lock().unwrap().clone();
@@ -107,14 +103,14 @@ fn a_first_quantum_that_cannot_start_is_told_to_the_listener() {
 
 #[test]
 fn an_idle_engine_closes_and_frees_its_stepper() {
-    let (engine, dropped, _queue) = engine(false);
+    let (engine, dropped, _queue) = engine(false, Box::new(run_inline));
     assert!(engine.close(Duration::from_secs(60)));
     assert!(dropped.load(Ordering::SeqCst), "the stepper was not freed");
 }
 
 #[test]
 fn an_engine_with_a_request_in_flight_keeps_its_stepper_when_closed() {
-    let (engine, dropped, _queue) = engine(false);
+    let (engine, dropped, _queue) = engine(false, Box::new(run_inline));
     let told = Arc::new(Mutex::new(Vec::new()));
     assert!(engine.generate(request(&told), CancelHandle::default()).is_ok());
     assert!(
@@ -126,3 +122,11 @@ fn an_engine_with_a_request_in_flight_keeps_its_stepper_when_closed() {
         "the stepper was freed under the running quantum"
     );
 }
+
+fn run_inline(work: Box<dyn FnOnce() + Send>) -> bool {
+    work();
+    true
+}
+
+#[path = "../../../tests/unit/flash/nudge.rs"]
+mod nudge;

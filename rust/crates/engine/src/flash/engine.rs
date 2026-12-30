@@ -19,7 +19,7 @@ use super::generate::{FlashOwner, Message, Rejected, Stepper};
 use super::startup::FlashModel;
 #[cfg(test)]
 use crate::generation::Spawn;
-use crate::generation::{AdmissionError, CancelHandle, Generation, GenerationRequest, Mailbox};
+use crate::generation::{Address, AdmissionError, CancelHandle, Generation, GenerationRequest, Mailbox};
 
 /// Messages a retiring quantum may have queued for the owner at once: one chunk is in flight, so a few suffice.
 const INBOX: usize = 16;
@@ -32,7 +32,7 @@ fn closed_error() -> AdmissionError {
 pub struct FlashEngine<S: Stepper = DeviceStepper> {
     mailbox: Arc<Mailbox<FlashOwner<S>>>,
     /// Kept so the retiring quanta's address stays valid as long as the engine.
-    _address: Option<Arc<OwnerAddress>>,
+    _address: Arc<Address<FlashOwner<S>>>,
 }
 
 impl<S: Stepper> Debug for FlashEngine<S> {
@@ -52,7 +52,7 @@ impl FlashEngine {
         address.set(&mailbox);
         Ok(FlashEngine {
             mailbox,
-            _address: Some(address),
+            _address: address,
         })
     }
 }
@@ -62,15 +62,19 @@ impl<S: Stepper> FlashEngine<S> {
     #[cfg(test)]
     fn over(stepper: S, limits: Limits, queue: &MpscQueue<Message>, spawn: Spawn) -> Self {
         let owner = FlashOwner::new(stepper, queue.consumer(), limits);
+        let mailbox = Arc::new(Mailbox::new(owner, queue.producer(), spawn));
+        let address = Address::new();
+        address.set(&mailbox);
         FlashEngine {
-            mailbox: Arc::new(Mailbox::new(owner, queue.producer(), spawn)),
-            _address: None,
+            mailbox,
+            _address: address,
         }
     }
 
     /// Starts `request`. `Ok` means the listener hears the outcome; an `Err` is the refusal, and the listener hears
     /// nothing. With the claim held (a listener calls this from its own callback) the request is posted and this
-    /// returns `Ok`; a refusal then reaches the listener as a failed outcome.
+    /// returns `Ok`; a refusal then reaches the listener as a failed outcome. If no worker takes the owner's turn,
+    /// the caller drives it and the listener may be told before `generate` returns.
     pub fn generate(&self, request: GenerationRequest, cancel: CancelHandle) -> Result<(), AdmissionError> {
         let mut begin = Some((request, cancel));
         let inline = self.mailbox.try_with(|owner| match begin.take() {

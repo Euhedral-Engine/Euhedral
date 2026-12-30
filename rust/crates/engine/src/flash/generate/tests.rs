@@ -401,10 +401,10 @@ fn a_sampled_request_with_top_k_one_takes_the_largest_logit() {
 #[test]
 fn a_sampled_request_draws_the_same_tokens_for_the_same_seed() {
     let mut drawn = Vec::new();
-    for _ in 0..2 {
+    for seed in [9, 9, 12] {
         let mut rig = rig(8, 64);
         let mut asked = request(&rig, &[1], 3, &[]);
-        asked.sampling = SamplingConfig::new(1.0, 0, 1.0, 9, false).unwrap();
+        asked.sampling = SamplingConfig::new(1.0, 0, 1.0, seed, false).unwrap();
         // Every logit equal: the draw alone chooses.
         rig.device.lock().unwrap().row = Some(vec![0u8; VOCABULARY * 2]);
         rig.start(asked);
@@ -417,6 +417,7 @@ fn a_sampled_request_draws_the_same_tokens_for_the_same_seed() {
         drawn.push(tokens);
     }
     assert_eq!(drawn[0], drawn[1], "one seed drew different tokens");
+    assert_ne!(drawn[0], drawn[2], "the draw ignored the request's seed");
 }
 
 #[test]
