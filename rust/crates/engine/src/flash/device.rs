@@ -47,7 +47,7 @@ use crate::frames::{Kind, transition};
 use crate::generation::{Address, CancelHandle, Turn};
 use crate::runtime::Core;
 use crate::stages::sampling::{RowReadback, Selection};
-use crate::stages::{Outcome, conclude};
+use crate::stages::{Outcome, conclude, next_quantum_id};
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::flash::buffers::FlashRegions;
 use euhedral_inference_model::flash::seq_state::{SequenceLayout, SequenceState};
@@ -685,6 +685,7 @@ impl DeviceStepper {
                     (None, Score::Host) => Scoring::Host(Arc::clone(readback)),
                 };
                 let quantum = FlashQuantum::new(
+                    step.id,
                     step.tokens.clone(),
                     scoring,
                     Arc::new(placement),
@@ -864,6 +865,7 @@ impl DeviceStepper {
         }
         let staging = (Arc::clone(&verifier.selection), Arc::clone(&verifier.checkpoint));
         let step = Step {
+            id: next_quantum_id(),
             tokens: vec![anchor, proposed],
             score: Score::Device,
             prefill: false,
@@ -1076,6 +1078,7 @@ fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> Retired {
         Outcome::Failed(why) => Err(why),
     };
     Retired {
+        id: quantum.id(),
         result,
         at: Instant::now(),
     }

@@ -218,20 +218,17 @@ impl Rig {
 
     /// The quantum in flight retires with `context` after it, and the owner takes its turn.
     fn retire(&mut self, context: &[i32]) {
-        let retired = Retired {
-            result: Ok(context.into()),
-            at: Instant::now(),
-        };
-        assert!(
-            self.producer.offer(Message::Retired(retired)).is_ok(),
-            "the inbox refused a message"
-        );
-        self.owner.turn();
+        self.retire_with_id(self.begun().last().unwrap().id, Ok(context.into()));
     }
 
     fn fail(&mut self, why: &str) {
+        self.retire_with_id(self.begun().last().unwrap().id, Err(why.to_owned()));
+    }
+
+    fn retire_with_id(&mut self, id: u64, result: Result<Box<[i32]>, String>) {
         let retired = Retired {
-            result: Err(why.to_owned()),
+            id,
+            result,
             at: Instant::now(),
         };
         assert!(
@@ -271,9 +268,11 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
     let mut rig = rig(2, 64);
     rig.select(7);
     rig.start(request(&rig, &[1, 2, 3, 4, 5], 1, &[]));
+    let begun = rig.begun();
     assert_eq!(
-        rig.begun(),
+        begun,
         vec![Step {
+            id: begun[0].id,
             tokens: vec![1, 2],
             score: Score::None,
             prefill: true,
@@ -288,6 +287,7 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
     assert_eq!(
         begun[1],
         Step {
+            id: begun[1].id,
             tokens: vec![3, 4],
             score: Score::None,
             prefill: true,
@@ -297,6 +297,7 @@ fn prompt_runs_in_chunks_and_only_the_last_scores() {
     assert_eq!(
         begun[2],
         Step {
+            id: begun[2].id,
             tokens: vec![5],
             score: Score::Device,
             prefill: true,
@@ -331,6 +332,7 @@ fn decode_feeds_the_previous_token_and_the_budget_ends_it() {
     assert_eq!(
         begun[1],
         Step {
+            id: begun[1].id,
             tokens: vec![3],
             score: Score::Device,
             prefill: false,
@@ -340,6 +342,7 @@ fn decode_feeds_the_previous_token_and_the_budget_ends_it() {
     assert_eq!(
         begun[2],
         Step {
+            id: begun[2].id,
             tokens: vec![4],
             score: Score::Device,
             prefill: false,
@@ -662,18 +665,6 @@ fn an_idle_owner_answers_a_shutdown_at_once() {
     assert!(FlashOwner::<Fake>::into_barrier(finished.into_iter().next().unwrap()).is_ok());
 }
 
-#[test]
-fn an_abandoned_turn_fails_the_request_and_frees_the_owner() {
-    let mut rig = rig(8, 64);
-    rig.start(request(&rig, &[1], 5, &[]));
-    for finished in rig.owner.abandon("the turn panicked") {
-        FlashOwner::<Fake>::deliver(finished);
-    }
-    assert_eq!(rig.device.lock().unwrap().discarded, 1);
-    assert!(rig.log.lock().unwrap().last().unwrap().starts_with("finished Failed"));
-    assert!(rig.owner.idle());
-}
-
 #[path = "../../../tests/unit/flash/static_retirement_owner.rs"]
 mod static_retirement_owner;
 
@@ -683,3 +674,6 @@ mod inline_retirement_tests;
 #[cfg(test)]
 #[path = "../../../tests/unit/flash/ple/owner_chain.rs"]
 mod owner_chain;
+
+#[path = "../../../tests/unit/flash/retirement.rs"]
+mod retirement;

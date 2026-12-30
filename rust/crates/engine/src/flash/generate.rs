@@ -29,6 +29,8 @@ use crate::stages::QuantumKind;
 use euhedral_inference_model::sampling::{TokenFilter, TokenSampler};
 use euhedral_inference_runtime::Handoff;
 
+use crate::stages::next_quantum_id;
+
 /// How the head's row of a quantum reaches the owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Score {
@@ -43,6 +45,8 @@ pub enum Score {
 /// What one quantum is: the rows it feeds and how its last row is read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
+    /// The graph quantum's identity, assigned before the step can submit work.
+    pub id: u64,
     pub tokens: Vec<u32>,
     pub score: Score,
     pub prefill: bool,
@@ -97,6 +101,8 @@ pub trait Stepper: Send + 'static {
 /// What the owner is told about a quantum.
 #[derive(Debug)]
 pub struct Retired {
+    /// The identity of the quantum that retired.
+    pub id: u64,
     /// The context after the quantum's rows, or why the quantum failed.
     pub result: Result<Box<[i32]>, String>,
     pub at: Instant,
@@ -154,6 +160,7 @@ fn outcome(reason: FinishReason, prompt_tokens: usize, generated: usize, began: 
 
 /// The quantum in flight.
 struct Flight {
+    id: u64,
     rows: u32,
     start: u32,
     score: Score,
@@ -187,6 +194,17 @@ struct Run {
 }
 
 impl Run {
+    fn stop_reason(&mut self) -> Option<FinishReason> {
+        self.stopping
+            .take()
+            .or_else(|| self.cancel.is_cancelled().then_some(FinishReason::Cancelled))
+    }
+
+    fn stop(&mut self, reason: FinishReason) {
+        self.stopping.get_or_insert(reason);
+        self.cancel.cancel();
+    }
+
     fn host_selects(&self) -> bool {
         !self.sampler.is_greedy() || self.constraint.is_some()
     }
@@ -302,10 +320,7 @@ impl<S: Stepper> FlashOwner<S> {
         if run.flight.is_some() {
             return;
         }
-        if run.stopping.is_none() && run.cancel.is_cancelled() {
-            run.stopping = Some(FinishReason::Cancelled);
-        }
-        if let Some(reason) = run.stopping.take() {
+        if let Some(reason) = run.stop_reason() {
             return self.end(reason);
         }
         let host = run.host_selects();
@@ -350,12 +365,14 @@ impl<S: Stepper> FlashOwner<S> {
         }
         let rows = tokens.len() as u32;
         let step = Step {
+            id: next_quantum_id(),
             tokens,
             score,
             fresh,
             prefill,
         };
         run.flight = Some(Flight {
+            id: step.id,
             rows,
             start,
             score,
@@ -384,12 +401,12 @@ impl<S: Stepper> FlashOwner<S> {
     /// A quantum retired.
     fn retired(&mut self, retired: Retired) {
         let Some(run) = self.run.as_mut() else { return };
-        let Some(flight) = run.flight.take() else { return };
-        // A cancelled request's experts were skipped from some step on: the rows are not valid and are not kept, and a
-        // failure of the quantum is the cancel's own effect, so the request ends as cancelled either way.
-        if run.cancel.is_cancelled() {
+        let Some(flight) = run.flight.take_if(|flight| flight.id == retired.id) else {
+            return;
+        };
+        if let Some(reason) = run.stop_reason() {
             self.stepper.discard();
-            return self.end(FinishReason::Cancelled);
+            return self.end(reason);
         }
         let next_context = match retired.result {
             Ok(context) => context,
@@ -511,9 +528,12 @@ impl<S: Stepper> Turn for FlashOwner<S> {
 
     fn abandon(&mut self, why: &str) -> Vec<Finished> {
         if let Some(run) = self.run.as_mut() {
-            run.flight = None;
+            run.stop(FinishReason::Failed(why.to_owned()));
+            if run.flight.is_none() {
+                self.stepper.discard();
+            }
+            self.advance();
         }
-        self.fail(why.to_owned());
         let told = self.finished.drain(..).collect();
         self.then_idle(told)
     }
@@ -526,7 +546,7 @@ impl<S: Stepper> Turn for FlashOwner<S> {
 
     fn shut(&mut self, idle: Arc<Handoff<()>>) {
         if let Some(run) = self.run.as_mut() {
-            run.stopping.get_or_insert(FinishReason::Cancelled);
+            run.stop(FinishReason::Cancelled);
         }
         self.advance();
         if self.run.is_none() {

@@ -67,6 +67,7 @@ fn bank_buckets(published: bool) -> Buckets {
 
 fn chunk(tokens: &[u32], fresh: bool) -> Step {
     Step {
+        id: 0,
         tokens: tokens.to_vec(),
         score: Score::None,
         prefill: true,
