@@ -26,11 +26,15 @@ use euhedral_data_structures::queues::{Multi, Producer};
 use euhedral_gpu::Gpu;
 use euhedral_graph::{LaneId, Marker, QuantumOutcome};
 use euhedral_inference_cuda::{DeviceBuffer, PooledPinned, SubmitMode};
+use euhedral_inference_edrl::FlashConfig;
 use euhedral_inference_runtime::Handoff;
+use euhedral_inference_settings::KvFormat;
 
 use super::FlashError;
 use super::assembly::{Blueprint, Ingredients, StaticStages, ngram_ids, sequence_spec};
-use super::generate::{FlashOwner, Limits, Retired, Score, StartError, Step, Stepper, Submission, TaggedRetirement};
+use super::generate::{
+    CheckpointRetired, FlashOwner, Limits, Retired, Score, StartError, Step, Stepper, Submission, TaggedRetirement,
+};
 use super::moe::block::{MoeBlock, MoeStaging};
 use super::moe::routing::DescriptorLayout;
 use super::moe::source::ExpertSource;
@@ -40,6 +44,7 @@ use super::ple::{
     publication::Publication,
 };
 use super::prefix::{Checkpoint, Choices, Progress, Repaired, Settled, Verified};
+use super::prefix_geometry::Slot;
 use super::quantum::{FlashQuantum, Scoring};
 use super::release_handoff::{AcceptedStart, after_release};
 use super::replay::{Layers, Recordings};
@@ -49,11 +54,14 @@ use crate::frames::{Kind, transition};
 use crate::generation::{Address, CancelHandle};
 use crate::runtime::Core;
 use crate::stages::sampling::{RowReadback, Selection};
-use crate::stages::{Outcome, conclude};
+use crate::stages::{Outcome, conclude, next_quantum_id};
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::flash::buffers::FlashRegions;
-use euhedral_inference_model::flash::seq_state::{SequenceLayout, SequenceState};
+use euhedral_inference_model::flash::seq_state::LayerSizes;
+use euhedral_inference_model::flash::seq_state::{SequenceLayout, SequenceSpec, SequenceState};
 use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
+use euhedral_inference_model::residency::flash::DeviceBytes;
+use euhedral_inference_model::residency::layout::flash_kv_device_bytes;
 use euhedral_inference_model::state::kv::{KvCache, KvRetained};
 use euhedral_inference_model::workspace::Workspace;
 use euhedral_inference_model::workspace_layout::WorkspaceRows;
@@ -365,12 +373,31 @@ impl Drop for PrefillChain {
     }
 }
 
+struct PromptCopies {
+    slot: Slot,
+    address: Arc<OwnerAddress>,
+    inbox: Producer<TaggedRetirement, Multi>,
+    pending: Option<PromptCopy>,
+    failed: Option<Unsettled<KvRetained>>,
+}
+
+struct PromptCopy {
+    id: u64,
+    restore: bool,
+    began: Instant,
+    scope: Arc<()>,
+    retained: Unsettled<KvRetained>,
+    #[cfg(feature = "test-oracles")]
+    tail_slot: u32,
+}
+
 /// One sequence's device memory, graphs and quantum builder.
 pub struct DeviceStepper {
     core: Arc<Core>,
     step: FlashStep,
     recordings: Option<Arc<Recordings>>,
     static_route: Option<super::static_bank::BankView>,
+    compact: Option<Arc<super::compact_route::Bank>>,
     qwen4: bool,
     fused_weight_combine: bool,
     state: SequenceState,
@@ -385,7 +412,10 @@ pub struct DeviceStepper {
     flight: Option<InFlight>,
     lookahead: Option<Lookahead>,
     verifier: Option<Verifier>,
+    prompt_copies: Option<PromptCopies>,
     needs_reset: bool,
+    #[cfg(feature = "test-oracles")]
+    refuse_preparation: Option<Arc<Handoff<bool>>>,
     failed_preparation: Option<Unsettled<PreparedHold>>,
     failed_repair: Option<Unsettled<InFlight>>,
     // Freed after the graphs and the state that address them.
@@ -399,6 +429,66 @@ impl Debug for DeviceStepper {
     }
 }
 
+fn check_allocation(what: &str, extents: &[u64], available: u64) -> Result<(), FlashError> {
+    let required = extents
+        .iter()
+        .try_fold(0u64, |total, &bytes| total.checked_add(bytes))
+        .ok_or_else(|| FlashError::refused(OP, format!("{what} exceed addressable memory")))?;
+    if required > available {
+        return Err(FlashError::refused(
+            OP,
+            format!("{what} need {required} bytes; the plan admits {available}"),
+        ));
+    }
+    Ok(())
+}
+
+struct SequencePlacement {
+    region_bytes: u64,
+    attention_layers: usize,
+    kv_width: u64,
+}
+
+fn admit_sequence(
+    config: &FlashConfig,
+    spec: &SequenceSpec,
+    blueprint: &Blueprint,
+    workspace: u64,
+    plan: &DeviceBytes,
+    kv_format: KvFormat,
+    verifier_bytes: Option<u64>,
+) -> Result<SequencePlacement, FlashError> {
+    let region_bytes = blueprint.region_bytes();
+    let logits = u64::from(config.text.vocab_size) * 2;
+    let selection = size_of::<u64>() as u64;
+    let attention_layers = spec
+        .layers
+        .iter()
+        .filter(|layer| matches!(layer, LayerSizes::Attention))
+        .count();
+    let kv_width = u64::from(config.attention.num_kv_heads) * u64::from(config.attention.head_dim);
+    let kv = flash_kv_device_bytes(attention_layers as u64, kv_width, u64::from(spec.max_tokens), kv_format)
+        .ok_or_else(|| FlashError::refused(OP, "the complete KV cache extent overflows"))?;
+    check_allocation("KV pages and tables", &[kv], plan.kv)?;
+    check_allocation(
+        "state and workspaces",
+        &[spec.bytes(), region_bytes, workspace, logits, selection],
+        plan.workspace + plan.gdn_state + plan.indexer,
+    )?;
+    if let Some(bytes) = verifier_bytes {
+        check_allocation(
+            "verification state and prefix restore",
+            &[Checkpoint::bytes(spec, config.gdn.num_value_heads), 2 * selection],
+            bytes,
+        )?;
+    }
+    Ok(SequencePlacement {
+        region_bytes,
+        attention_layers,
+        kv_width,
+    })
+}
+
 impl DeviceStepper {
     /// Allocates the sequence's device memory over `model` and builds the graphs of every bucket. The retirement of each
     /// quantum is posted to `address`. Returns the stepper and the limits its owner admits requests by.
@@ -407,6 +497,7 @@ impl DeviceStepper {
         address: &Arc<OwnerAddress>,
         retirements: Producer<TaggedRetirement, Multi>,
         verification: Option<VerificationSeat>,
+        checkpoint: Option<Slot>,
     ) -> Result<(Self, Limits), FlashError> {
         let allow_prepared_ple = verification.is_none();
         let core = Arc::clone(model.core());
@@ -416,8 +507,19 @@ impl DeviceStepper {
             .map_err(|_| FlashError::refused(OP, format!("a context of {} tokens", model.plan.max_context_tokens)))?;
         let max_rows = u32::try_from(model.plan.prefill_chunk_tokens)
             .map_err(|_| FlashError::refused(OP, format!("a chunk of {} tokens", model.plan.prefill_chunk_tokens)))?;
-        let static_route = model.static_bank_view();
-        let fused_weight_combine = static_route.is_some()
+        let compact = model.compact_bank();
+        if compact.is_some() && (verification.is_some() || max_rows > super::compact_route::MAX_PREFILL_ROWS) {
+            return Err(FlashError::refused(
+                OP,
+                "compact serving requires an ordinary supported prefill width",
+            ));
+        }
+        let static_route = compact
+            .as_ref()
+            .map(|bank| bank.bank_view())
+            .or_else(|| model.static_bank_view());
+        let fused_weight_combine = compact.is_none()
+            && static_route.is_some()
             && model.plan.kv_format == euhedral_inference_settings::KvFormat::Fp8
             && max_rows == super::moe::layer::FUSED_WEIGHT_COMBINE_ROWS
             && core.qwen4_kernel_resolved(super::kernels::Qwen4Kernel::FusedWeightCombine);
@@ -429,20 +531,26 @@ impl DeviceStepper {
             library.exact_numerics(),
             |kernel| core.qwen4_kernel_resolved(kernel),
         )?;
-        let source: Arc<dyn ExpertSource> = model
-            .shared_cache()
-            .ok_or_else(|| FlashError::refused(OP, "the model has no expert cache"))?;
+        let buckets = if compact.is_some() {
+            buckets.compact_prompts()?
+        } else {
+            buckets
+        };
+        let source: Arc<dyn ExpertSource> = if compact.is_some() {
+            Arc::new(super::compact_route::RefuseFetch)
+        } else {
+            model
+                .shared_cache()
+                .ok_or_else(|| FlashError::refused(OP, "the model has no expert cache"))?
+        };
 
         let spec = sequence_spec(config, max_tokens)?;
-        let state_buffer = DeviceBuffer::alloc(library, spec.bytes() as usize).map_err(refuse("the state"))?;
-        let layout = SequenceLayout::over(&spec, state_buffer.ptr())?;
         let blueprint = Blueprint::new(&Ingredients {
             config,
             weights: &model.weights,
             padded_down: &model.padded_down,
             tables: &model.tables,
             banks: model.artifact.tables().banks(),
-            layout: &layout,
             buckets,
             device: Nvfp4Device::new(library),
             max_tokens,
@@ -453,20 +561,22 @@ impl DeviceStepper {
             rows: u64::from(max_rows),
             logits_rows: 1,
         };
-        let region_bytes = blueprint.region_bytes();
-        if model.dimensions.calibrated_experts {
-            let workspace = Workspace::allocation_bytes(&carrier, workspace_rows, &[], 1);
-            let logits = u64::from(config.text.vocab_size) * 2;
-            let selection = size_of::<u64>() as u64;
-            let required = layout.bytes() + region_bytes + workspace + logits + selection;
-            let available = model.plan.device.workspace + model.plan.device.gdn_state + model.plan.device.indexer;
-            if required > available {
-                return Err(FlashError::refused(
-                    OP,
-                    format!("Qwen4 state and workspaces need {required} bytes; the plan admits {available}"),
-                ));
-            }
-        }
+        let workspace = Workspace::allocation_bytes(&carrier, workspace_rows, &[], 1);
+        let SequencePlacement {
+            region_bytes,
+            attention_layers,
+            kv_width,
+        } = admit_sequence(
+            config,
+            &spec,
+            &blueprint,
+            workspace,
+            &model.plan.device,
+            model.plan.kv_format,
+            verification.as_ref().map(|seat| seat.bytes),
+        )?;
+        let state_buffer = DeviceBuffer::alloc(library, spec.bytes() as usize).map_err(refuse("the state"))?;
+        let layout = SequenceLayout::over(&spec, state_buffer.ptr())?;
         let regions_buffer = DeviceBuffer::alloc(library, region_bytes as usize).map_err(refuse("the regions"))?;
         let regions = FlashRegions::over(
             regions_buffer.ptr(),
@@ -480,10 +590,8 @@ impl DeviceStepper {
             .into_iter()
             .map(|bucket| blueprint.moe_layout(bucket).map(|layout| (bucket, layout)))
             .collect::<Result<Vec<_>, _>>()?;
-        let stages = blueprint.stages(regions, logits.ptr(), &core.pool, &source)?;
+        let stages = blueprint.stages(&layout, regions, logits.ptr(), &core.pool, &source)?;
 
-        let attention_layers = layout.attention().count();
-        let kv_width = u64::from(config.attention.num_kv_heads) * u64::from(config.attention.head_dim);
         let kv = KvCache::new(
             library,
             &core.released,
@@ -512,6 +620,13 @@ impl DeviceStepper {
         let selection = Arc::new(Selection::new(library, 1).map_err(refuse("the selection"))?);
         let readback = Arc::new(RowReadback::new(library, 1, vocabulary).map_err(refuse("the row readback"))?);
 
+        let prompt_copies = checkpoint.map(|slot| PromptCopies {
+            slot,
+            address: Arc::clone(address),
+            inbox: retirements.clone(),
+            pending: None,
+            failed: None,
+        });
         let seat = core.graph_seat();
         let retiring = Arc::clone(address);
         let events = retirements.clone();
@@ -525,7 +640,9 @@ impl DeviceStepper {
                 .static_bank_plan()
                 .filter(|_| verification.is_none())
                 .map_or_else(Layers::default, |plan| plan.replay);
-            recordings = Recordings::new(replay, &core.gpu, bank, &workspace);
+            if compact.is_none() {
+                recordings = Recordings::new(replay, &core.gpu, bank, &workspace);
+            }
             let source = StaticStages {
                 stages: &stages,
                 replay,
@@ -538,16 +655,6 @@ impl DeviceStepper {
         }
         let verifier = if let Some(verification) = verification {
             let heads = config.gdn.num_value_heads;
-            let required = Checkpoint::bytes(&spec, heads) + 2 * size_of::<u64>() as u64;
-            if required > verification.bytes {
-                return Err(FlashError::refused(
-                    OP,
-                    format!(
-                        "verification state needs {required} bytes, reserved {}",
-                        verification.bytes
-                    ),
-                ));
-            }
             let checkpoint = Arc::new(Checkpoint::allocate(library, &spec, heads, state.layout())?);
             let selection = Arc::new(Selection::new(library, 2).map_err(refuse("the verification selection"))?);
             step.install_verifier(config, &seat, LaneId(0), &stages, move |quantum, outcome| {
@@ -569,11 +676,17 @@ impl DeviceStepper {
             capacity: max_tokens,
             chunk: max_rows,
         };
+        if let Some(copies) = &prompt_copies {
+            core.teardown
+                .device_bytes
+                .fetch_add(copies.slot.bytes(), Ordering::Release);
+        }
         let stepper = Self {
             core,
             step,
             recordings,
             static_route,
+            compact,
             qwen4: config.qwen4_moe.is_some(),
             fused_weight_combine,
             state,
@@ -598,7 +711,10 @@ impl DeviceStepper {
                     })
                 }),
             verifier,
+            prompt_copies,
             needs_reset: false,
+            #[cfg(feature = "test-oracles")]
+            refuse_preparation: None,
             failed_preparation: None,
             failed_repair: None,
             _logits: logits,
@@ -633,6 +749,16 @@ impl DeviceStepper {
         Ok(accepted)
     }
 
+    #[cfg(feature = "test-oracles")]
+    pub(super) fn refuse_next_preparation(&mut self) -> Option<Arc<Handoff<bool>>> {
+        if self.refuse_preparation.is_some() {
+            return None;
+        }
+        let retired = Handoff::new();
+        self.refuse_preparation = Some(Arc::clone(&retired));
+        Some(retired)
+    }
+
     /// Builds the quantum of `step` for the request `cancel` ends, and starts it. The owner lane's one submission
     /// reserves the cache rows (after zeroing the state of a request's first chunk), uploads the input record and
     /// frees the buffers the caches let go of.
@@ -646,6 +772,14 @@ impl DeviceStepper {
         submission: &mut Submission,
     ) -> Result<(u64, AcceptedStart), String> {
         let rows = u32::try_from(step.tokens.len()).map_err(|_| "a chunk of too many rows".to_owned())?;
+        if self.compact.is_some()
+            && (verification.is_some() || (!step.prefill && (rows != 1 || !device_route_eligible(step, false))))
+        {
+            return Err(format!(
+                "unsupported compact quantum: {rows} rows, prefill={}",
+                step.prefill
+            ));
+        }
         let static_route = if device_route_eligible(step, verification.is_some()) {
             self.static_route
         } else {
@@ -682,6 +816,8 @@ impl DeviceStepper {
         let (workspace, config) = (&self.workspace, &self.config);
         let verifies = verification.is_some();
         let (selection, readback) = (&self.selection, &self.readback);
+        #[cfg(feature = "test-oracles")]
+        let refused = self.refuse_preparation.take();
         let mut prepared = None;
         let mut entered = false;
         let submit = core.lane_table().submit_ops(core.owner_lane(), false, |lane| {
@@ -704,6 +840,10 @@ impl DeviceStepper {
                 let placement = state
                     .begin_chunk(rows, lane, &core.pool, &mut retained)
                     .map_err(|error| error.to_string())?;
+                #[cfg(feature = "test-oracles")]
+                if refused.is_some() {
+                    return Err("the preparation proof refused after reserving the cache rows".into());
+                }
                 let mode = SubmitMode {
                     pdl: false,
                     row_exact: false,
@@ -730,6 +870,7 @@ impl DeviceStepper {
                 .map_err(|error| error.to_string())?;
                 prepared = Some(quantum);
                 let quantum = prepared.as_mut().ok_or("missing prepared Flash quantum")?;
+                quantum.compact = self.compact.clone();
                 quantum.static_route = static_route;
                 if static_route.is_some() {
                     quantum.replay = self.recordings.as_ref().map(Recordings::begin);
@@ -762,6 +903,10 @@ impl DeviceStepper {
         let (result, marker) = match submit {
             Ok(submitted) => submitted,
             Err(error) => {
+                #[cfg(feature = "test-oracles")]
+                if let Some(refused) = refused {
+                    refused.send(false);
+                }
                 self.failed_preparation = Unsettled::after_submit_error(
                     entered,
                     || self.fence_after_owner_error(),
@@ -775,6 +920,21 @@ impl DeviceStepper {
                 return Err(format!("preparing the quantum: {error}"));
             }
         };
+        #[cfg(feature = "test-oracles")]
+        if let Some(refused) = refused {
+            let tasks = Arc::clone(&core.tasks);
+            let check = Arc::clone(&tasks);
+            tasks.after(
+                marker,
+                transition(
+                    Kind::FlashPrefixRepair,
+                    0,
+                    (),
+                    move |()| check.confirmed(marker),
+                    move |(), confirmed| refused.send(confirmed == Some(true)),
+                ),
+            );
+        }
         let mut quantum = match (result, prepared) {
             (Ok(()), Some(quantum)) => quantum,
             (result, prepared) => {
@@ -850,6 +1010,14 @@ impl DeviceStepper {
         let confirmed = |marker| self.core.tasks.confirmed(marker);
         if Unsettled::reap(&mut self.failed_preparation, confirmed) {
             self.state.discard();
+        }
+        if let Some(copies) = &mut self.prompt_copies {
+            if Unsettled::reap(&mut copies.failed, confirmed) {
+                self.state.discard();
+            }
+            if copies.failed.is_some() || copies.pending.is_some() {
+                return Err("Flash prompt checkpoint work has not retired".into());
+            }
         }
         if Unsettled::reap(&mut self.failed_repair, confirmed) {
             self.abort_verification();
@@ -1117,7 +1285,7 @@ fn retired(quantum: &FlashQuantum, outcome: &QuantumOutcome) -> TaggedRetirement
         Outcome::Cancelled => Err("the quantum was cancelled".to_owned()),
         Outcome::Failed(why) => Err(why),
     };
-    TaggedRetirement(
+    TaggedRetirement::Quantum(
         quantum.id(),
         Retired {
             result,
@@ -1296,6 +1464,177 @@ impl Stepper for DeviceStepper {
             .map_err(|error| error.to_string())
     }
 
+    fn checkpoint(&mut self, scope: &Arc<()>, prompt: &[u32], restore: bool) -> Result<Option<u64>, String> {
+        if self.prompt_copies.is_none() {
+            return Ok(None);
+        }
+        self.reap_external_failure()?;
+        let core = &self.core;
+        let state = &mut self.state;
+        let Some(copies) = &mut self.prompt_copies else {
+            return Ok(None);
+        };
+        let slot = &mut copies.slot;
+        let rows = slot.geometry.rows;
+        if prompt.len() != rows as usize {
+            if restore {
+                slot.counters.skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(None);
+        }
+        let same = slot.key.matches(scope, prompt);
+        if restore {
+            slot.counters.lookups.fetch_add(1, Ordering::Relaxed);
+            if !same {
+                return Ok(None);
+            }
+        } else {
+            if same || state.tracker().position() != rows {
+                return Ok(None);
+            }
+            if slot.key.replace(prompt) {
+                slot.counters.live.store(false, Ordering::Relaxed);
+                slot.counters.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+            slot.context.copy_from_slice(state.tracker().context());
+        }
+
+        let id = next_quantum_id();
+        let began = Instant::now();
+        let mut retained = KvRetained::default();
+        let mut entered = false;
+        #[cfg(feature = "test-oracles")]
+        let mut tail_slot = 0;
+        let submitted = catch_unwind(AssertUnwindSafe(|| {
+            core.lane_table().submit_ops(core.owner_lane(), false, |lane| {
+                entered = true;
+                let result = (|| {
+                    let slot_index = if restore {
+                        state
+                            .reset(lane, &self.fresh_context)
+                            .map_err(|error| error.to_string())?;
+                        let placement = state
+                            .begin_chunk(rows, lane, &core.pool, &mut retained)
+                            .map_err(|error| error.to_string())?;
+                        placement.at(0)?.tail_slot ^ 1
+                    } else {
+                        state.committed_tail_slot()
+                    };
+                    #[cfg(feature = "test-oracles")]
+                    {
+                        tail_slot = slot_index;
+                    }
+                    slot.queue(state, slot_index, restore, lane)
+                })();
+                Ok::<_, Infallible>(result)
+            })
+        }));
+        let (queued, marker) = match submitted {
+            Ok(Ok(value)) => value,
+            error => {
+                copies.failed = Unsettled::after_submit_error(
+                    entered,
+                    || {
+                        if core.gpu.poisoned().is_some() {
+                            return None;
+                        }
+                        core.lane_table()
+                            .submit_ops(core.owner_lane(), false, |_| Ok::<_, Infallible>(()))
+                            .ok()
+                            .map(|(_, marker)| marker)
+                    },
+                    retained,
+                );
+                slot.counters.failed.fetch_add(1, Ordering::Relaxed);
+                return Err(match error {
+                    Ok(Err(error)) => format!("submitting Flash prompt checkpoint: {error}"),
+                    _ => "Flash prompt checkpoint submission panicked".into(),
+                });
+            }
+        };
+        copies.pending = Some(PromptCopy {
+            id,
+            restore,
+            began,
+            scope: Arc::clone(scope),
+            retained: Unsettled::new(Some(marker), retained),
+            #[cfg(feature = "test-oracles")]
+            tail_slot,
+        });
+        let address = Arc::clone(&copies.address);
+        let inbox = copies.inbox.clone();
+        let tasks = Arc::clone(&core.tasks);
+        let check = Arc::clone(&tasks);
+        let task = transition(
+            Kind::FlashPrefixRepair,
+            0,
+            queued,
+            move |_| check.confirmed(marker),
+            move |result, confirmed| {
+                let event = TaggedRetirement::Checkpoint(CheckpointRetired {
+                    id,
+                    confirmed: confirmed == Some(true),
+                    result,
+                });
+                if let Some(mailbox) = address.mailbox() {
+                    if inbox.offer(event).is_ok() {
+                        mailbox.notify_posted_from_frame();
+                    } else {
+                        log::error!("the Flash retirement inbox refused a prompt checkpoint");
+                    }
+                }
+            },
+        );
+        let _ = tasks.after(marker, task);
+        Ok(Some(id))
+    }
+
+    fn settle_checkpoint(&mut self, event: CheckpointRetired, publish: bool) -> Result<u32, String> {
+        let Some(copies) = &mut self.prompt_copies else {
+            return Err("Flash prompt checkpoint is disabled".into());
+        };
+        let Some(copy) = copies.pending.take_if(|copy| copy.id == event.id) else {
+            return Err("Flash prompt checkpoint retirement has no matching copy".into());
+        };
+        let slot = &mut copies.slot;
+        if !event.confirmed || self.core.gpu.poisoned().is_some() {
+            copies.failed = Some(copy.retained);
+            slot.counters.failed.fetch_add(1, Ordering::Relaxed);
+            return Err("Flash prompt checkpoint did not receive device confirmation".into());
+        }
+        copy.retained.release();
+        if !publish || event.result.is_err() {
+            if copy.restore {
+                self.state.discard();
+            }
+            if event.result.is_err() {
+                slot.counters.failed.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(0);
+        }
+        let elapsed = copy.began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        if copy.restore {
+            let rows = self.state.commit(&slot.context).map_err(|error| error.to_string())?;
+            self.needs_reset = false;
+            #[cfg(feature = "test-oracles")]
+            slot.counters.restored_tail.store(copy.tail_slot + 1, Ordering::Release);
+            slot.counters.hits.fetch_add(1, Ordering::Relaxed);
+            slot.counters.restore_nanos.fetch_add(elapsed, Ordering::Relaxed);
+            slot.counters
+                .restored_tokens
+                .fetch_add(u64::from(rows), Ordering::Relaxed);
+            Ok(rows)
+        } else {
+            slot.key.publish(&copy.scope);
+            #[cfg(feature = "test-oracles")]
+            slot.counters.captured_tail.store(copy.tail_slot + 1, Ordering::Release);
+            slot.counters.live.store(true, Ordering::Relaxed);
+            slot.counters.captures.fetch_add(1, Ordering::Relaxed);
+            slot.counters.capture_nanos.fetch_add(elapsed, Ordering::Relaxed);
+            Ok(0)
+        }
+    }
+
     fn finish_request(&mut self) {
         if let Some(chain) = self.lookahead.as_mut().and_then(|lookahead| lookahead.chain.as_mut()) {
             chain.clear();
@@ -1318,7 +1657,13 @@ impl Stepper for DeviceStepper {
         if let Some(chain) = self.lookahead.as_mut().and_then(|lookahead| lookahead.chain.as_mut()) {
             chain.clear();
         }
-        if self.failed_preparation.is_some() || self.failed_repair.is_some() {
+        if self.failed_preparation.is_some()
+            || self.failed_repair.is_some()
+            || self
+                .prompt_copies
+                .as_ref()
+                .is_some_and(|copy| copy.failed.is_some() || copy.pending.is_some())
+        {
             return;
         }
         if !self
@@ -1348,3 +1693,7 @@ mod static_graph_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/flash/ple/lookahead_slot.rs"]
 mod lookahead_slot_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/device_memory.rs"]
+mod memory_tests;

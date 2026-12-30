@@ -38,12 +38,9 @@ fn two_engines_hold_one_file_together() {
     WriteClaim::take(&path).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_file_a_writer_has_claimed_is_not_held_by_an_engine() {
-    // On Windows a claim holds nothing, so only the Unix lock is observable.
-    if cfg!(windows) {
-        return;
-    }
     let (_directory, path) = artifact();
     let _claim = WriteClaim::take(&path).unwrap();
     let refusal = ArtifactGuard::hold(&path).unwrap_err();
@@ -150,17 +147,12 @@ fn an_open_of_a_path_no_guard_holds_is_refused_by_path() {
     assert!(refusal.to_string().contains(&other.display().to_string()));
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
 #[test]
-fn a_deleted_held_file_stays_readable_through_the_guard_name() {
-    use std::io::Read;
-
+fn a_guard_reports_a_file_open_for_writing_as_held() {
     let (_directory, path) = artifact();
-    let guard = ArtifactGuard::hold(&path).unwrap();
-    fs::remove_file(&path).unwrap();
-    let mut text = String::new();
-    (&guard.file).read_to_string(&mut text).unwrap();
-    assert_eq!(text, "bytes");
+    let _writer = OpenOptions::new().write(true).open(&path).unwrap();
+    assert!(matches!(ArtifactGuard::hold(&path), Err(GuardError::Held { path: held }) if held == path));
 }
 
 #[cfg(windows)]
@@ -175,4 +167,38 @@ fn a_held_file_refuses_a_delete_a_rename_and_a_write() {
     );
     assert!(OpenOptions::new().write(true).open(&path).is_err(), "write");
     assert_eq!(fs::read(&path).unwrap(), b"bytes", "reads stay open");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_writer_can_revalidate_an_alias_of_the_claimed_inode_but_not_a_replacement() {
+    let (directory, path) = artifact();
+    let alias = directory.path().join("alias.edrl");
+    fs::hard_link(&path, &alias).unwrap();
+    let claim = WriteClaim::take(&path).unwrap();
+    claim.revalidate(&alias).unwrap();
+
+    let replacement = directory.path().join("replacement.edrl");
+    fs::write(&replacement, b"bytes").unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert!(
+        claim
+            .revalidate(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("output changed")
+    );
+    claim.revalidate(&alias).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_claim_reports_an_unopenable_destination_by_name_when_revalidated() {
+    use std::os::unix::fs::symlink;
+
+    let (directory, path) = artifact();
+    let claim = WriteClaim::take(&path).unwrap();
+    fs::rename(&path, directory.path().join("original")).unwrap();
+    symlink(&path, &path).unwrap();
+    assert!(matches!(claim.revalidate(&path), Err(GuardError::Open { path: refused, .. }) if refused == path));
 }

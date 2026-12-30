@@ -84,9 +84,9 @@ fn the_kv_cache_is_whole_pages_of_two_rows_per_kv_head_in_every_sparse_layer() {
     let config = config();
     let state = SequenceState::new(&config);
     // 1 sparse layer x 1 page x 256 tokens x (K + V) x 144 bytes x 1 row.
-    assert_eq!(state.kv_bytes(1, KvFormat::Nvfp4), Some(256 * 2 * 144));
-    assert_eq!(state.kv_bytes(256, KvFormat::Nvfp4), Some(256 * 2 * 144));
-    assert_eq!(state.kv_bytes(257, KvFormat::Nvfp4), Some(2 * 256 * 2 * 144));
+    assert_eq!(state.kv_bytes(1, KvFormat::Nvfp4), Some(256 * 2 * 144 + 16));
+    assert_eq!(state.kv_bytes(256, KvFormat::Nvfp4), Some(256 * 2 * 144 + 16));
+    assert_eq!(state.kv_bytes(257, KvFormat::Nvfp4), Some(2 * 256 * 2 * 144 + 48));
     assert_eq!(state.kv_bytes(0, KvFormat::Nvfp4), Some(0));
 }
 

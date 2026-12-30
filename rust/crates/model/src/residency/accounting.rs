@@ -66,6 +66,7 @@ pub struct MemoryAccount {
     /// A child of `owner`: the claims of the allocations. What it holds when it ends is a leak.
     holders: OwnerId,
     host: LocationId,
+    pageable: LocationId,
     device: LocationId,
 }
 
@@ -91,6 +92,11 @@ impl MemoryAccount {
                     capacity: device_capacity,
                     reserve: 0,
                 },
+                LocationSpec {
+                    kind: LocationKind::HostPageable,
+                    capacity: 0,
+                    reserve: 0,
+                },
             ],
             2,
         );
@@ -103,6 +109,7 @@ impl MemoryAccount {
             owner,
             holders,
             host,
+            pageable: LocationId(2),
             device,
         }
     }
@@ -145,13 +152,25 @@ impl MemoryAccount {
         host_budget_bytes: Option<u64>,
         budget_bytes: u64,
     ) -> Result<PlanReservation, PlanError> {
-        let (mut host_bytes, mut device_bytes) = (0u64, 0u64);
+        let (mut host_bytes, mut device_bytes, mut pageable_bytes) = (0u64, 0u64, 0u64);
         for asked in &consumers {
-            let total = if asked.host { &mut host_bytes } else { &mut device_bytes };
-            *total = total.saturating_add(asked.bytes);
+            let total = if asked.pageable() {
+                &mut pageable_bytes
+            } else if asked.host {
+                &mut host_bytes
+            } else {
+                &mut device_bytes
+            };
+            *total = total
+                .checked_add(asked.bytes)
+                .ok_or_else(|| PlanError::Unsupported("memory consumer sum overflows".into()))?;
         }
         // An unknown host budget allowed no spill: the host holds what the plan admits there (the prefix arena and
         // any host pages), no more.
+        host_bytes
+            .checked_add(pageable_bytes)
+            .ok_or_else(|| PlanError::Unsupported("combined host charge overflows".into()))?;
+        self.planner.set_capacity(self.pageable, pageable_bytes);
         let host_budget = host_budget_bytes.unwrap_or(host_bytes);
         self.planner
             .set_capacity(self.host, host_budget.min(CAPACITY_CAP.max(host_bytes)));
@@ -159,7 +178,7 @@ impl MemoryAccount {
             .set_capacity(self.device, budget_bytes.min(CAPACITY_CAP.max(device_bytes)));
         let request = PlanRequest {
             owner: self.owner,
-            items: plan_items(&consumers, self.host, self.device),
+            items: plan_items(&consumers, self.host, self.device, self.pageable),
         };
         let admission = self
             .planner
@@ -171,9 +190,10 @@ impl MemoryAccount {
                 consumers[dropped].consumer
             )));
         }
+        let placed = |location: LocationId| admission.bytes.get(usize::from(location.0)).copied().unwrap_or(0);
         let admitted = LocationBytes {
-            host: admission.bytes.get(usize::from(self.host.0)).copied().unwrap_or(0),
-            device: admission.bytes.get(usize::from(self.device.0)).copied().unwrap_or(0),
+            host: placed(self.host) + placed(self.pageable),
+            device: placed(self.device),
         };
         debug_assert!(admission.placed.iter().all(|placed| *placed == Placed::Preferred));
         let Some(reservation) = admission.reservation else {
@@ -185,6 +205,7 @@ impl MemoryAccount {
             reservation,
             holders: self.holders,
             host: self.host,
+            pageable: self.pageable,
             device: self.device,
             left: consumers,
             admitted,
@@ -235,7 +256,7 @@ impl MemoryAccount {
     pub fn held(&self) -> LocationBytes {
         let snapshot = self.planner.snapshot();
         LocationBytes {
-            host: snapshot.used(self.host),
+            host: snapshot.used(self.host) + snapshot.used(self.pageable),
             device: snapshot.used(self.device),
         }
     }
@@ -247,6 +268,7 @@ pub struct PlanReservation {
     reservation: Reservation,
     holders: OwnerId,
     host: LocationId,
+    pageable: LocationId,
     device: LocationId,
     left: Vec<ConsumerBytes>,
     admitted: LocationBytes,
@@ -258,11 +280,11 @@ impl PlanReservation {
         self.admitted
     }
 
-    /// The bytes `consumer` may still claim.
+    /// The bytes `consumer` may still claim. For the expert cache, these are the device slots.
     pub fn left(&self, consumer: Consumer) -> u64 {
         self.left
             .iter()
-            .filter(|asked| asked.consumer == consumer)
+            .filter(|asked| asked.consumer == consumer && !asked.pageable())
             .map(|asked| asked.bytes)
             .sum()
     }
@@ -270,14 +292,27 @@ impl PlanReservation {
     /// A claim of `bytes` of `consumer`'s share, to be held for as long as the allocation it accounts for. Refused,
     /// naming the consumer, when the plan has not that many bytes left for it: the allocation is larger than planned.
     pub fn claim(&mut self, consumer: Consumer, bytes: u64) -> Result<Claim, AccountError> {
+        self.take(consumer, bytes, false)
+    }
+
+    /// Claims the ordinary expert tier, independently of the device slots claimed through `claim`.
+    pub fn claim_expert_ram(&mut self, bytes: u64) -> Result<Claim, AccountError> {
+        self.take(Consumer::ExpertCache, bytes, true)
+    }
+
+    fn take(&mut self, consumer: Consumer, bytes: u64, pageable: bool) -> Result<Claim, AccountError> {
         let refused = |left: u64| AccountError::Exceeds { consumer, bytes, left };
-        let Some(asked) = self.left.iter_mut().find(|asked| asked.consumer == consumer) else {
+        let Some(asked) = self
+            .left
+            .iter_mut()
+            .find(|asked| asked.consumer == consumer && asked.pageable() == pageable)
+        else {
             return Err(refused(0));
         };
         if bytes > asked.bytes {
             return Err(refused(asked.bytes));
         }
-        let location = if asked.host { self.host } else { self.device };
+        let location = asked.location(self.host, self.device, self.pageable);
         let Some(claim) = self.reservation.take(self.holders, location, bytes, consumer.name()) else {
             return Err(refused(asked.bytes));
         };

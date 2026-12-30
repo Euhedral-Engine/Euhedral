@@ -40,6 +40,7 @@ pub use composite::{ComposedTable, TableReplacement, compose_tables};
 pub use error::{EdrlError, InventoryProblem};
 pub use family::{DETECT_BYTES, ModelFamily};
 pub use flash::artifact::FlashArtifact;
+pub use flash::compact::{CompactExpertIndex, CompactExpertRecord};
 pub use flash::config::{
     ARCHITECTURE, AttentionConfig, FlashConfig, FlashLayerType, GdnConfig, HyperConnectionConfig, MoeConfig, MtpConfig,
     NgramConfig, PleConfig, QsaConfig, Qwen4MoeStorage, TextConfig, VisionConfig,

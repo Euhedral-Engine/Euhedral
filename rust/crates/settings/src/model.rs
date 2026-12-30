@@ -58,6 +58,8 @@ pub struct Settings {
     pub model: ModelSettings,
     /// Companion for the supported Qwen4 INT8 output head (`model.qwen4-int8-output-head`).
     pub qwen4_int8_output_head: Option<PathBuf>,
+    /// Optional lossless Qwen4 expert bank companion.
+    pub qwen4_compact_expert_bank: Option<PathBuf>,
     /// Sampling for the fields a request leaves out.
     pub sampling: SamplingSettings,
     /// The HTTP server.
@@ -66,6 +68,8 @@ pub struct Settings {
     pub context: ContextSettings,
     /// The prompt prefix cache.
     pub prefix_cache: PrefixCacheSettings,
+    /// Whether the Flash server may share one prompt checkpoint within its trusted lifetime.
+    pub flash_prefix_single_tenant: bool,
     /// Whether the load drafts.
     pub speculation: SpeculationSettings,
     /// How sequences share passes.
@@ -84,10 +88,12 @@ impl Settings {
         Self {
             model,
             qwen4_int8_output_head: None,
+            qwen4_compact_expert_bank: None,
             sampling: SamplingSettings::default(),
             server: ServerSettings::default(),
             context: ContextSettings::default(),
             prefix_cache: PrefixCacheSettings::default(),
+            flash_prefix_single_tenant: false,
             speculation: SpeculationSettings::default(),
             batching: BatchingSettings::default(),
             memory: MemorySettings::default(),
@@ -216,7 +222,7 @@ impl Default for ContextSettings {
 /// The prompt prefix cache (`prefix-cache`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefixCacheSettings {
-    /// Host memory for shared prompt prefixes; 0 disables the cache.
+    /// Pinned host memory for dense checkpoints, or the device capacity limit for an enabled Flash checkpoint.
     pub size: ByteSize,
     /// Tokens between stored checkpoints; a positive multiple of 512.
     pub checkpoint_tokens: u32,

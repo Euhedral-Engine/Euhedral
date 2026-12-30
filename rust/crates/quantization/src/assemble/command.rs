@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use euhedral_inference_edrl::MAX_DRAFT_DEPTH;
-use euhedral_inference_runtime::HostRuntime;
+use euhedral_inference_edrl::{MAX_DRAFT_DEPTH, WriteClaim};
+use euhedral_inference_runtime::{Handoff, HostRuntime};
 use euhedral_io::AsyncIo;
 
 use super::sources::SourceSet;
 use super::view::view;
-use super::write::write;
+use super::write::write_claimed;
 use super::{AssembleError, Done};
 use crate::checkpoint::io::read_file;
 use crate::mixed::{Allocation, QuantOption};
@@ -133,10 +133,15 @@ pub fn run(
             .ok_or_else(|| AssembleError::invalid("the copy buffer does not fit in memory"))?,
         None => chunk_bytes,
     };
+    if copy == 0 {
+        return Err(AssembleError::invalid("the copy buffer must be at least one byte"));
+    }
     let sizes = Sizes {
         copy,
         hash: chunk_bytes,
     };
+    let claim = Handoff::new();
+    claim.send(WriteClaim::take(&request.out)?);
     let request = Arc::new(request);
     let (stage_io, stage_host, stage_request, report) = (
         Arc::clone(io),
@@ -148,6 +153,7 @@ pub fn run(
         io,
         &request.allocation,
         Arc::new(move |text| {
+            let Some(claim) = claim.take() else { return };
             let allocation = text
                 .map_err(AssembleError::from)
                 .and_then(|bytes| {
@@ -155,9 +161,20 @@ pub fn run(
                 })
                 .and_then(|text| Allocation::parse(&text).map_err(AssembleError::from));
             match allocation {
-                Err(error) => report(Err(error)),
+                Err(error) => {
+                    drop(claim);
+                    report(Err(error));
+                }
                 Ok(allocation) => {
-                    let started = open_sources(&stage_io, &stage_host, &stage_request, allocation, sizes, &report);
+                    let started = open_sources(
+                        &stage_io,
+                        &stage_host,
+                        &stage_request,
+                        allocation,
+                        sizes,
+                        claim,
+                        &report,
+                    );
                     if let Err(error) = started {
                         report(Err(error));
                     }
@@ -174,6 +191,7 @@ fn open_sources(
     request: &Arc<Request>,
     allocation: Allocation,
     sizes: Sizes,
+    claim: WriteClaim,
     report: &Done<Assembled>,
 ) -> Result<(), AssembleError> {
     let (write_io, write_host, write_request, finish) = (
@@ -182,26 +200,33 @@ fn open_sources(
         Arc::clone(request),
         Arc::clone(report),
     );
+    let held = Handoff::new();
+    held.send(claim);
     SourceSet::open(
         io,
         &request.sources,
         request.base,
         sizes.hash,
         Arc::new(move |sources| {
+            let Some(claim) = held.take() else { return };
             let composite = sources.and_then(|sources| view(&sources, &allocation, write_request.draft_depth));
             match composite {
-                Err(error) => finish(Err(error)),
+                Err(error) => {
+                    drop(claim);
+                    finish(Err(error));
+                }
                 Ok(composite) => {
                     let assembled = Assembled {
                         resident_bytes: composite.resident_bytes(),
                     };
                     let after = Arc::clone(&finish);
-                    let started = write(
+                    let started = write_claimed(
                         &write_io,
                         &write_host,
                         &composite,
                         &write_request.out,
                         sizes.copy,
+                        claim,
                         Arc::new(move |written| after(written.map(|()| assembled))),
                     );
                     if let Err(error) = started {

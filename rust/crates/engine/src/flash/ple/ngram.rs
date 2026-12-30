@@ -33,6 +33,16 @@ pub fn part_count(count: usize) -> usize {
     (count / MIN_PART_ROWS).clamp(1, PARTS)
 }
 
+/// The maximum fanout and an upper bound on the longest loan for any gather
+/// up to this size. Before the split saturates, one part can have almost two
+/// minimum runs. Afterward the longest part grows with the record count.
+pub(in crate::flash) fn gather_bounds(records: usize) -> (usize, usize) {
+    (
+        part_count(records),
+        records.min((2 * MIN_PART_ROWS - 1).max(records.div_ceil(PARTS))),
+    )
+}
+
 /// The rows of part `part` of a gather of `count` rows: empty for a part past [`part_count`] and for a part of no
 /// rows.
 pub fn part_range(count: usize, part: usize) -> Range<usize> {

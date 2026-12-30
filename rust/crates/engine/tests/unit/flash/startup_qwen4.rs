@@ -30,12 +30,11 @@ fn the_exported_qwen4_artifact_binds_fixed_projections_and_file_backed_fp8_ple()
 
     use euhedral_core::generics::{AbstractExecutor, LatticeSource};
     use euhedral_core::impls::DefaultExecutor;
-    use euhedral_inference_model::flash::seq_state::SequenceLayout;
     use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
     use euhedral_inference_model::residency::flash::plan_flash;
     use euhedral_inference_settings::MemorySettings;
 
-    use crate::flash::assembly::{Blueprint, Ingredients, ngram_ids, sequence_spec};
+    use crate::flash::assembly::{Blueprint, Ingredients, ngram_ids};
     use crate::flash::load::FixedLinear;
     use crate::flash::ple::NgramEncoding;
     use crate::flash::start::family_at;
@@ -133,14 +132,12 @@ fn the_exported_qwen4_artifact_binds_fixed_projections_and_file_backed_fp8_ple()
         FixedLinear::Bf16(_)
     ));
     assert_eq!(padding(&weights, 40, 2048, 512, 768).1, 0);
-    let sequence = SequenceLayout::over(&sequence_spec(config, 256).unwrap(), at(3 << 40)).unwrap();
     let blueprint = Blueprint::new(&Ingredients {
         config,
         weights: &weights,
         padded_down: &PaddedDown::none(),
         tables: &tables,
         banks: artifact.tables().banks(),
-        layout: &sequence,
         buckets: Buckets::new(16, config.moe.num_experts, config.moe.experts_per_token).unwrap(),
         device: Nvfp4Device::with_native_route(true, 170),
         max_tokens: 256,

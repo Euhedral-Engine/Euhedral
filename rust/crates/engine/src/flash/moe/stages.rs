@@ -104,8 +104,14 @@ impl Launch<FlashQuantum> for MoeDeviceRoute {
             .static_route
             .ok_or_else(|| fatal("missing device expert bank"))?;
         let [logits, router] = self.0.route_launches(1, kernels.exact_numerics()).map_err(fatal)?;
-        let route = self.0.static_ops(bank).map_err(fatal)?;
         queue_all(&[Op::Launch(logits), Op::Launch(router)], kernels).map_err(fatal)?;
+        if let Some(compact) = &quantum.compact {
+            return self.0.compact_static_ops(bank, compact, kernels).map_err(fatal);
+        }
+        if bank.arena == 0 {
+            return Err(fatal("compact singleton has no typed bank owner"));
+        }
+        let route = self.0.static_ops(bank).map_err(fatal)?;
         queue_all(&route, kernels).map_err(fatal)
     }
 }
@@ -223,11 +229,20 @@ impl Launch<FlashQuantum> for MoeFinish {
             if quantum.stopped() {
                 return Ok(());
             }
-            let ops = self
-                .layer
-                .bank_ops(bank, plan, rows, quantum.fused_weight_combine)
-                .map_err(fatal)?;
-            queue_all(&ops, kernels).map_err(fatal)?;
+            if let Some(compact) = &quantum.compact {
+                self.layer
+                    .compact_prefill_ops(bank, compact, plan, rows, kernels)
+                    .map_err(fatal)?;
+            } else {
+                if bank.arena == 0 {
+                    return Err(fatal("compact prefill has no typed bank owner"));
+                }
+                let ops = self
+                    .layer
+                    .bank_ops(bank, plan, rows, quantum.fused_weight_combine)
+                    .map_err(fatal)?;
+                queue_all(&ops, kernels).map_err(fatal)?;
+            }
             // Ordered after the descriptor upload. Retire the status copy even on chunks that skip the head.
             if self.layer.index() as usize + 1 == LAYERS {
                 Op::Readback {

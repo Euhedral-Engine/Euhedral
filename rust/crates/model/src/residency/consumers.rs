@@ -28,7 +28,7 @@ pub enum Consumer {
     DiskWindow,
     /// The prefix cache's pinned arena, the one consumer the plan may drop.
     PrefixCache,
-    /// The device slots the routed experts of a Flash-Next model are cached in.
+    /// Routed expert slots on the device or in ordinary host memory.
     ExpertCache,
     /// The pinned host slots every Flash-Next expert record passes through on its way to the device.
     ExpertStaging,
@@ -64,7 +64,7 @@ impl fmt::Display for Consumer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsumerBytes {
     pub consumer: Consumer,
-    /// Pinned host memory when true, else the device.
+    /// Host memory when true, else the device.
     pub host: bool,
     pub bytes: u64,
     /// A required consumer is never dropped: the plan is refused instead.
@@ -72,6 +72,21 @@ pub struct ConsumerBytes {
 }
 
 impl ConsumerBytes {
+    /// The expert cache on the host is pageable. Other host consumers draw on the pinned account.
+    pub fn pageable(&self) -> bool {
+        self.host && self.consumer == Consumer::ExpertCache
+    }
+
+    pub(crate) fn location(&self, host: LocationId, device: LocationId, pageable: LocationId) -> LocationId {
+        if self.pageable() {
+            pageable
+        } else if self.host {
+            host
+        } else {
+            device
+        }
+    }
+
     pub(crate) fn device(consumer: Consumer, bytes: u64) -> ConsumerBytes {
         ConsumerBytes {
             consumer,
@@ -102,11 +117,16 @@ impl ConsumerBytes {
 
 /// The items of the memory planner's request for `consumers`: one each, in their order, the one that is not required
 /// at the lowest priority.
-pub(crate) fn plan_items(consumers: &[ConsumerBytes], host: LocationId, device: LocationId) -> Vec<PlanItem> {
+pub(crate) fn plan_items(
+    consumers: &[ConsumerBytes],
+    host: LocationId,
+    device: LocationId,
+    pageable: LocationId,
+) -> Vec<PlanItem> {
     consumers
         .iter()
         .map(|asked| {
-            let location = if asked.host { host } else { device };
+            let location = asked.location(host, device, pageable);
             if asked.required {
                 PlanItem::required(asked.consumer.name(), location, asked.bytes)
             } else {

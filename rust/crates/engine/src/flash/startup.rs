@@ -14,6 +14,7 @@
 //! refused before the device is touched, naming the object.
 
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::mem::{self, ManuallyDrop};
 use std::ops::Range;
@@ -26,17 +27,22 @@ use euhedral_core::frames::FrameBox;
 use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PinnedPool, PooledPinned};
 use euhedral_inference_edrl::{
-    DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig, FlashHeader, ModelFamily, ReadPlan,
-    TokenizerFooter, TokenizerSection, content_end, shard_name,
+    ArtifactGuard, ComponentGroup, DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig,
+    FlashHeader, FlashLayerType, FlashTensor, ModelFamily, ReadPlan, TokenizerFooter, TokenizerSection, content_end,
+    shard_name,
 };
 use euhedral_inference_settings::{KvFormat, Qwen4ExpertRouting, Settings};
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
+use super::assembly::{ngram_ids, sequence_spec};
+use super::compact_boot::{self, Bound, DEVICE_AUX_BYTES, PINNED_DIRECTORY_BYTES, UploadRing};
+use super::compact_route::{Bank as CompactBank, MAX_PREFILL_ROWS};
 use super::engine::CloseRefusal;
 use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_launches, padding};
 use super::moe::routing::DescriptorLayout;
 use super::ple::{FileShard, NgramRows, ShardBytes};
+use super::prefix_geometry::{Admitted, Geometry};
 use super::replay::Layers;
 use super::start::{check_settings, family_of};
 use super::static_bank::populate::{self, PublishedBank};
@@ -44,15 +50,16 @@ use super::static_bank::{StaticBankPlan, StaticChoice, UPLOAD_BYTES};
 use super::step::{Buckets, MAX_INDEXED_PREFILL_CHUNK_TOKENS, indexed_prefill_kernels, indexed_prefill_shape};
 use super::{FlashError, head_sidecar};
 use crate::error::EngineError;
-use crate::frames::{Kind, transition};
+use crate::frames::{Kind, Task, transition};
 use crate::residency::expert_cache::{
     CacheConfig, CacheError, CopyLane, DeviceSlots, ExpertCache, Frames, RuntimeLanes,
 };
 use crate::residency::experts::{
     ExpertError, ExpertLayout, ExpertStore, FilePartPort, FileRecordSource, HostArena, PartPort, RamTier,
 };
-use crate::residency::loader::{self, LoadOutcome, Ring};
+use crate::residency::loader::{self, LoadOutcome, Ring, UploadClaims};
 use crate::runtime::{Closing, Core, RuntimeOwner, build_flash};
+use crate::stages::sampling::KEY_BYTES;
 use crate::startup::{self, read_region};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::sequence::Op;
@@ -63,8 +70,10 @@ use euhedral_inference_model::residency::budget::DiskReadPiece;
 use euhedral_inference_model::residency::budget::{BudgetSource, HostBudget};
 use euhedral_inference_model::residency::consumers::Consumer;
 use euhedral_inference_model::residency::flash::{
-    ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash_with_head,
+    ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash_with_compact, plan_flash_with_head,
 };
+use euhedral_inference_model::residency::layout::PAGE_TOKENS;
+use euhedral_inference_model::residency::planner::LocationBytes;
 use euhedral_inference_model::workspace_layout::input_record_bytes;
 use euhedral_inference_runtime::{Handoff, raw_file};
 
@@ -107,8 +116,9 @@ impl PaddedDown {
 /// declaration order: the cache, whose slots and staging the others back, goes first.
 struct Held {
     static_bank: Option<PublishedBank>,
+    compact_bank: Option<Arc<CompactBank>>,
     cache: Option<Arc<ExpertCache>>,
-    expert_memory: DeviceBuffer,
+    expert_memory: Option<DeviceBuffer>,
     pad: Option<DeviceBuffer>,
     _arena: DeviceBuffer,
     _host: Option<Arc<HostWeightsArena>>,
@@ -130,7 +140,9 @@ pub struct FlashModel {
     core: Arc<Core>,
     held: ManuallyDrop<Held>,
     reservation: Option<PlanReservation>,
+    pub(super) admitted_pinned: u64,
     pub(super) ple_lookahead: Option<Arc<super::ple::prepared::Allowance>>,
+    pub(super) prompt_checkpoint: Option<Admitted>,
 }
 
 impl fmt::Debug for FlashModel {
@@ -140,6 +152,12 @@ impl fmt::Debug for FlashModel {
 }
 
 impl FlashModel {
+    pub(super) fn admitted_pageable(&self) -> u64 {
+        self.reservation
+            .as_ref()
+            .map_or(0, |reservation| reservation.admitted().host - self.admitted_pinned)
+    }
+
     pub(super) fn has_int8_head(&self) -> bool {
         self.weights
             .output_head()
@@ -148,6 +166,10 @@ impl FlashModel {
 
     pub(super) fn static_bank_view(&self) -> Option<super::static_bank::BankView> {
         self.held.static_bank.as_ref().map(PublishedBank::view)
+    }
+
+    pub(super) fn compact_bank(&self) -> Option<Arc<CompactBank>> {
+        self.held.compact_bank.clone()
     }
 
     /// The admitted immutable device bank, when installed.
@@ -173,7 +195,10 @@ impl FlashModel {
 
     /// The device address of the cache's slots: its memory, `plan.expert_cache.bytes()` long.
     pub fn expert_memory(&self) -> DevicePtr {
-        self.held.expert_memory.ptr()
+        self.held
+            .expert_memory
+            .as_ref()
+            .map_or(DevicePtr::NULL, DeviceBuffer::ptr)
     }
 
     /// Stops the engine: closes the task pool and the lattice with `owner`, then frees the device memory. Call it from the
@@ -251,7 +276,7 @@ impl FlashModel {
         let result = owner.shutdown_with(closing, move || {
             let decided = before.unwrap_or_else(|close_engine| {
                 let ended = close_engine(Duration::ZERO);
-                if ended.is_ok() && self.held.static_bank.is_some() {
+                if ended.is_ok() && (self.held.static_bank.is_some() || self.held.compact_bank.is_some()) {
                     return Release::Keep("forced shutdown cannot confirm the device expert bank's final reader");
                 }
                 Release::from_close(ended, original_window, || self.cache_ended(Duration::ZERO))
@@ -274,7 +299,7 @@ impl FlashModel {
         reason = "the engine owner waits for confirmed device retirement during shutdown"
     )]
     fn retire_static_bank(&mut self, bound: Duration) -> bool {
-        if self.held.static_bank.is_none() {
+        if self.held.static_bank.is_none() && self.held.compact_bank.is_none() {
             return true;
         }
         let Some(marker) = self.core.fence_static_route() else {
@@ -421,6 +446,25 @@ fn counted(result: &Result<(), EngineError>, device_bytes: &AtomicU64, allocated
 /// anything was allocated, when the artifact or the plan is what failed). Keep the owner until the engine is done:
 /// [`FlashModel::shutdown`] takes it.
 pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration>) -> (RuntimeOwner, FlashReady) {
+    start_with_artifact(settings, library, close_timeout, None)
+}
+
+/// Starts a Flash model whose tokenizer was read from `opened`. The engine admits only that file.
+pub fn start_over_artifact(
+    settings: &Settings,
+    library: &Path,
+    close_timeout: Option<Duration>,
+    opened: &File,
+) -> (RuntimeOwner, FlashReady) {
+    start_with_artifact(settings, library, close_timeout, Some(opened))
+}
+
+fn start_with_artifact(
+    settings: &Settings,
+    library: &Path,
+    close_timeout: Option<Duration>,
+    opened: Option<&File>,
+) -> (RuntimeOwner, FlashReady) {
     let ready: FlashReady = Handoff::new();
     // The settings are refused before the runtime is built: nothing is opened or allocated for a start that cannot serve them.
     let kv_format = match check_settings(settings) {
@@ -442,7 +486,7 @@ pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration
             return (RuntimeOwner::idle(), ready);
         }
     };
-    match build_flash(settings, library, close_timeout) {
+    match build_flash(settings, library, close_timeout, opened) {
         Ok(core) => {
             let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
             begin(core, Arc::clone(&ready), kv_format, sidecar);
@@ -461,9 +505,14 @@ struct Boot {
     core: Arc<Core>,
     ready: Option<FlashReady>,
     reservation: Option<PlanReservation>,
+    admitted_pinned: u64,
     head_sidecar: Option<head_sidecar::HeadSidecar>,
     head_file: Option<OwnedFile>,
+    compact: Option<Bound>,
+    upload_ring: Option<UploadRing>,
+    compact_bank: Option<Arc<CompactBank>>,
     ple_lookahead: Option<Arc<super::ple::prepared::Allowance>>,
+    prompt_checkpoint: Option<Admitted>,
 }
 
 impl Boot {
@@ -524,9 +573,14 @@ fn begin(core: Arc<Core>, ready: FlashReady, kv_format: KvFormat, head_sidecar: 
         core,
         ready: Some(ready),
         reservation: None,
+        admitted_pinned: 0,
         head_sidecar,
         head_file: None,
+        compact: None,
+        upload_ring: None,
+        compact_bank: None,
         ple_lookahead: None,
+        prompt_checkpoint: None,
     };
     if boot.head_sidecar.is_some() {
         boot.then(open_head);
@@ -630,36 +684,58 @@ fn open(boot: Boot) {
     let core = Arc::clone(&boot.core);
     let path = core.settings.model.artifact.clone();
     let named = path.clone();
-    let then = Box::new(move |opened: io::Result<OwnedFile>| -> FrameBox {
-        transition(
-            Kind::Startup,
-            0,
-            (boot, path, Some(opened)),
-            |(boot, path, opened)| {
-                opened.take().map(|opened| {
-                    let (file, length) = startup::size_opened(&boot.core.guards, path, opened)?;
-                    let probe = ReadPlan::probe_flash(length).map_err(|error| EngineError::artifact(path, error))?;
-                    let ranges = probe
-                        .reads()
-                        .iter()
-                        .zip(["header", "footer"])
-                        .map(|(planned, what)| (planned.range.clone(), what))
-                        .collect();
-                    Ok((file, length, ranges))
-                })
-            },
-            move |(boot, path, _), opened| match opened.flatten() {
-                Some(Ok((file, length, ranges))) => index(boot, path, file, length, ranges),
-                Some(Err(error)) => boot.fail(error),
-                None => boot.fail(EngineError::Runtime(format!(
-                    "opening {} did not finish",
-                    path.display()
-                ))),
+    let then = Box::new(move |opened| {
+        continue_open(
+            boot,
+            path,
+            opened,
+            |boot| &boot.core.guards,
+            |boot, path, result| match result {
+                Ok((file, length, ranges)) => index(boot, path, file, length, ranges),
+                Err(error) => boot.fail(error),
             },
         )
         .into_box()
     });
     let _ = core.io.open_path(&named, OpenSpec::default(), then);
+}
+
+type Probed = (Arc<OwnedFile>, u64, Vec<(Range<u64>, &'static str)>);
+
+fn continue_open<T: Send + 'static>(
+    state: T,
+    path: PathBuf,
+    opened: io::Result<OwnedFile>,
+    guards: impl Fn(&T) -> &[ArtifactGuard] + Send + 'static,
+    next: impl FnOnce(T, PathBuf, Result<Probed, EngineError>) + Send + 'static,
+) -> Task {
+    transition(
+        Kind::Startup,
+        0,
+        (state, path, Some(opened)),
+        move |(state, path, opened)| {
+            opened.take().map(|opened| {
+                let (file, length) = startup::size_opened(guards(state), path, opened)?;
+                let probe = ReadPlan::probe_flash(length).map_err(|error| EngineError::artifact(path, error))?;
+                let ranges = probe
+                    .reads()
+                    .iter()
+                    .zip(["header", "footer"])
+                    .map(|(planned, what)| (planned.range.clone(), what))
+                    .collect();
+                Ok((file, length, ranges))
+            })
+        },
+        move |(state, path, _), opened| {
+            let result = opened.flatten().unwrap_or_else(|| {
+                Err(EngineError::Runtime(format!(
+                    "opening {} did not finish",
+                    path.display()
+                )))
+            });
+            next(state, path, result);
+        },
+    )
 }
 
 /// Starts the index reads for the admitted Flash artifact.
@@ -693,9 +769,19 @@ fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Ve
                     "the artifact is a dense model, not a Flash-Next one".to_string(),
                 ));
             }
+            if boot.core.settings.flash_prefix_single_tenant && family != ModelFamily::Qwen4MoeV3 {
+                return Err(EngineError::Runtime(
+                    "prefix-cache.flash=single-tenant requires a Qwen4 MoE artifact".into(),
+                ));
+            }
             if boot.head_sidecar.is_some() && family != ModelFamily::Qwen4MoeV3 {
                 return Err(EngineError::Runtime(
                     "the INT8 output head requires the supported Qwen4 artifact".into(),
+                ));
+            }
+            if boot.core.settings.qwen4_compact_expert_bank.is_some() && family != ModelFamily::Qwen4MoeV3 {
+                return Err(EngineError::Runtime(
+                    "the compact expert companion requires the supported Qwen4 artifact".into(),
                 ));
             }
             let header_bytes: [u8; FLASH_HEADER_BYTES] = header_bytes
@@ -733,14 +819,31 @@ fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Ve
                         parse(&named, header, footer, read)
                     },
                     move |boot, _, artifact| {
-                        lanes(
-                            boot,
-                            Opened {
-                                file: handle,
-                                length,
-                                artifact: Arc::new(artifact),
-                            },
-                        )
+                        let opened = Opened {
+                            file: handle,
+                            length,
+                            artifact: Arc::new(artifact),
+                        };
+                        if let Some(path) = boot.core.settings.qwen4_compact_expert_bank.clone() {
+                            let core = Arc::clone(&boot.core);
+                            compact_boot::open(
+                                &core,
+                                path,
+                                Arc::clone(&opened.artifact),
+                                Box::new(move |result| {
+                                    let mut boot = boot;
+                                    match result {
+                                        Ok(compact) => {
+                                            boot.compact = Some(compact);
+                                            lanes(boot, opened);
+                                        }
+                                        Err(error) => boot.fail(error),
+                                    }
+                                }),
+                            );
+                        } else {
+                            lanes(boot, opened);
+                        }
                     },
                 ),
                 Err(error) => boot.fail(error),
@@ -827,6 +930,202 @@ fn lanes(boot: Boot, opened: Opened) {
     );
 }
 
+/// Sizes the checkpoint only against the final plan. Explicit sharing cannot displace admitted weights or live context.
+fn checkpoint_geometry(
+    core: &Core,
+    config: &FlashConfig,
+    plan: &FlashPlan,
+    budget: HostBudget,
+    extra: LocationBytes,
+) -> Result<(Option<Geometry>, LocationBytes), EngineError> {
+    if !core.settings.flash_prefix_single_tenant {
+        return Ok((None, extra));
+    }
+    let rows = u32::try_from(plan.prefill_chunk_tokens)
+        .map_err(|_| EngineError::Runtime("Flash checkpoint width exceeds 32 bits".into()))?;
+    let limit = plan
+        .max_context_tokens
+        .min(config.text.max_position_embeddings as usize);
+    let max_tokens =
+        u32::try_from(limit).map_err(|_| EngineError::Runtime("Flash checkpoint context exceeds 32 bits".into()))?;
+    let spec = sequence_spec(config, max_tokens).map_err(flash_failed)?;
+    let kv_width = u64::from(config.attention.num_kv_heads) * u64::from(config.attention.head_dim);
+    let context_words = ngram_ids(config).map_err(flash_failed)?.context_length();
+    let geometry = Geometry::new(&spec, rows, kv_width, plan.kv_format, context_words)
+        .map_err(|error| EngineError::Runtime(format!("prefix-cache.flash at {rows} rows of {max_tokens}: {error}")))?;
+    let charge = geometry.charges().map_err(|error| EngineError::Runtime(error.into()))?;
+    let cap = core.settings.prefix_cache.size.bytes();
+    let available = LocationBytes {
+        device: plan.device.slack,
+        host: budget.resident_bytes.saturating_sub(plan.host.resident()),
+    };
+    let total = checkpoint_placement(rows, cap, available, extra, charge)?;
+    log::info!(
+        "Flash prefix checkpoint: {rows} rows; {} device and {} host bytes",
+        charge.device,
+        charge.host
+    );
+    Ok((Some(geometry), total))
+}
+
+/// The checkpoint and all startup extras share the space left by the admitted model.
+fn checkpoint_placement(
+    rows: u32,
+    cap: u64,
+    available: LocationBytes,
+    extra: LocationBytes,
+    charge: LocationBytes,
+) -> Result<LocationBytes, EngineError> {
+    if charge.device > cap {
+        return Err(EngineError::Runtime(format!(
+            "prefix-cache.flash at {rows} rows needs {} device bytes; prefix-cache.size is {cap}",
+            charge.device,
+        )));
+    }
+    let device_room = available.device.saturating_sub(extra.device);
+    let host_room = available.host.saturating_sub(extra.host);
+    if extra.device > available.device
+        || extra.host > available.host
+        || charge.device > device_room
+        || charge.host > host_room
+    {
+        return Err(EngineError::Runtime(format!(
+            "prefix-cache.flash at {rows} rows needs {} device and {} host bytes; the plan leaves {device_room} device and {host_room} host bytes",
+            charge.device, charge.host,
+        )));
+    }
+    Ok(LocationBytes {
+        device: extra.device + charge.device,
+        host: extra.host + charge.host,
+    })
+}
+
+/// A single upload ring serves both the optional companion and fixed weights. Its pooled loans
+/// can stay allocated while the inference workspace and the ordinary expert tier are live.
+#[derive(Clone, Copy)]
+struct UploadLimits {
+    parallelism: u32,
+    pool: u64,
+    lanes: usize,
+}
+
+impl UploadLimits {
+    fn ring(
+        self,
+        budget: HostBudget,
+        plan: &FlashPlan,
+        directory: u64,
+        workspace: (u64, u64),
+    ) -> Result<Ring, EngineError> {
+        let pinned = plan.host.pinned() + directory + workspace.0;
+        let total = plan.host.pinned() + directory + workspace.1;
+        let room = budget
+            .pinnable_bytes
+            .saturating_sub(pinned)
+            .min(budget.resident_bytes.saturating_sub(total));
+        let ring = Ring::sized(self.parallelism, self.pool, room, self.lanes);
+        if ring.pinned_bytes() > room || ring.pinned_bytes() > self.pool {
+            return Err(EngineError::Runtime(format!(
+                "Flash placement needs {pinned} pinned and {total} total host bytes plus a {} byte upload ring; memory.host-weights-limit allows {} pinned, memory.host-limit allows {} total, memory.pinned-buffer-pool allows {}",
+                ring.pinned_bytes(),
+                budget.pinnable_bytes,
+                budget.resident_bytes,
+                self.pool,
+            )));
+        }
+        Ok(ring)
+    }
+}
+
+fn remaining(host: HostBudget, pinned: u64, total: u64) -> HostBudget {
+    HostBudget {
+        pinnable_bytes: host.pinnable_bytes.saturating_sub(pinned),
+        resident_bytes: host.resident_bytes.saturating_sub(total),
+        ..host
+    }
+}
+
+fn demand_cache(plan: &mut FlashPlan, experts: &ExpertLayout, available: u64) {
+    let (slots, bytes) = RamTier::demand_capacity(experts, plan.expert_cache.total_experts, available);
+    if slots > plan.expert_cache.slot_count {
+        plan.expert_store = ExpertStoreMode::RamCached;
+        plan.host.expert_ram_slots = slots;
+        plan.host.expert_ram = bytes;
+    } else {
+        plan.expert_store = ExpertStoreMode::FileBacked;
+        plan.host.expert_ram_slots = 0;
+        plan.host.expert_ram = 0;
+    }
+}
+
+fn use_companion(supplied: bool, native: Option<&FlashPlan>) -> bool {
+    supplied && native.is_none_or(|plan| plan.expert_cache.slot_count as u64 != plan.expert_cache.total_experts)
+}
+
+struct UploadPlacement {
+    plan: FlashPlan,
+    ring: Ring,
+    base_pinned: u64,
+    base_host: u64,
+}
+
+/// Retry only a calibrated placement whose embedding alone qualified for mapping. The second
+/// plan must pay for the device embedding out of the same device budget. Its transport is still
+/// checked against the original host limits.
+fn place_upload(
+    inputs: FlashPlanInputs,
+    tensors: &[FlashTensor],
+    calibrated: bool,
+    mut attempt: impl FnMut(FlashPlanInputs) -> Result<UploadPlacement, EngineError>,
+) -> Result<UploadPlacement, EngineError> {
+    let first = attempt(inputs);
+    if first.is_ok() || !calibrated {
+        return first;
+    }
+    let Some(embedding) = tensors
+        .iter()
+        .find(|tensor| tensor.group == ComponentGroup::TokenEmbedding)
+    else {
+        return first;
+    };
+    if embedding.bytes == 0 || embedding.bytes > inputs.host.pinnable_bytes {
+        return first;
+    }
+    let mut device = inputs;
+    device.host.pinnable_bytes = embedding.bytes - 1;
+    attempt(device).or(first)
+}
+
+fn native_upload(
+    config: &FlashConfig,
+    budget: HostBudget,
+    limits: UploadLimits,
+    mut plan: FlashPlan,
+) -> Result<UploadPlacement, EngineError> {
+    refuse_unserved(&plan, &budget)?;
+    let workspace = if config.qwen4_moe.is_some() {
+        host_workspace(config, plan.prefill_chunk_tokens, plan.max_context_tokens).ok_or_else(|| {
+            EngineError::Runtime(format!(
+                "invalid Flash host workspace at {} rows",
+                plan.prefill_chunk_tokens
+            ))
+        })?
+    } else {
+        (0, 0)
+    };
+    let ring = limits.ring(budget, &plan, 0, workspace)?;
+    // Reserve the ordinary tier only after the checkpoint and inference workspace are sized.
+    plan.host.expert_ram_slots = 0;
+    plan.host.expert_ram = 0;
+    plan.expert_store = ExpertStoreMode::FileBacked;
+    Ok(UploadPlacement {
+        plan,
+        ring,
+        base_pinned: workspace.0,
+        base_host: workspace.1,
+    })
+}
+
 /// Step 3b: plans the placement against the device (`device_free`, as the lanes left it) and the host, checks everything
 /// the later steps rely on, and admits the plan. Allocates nothing on the device.
 fn plan(boot: Boot, opened: Opened, device_free: u64) {
@@ -846,22 +1145,88 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             }
             let stated_chunk = core.settings.batching.prefill_chunk_tokens.into_value().map(u64::from);
             let base_chunk = stated_chunk.map(|rows| rows.min(LARGEST_PREFILL_CHUNK_TOKENS));
-            let mut plan = plan_flash_with_head(
-                &dimensions,
-                tables.tensors(),
-                tables.banks(),
-                &core.settings.memory,
-                FlashPlanInputs {
-                    kv_format: boot.kv_format,
-                    device_free,
-                    host: core.host_budget,
-                    max_context_tokens: core.settings.context.max_tokens as usize,
-                    mode: FlashMode::TEXT,
-                },
-                base_chunk,
-                boot.head_sidecar.is_some(),
+            let memory = &core.settings.memory;
+            let experts = Arc::new(ExpertLayout::new(tables.banks(), opened.length).map_err(expert_failed)?);
+            let transport = HostBudget::probe_flash(
+                memory.host_limit.value().map(|size| size.bytes()),
+                memory.host_weights_limit.value().map(|size| size.bytes()),
+                memory.host_margin,
             )?;
-            refuse_unserved(&plan, &core.host_budget)?;
+            let transport_only = memory.host_limit.value().is_some_and(|size| size.bytes() == 0);
+            let budget = if transport_only {
+                HostBudget {
+                    resident_bytes: 0,
+                    ..transport
+                }
+            } else {
+                transport
+            };
+            let limits = UploadLimits {
+                parallelism: core.settings.host.task_parallelism,
+                pool: core.pool_bytes,
+                lanes: core.transfer_lanes(),
+            };
+            let inputs = FlashPlanInputs {
+                kv_format: boot.kv_format,
+                device_free,
+                host: budget,
+                max_context_tokens: core.settings.context.max_tokens as usize,
+                mode: FlashMode::TEXT,
+            };
+            let int8 = boot.head_sidecar.is_some();
+            let native = place_upload(inputs, tables.tensors(), dimensions.calibrated_experts, |inputs| {
+                let plan = plan_flash_with_head(
+                    &dimensions,
+                    tables.tensors(),
+                    tables.banks(),
+                    &core.settings.memory,
+                    inputs,
+                    base_chunk,
+                    int8,
+                )?;
+                native_upload(opened.artifact.config(), transport, limits, plan)
+            });
+            let use_compact = use_companion(boot.compact.is_some(), native.as_ref().ok().map(|upload| &upload.plan));
+            let UploadPlacement {
+                mut plan,
+                ring,
+                base_pinned,
+                base_host,
+            } = if let Some(bound) = boot.compact.as_ref().filter(|_| use_compact) {
+                place_upload(inputs, tables.tensors(), dimensions.calibrated_experts, |inputs| {
+                    let auxiliary = DEVICE_AUX_BYTES;
+                    let mut plan = plan_flash_with_compact(
+                        &dimensions,
+                        tables.tensors(),
+                        tables.banks(),
+                        &core.settings.memory,
+                        inputs,
+                        LARGEST_PREFILL_CHUNK_TOKENS,
+                        int8,
+                        bound.body_bytes() + auxiliary,
+                    )?;
+                    plan.device.expert_cache -= auxiliary;
+                    plan.device.slack += auxiliary;
+                    let (base_pinned, base_host, ring) = compact_plan(
+                        core,
+                        opened.artifact.config(),
+                        &dimensions,
+                        &mut plan,
+                        stated_chunk,
+                        transport,
+                        limits,
+                    )?;
+                    Ok(UploadPlacement {
+                        plan,
+                        ring,
+                        base_pinned,
+                        base_host,
+                    })
+                })?
+            } else {
+                boot.compact = None;
+                native?
+            };
             let layout =
                 FixedLayout::with_head(&plan, tables.tensors(), boot.head_sidecar.is_some()).map_err(flash_failed)?;
             if boot.head_sidecar.is_some() && !core.qwen4_kernel_resolved(Qwen4Kernel::HeadInt8) {
@@ -869,19 +1234,39 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                     "the INT8 output head kernel is unavailable".into(),
                 ));
             }
-            let experts = Arc::new(ExpertLayout::new(tables.banks(), opened.length).map_err(expert_failed)?);
             let streaming = &core.settings.memory.weight_streaming;
             let piece =
                 DiskReadPiece::from_setting(core.settings.memory.disk_read_piece).map_err(EngineError::Runtime)?;
-            check_cache(&plan, &experts, streaming.read_split, streaming.concurrent_reads)?;
             check_ngram(opened.artifact.config(), |name| layout.home(name))?;
+            if boot.compact.is_some() {
+                let extra = LocationBytes {
+                    device: DEVICE_AUX_BYTES,
+                    host: base_host + PINNED_DIRECTORY_BYTES + ring.pinned_bytes(),
+                };
+                let (geometry, charged) = checkpoint_geometry(core, opened.artifact.config(), &plan, budget, extra)?;
+                let mut reservation = core.account.admit_flash_with(&plan, charged.device, charged.host)?;
+                boot.prompt_checkpoint = Admitted::claim(geometry, &mut reservation)?;
+                boot.upload_ring = Some(UploadRing::admit(ring, &mut reservation)?);
+                boot.admitted_pinned = plan.host.pinned() + PINNED_DIRECTORY_BYTES + ring.pinned_bytes() + base_pinned;
+                let admitted = reservation.admitted();
+                log::info!(
+                    "compact bank admitted: {} bytes on the device, {} bytes of host memory, {} prefill rows",
+                    admitted.device,
+                    admitted.host,
+                    plan.prefill_chunk_tokens,
+                );
+                return Ok((dimensions, plan, layout, experts, piece, reservation, None));
+            }
+            check_cache(&plan, &experts, streaming.read_split, streaming.concurrent_reads)?;
+            let ring_bytes = ring.pinned_bytes();
+            let route_budget = remaining(budget, ring_bytes + base_pinned, ring_bytes + base_host);
             let routing = StaticBankPlan::choose(
                 streaming.qwen4_expert_routing,
                 core.static_route_supported(),
                 opened.artifact.config(),
                 tables.banks(),
                 &plan,
-                &core.host_budget,
+                &route_budget,
                 streaming.concurrent_reads as usize,
             );
             let mut static_plan = match routing {
@@ -901,16 +1286,17 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             });
             let config = opened.artifact.config();
             let stated_wide = stated_chunk.filter(|rows| *rows > LARGEST_PREFILL_CHUNK_TOKENS);
+            let context = plan.max_context_tokens;
             let prefill_host = if (stated_chunk.is_none() || stated_wide.is_some())
                 && indexed_prefill_shape(config)
                 && indexed_prefill_kernels(|kernel| core.qwen4_kernel_resolved(kernel))
             {
-                let host = &core.host_budget;
+                let host = remaining(budget, ring_bytes, ring_bytes);
                 let pinnable = host.pinnable_bytes.saturating_sub(plan.host.pinned() + route_pinned);
                 let resident = host.resident_bytes.saturating_sub(plan.host.resident() + route_host);
                 let limit = stated_wide.unwrap_or(MAX_INDEXED_PREFILL_CHUNK_TOKENS);
                 plan.grow_prefill(&dimensions, limit, route_device, |rows| {
-                    let (pinned, total) = prefill_host_workspace(config, rows)?;
+                    let (pinned, total) = host_workspace(config, rows, context)?;
                     (stated_wide.is_none_or(|stated| stated == rows) && pinned <= pinnable && total <= resident)
                         .then_some(total)
                 })
@@ -925,12 +1311,16 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                      expert bank, and enough context, device memory and host workspace"
                 )));
             }
-            let mut host = route_host + prefill_host;
+            let workspace_pinned = if prefill_host == 0 {
+                base_pinned
+            } else {
+                host_workspace(config, plan.prefill_chunk_tokens, context)
+                    .ok_or_else(|| EngineError::Runtime("invalid widened Flash host workspace".into()))?
+                    .0
+            };
+            let mut host = route_host + ring_bytes + prefill_host.max(base_host);
             if let Some(bank) = &mut static_plan {
-                let available = core
-                    .host_budget
-                    .resident_bytes
-                    .saturating_sub(plan.host.resident() + host);
+                let available = budget.resident_bytes.saturating_sub(plan.host.resident() + host);
                 let runtime = plan
                     .device
                     .runtime_reserve
@@ -944,9 +1334,41 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 );
                 host += bank.admit_replay(layers);
             }
-            let headroom = ple_lookahead_headroom(core, config, &plan, static_plan.is_some(), route_pinned, host);
-            let (reservation, lookahead) =
-                super::ple::prepared::Allowance::admit_optional(&core.account, &plan, route_device, host, headroom)?;
+            let extra = LocationBytes {
+                device: route_device,
+                host,
+            };
+            let (geometry, charged) = checkpoint_geometry(core, config, &plan, budget, extra)?;
+            if !transport_only {
+                let available = budget.resident_bytes.saturating_sub(plan.host.pinned() + charged.host);
+                demand_cache(&mut plan, &experts, available);
+            }
+            let headroom = ple_lookahead_headroom(
+                core,
+                config,
+                &plan,
+                static_plan.is_some(),
+                remaining(budget, ring_bytes, 0),
+                route_pinned,
+                charged.host,
+            );
+            let (mut reservation, lookahead) = super::ple::prepared::Allowance::admit_optional(
+                &core.account,
+                &plan,
+                charged.device,
+                charged.host,
+                headroom,
+            )?;
+            boot.prompt_checkpoint = Admitted::claim(geometry, &mut reservation)?;
+            boot.upload_ring = Some(UploadRing::admit(ring, &mut reservation)?);
+            let prepared = if lookahead.is_some() {
+                super::ple::prepared::extra_host_charge()
+                    .ok_or_else(|| EngineError::Runtime("invalid prepared gather charge".into()))?
+                    .0 as u64
+            } else {
+                0
+            };
+            boot.admitted_pinned = plan.host.pinned() + ring_bytes + route_pinned + workspace_pinned + prepared;
             boot.ple_lookahead = lookahead;
             let admitted = reservation.admitted();
             log::info!(
@@ -960,19 +1382,109 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
         },
         |mut boot, opened, (dimensions, plan, layout, experts, piece, reservation, static_plan)| {
             boot.reservation = Some(reservation);
-            allocate(
-                boot,
-                Planned {
-                    opened,
-                    dimensions,
-                    plan,
-                    layout,
-                    experts,
-                    piece,
-                    static_plan,
-                },
-            );
+            let planned = Planned {
+                opened,
+                dimensions,
+                plan,
+                layout,
+                experts,
+                piece,
+                static_plan,
+            };
+            if boot.compact.is_some() {
+                publish_compact(boot, planned);
+            } else {
+                allocate(boot, planned);
+            }
         },
+    );
+}
+
+fn compact_plan(
+    core: &Core,
+    config: &FlashConfig,
+    dimensions: &FlashModelConfig,
+    plan: &mut FlashPlan,
+    stated: Option<u64>,
+    budget: HostBudget,
+    limits: UploadLimits,
+) -> Result<(u64, u64, Ring), EngineError> {
+    let refuse = |reason: &str| EngineError::Runtime(format!("the compact expert companion {reason}"));
+    let max = u64::from(MAX_PREFILL_ROWS);
+    if stated.is_some_and(|width| !(LARGEST_PREFILL_CHUNK_TOKENS..=max).contains(&width))
+        || plan.kv_format != KvFormat::Fp8
+        || core.library.exact_numerics()
+        || !indexed_prefill_shape(config)
+        || !indexed_prefill_kernels(|kernel| core.qwen4_kernel_resolved(kernel))
+        || !Qwen4Kernel::ALL[Qwen4Kernel::CompactPrefillBind.index() as usize..]
+            .iter()
+            .all(|kernel| core.qwen4_kernel_resolved(*kernel))
+    {
+        return Err(refuse(
+            "requires FP8 KV, ordinary numerics and the supported compact CUDA kernels and width",
+        ));
+    }
+    let auxiliary = DEVICE_AUX_BYTES;
+    let pinned_directory = PINNED_DIRECTORY_BYTES;
+    let base = host_workspace(config, LARGEST_PREFILL_CHUNK_TOKENS, plan.max_context_tokens)
+        .ok_or_else(|| refuse("has an invalid host workspace extent"))?;
+    let ring = limits.ring(budget, plan, pinned_directory, base)?;
+    let ring_bytes = ring.pinned_bytes();
+    let fixed = plan.host.pinned() + pinned_directory + ring_bytes;
+    let pinned = budget.pinnable_bytes - fixed;
+    let resident = budget.resident_bytes - fixed;
+    let context = plan.max_context_tokens;
+    let host_charge = |rows| {
+        let (pin, total) = host_workspace(config, rows, context)?;
+        (pin <= pinned && total <= resident).then_some((pin, total))
+    };
+    plan.grow_resident_prefill(dimensions, stated.unwrap_or(max), auxiliary, |rows| {
+        host_charge(rows).map(|(_, total)| total)
+    });
+    if stated.is_some_and(|width| width != plan.prefill_chunk_tokens) {
+        return Err(refuse("does not admit the stated prefill width"));
+    }
+    let rows = u32::try_from(plan.prefill_chunk_tokens).map_err(|_| refuse("has an invalid prefill width"))?;
+    Buckets::for_graph(
+        rows,
+        config,
+        true,
+        Nvfp4Device::new(&core.library).supports_native(),
+        core.library.exact_numerics(),
+        |kernel| core.qwen4_kernel_resolved(kernel),
+    )
+    .and_then(Buckets::compact_prompts)
+    .map_err(|error| refuse(&format!("cannot serve a {rows}-row prefill: {error}")))?;
+    let (pin, host) =
+        host_charge(plan.prefill_chunk_tokens).ok_or_else(|| refuse("does not fit the prefill host workspace"))?;
+    Ok((pin, host, ring))
+}
+
+fn publish_compact(mut boot: Boot, planned: Planned) {
+    let (Some(compact), Some(reservation), Some(ring)) =
+        (boot.compact.take(), boot.reservation.take(), boot.upload_ring.take())
+    else {
+        return boot.fail(EngineError::Runtime(
+            "the compact startup has no admitted owner".to_owned(),
+        ));
+    };
+    let core = Arc::clone(&boot.core);
+    let ready = boot.ready.clone();
+    compact_boot::publish(
+        core,
+        compact,
+        reservation,
+        ring,
+        Arc::new(move || ready.as_ref().is_none_or(|value| value.is_abandoned())),
+        Box::new(move |result| match result {
+            Ok((bank, reservation, shared_ring)) => {
+                boot.upload_ring = Some(shared_ring);
+                boot.compact_bank = Some(bank);
+                boot.reservation = Some(reservation);
+                allocate(boot, planned);
+            }
+            Err(error) => boot.fail(error),
+        }),
     );
 }
 
@@ -981,6 +1493,7 @@ fn ple_lookahead_headroom(
     config: &FlashConfig,
     plan: &FlashPlan,
     static_bank: bool,
+    budget: HostBudget,
     route_pinned: u64,
     ordinary_host: u64,
 ) -> Option<(usize, usize)> {
@@ -1008,17 +1521,16 @@ fn ple_lookahead_headroom(
     if geometry.row_width != 128 || geometry.shared_scale.is_none() {
         return None;
     }
-    let (ordinary_pinned, _) = prefill_host_workspace(config, plan.prefill_chunk_tokens)?;
+    let (ordinary_pinned, _) = host_workspace(config, plan.prefill_chunk_tokens, plan.max_context_tokens)?;
     let extra_pool_users = route_pinned.checked_add(ordinary_pinned)?;
     let room = ple_pinned_headroom(
-        core.host_budget.pinnable_bytes,
+        budget.pinnable_bytes,
         core.pool_bytes,
         plan.host.pinned(),
         plan.host.mapped,
         extra_pool_users,
     );
-    let host_room = core
-        .host_budget
+    let host_room = budget
         .resident_bytes
         .saturating_sub(plan.host.resident().checked_add(ordinary_host)?);
     Some((usize::try_from(room).ok()?, usize::try_from(host_room).ok()?))
@@ -1042,6 +1554,55 @@ fn ple_pinned_headroom(pinnable: u64, pool: u64, pinned: u64, mapped: u64, ordin
     let process = pinnable.saturating_sub(pinned.saturating_add(ordinary));
     let pooled = pool.saturating_sub(pinned.saturating_sub(mapped).saturating_add(ordinary));
     process.min(pooled)
+}
+
+/// The pool retains every smaller class after a short prompt, a tail or a KV growth step.
+/// Charge each loan independently even when different uses can reuse the same class.
+fn class_inventory(bytes: usize) -> Option<usize> {
+    let largest = PinnedPool::class_bytes(bytes)?;
+    largest.checked_add(largest - PinnedPool::class_bytes(1)?)
+}
+
+/// One Flash sequence holds the selection and row readbacks throughout service. Each
+/// reservation can stage one table per attention layer. Routing uses only the graph
+/// buckets, whereas the input and gather see the actual row count.
+fn host_workspace(config: &FlashConfig, rows: u64, context: usize) -> Option<(u64, u64)> {
+    let (active, total) = prefill_host_workspace(config, rows)?;
+    let moe = &config.moe;
+    let buckets = Buckets::new(rows.try_into().ok()?, moe.num_experts, moe.experts_per_token).ok()?;
+    let mut route = [0u8; usize::BITS as usize];
+    for bucket in buckets.sizes() {
+        let layout = DescriptorLayout::new(moe.num_experts, moe.experts_per_token, bucket).ok()?;
+        let mut counts = [0u8; usize::BITS as usize];
+        for bytes in layout.staging_bytes() {
+            let class = PinnedPool::class_bytes(bytes)?.ilog2() as usize;
+            counts[class] += 1;
+            route[class] = route[class].max(counts[class]);
+        }
+    }
+    let mut pinned = class_inventory(input_record_bytes(rows) as usize)?;
+    for (class, count) in route.into_iter().enumerate() {
+        pinned = pinned.checked_add((1usize << class).checked_mul(count as usize)?)?;
+    }
+    if ngram_layers(config).next().is_some() {
+        let records = (rows as usize).checked_mul(config.ngram.heads() as usize)?;
+        let width = NgramGeometry::of(config).ok()?.row_width as usize;
+        let (parts, longest) = super::ple::gather_bounds(records);
+        pinned = pinned.checked_add(parts.checked_mul(class_inventory(longest.checked_mul(width)?)?)?)?;
+    }
+    let layers = config
+        .text
+        .layer_types
+        .iter()
+        .filter(|&&kind| kind == FlashLayerType::SparseAttention)
+        .count();
+    let slots = context.div_ceil(PAGE_TOKENS as usize).checked_next_power_of_two()?;
+    let tables = layers.checked_mul(class_inventory(slots.checked_mul(16)?)?)?;
+    let readbacks = (config.text.vocab_size as usize)
+        .checked_mul(2)?
+        .checked_add(KEY_BYTES)?;
+    let pinned = pinned.checked_add(tables)?.checked_add(readbacks)? as u64;
+    Some((pinned, pinned.checked_add(total - active)?))
 }
 
 /// Pinned and total host workspace used by the widened prefill quantum. The input staging, expert route staging,
@@ -1219,14 +1780,11 @@ fn flash_failed(error: FlashError) -> EngineError {
 struct Memory {
     ring: Ring,
     loans: Vec<PooledPinned>,
+    upload_claims: UploadClaims,
     arena: DeviceBuffer,
     host: Option<Arc<HostWeightsArena>>,
-    expert_memory: DeviceBuffer,
-    /// The pinned memory expert records pass through on their way to the device, and its claim.
-    staging: Arc<HostArena>,
-    staging_claim: Claim,
-    pool: Arc<TierPool>,
-    claims: Vec<Claim>,
+    expert_memory: Option<DeviceBuffer>,
+    native: Option<Rest>,
 }
 
 /// Step 4: allocates, each after its claim: a claim larger than the plan's fails here, naming its consumer.
@@ -1235,20 +1793,24 @@ fn allocate(boot: Boot, planned: Planned) {
         planned,
         |boot, planned| {
             let core = Arc::clone(&boot.core);
+            let compact = boot.compact_bank.is_some();
+            let UploadRing { ring, claim } = boot
+                .upload_ring
+                .take()
+                .ok_or_else(|| EngineError::Runtime("Flash upload ring was not admitted".into()))?;
             let reservation = boot.reservation()?;
             let Planned { plan, layout, .. } = planned;
-            let ring = Ring::sized(
-                core.settings.host.task_parallelism,
-                core.pool_bytes,
-                core.host_pinned_bytes.unwrap_or(u64::MAX),
-                core.transfer_lanes(),
-            );
-            let mut claims = vec![reservation.claim(Consumer::Weights, layout.device_bytes())?];
+            let mut upload_claims = UploadClaims {
+                arena: reservation.claim(Consumer::Weights, layout.device_bytes())?,
+                ring: claim,
+                host: None,
+            };
             let arena = DeviceBuffer::alloc(&core.library, sized(layout.device_bytes(), "the weight arena")?)?;
             let host = match layout.host_bytes() {
                 0 => None,
                 bytes => {
-                    claims.push(reservation.claim(Consumer::HostWeights, bytes)?);
+                    let claim = reservation.claim(Consumer::HostWeights, bytes)?;
+                    upload_claims.host = Some(claim);
                     Some(Arc::new(HostWeightsArena::alloc(
                         &core.library,
                         sized(bytes, "the host arena")?,
@@ -1257,29 +1819,39 @@ fn allocate(boot: Boot, planned: Planned) {
             };
             // Every pinned allocation of the startup happens here: the ring of the upload and the experts' staging.
             let loans = loader::acquire_loans(&core, &ring)?;
-            let staging_plan = plan.expert_staging;
-            let staging_claim = reservation.claim(Consumer::ExpertStaging, staging_plan.bytes())?;
-            let slot_bytes = sized(staging_plan.slot_bytes, "an expert staging slot")?;
-            let pinned = PinnedBuffer::alloc(&core.library, sized(staging_plan.bytes(), "the expert staging")?)?;
-            let staging = HostArena::over(staging_plan.slots, slot_bytes, pinned).map_err(expert_failed)?;
-            let cache = plan.expert_cache;
-            let expert_memory = DeviceBuffer::alloc(&core.library, sized(cache.bytes(), "the expert cache")?)?;
-            let count = u32::try_from(cache.slot_count).map_err(|_| {
-                EngineError::Runtime(format!("{} expert cache slots do not fit 32 bits", cache.slot_count))
-            })?;
-            let pool = core
-                .account
-                .expert_pool(reservation, expert_memory.ptr().get(), cache.slot_bytes, count)?;
+            let (expert_memory, native) = if compact {
+                (None, None)
+            } else {
+                let staging_plan = plan.expert_staging;
+                let staging_claim = reservation.claim(Consumer::ExpertStaging, staging_plan.bytes())?;
+                let slot_bytes = sized(staging_plan.slot_bytes, "an expert staging slot")?;
+                let pinned = PinnedBuffer::alloc(&core.library, sized(staging_plan.bytes(), "the expert staging")?)?;
+                let staging = HostArena::over(staging_plan.slots, slot_bytes, pinned).map_err(expert_failed)?;
+                let cache = plan.expert_cache;
+                let memory = DeviceBuffer::alloc(&core.library, sized(cache.bytes(), "the expert cache")?)?;
+                let count = u32::try_from(cache.slot_count).map_err(|_| {
+                    EngineError::Runtime(format!("{} expert cache slots do not fit 32 bits", cache.slot_count))
+                })?;
+                let pool = core
+                    .account
+                    .expert_pool(reservation, memory.ptr().get(), cache.slot_bytes, count)?;
+                (
+                    Some(memory),
+                    Some(Rest {
+                        staging,
+                        staging_claim,
+                        pool,
+                    }),
+                )
+            };
             Ok::<_, EngineError>(Memory {
                 ring,
                 loans,
+                upload_claims,
                 arena,
                 host,
                 expert_memory,
-                staging,
-                staging_claim,
-                pool,
-                claims,
+                native,
             })
         },
         |boot, planned, memory| {
@@ -1298,13 +1870,11 @@ fn load(mut boot: Boot, planned: Planned, memory: Memory) {
     let Memory {
         ring,
         loans,
+        upload_claims,
         arena,
         host,
         expert_memory,
-        staging,
-        staging_claim,
-        pool,
-        claims,
+        native,
     } = memory;
     let (pieces, file_of) = match planned
         .layout
@@ -1333,37 +1903,52 @@ fn load(mut boot: Boot, planned: Planned, memory: Memory) {
     let chains = ring.depth;
     let done = move |outcome: LoadOutcome| {
         // The last frame of the load lets go: the next step is a frame of its own.
-        let kept = Kept {
-            expert_memory,
-            staging,
-            staging_claim,
-            pool,
-            claims,
-        };
+        let kept = Kept { expert_memory, native };
         assemble(boot, planned, kept, outcome);
     };
-    loader::start(&core, files, file_of, names, pieces, chains, arena, host, loans, done);
+    loader::start(
+        &core,
+        files,
+        file_of,
+        names,
+        pieces,
+        chains,
+        arena,
+        host,
+        loans,
+        Some(upload_claims),
+        done,
+    );
 }
 
 /// What the load leaves in place.
 struct Kept {
-    expert_memory: DeviceBuffer,
-    staging: Arc<HostArena>,
-    staging_claim: Claim,
-    pool: Arc<TierPool>,
-    claims: Vec<Claim>,
+    expert_memory: Option<DeviceBuffer>,
+    native: Option<Rest>,
 }
 
 /// Step 6: resolves the fixed weights by address.
 fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
     boot.stage(
         Some((planned, kept, outcome)),
-        |_, inputs| {
+        |boot, inputs| {
             let (planned, kept, outcome) = inputs
                 .take()
                 .ok_or_else(|| EngineError::Runtime("the Flash startup's uploaded weights are missing".to_string()))?;
-            let LoadOutcome { arena, host, result } = outcome;
+            let LoadOutcome {
+                arena,
+                host,
+                result,
+                claims,
+            } = outcome;
             result?;
+            let UploadClaims {
+                arena: weight_claim,
+                ring,
+                host: mapped,
+            } = claims.ok_or_else(|| EngineError::Runtime("Flash upload claims were quarantined".into()))?;
+            let mut claims = vec![weight_claim, ring];
+            claims.extend(mapped);
             let arena =
                 arena.ok_or_else(|| EngineError::Runtime("the weight upload arena was quarantined".to_string()))?;
             let host_base = match &host {
@@ -1374,18 +1959,15 @@ fn assemble(boot: Boot, planned: Planned, kept: Kept, outcome: LoadOutcome) {
             let weights = planned.layout.resolve(arena.ptr(), host_base).map_err(flash_failed)?;
             let held = Held {
                 static_bank: None,
+                compact_bank: boot.compact_bank.take(),
                 cache: None,
                 expert_memory: kept.expert_memory,
                 pad: None,
                 _arena: arena,
                 _host: host,
-                claims: kept.claims,
+                claims,
             };
-            let rest = Rest {
-                staging: kept.staging,
-                staging_claim: kept.staging_claim,
-                pool: kept.pool,
-            };
+            let rest = kept.native;
             Ok((planned, weights, held, rest))
         },
         |boot, _, (planned, weights, held, rest)| boot.then(move |boot| pad(boot, planned, weights, held, rest)),
@@ -1403,7 +1985,7 @@ struct Rest {
 const PAD_MULTIPLE: u32 = 256;
 
 /// Step 7: widens the shared down projections into a region of their own, and goes on when the lane has done it.
-fn pad(mut boot: Boot, planned: Planned, weights: FixedWeights, mut held: Held, rest: Rest) {
+fn pad(mut boot: Boot, planned: Planned, weights: FixedWeights, mut held: Held, rest: Option<Rest>) {
     let core = Arc::clone(&boot.core);
     let widened = (|| {
         let config = planned.opened.artifact.config();
@@ -1476,7 +2058,14 @@ fn pad(mut boot: Boot, planned: Planned, weights: FixedWeights, mut held: Held, 
 }
 
 /// Step 8a: reads the n-gram shards' scales (a few bytes each), then builds the tables and the cache.
-fn build_cache(boot: Boot, planned: Planned, weights: FixedWeights, padded_down: PaddedDown, held: Held, rest: Rest) {
+fn build_cache(
+    boot: Boot,
+    planned: Planned,
+    weights: FixedWeights,
+    padded_down: PaddedDown,
+    held: Held,
+    rest: Option<Rest>,
+) {
     let core = Arc::clone(&boot.core);
     let ranges = match scale_ranges(planned.opened.artifact.config(), |name| planned.layout.home(name)) {
         Ok(ranges) => ranges,
@@ -1513,12 +2102,20 @@ fn build_tables(
     weights: FixedWeights,
     padded_down: PaddedDown,
     mut held: Held,
-    rest: Rest,
+    rest: Option<Rest>,
     scales: Vec<f32>,
 ) {
     let core = Arc::clone(&boot.core);
     let built = (|| {
         let tables = ngram_tables(&planned, &core.io, &scales)?;
+        let Some(rest) = rest else {
+            if held.compact_bank.is_some() {
+                return Ok((None, tables));
+            }
+            return Err(EngineError::Runtime(
+                "Flash startup has neither a cache nor a compact bank".to_owned(),
+            ));
+        };
         let plan = &planned.plan;
         let path = &core.settings.model.artifact;
         let layout = Arc::clone(&planned.experts);
@@ -1534,7 +2131,8 @@ fn build_tables(
         };
         let (memory, shards) = match plan.expert_store {
             ExpertStoreMode::RamCached => {
-                let (memory, shards) = RamTier::new(Arc::clone(&layout), plan.host.expert_ram_slots, 1)
+                let claim = boot.reservation()?.claim_expert_ram(plan.host.expert_ram)?;
+                let (memory, shards) = RamTier::demand(Arc::clone(&layout), plan.host.expert_ram_slots, claim)
                     .map_err(expert_failed)?
                     .into_parts();
                 (Some(memory), shards)
@@ -1561,12 +2159,14 @@ fn build_tables(
             copier: lanes as Arc<dyn CopyLane>,
         };
         let cache = ExpertCache::on_lattice(config, &core.lattice).map_err(cache_failed)?;
-        Ok::<_, EngineError>((cache, tables))
+        Ok::<_, EngineError>((Some(cache), tables))
     })();
     match built {
         Ok((cache, tables)) => {
-            held.cache = Some(Arc::new(cache));
-            let allocated = planned.layout.device_bytes() + planned.plan.expert_cache.bytes();
+            held.cache = cache.map(Arc::new);
+            let allocated = planned.layout.device_bytes()
+                + planned.plan.expert_cache.bytes()
+                + held.compact_bank.as_ref().map_or(0, |bank| bank.bytes());
             core.teardown.device_bytes.store(allocated, Ordering::Release);
             let Planned {
                 opened,
@@ -1587,7 +2187,9 @@ fn build_tables(
                 core: Arc::clone(&core),
                 held: ManuallyDrop::new(held),
                 reservation,
+                admitted_pinned: boot.admitted_pinned,
                 ple_lookahead: boot.ple_lookahead.take(),
+                prompt_checkpoint: boot.prompt_checkpoint.take(),
             };
             if let Some(static_plan) = static_plan {
                 populate_static_model(boot, model, experts, static_plan);
@@ -1638,6 +2240,13 @@ fn populate_static_model(boot: Boot, mut model: FlashModel, layout: Arc<ExpertLa
             return;
         }
     };
+    let Some(expert_memory) = model.held.expert_memory.as_ref() else {
+        close_unstarted_static_model(model, move || {
+            boot.fail(EngineError::Runtime("missing native bank allocation".into()))
+        });
+        return;
+    };
+    let (arena, arena_bytes) = (expert_memory.ptr().get(), expert_memory.bytes() as u64);
     let ready = boot.ready.clone();
     let started = Instant::now();
     log::info!(
@@ -1649,8 +2258,8 @@ fn populate_static_model(boot: Boot, mut model: FlashModel, layout: Arc<ExpertLa
         cache,
         layout,
         plan,
-        arena: model.held.expert_memory.ptr().get(),
-        arena_bytes: model.held.expert_memory.bytes() as u64,
+        arena,
+        arena_bytes,
         table,
         staging,
         cancel: Arc::new(AtomicBool::new(false)),
@@ -1686,7 +2295,7 @@ fn populate_static_model(boot: Boot, mut model: FlashModel, layout: Arc<ExpertLa
 /// An arrival nobody took: frees the model it carries.
 fn release_abandoned(arrival: Result<FlashModel, EngineError>) {
     if let Ok(model) = arrival {
-        if model.held.static_bank.is_some() {
+        if model.held.static_bank.is_some() || model.held.compact_bank.is_some() {
             close_unstarted_static_model(model, || ());
         } else {
             model.release();
@@ -1778,3 +2387,7 @@ fn ngram_tables(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/startup_open.rs"]
+mod startup_open_tests;

@@ -387,3 +387,50 @@ fn a_test_file_with_host_and_ignored_tests_that_is_not_a_device_test_is_refused_
     let error = rule(sample, "mixed_test").expect_err("the generator refuses the file");
     assert!(error.contains("rust/crates/engine/tests/mixed.rs"), "{error}");
 }
+
+#[test]
+fn engine_oracles_are_available_only_to_tests_and_their_server_library() -> Result<(), String> {
+    let engine = || {
+        let mut package = with_tests("euhedral-inference-engine", &["device"]);
+        package.features = vec!["test-oracles".to_owned()];
+        package
+    };
+    let server = || {
+        let mut package = with_tests("euhedral-inference-api-server", &["engine_backend"]);
+        for dev in [false, true] {
+            package.deps.push(Dep {
+                label: "//rust/crates/engine:euhedral_inference_engine".to_owned(),
+                applies: Applies::Always,
+                dev,
+            });
+        }
+        package
+    };
+    let library = rule(engine(), "euhedral_inference_engine")?;
+    assert!(!library.contains("crate_features"), "{library}");
+    let probes = rule(engine(), "euhedral_inference_engine_oracles")?;
+    assert!(
+        probes.contains("testonly = True") && probes.contains("crate_features = [\"test-oracles\"]"),
+        "{probes}"
+    );
+    let production = rule(server(), "euhedral_inference_api_server")?;
+    assert!(
+        production.contains("euhedral_inference_engine\"") && !production.contains("_oracles"),
+        "{production}"
+    );
+    let relay = rule(server(), "euhedral_inference_api_server_oracles")?;
+    assert!(
+        relay.contains("testonly = True") && relay.contains("euhedral_inference_engine_oracles"),
+        "{relay}"
+    );
+    for name in ["unit_test", "engine_backend_test"] {
+        let text = rule(server(), name)?;
+        assert!(
+            text.contains("euhedral_inference_api_server_oracles")
+                && text.contains("euhedral_inference_engine_oracles"),
+            "{text}"
+        );
+    }
+    assert!(rule(engine(), "device_test")?.contains("euhedral_inference_engine_oracles"));
+    Ok(())
+}

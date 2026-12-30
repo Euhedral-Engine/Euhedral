@@ -128,3 +128,15 @@ fn buffers_released_while_others_acquire_are_each_taken_once_and_none_is_lost() 
     assert!(seen.iter().all(|&count| count == 1), "a buffer was lost or taken twice");
     assert_eq!(class.take(), None);
 }
+
+#[test]
+fn abandoned_startup_loans_leave_the_pool_free_to_release_reusable_buffers() {
+    let pool = Arc::new(());
+    let released = Arc::downgrade(&pool);
+    let mut loan = PoolOwner::Loan(Arc::clone(&pool));
+    loan.release_ownership();
+    assert!(released.upgrade().is_some());
+    drop(pool);
+    assert!(released.upgrade().is_none());
+    drop(loan);
+}

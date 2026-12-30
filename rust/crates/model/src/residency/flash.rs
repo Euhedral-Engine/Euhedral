@@ -28,6 +28,7 @@
 //! memory planner admits and the staging geometry.
 
 pub mod selection;
+use euhedral_inference_edrl::WeightFormat;
 pub use euhedral_inference_edrl::{ComponentGroup, ExpertBank, FlashTensor};
 use euhedral_inference_settings::{KvFormat, MemorySettings};
 
@@ -263,6 +264,17 @@ impl FlashPlan {
         {
             return 0;
         }
+        self.grow_resident_prefill(config, max_chunk_tokens, held_device_bytes, host_charge)
+    }
+
+    /// Grows the workspace after the caller has placed a complete alternate expert bank.
+    pub fn grow_resident_prefill(
+        &mut self,
+        config: &FlashModelConfig,
+        max_chunk_tokens: u64,
+        held_device_bytes: u64,
+        host_charge: impl Fn(u64) -> Option<u64>,
+    ) -> u64 {
         let limit = max_chunk_tokens.min(self.max_context_tokens as u64);
         let largest = limit / PAGE_TOKENS * PAGE_TOKENS;
         let available = self.device.slack.saturating_sub(held_device_bytes);
@@ -302,6 +314,7 @@ impl FlashPlan {
             ConsumerBytes::device(Consumer::ExpertCache, device.expert_cache),
             ConsumerBytes::host(Consumer::HostWeights, host.mapped + host.staged + host.ngram_pinned),
             ConsumerBytes::host(Consumer::ExpertStaging, host.expert_staging_pinned),
+            ConsumerBytes::host(Consumer::ExpertCache, host.expert_ram),
         ]
     }
 }
@@ -370,13 +383,57 @@ pub fn plan_flash_with_head(
     prefill: Option<u64>,
     int8_head: bool,
 ) -> Result<FlashPlan, PlanError> {
+    plan_flash_placement(config, tensors, banks, memory, inputs, prefill, int8_head, None)
+}
+
+/// Plans fixed tensors and the contiguous compact expert bank without a native expert tier.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "same placement inputs as the native plan plus the compact bank charge"
+)]
+pub fn plan_flash_with_compact(
+    config: &FlashModelConfig,
+    tensors: &[FlashTensor],
+    banks: &[ExpertBank],
+    memory: &MemorySettings,
+    inputs: FlashPlanInputs,
+    prefill: u64,
+    int8_head: bool,
+    compact_bytes: u64,
+) -> Result<FlashPlan, PlanError> {
+    plan_flash_placement(
+        config,
+        tensors,
+        banks,
+        memory,
+        inputs,
+        Some(prefill),
+        int8_head,
+        Some(compact_bytes),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared native and compact fixed-tensor placement"
+)]
+fn plan_flash_placement(
+    config: &FlashModelConfig,
+    tensors: &[FlashTensor],
+    banks: &[ExpertBank],
+    memory: &MemorySettings,
+    inputs: FlashPlanInputs,
+    prefill: Option<u64>,
+    int8_head: bool,
+    compact_bytes: Option<u64>,
+) -> Result<FlashPlan, PlanError> {
     if int8_head {
         let original = tensors.iter().find(|tensor| tensor.name == "text/output_head");
         if !original.is_some_and(|tensor| {
             tensor.group == ComponentGroup::OutputHead
                 && tensor.shape == [248_320, 2048]
                 && tensor.bytes == 1_017_118_720
-                && tensor.format == euhedral_inference_edrl::WeightFormat::Bf16
+                && tensor.format == WeightFormat::Bf16
                 && tensor.layout == euhedral_inference_edrl::WeightLayout::ContiguousLeV1
                 && tensor.crc32 == 2_238_813_732
         }) || inputs.mode.mtp
@@ -533,7 +590,9 @@ pub fn plan_flash_with_head(
         .filter_map(|index| {
             let object = &objects[*index];
             let rank = offload_rank(object.group, object.bytes)?;
-            if mode.mtp && object.group == ComponentGroup::Mtp {
+            if (mode.mtp && object.group == ComponentGroup::Mtp)
+                || (int8_head && object.group == ComponentGroup::OutputHead)
+            {
                 return None;
             }
             let movable = Movable::new(&tensors[*index].name, object.bytes, rank, read_in_place(object.group))?;
@@ -542,7 +601,7 @@ pub fn plan_flash_with_head(
         .collect();
     let movable_objects: Vec<Movable<'_>> = movable.iter().map(|(_, object)| *object).collect();
     let movable_bytes: u64 = movable_objects.iter().map(Movable::bytes).sum();
-    let minimum_cache = minimum.saturating_mul(slot_bytes);
+    let minimum_cache = compact_bytes.unwrap_or_else(|| minimum.saturating_mul(slot_bytes));
     let ring_of = |selection: &Selection| ring_geometry(selection, ring_slots).map_or(0, |ring| ring.bytes());
     let device_need = |selection: &Selection| {
         let left: u64 = selection
@@ -558,15 +617,37 @@ pub fn plan_flash_with_head(
     let mut chunk = prefill.unwrap_or(PREFILL_CHUNK_TOKENS);
     let base = workspace_of(chunk)?;
     let base_reserved = reserved_with(base);
+    let fits = |selection: &Selection| {
+        device_need(selection)
+            .saturating_add(base_reserved)
+            .saturating_add(minimum_cache)
+            <= free
+    };
     let mut target = 0u64;
     let selection = loop {
         let selection = select(&movable_objects, target);
-        let fits = device_need(&selection)
-            .saturating_add(base_reserved)
-            .saturating_add(minimum_cache)
-            <= free;
-        if fits {
+        if fits(&selection) {
             break selection;
+        }
+        // A native calibrated bank can use a mapped BF16 head without staging the
+        // fixed PLE projections. Keep the head resident whenever the minimum fits.
+        if target == 0
+            && config.calibrated_experts
+            && compact_bytes.is_none()
+            && !int8_head
+            && mode == FlashMode::TEXT
+            && let Some((index, (_, head))) = movable.iter().enumerate().find(|(_, (tensor, object))| {
+                object.mapped && object.name == "text/output_head" && tensors[*tensor].format == WeightFormat::Bf16
+            })
+        {
+            let mapped = Selection {
+                taken: vec![index],
+                mapped_bytes: head.bytes(),
+                ..Selection::default()
+            };
+            if fits(&mapped) {
+                break mapped;
+            }
         }
         if target >= movable_bytes {
             let everything = select(&movable_objects, movable_bytes);
@@ -617,14 +698,24 @@ pub fn plan_flash_with_head(
     }
     let workspace = workspace_of(chunk)?;
     let cache_budget = free - need - reserved_with(workspace);
-    let geometry = ExpertCacheGeometry::derive(cache_budget, slot_bytes, total_experts, minimum);
-    let slack = cache_budget - geometry.bytes();
+    let geometry = ExpertCacheGeometry::derive(
+        if compact_bytes.is_some() { 0 } else { cache_budget },
+        slot_bytes,
+        total_experts,
+        minimum,
+    );
+    let expert_cache = compact_bytes.unwrap_or_else(|| geometry.bytes());
+    let slack = cache_budget - expert_cache;
 
     // The host. Pinned memory is a small tier: the gathered embedding, staged fixed objects, and the staging slots every
     // expert record passes through. The routed experts themselves live in ordinary memory, in what the resident budget
     // has left after the pinned part (pinned memory comes out of the same physical memory).
     let expert_staging = ExpertStagingGeometry {
-        slots: file_staging_slots(config, streaming.concurrent_reads) as usize,
+        slots: if compact_bytes.is_some() {
+            0
+        } else {
+            file_staging_slots(config, streaming.concurrent_reads) as usize
+        },
         slot_bytes: slot_bytes.next_multiple_of(HOST_ALIGNMENT),
     };
     let mapped_taken: u64 = selection
@@ -648,8 +739,13 @@ pub fn plan_flash_with_head(
     let pinned_left = pinnable - pinned;
     let resident_left = inputs.host.resident_bytes.saturating_sub(pinned);
     let ram_slot_bytes = expert_staging.slot_bytes;
-    let mut ram_slots = (resident_left / ram_slot_bytes).min(total_experts);
-    let expert_store = if ram_slots >= total_experts {
+    let mut ram_slots =
+        if compact_bytes.is_some() || (config.calibrated_experts && geometry.slot_count as u64 == total_experts) {
+            0
+        } else {
+            (resident_left / ram_slot_bytes).min(total_experts)
+        };
+    let expert_store = if ram_slots >= total_experts && !config.calibrated_experts {
         ExpertStoreMode::RamResident
     } else if ram_slots > geometry.slot_count as u64 {
         // A tier no larger than the device cache would only repeat it.
@@ -691,7 +787,7 @@ pub fn plan_flash_with_head(
             runtime_reserve,
             fixed_resident: resident,
             staging_ring: ring,
-            expert_cache: geometry.bytes(),
+            expert_cache,
             slack,
         },
         host: HostBytes {
@@ -700,7 +796,7 @@ pub fn plan_flash_with_head(
             expert_staging_pinned: expert_staging.bytes(),
             expert_ram,
             expert_ram_slots: ram_slots as usize,
-            expert_file: expert_bytes,
+            expert_file: if compact_bytes.is_some() { 0 } else { expert_bytes },
             ngram_pinned,
             ngram_file: ngram_bytes - ngram_pinned,
             deferred_mtp,

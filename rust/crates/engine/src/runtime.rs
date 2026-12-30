@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
+use std::fs::File;
 use std::iter;
 use std::mem::{self, ManuallyDrop};
 use std::num::NonZeroUsize;
@@ -62,7 +63,6 @@ use euhedral_inference_model::config::{ArtifactProfile, ModelConfig, Speculation
 use euhedral_inference_model::error::PlanError;
 use euhedral_inference_model::kernels::kernel_sources;
 use euhedral_inference_model::residency::accounting::{MemoryAccount, PlanReservation};
-use euhedral_inference_model::residency::budget::HostBudget;
 use euhedral_inference_model::residency::consumers::Consumer;
 use euhedral_inference_model::residency::planner::{
     LocationBytes, PlanInputs, ResidencyPlan, TierSummary, forced_rows_of, pass_rows_limit, resolve_prefill_chunk,
@@ -257,8 +257,6 @@ pub(crate) struct Core {
     pub(crate) released: Arc<ReleasedBuffers>,
     /// Pinned host bytes the load may use.
     pub(crate) host_pinned_bytes: Option<u64>,
-    /// The host memory a Flash-Next plan is made against ([`crate::flash::start::host_budget`]), read with the machine's.
-    pub(crate) host_budget: HostBudget,
     /// The memory planner's account: the plan is admitted against it and every allocation of the startup holds a claim
     /// from it. Closed by the runtime's release, which reports what is still held.
     pub(crate) account: MemoryAccount,
@@ -629,6 +627,8 @@ pub struct Teardown {
     registrar: queues::Producer<Arc<dyn Drains>, Multi>,
     /// Device bytes the runtime allocated and `shutdown` has not freed.
     pub(crate) device_bytes: AtomicU64,
+    /// Pinned upload storage kept after an unconfirmed device read.
+    pub(crate) retained_upload_pinned_bytes: AtomicU64,
     /// The bytes the leak check at shutdown found still claimed; [`NOT_CHECKED`] until it ran.
     pub(crate) leaked_bytes: AtomicU64,
     /// How long `shutdown` waits for a running request to end after its cancel, and for the graceful close to reach the
@@ -666,6 +666,7 @@ impl Teardown {
             registered: layers.consumer(),
             registrar: layers.producer(),
             device_bytes: AtomicU64::new(0),
+            retained_upload_pinned_bytes: AtomicU64::new(0),
             leaked_bytes: AtomicU64::new(NOT_CHECKED),
             cancel_bound,
             disk: Handoff::empty(),
@@ -1115,6 +1116,10 @@ pub(crate) fn free_arrival(arrival: Result<Arc<EngineRuntime>, EngineError>) {
 
 impl Teardown {
     fn log_leak(&self) {
+        let pinned = self.retained_upload_pinned_bytes.load(Ordering::Acquire);
+        if pinned > 0 {
+            log::error!("{pinned} bytes of pinned upload storage stay allocated until the process exits");
+        }
         let bytes = self.device_bytes.load(Ordering::Acquire);
         if bytes > 0 {
             log::error!(
@@ -1206,7 +1211,7 @@ impl EngineRuntime {
         close_timeout: Option<Duration>,
         composite: Composite,
     ) -> (RuntimeOwner, ReadyHandoff) {
-        Self::start_composite_with(settings, library, close_timeout, composite, None, build_core)
+        Self::start_composite_with(settings, library, close_timeout, composite, None, None, build_core)
     }
 
     /// [`start_composite`](EngineRuntime::start_composite) loading prebuilt kernel images instead of compiling the
@@ -1219,7 +1224,26 @@ impl EngineRuntime {
         composite: Composite,
         images: Option<KernelImages>,
     ) -> (RuntimeOwner, ReadyHandoff) {
-        Self::start_composite_with(settings, library, close_timeout, composite, images, build_core)
+        Self::start_composite_with(settings, library, close_timeout, composite, images, None, build_core)
+    }
+
+    /// Starts a dense model whose tokenizer was read from `opened`. The engine admits only that file.
+    pub fn start_over_artifact(
+        settings: &Settings,
+        library: &Path,
+        close_timeout: Option<Duration>,
+        opened: &File,
+        images: Option<KernelImages>,
+    ) -> (RuntimeOwner, ReadyHandoff) {
+        Self::start_composite_with(
+            settings,
+            library,
+            close_timeout,
+            Composite::default(),
+            images,
+            Some(opened),
+            build_core,
+        )
     }
 
     fn start_composite_with(
@@ -1228,6 +1252,7 @@ impl EngineRuntime {
         close_timeout: Option<Duration>,
         composite: Composite,
         images: Option<KernelImages>,
+        opened: Option<&File>,
         build: CoreBuilder,
     ) -> (RuntimeOwner, ReadyHandoff) {
         let composite = if composite.is_empty() {
@@ -1243,13 +1268,20 @@ impl EngineRuntime {
             }
         };
         let ready = Handoff::new();
+        if settings.qwen4_compact_expert_bank.is_some() {
+            ready.send(Err(EngineError::Runtime(
+                "the compact expert companion requires the Qwen4 Flash engine".into(),
+            )));
+            return (RuntimeOwner { teardown: None }, ready);
+        }
         match build(
             settings,
             library,
             close_timeout,
             &composite,
             images,
-            ModuleSet::Complete,
+            ModuleSet::Dense,
+            opened,
         ) {
             Ok(core) => {
                 let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
@@ -1639,23 +1671,31 @@ pub(crate) fn build_flash(
     settings: &Settings,
     library_path: &Path,
     close_timeout: Option<Duration>,
+    opened: Option<&File>,
 ) -> Result<Arc<Core>, EngineError> {
-    build_flash_with(settings, library_path, close_timeout, build_core)
+    build_flash_with(settings, library_path, close_timeout, opened, build_core)
 }
 
 fn build_flash_with(
     settings: &Settings,
     library_path: &Path,
     close_timeout: Option<Duration>,
+    opened: Option<&File>,
     build: CoreBuilder,
 ) -> Result<Arc<Core>, EngineError> {
+    let modules = if settings.qwen4_compact_expert_bank.is_some() {
+        ModuleSet::FlashCompact
+    } else {
+        ModuleSet::Flash
+    };
     build(
         settings,
         library_path,
         close_timeout,
         &Composite::default(),
         None,
-        ModuleSet::Flash,
+        modules,
+        opened,
     )
 }
 
@@ -1666,6 +1706,7 @@ type CoreBuilder = fn(
     &Composite,
     Option<KernelImages>,
     ModuleSet,
+    Option<&File>,
 ) -> Result<Arc<Core>, EngineError>;
 
 /// Builds the core and holds each file the composite serves.
@@ -1676,19 +1717,26 @@ fn build_core(
     composite: &Composite,
     images: Option<KernelImages>,
     modules: ModuleSet,
+    opened: Option<&File>,
 ) -> Result<Arc<Core>, EngineError> {
     let started = Instant::now();
     // First, before the engine's own opens of the artifact: it holds every file it serves for its life, and each later
     // open of one is checked against the hold (`admit_held`).
-    let guards = hold_artifacts(&settings.model.artifact, composite)?;
+    let mut guards = hold_artifacts(&settings.model.artifact, composite)?;
+    if let Some(opened) = opened {
+        guards
+            .first()
+            .ok_or_else(|| EngineError::Runtime("there is no hold on the model artifact".into()))?
+            .admit(opened)?;
+    }
+    if matches!(modules, ModuleSet::FlashCompact)
+        && let Some(companion) = &settings.qwen4_compact_expert_bank
+    {
+        guards.push(ArtifactGuard::hold(companion)?);
+    }
     // Before anything is opened: a stated count the passes cannot hold is refused.
     check_stated_sequences(&settings.batching)?;
-    let host_budget = HostBudget::probe(
-        settings.memory.host_limit.value().map(|size| size.bytes()),
-        settings.memory.host_margin,
-        0,
-    )?;
-    startup::check_host_weights_limit(settings)?;
+    let host_pinned_bytes = startup::host_pinned_bytes(settings)?;
     let library = CudaLibrary::load(library_path)?;
     let runtime = |what: &str, error: &dyn fmt::Display| EngineError::Runtime(format!("{what}: {error}"));
 
@@ -1728,7 +1776,6 @@ fn build_core(
     let pool_bytes = startup::pinned_pool_bytes(settings, probe_host_memory().map(|memory| memory.total));
     let pool = PinnedPool::new(&library, pool_bytes);
     let teardown = Teardown::with_cancel_bound(Arc::clone(&host), Arc::clone(&tasks), cancel_bound);
-    let host_pinned_bytes = startup::host_pinned_bytes(settings, &host_budget);
     let account = MemoryAccount::open(library.free_bytes().unwrap_or(0));
     Ok(Arc::new(Core {
         settings: settings.clone(),
@@ -1742,7 +1789,6 @@ fn build_core(
         pool,
         released: Arc::new(ReleasedBuffers::new()),
         host_pinned_bytes,
-        host_budget,
         account,
         pool_bytes,
         started,

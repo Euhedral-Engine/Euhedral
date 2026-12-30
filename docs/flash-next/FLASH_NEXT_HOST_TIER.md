@@ -1,49 +1,31 @@
 # Flash-Next host expert tier
 
-The routed experts are about 63 GiB. They sit behind a device cache of a few thousand slots, and a device miss reads its record
-from the artifact (the OS page cache, when the machine can keep it) unless the host holds it. The host side is a hierarchy with a
-real ordinary-RAM tier:
+## Qwen4 placement
 
-```
-GPU expert cache <-- async H2D --- RAM tier (pinned) <------------- direct reads --- artifact (EDRL / NVMe)
- (device slots)   \                                                                    (io_uring, O_DIRECT, in parts)
-                   `-- async H2D --- pinned staging <-------------- direct reads ---'
-                                     (one buffer per read in flight: records the tier does not take)
-```
+A complete native device bank takes precedence over a supplied compact companion. Either complete bank
+keeps the expert records on the device. The n-gram tables remain file-backed.
 
-A GPU eviction does not evict from the RAM tier: once warm, a GPU miss is a RAM hit and no artifact read. When the machine can
-page-lock the tier beside the plan's other pinned memory, the tier is pinned (a pageable tier where pinning fits is rejected): the
-device's copy reads a record straight from its slot, and a record the tier takes is read straight into its slot, so neither needs a
-staging buffer. A pageable tier copies a hit into a staging buffer first.
+A partial native bank can use a second cache in ordinary RAM. It starts empty even when the budget covers
+all records. A device miss first checks the RAM directory. A hit copies the record to pinned staging.
+A miss reads the artifact and can fill a free or admitted slot. The owner publishes the slot only after a
+successful fill. A failed read leaves no usable record. A lost write keeps its backing memory and charge
+alive while the operating system may still own it.
 
 ## Memory planning
 
-`HostBudget` carries two budgets drawn from the same physical memory:
+Startup checks both stated limits before loading CUDA and again after opening the lanes. A stated limit
+above available memory stops startup. Automatic placement leaves the configured host margin, by default
+10% of available memory with a 4 GiB minimum.
 
-| Budget | Meaning |
-| --- | --- |
-| `pinnableBytes` | memory the runtime may page-lock: what the machine can spare |
-| `residentBytes` | ordinary memory the runtime may devote to residency and caches; pinned memory is carved out of it, not added to it |
+The pinned allowance covers mapped weights, expert staging, the upload ring and concurrent pinned workspace.
+A compact upload and the following fixed-weight upload share one ring. A ring whose minimum piece size
+would exceed the available bytes cannot start. When the embedding cannot be mapped, its device allocation
+reduces the space available for experts.
 
-By default the budget is automatic: what the machine can spare now (`MemAvailable`, or the headroom of the process's cgroup and
-its ancestors when that is less), less room for the operating system (10%, never closer than 4 GiB to exhaustion) and for the
-runtime itself (2 GiB for the process's own growth; 1 GiB for native allocations; and 6 GiB of page cache for the
-n-gram rows, which settle there in a run). `memory.host-limit` states the budget instead and is respected as stated:
-smaller than the automatic one (0 means no RAM tier, so every device miss reads the artifact, `FILE_BACKED`) or larger,
-with a warning when the machine cannot spare that much now. The budget controls memory only: the tier's records, the
-staging buffers, the copy streams and the chunk size are derived within it. The startup report names the budget and
-where it came from.
-
-The planner spends the pinned part first, then gives the experts what the resident budget has left:
-
-| Mode | When | Behaviour |
-| --- | --- | --- |
-| `RAM_RESIDENT` | every record fits | all records are read once at startup by several readers in 32 MiB chunks of consecutive records; no routed expert is read from the artifact during inference |
-| `RAM_CACHED` | more records than the device cache but not all | bounded, lazily filled, layer-aware replacement |
-| `FILE_BACKED` | the tier would not exceed the device cache | every device miss reads the artifact |
-
-The tier's memory is one anonymous mapping, committed as records arrive (an arena allocation where the platform has no `mmap`), cut
-into equal page-aligned slots.
+The host budget also covers ordinary workspace, optional checkpoint metadata and the expert directory.
+A zero host limit disables the ordinary cache but still permits mandatory transport. The cache gets
+page-aligned slots only if it can hold more records than the device cache. Its reservation follows
+the directory and every live arena lease.
 
 ## The tier is sharded with the device cache, and owned the same way
 
@@ -58,16 +40,15 @@ When a miss becomes a load the owner's fetch asks the tier what the load does, a
 
 | Directive | The load's frames |
 | --- | --- |
-| `HIT` | copy the record to the device from its slot (pinned tier), or out of it into the load's staging buffer; the slot is pinned until the copy retires |
-| `FILL` | read the artifact into the slot reserved for the record and copy it from there (pinned tier), or on into the staging buffer; the slot is pinned until the copy retires |
+| `HIT` | copy the record from its slot into the staging buffer; the slot is pinned until the copy retires |
+| `FILL` | read the artifact into the reserved slot and copy each part to staging; the slot is pinned until the copy retires |
 | `BYPASS` | read the artifact into the staging buffer alone (the record is being filled, every slot is pinned, or admission refused it) |
 
 The read and copy frames touch only memory the directive names. The slot's state changes in the owner's frames, once the copy
 retired (`filled` or `used`) or the record could not be read (`abandoned`, which returns the slot). A slot that is filling or
 pinned is never a victim.
 
-The fetch reserves everything a load needs before it asks the tier: the device slot, a staging buffer (given back at once when a
-pinned tier takes the record) and, for a record the tier does not hold, one of the disk's reads in flight. A fetch that finds any
+The fetch reserves everything a load needs before it asks the tier: the device slot, a staging buffer and, for a record the tier does not hold, one of the disk's reads in flight. A fetch that finds any
 of them taken waits in the owner and leaves the tier as it was: planning a fill takes a slot and evicts its record, and a fetch
 that waits for the disk would otherwise evict a record on every try.
 
@@ -91,9 +72,10 @@ half; a tier without admission is rejected.
 
 ## Startup fill
 
-A resident tier is filled before the model serves anything, by `RamTierPreload`: 16 reader threads take chunks of consecutive
-records of one bank (about 32 MiB) from a shared counter and read each record straight into its slot. The threads end with the load;
-nothing else in the tier starts a thread.
+Qwen4 reads individual records on demand. There is no startup run of consecutive records to coalesce.
+The separate preload API accepts explicitly assigned records. Each chain starts another record after
+its outstanding reads complete. A read that ends during submission releases its leases before the
+chain advances. After the first error the remaining chains drain before reporting that error.
 
 ## Reads in parts
 

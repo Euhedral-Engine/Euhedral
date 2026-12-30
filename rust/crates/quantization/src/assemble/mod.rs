@@ -34,6 +34,7 @@ pub use object::{ObjectBytes, TrellisBytes, read_object};
 pub use sources::{COMPANION_SUFFIXES, SourceSet};
 pub use view::{Piece, View, view};
 pub use write::write;
+pub(crate) use write::write_claimed;
 
 /// Where a result goes: called once, from a frame, and must not wait.
 pub type Done<T> = Arc<dyn Fn(Result<T, AssembleError>) + Send + Sync>;

@@ -217,3 +217,110 @@ fn the_checks_of_the_p2e2_tensors_exist_before_any_piece_is_read() {
     assert!(validations[2].is_none());
     assert!(p2e2_validations(&[]).is_empty());
 }
+
+#[test]
+fn admitted_uploads_keep_device_and_ring_claims_only_when_retirement_is_uncertain() {
+    use euhedral_memory::{LocationId, LocationKind, LocationSpec, OwnerSpec, Planner, Priority, Scope};
+
+    for (phase, arena_bytes) in [("compact expert body", 32), ("fixed weights", 64)] {
+        for unconfirmed in [false, true] {
+            let planner = Planner::new([
+                LocationSpec {
+                    kind: LocationKind::Device { ordinal: 0 },
+                    capacity: arena_bytes,
+                    reserve: 0,
+                },
+                LocationSpec {
+                    kind: LocationKind::HostPinned,
+                    capacity: 8,
+                    reserve: 0,
+                },
+            ]);
+            let owner = planner.open_owner(OwnerSpec::new("upload storage", Priority(0), Scope::Plan(0)));
+            let claims = UploadClaims {
+                arena: planner.claim(owner, LocationId(0), arena_bytes, phase).unwrap(),
+                ring: planner.claim(owner, LocationId(1), 8, phase).unwrap(),
+                host: None,
+            };
+            let mut retained = 0;
+            let (arena, claims) = retire_upload_storage(
+                arena_bytes,
+                Some(claims),
+                if unconfirmed { 8 } else { 0 },
+                &LostReads::default(),
+                &AtomicU64::new(0),
+                |bytes| {
+                    retained += bytes;
+                },
+            );
+            if unconfirmed {
+                assert!(arena.is_none() && claims.is_none());
+                assert_eq!(retained, arena_bytes);
+                let held = planner.snapshot();
+                assert_eq!(held.used(LocationId(0)), arena_bytes);
+                assert_eq!(held.used(LocationId(1)), 8);
+            } else {
+                assert_eq!(arena, Some(arena_bytes));
+                assert_eq!(retained, 0);
+                drop(claims.unwrap());
+                let released = planner.snapshot();
+                assert_eq!(released.used(LocationId(0)), 0);
+                assert_eq!(released.used(LocationId(1)), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn lost_reads_charge_distinct_loans_and_the_shared_host_arena_once() {
+    use euhedral_memory::{LocationId, LocationKind, LocationSpec, OwnerSpec, Planner, Priority, Scope};
+
+    for (staging, host, copy) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let planner = Planner::new([
+            LocationSpec {
+                kind: LocationKind::Device { ordinal: 0 },
+                capacity: 32,
+                reserve: 0,
+            },
+            LocationSpec {
+                kind: LocationKind::HostPinned,
+                capacity: 24,
+                reserve: 0,
+            },
+        ]);
+        let owner = planner.open_owner(OwnerSpec::new("upload", Priority(0), Scope::Plan(0)));
+        let claims = UploadClaims {
+            arena: planner.claim(owner, LocationId(0), 32, "weights").unwrap(),
+            ring: planner.claim(owner, LocationId(1), 8, "ring").unwrap(),
+            host: Some(planner.claim(owner, LocationId(1), 16, "host weights").unwrap()),
+        };
+        let lost = LostReads::default();
+        for arena_offset in [0, 2] {
+            if staging {
+                lost.retain(Target::Device { arena_offset }, 2);
+            }
+            if host {
+                lost.retain(Target::Host { arena_offset }, 0);
+            }
+        }
+        let pinned = AtomicU64::new(0);
+        let mut device = 0;
+        let copy_bytes = if copy { 2 } else { 0 };
+        let (arena, returned) =
+            retire_upload_storage(32, Some(claims), copy_bytes, &lost, &pinned, |bytes| device += bytes);
+        assert!(returned.is_none());
+        assert_eq!(arena.is_none(), copy);
+        let held = planner.snapshot();
+        assert_eq!(device, if copy { 32 } else { 0 });
+        assert_eq!(held.used(LocationId(0)), device);
+        let host_bytes = if host { 16 } else { 0 };
+        let retained = host_bytes + copy_bytes + if staging { 4 } else { 0 };
+        assert_eq!(held.used(LocationId(1)), retained);
+        assert_eq!(pinned.load(Ordering::Acquire), retained);
+    }
+}

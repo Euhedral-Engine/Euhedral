@@ -38,6 +38,7 @@ mod chain;
 pub use after::AfterMarker;
 pub use chain::{Chain, ChainPool, chain_pool};
 pub mod checkpoint;
+pub mod compact_experts;
 pub mod corpus;
 pub mod exl3;
 pub mod forward;

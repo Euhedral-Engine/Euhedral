@@ -21,6 +21,7 @@ model:
   artifact: /models/qwen4-35b-a3b-nvfp4.edrl          # required: the model artifact file
   name: qwen4-35b-a3b                           # required: the model name clients send as "model"
   qwen4-int8-output-head: off                 # optional: a matching INT8 head companion path, or off to use the artifact's BF16 head
+  qwen4-compact-expert-bank: off              # optional: a lossless expert bank companion for this Qwen4 artifact
 
 sampling:                                     # used for the fields a request leaves out
   temperature: 1.0                            # optional, default 1.0: 0 is greedy decoding
@@ -47,6 +48,7 @@ speculation:
   mode: none                                  # optional, engine default artifact, Rust engine only: artifact (draft as the artifact's draft layer allows) | none (never draft: no draft layer, head or state is loaded)
 
 prefix-cache:
+  flash: off                                  # off or single-tenant: share one checkpoint within this server and model
   size: 4GiB                                  # optional, default 4GiB: host memory for shared prompt prefixes; 0 disables
   checkpoint-tokens: 2048                     # optional, default 2048: tokens between stored checkpoints; a positive multiple of 512
   copy-piece-bytes: 16MiB                     # optional, default 16MiB, Rust engine only: most bytes one checkpoint copy moves at a time

@@ -136,6 +136,24 @@ impl GdnShape {
         }
     }
 
+    /// The linears of the layer as `(in_features, out_features)`.
+    fn linear_shapes(&self) -> [(u32, u32); 3] {
+        [
+            (self.hidden, self.channels()),
+            (self.hidden, self.value_width()),
+            (self.value_width(), self.hidden),
+        ]
+    }
+
+    pub(super) fn expansion_bytes(&self, weights: &GdnWeights, device: &Nvfp4Device, rows: u32) -> u64 {
+        self.linear_shapes()
+            .into_iter()
+            .zip([weights.qkv, weights.z, weights.out])
+            .map(|((k, n), weight)| weight.expansion_bytes(device, rows, k, n))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The bytes of the scratch of `rows` rows.
     pub fn scratch_bytes(&self, rows: u32) -> u64 {
         let mut carver = Carver::new(DevicePtr::NULL);
@@ -189,16 +207,6 @@ impl GdnBody {
             device,
         }
     }
-
-    /// The linears of the layer as `(in_features, out_features)`.
-    fn linear_shapes(&self) -> [(u32, u32); 3] {
-        let shape = &self.shape;
-        [
-            (shape.hidden, shape.channels()),
-            (shape.hidden, shape.value_width()),
-            (shape.value_width(), shape.hidden),
-        ]
-    }
 }
 
 impl BlockBody for GdnBody {
@@ -207,12 +215,7 @@ impl BlockBody for GdnBody {
     }
 
     fn expansion_bytes(&self, rows: u32) -> u64 {
-        self.linear_shapes()
-            .into_iter()
-            .zip([self.weights.qkv, self.weights.z, self.weights.out])
-            .map(|((k, n), weight)| weight.expansion_bytes(&self.device, rows, k, n))
-            .max()
-            .unwrap_or(0)
+        self.shape.expansion_bytes(&self.weights, &self.device, rows)
     }
 
     fn ops(&self, call: &BlockCall) -> Result<OpList<'static>, FlashError> {

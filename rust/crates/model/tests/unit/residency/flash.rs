@@ -635,7 +635,8 @@ fn the_consumers_are_what_the_plan_holds_on_each_side() {
         }
     }
     assert_eq!(device, plan.device.planned());
-    assert_eq!(host, plan.host.pinned());
+    assert!(plan.host.expert_ram > 0);
+    assert_eq!(host, plan.host.resident());
 }
 
 #[test]
@@ -795,15 +796,19 @@ fn the_ngram_tables_are_staged_only_when_every_expert_is_resident_in_ram_and_the
 #[test]
 fn fp8_reserves_whole_pages_at_the_fp8_row_width() {
     let config = config();
-    let context = 257;
-    let mut inputs = inputs(8 * GIB, context);
-    inputs.kv_format = KvFormat::Fp8;
-    let plan = plan(&immovable(), &memory(700), inputs).unwrap();
-    assert_eq!(plan.kv_format, KvFormat::Fp8);
-    assert_eq!(
-        plan.device.kv,
-        2 * 256 * 2 * 272 * config.kv_heads * config.sparse_attention_layers
-    );
+    for (context, pages, table_slots) in [(256, 1, 1), (257, 2, 1 + 2), (512, 2, 1 + 2), (513, 3, 1 + 2 + 4)] {
+        let mut inputs = inputs(8 * GIB, context);
+        inputs.kv_format = KvFormat::Fp8;
+        let plan = plan(&immovable(), &memory(700), inputs).unwrap();
+        assert_eq!(plan.kv_format, KvFormat::Fp8);
+
+        // Physical pages keep all 256 rows, including the tail. Each row holds 256 FP8 codes and 16 scale bytes.
+        let payload = pages * 256 * 2 * (256 + 16) * config.kv_heads;
+        // The current and previous table generations can coexist, with one 64-bit address per plane per slot.
+        let tables = table_slots * 2 * 8;
+        assert_eq!(plan.device.kv, (payload + tables) * config.sparse_attention_layers);
+        assert_eq!(plan.device.staging_ring, 0);
+    }
 }
 
 #[test]
@@ -821,4 +826,88 @@ fn bf16_draft_experts_stay_deferred_with_the_same_target_expert_geometry_in_text
     for name in ["mtp/layers/0/moe/experts/gate_up", "mtp/layers/0/moe/experts/down"] {
         assert_eq!(storage_of(&loaded, name), Some(StorageClass::Deferred));
     }
+}
+
+#[test]
+fn the_compact_placement_only_uses_host_memory_for_fixed_weights() {
+    let tensors = immovable();
+    let settings = memory(0);
+    let mut bounds = inputs(8 * GIB, 4096);
+    let compact_bytes = 150 * MIB;
+    bounds.host = HostBudget::stated(10 * MIB);
+    assert!(plan_flash(&config(), &tensors, &banks(), &settings, bounds).is_err());
+    for host in [10 * MIB, 64 * GIB] {
+        bounds.host = HostBudget::stated(host);
+        let plan = plan_flash_with_compact(
+            &config(),
+            &tensors,
+            &banks(),
+            &settings,
+            bounds,
+            4096,
+            false,
+            compact_bytes,
+        )
+        .unwrap();
+        assert_eq!(plan.device.expert_cache, compact_bytes);
+        assert_eq!(plan.expert_cache.slot_count, 0);
+        assert_eq!(plan.expert_store, ExpertStoreMode::FileBacked);
+        assert_eq!(plan.expert_staging.bytes(), 0);
+        assert_eq!(plan.host.expert_ram, 0);
+        assert_eq!(plan.host.expert_file, 0);
+        assert_eq!(plan.ngram, NgramMode::MappedFile);
+    }
+}
+
+#[test]
+fn the_expert_records_are_held_on_demand_only_for_partial_calibrated_banks() {
+    let mut calibrated = config();
+    calibrated.calibrated_experts = true;
+    let free = reserved(&calibrated, 700, 256) + 202 * MIB;
+    for (device, slots, ram, store) in [
+        (free, 200, 0, ExpertStoreMode::FileBacked),
+        (free - 1, 199, 200, ExpertStoreMode::RamCached),
+    ] {
+        let plan = plan_flash(&calibrated, &immovable(), &banks(), &memory(700), inputs(device, 256)).unwrap();
+        assert_eq!(plan.expert_cache.slot_count, slots);
+        assert_eq!(plan.expert_store, store);
+        assert_eq!(plan.host.expert_ram_slots, ram);
+        assert_eq!(plan.ngram, NgramMode::MappedFile);
+        assert_eq!(storage_of(&plan, "ngram/shard"), Some(StorageClass::FileMapped));
+    }
+}
+
+#[test]
+fn a_plan_that_holds_every_fixed_projection_can_map_just_the_calibrated_bf16_head() {
+    let mut model = config();
+    model.calibrated_experts = true;
+    let mut tensors = immovable();
+    tensors.push(tensor("text/output_head", ComponentGroup::OutputHead, 100));
+    tensors.push(tensor("text/layers/1/ple/value_proj", ComponentGroup::FixedText, 8));
+    tensors.push(tensor("text/layers/1/ple/key_proj", ComponentGroup::FixedText, 32));
+    let minimum = reserved(&model, 700, 256) + (2 + 8 + 32 + 4) * MIB;
+    let place = |free, host| {
+        let mut budget = inputs(free, 256);
+        budget.host = HostBudget::stated(host);
+        plan_flash(&model, &tensors, &banks(), &memory(700), budget)
+    };
+    let mapped = place(minimum, 114 * MIB).unwrap();
+    assert_eq!(storage_of(&mapped, "text/output_head"), Some(StorageClass::HostMapped));
+    assert_eq!(mapped.host.mapped, 110 * MIB);
+    assert_eq!(mapped.expert_cache.slot_count, 4);
+    assert_eq!(mapped.device.fixed_resident, 42 * MIB);
+    assert_eq!(mapped.staging, None);
+    assert!(matches!(
+        place(minimum, 114 * MIB - 1),
+        Err(PlanError::FlashHostTooSmall { .. })
+    ));
+    assert!(matches!(
+        place(minimum - 1, 114 * MIB),
+        Err(PlanError::FlashDeviceTooSmall { .. })
+    ));
+    let resident = place(minimum + 100 * MIB, 114 * MIB).unwrap();
+    assert_eq!(
+        storage_of(&resident, "text/output_head"),
+        Some(StorageClass::DeviceResident)
+    );
 }

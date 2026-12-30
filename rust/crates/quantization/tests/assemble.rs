@@ -288,7 +288,11 @@ fn an_output_that_is_a_source_is_refused_and_the_source_and_the_temporary_file_a
     let error = fixture.write(&composite, &base, 1 << 20).unwrap_err().to_string();
     assert!(error.contains("is a source"), "{error}");
     assert_eq!(fs::read(&base).unwrap(), before);
-    assert!(!fixture.dir.path().join("base.edrl.part").exists());
+    let part = fixture.dir.path().join("base.edrl.part");
+    assert!(!part.exists());
+    fs::write(&part, b"unrelated").unwrap();
+    assert!(fixture.write(&composite, &base, 1 << 20).is_err());
+    assert_eq!(fs::read(part).unwrap(), b"unrelated");
     fixture.world.finish();
 }
 
@@ -577,6 +581,7 @@ fn the_command_reads_the_allocation_and_writes_the_artifact() {
     )
     .unwrap();
     let out = fixture.dir.path().join("mixed.edrl");
+    fs::write(&out, b"previous output").unwrap();
     let request = Request {
         allocation,
         sources: artifacts.clone(),
@@ -586,6 +591,7 @@ fn the_command_reads_the_allocation_and_writes_the_artifact() {
         copy_buffer_mib: Some(1),
     };
     let assembled = call(|done| run(&fixture.world.io, &fixture.world.host, request, 100, done)).unwrap();
+    let _held = ArtifactGuard::hold(&out).expect("successful assembly releases the output claim");
     let written = fixture.table(&out);
     let total: u64 = written.table().entries().iter().map(|entry| entry.bytes()).sum();
     assert_eq!(assembled.resident_bytes, total);
@@ -620,7 +626,7 @@ fn an_output_name_that_cannot_be_opened_is_refused_before_any_file_is_made() {
     let out = fixture.dir.path().join("loop.edrl");
     symlink(&out, &out).unwrap();
     let error = fixture.write(&composite, &out, 1 << 20).unwrap_err().to_string();
-    assert!(error.contains("cannot lock") && error.contains("loop.edrl"), "{error}");
+    assert!(error.contains("cannot open") && error.contains("loop.edrl"), "{error}");
     assert!(!fixture.dir.path().join("loop.edrl.part").exists());
     assert_eq!(fs::read_link(&out).unwrap(), out);
     fixture.world.finish();
@@ -641,5 +647,311 @@ fn a_copy_buffer_that_does_not_fit_is_refused() {
     };
     let error = call(|done| run(&fixture.world.io, &fixture.world.host, request, 100, done)).unwrap_err();
     assert!(error.to_string().contains("copy buffer"), "{error}");
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn assembling_refuses_a_served_output_alias_before_reading_the_allocation() {
+    let fixture = Fixture::new();
+    let served = fixture.dir.path().join("served.edrl");
+    let out = fixture.dir.path().join("alias.edrl");
+    fs::write(&served, b"served").unwrap();
+    fs::hard_link(&served, &out).unwrap();
+    let request = Request {
+        allocation: fixture.dir.path().join("missing-allocation.json"),
+        sources: BTreeMap::new(),
+        base: BASE,
+        out: out.clone(),
+        draft_depth: None,
+        copy_buffer_mib: None,
+    };
+
+    let guard = ArtifactGuard::hold(&served).unwrap();
+    let held = run(
+        &fixture.world.io,
+        &fixture.world.host,
+        request.clone(),
+        100,
+        Arc::new(|_| panic!("no callback when setup is refused")),
+    )
+    .unwrap_err();
+    assert!(matches!(held, AssembleError::Guard(GuardError::Held { .. })), "{held}");
+    assert_eq!(fs::read(&served).unwrap(), b"served");
+    assert!(!fixture.dir.path().join("alias.edrl.part").exists());
+
+    drop(guard);
+    let setup = call(|done| run(&fixture.world.io, &fixture.world.host, request, 100, done)).unwrap_err();
+    assert!(setup.to_string().contains("missing-allocation.json"), "{setup}");
+    ArtifactGuard::hold(&out).expect("setup failure releases the output claim before reporting");
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn assembly_leaves_a_served_file_installed_during_preparation_intact() {
+    let fixture = Fixture::new();
+    let allocation = fixture.dir.path().join("allocation.json");
+    fs::write(&allocation, b"{\"objects\":{}}").unwrap();
+    let sources = fixture.two();
+
+    for previous in [false, true] {
+        let out = fixture.dir.path().join(format!("target-{previous}.edrl"));
+        if previous {
+            fs::write(&out, b"original").unwrap();
+        }
+        let driven = World::driven();
+        let outcome = Handoff::new();
+        let reporter = Arc::clone(&outcome);
+        let request = Request {
+            allocation: allocation.clone(),
+            sources: sources.clone(),
+            base: BASE,
+            out: out.clone(),
+            draft_depth: None,
+            copy_buffer_mib: None,
+        };
+        run(
+            &driven.io,
+            &driven.host,
+            request,
+            100,
+            Arc::new(move |result| reporter.send(result)),
+        )
+        .unwrap();
+
+        let replacement = fixture.dir.path().join("replacement.edrl");
+        fs::write(&replacement, b"new served file").unwrap();
+        let served = ArtifactGuard::hold(&replacement).unwrap();
+        fs::rename(replacement, &out).unwrap();
+        let refusal = driven.drive_until(&outcome).unwrap_err();
+        assert!(refusal.to_string().contains("output changed"), "{refusal}");
+        assert_eq!(fs::read(&out).unwrap(), b"new served file");
+        served.admit(&fs::File::open(&out).unwrap()).unwrap();
+        assert!(!fixture.dir.path().join(format!("target-{previous}.edrl.part")).exists());
+        driven.finish();
+    }
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn assembly_refuses_to_publish_over_a_served_file_installed_during_writing() {
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("output.edrl");
+    let part = fixture.dir.path().join("output.edrl.part");
+    let driven = World::driven();
+    let outcome = Handoff::new();
+    let reporter = Arc::clone(&outcome);
+    write(
+        &driven.io,
+        &driven.host,
+        &composite,
+        &out,
+        1 << 20,
+        Arc::new(move |result| reporter.send(result)),
+    )
+    .unwrap();
+    driven.drive_step();
+    assert!(part.exists() && !out.exists());
+
+    fs::write(&out, b"new served file").unwrap();
+    let served = ArtifactGuard::hold(&out).unwrap();
+    let refusal = driven.drive_until(&outcome).unwrap_err();
+    assert!(refusal.to_string().contains("output changed"), "{refusal}");
+    assert_eq!(fs::read(&out).unwrap(), b"new served file");
+    served.admit(&fs::File::open(&out).unwrap()).unwrap();
+    assert!(!part.exists());
+    driven.finish();
+    fixture.world.finish();
+}
+
+#[cfg(windows)]
+#[test]
+fn the_writer_replaces_an_existing_unserved_artifact_on_windows() {
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.put("existing.edrl", &TinyArtifact::new(3, true));
+    let previous = fs::read(&out).unwrap();
+    fixture.write(&composite, &out, 1 << 20).unwrap();
+    assert_ne!(fs::read(&out).unwrap(), previous);
+    ArtifactGuard::hold(&out).expect("the new artifact can be served");
+    fixture.world.finish();
+}
+
+#[test]
+fn assembly_preserves_a_served_temporary_alias_and_the_previous_destination() {
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("out.edrl");
+    let part = fixture.dir.path().join("out.edrl.part");
+    let served = fixture.dir.path().join("served.edrl");
+    fs::write(&out, b"previous").unwrap();
+    fs::write(&served, b"served").unwrap();
+    fs::hard_link(&served, &part).unwrap();
+    let _guard = ArtifactGuard::hold(&served).unwrap();
+    assert!(fixture.write(&composite, &out, 1 << 20).is_err());
+    assert_eq!(fs::read(&out).unwrap(), b"previous");
+    assert_eq!(fs::read(&part).unwrap(), b"served");
+    assert_eq!(fs::read(&served).unwrap(), b"served");
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn assembly_preserves_a_served_replacement_at_the_temporary_name() {
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("out.edrl");
+    let part = fixture.dir.path().join("out.edrl.part");
+    fs::write(&out, b"previous").unwrap();
+    let driven = World::driven();
+    let outcome = Handoff::new();
+    let reporter = Arc::clone(&outcome);
+    write(
+        &driven.io,
+        &driven.host,
+        &composite,
+        &out,
+        1 << 20,
+        Arc::new(move |result| reporter.send(result)),
+    )
+    .unwrap();
+    driven.drive_step();
+    fs::rename(&part, fixture.dir.path().join("displaced")).unwrap();
+    fs::write(&part, b"served").unwrap();
+    let _guard = ArtifactGuard::hold(&part).unwrap();
+    assert!(driven.drive_until(&outcome).is_err());
+    assert_eq!(fs::read(out).unwrap(), b"previous");
+    assert_eq!(fs::read(part).unwrap(), b"served");
+    driven.finish();
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn discarding_an_assembly_step_releases_both_claims_and_reports_closure_once() {
+    use checkpoint_support::every_step_dropped_unrun;
+    use euhedral_inference_quantization::checkpoint::CheckpointError;
+
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("out.edrl");
+    let part = fixture.dir.path().join("out.edrl.part");
+    fs::write(&out, b"original").unwrap();
+    let steps = every_step_dropped_unrun(|io, report| {
+        let target = out.clone();
+        let temporary = part.clone();
+        write(
+            io,
+            &fixture.world.host,
+            &composite,
+            &out,
+            1 << 20,
+            Arc::new(move |result| {
+                ArtifactGuard::hold(&target).expect("the destination claim must have ended");
+                if temporary.exists() {
+                    ArtifactGuard::hold(&temporary).expect("the temporary claim must have ended");
+                }
+                report(result.map_err(|error| match error {
+                    AssembleError::Io(error) => error,
+                    other => panic!("unexpected assembly failure: {other}"),
+                }));
+            }),
+        )
+        .map_err(|error| CheckpointError::Invalid(error.to_string()))
+    });
+    assert!(steps > 0);
+    fixture.world.finish();
+}
+
+#[test]
+fn a_competing_writer_cannot_truncate_or_publish_the_first_writers_temporary_file() {
+    let fixture = Fixture::new();
+    let artifacts = fixture.two();
+    let competitor = fixture.open(&artifacts).unwrap();
+    let competing_view = view(&competitor, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("out.edrl");
+    let part = fixture.dir.path().join("out.edrl.part");
+    let driven = World::driven();
+    // Each writer's source handles belong to its own I/O completion port on Windows.
+    let opened = Handoff::new();
+    let sender = Arc::clone(&opened);
+    SourceSet::open(
+        &driven.io,
+        &artifacts,
+        BASE,
+        100,
+        Arc::new(move |result| sender.send(result)),
+    )
+    .unwrap();
+    let sources = driven.drive_until(&opened).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let outcome = Handoff::new();
+    let reporter = Arc::clone(&outcome);
+    write(
+        &driven.io,
+        &driven.host,
+        &composite,
+        &out,
+        1 << 20,
+        Arc::new(move |result| reporter.send(result)),
+    )
+    .unwrap();
+    // Unix opens through the driven I/O engine. Windows opens on a host frame.
+    #[cfg(unix)]
+    driven.drive_step();
+    driven.drive_step();
+    driven.drive_step();
+    let written = fs::read(&part).unwrap();
+    assert!(!written.is_empty());
+    assert!(fixture.write(&competing_view, &out, 1 << 20).is_err());
+    assert!(!out.exists());
+    assert_eq!(fs::read(&part).unwrap(), written);
+    driven.drive_until(&outcome).unwrap();
+    assert!(!part.exists());
+    assert!(fs::read(&out).unwrap().starts_with(&written));
+    driven.finish();
+    fixture.world.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn assembly_refuses_to_publish_a_symbolic_link_to_its_own_temporary_file() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.dir.path().join("out.edrl");
+    let part = fixture.dir.path().join("out.edrl.part");
+    let displaced = fixture.dir.path().join("displaced");
+    fs::write(&out, b"original").unwrap();
+    let driven = World::driven();
+    let outcome = Handoff::new();
+    let reporter = Arc::clone(&outcome);
+    write(
+        &driven.io,
+        &driven.host,
+        &composite,
+        &out,
+        1 << 20,
+        Arc::new(move |result| reporter.send(result)),
+    )
+    .unwrap();
+    driven.drive_step();
+    driven.drive_step();
+    fs::rename(&part, &displaced).unwrap();
+    symlink(&displaced, &part).unwrap();
+    assert!(driven.drive_until(&outcome).is_err());
+    assert_eq!(fs::read(&out).unwrap(), b"original");
+    assert_eq!(fs::read_link(&part).unwrap(), displaced);
+    driven.finish();
     fixture.world.finish();
 }

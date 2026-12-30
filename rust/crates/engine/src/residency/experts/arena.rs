@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use euhedral_inference_cuda::PinnedBuffer;
 use euhedral_io::IoMemory;
+use euhedral_memory::Claim;
 
 use super::layout::ExpertError;
 use euhedral_inference_model::residency::budget::HOST_ALIGNMENT;
@@ -31,6 +32,7 @@ pub struct HostArena {
     leases: Box<[AtomicI32]>,
     /// The page-locked buffer the block is, when it is one: the block is then not this arena's to free.
     pinned: Option<PinnedBuffer>,
+    _claim: Option<Claim>,
 }
 
 // SAFETY: the block is reached only through leases, which admit one writer or many readers per slot; the pointer is
@@ -43,6 +45,14 @@ impl HostArena {
     /// An arena of `slots` slots, each `slot_bytes` (a whole number of pages). Refuses a slot that is not, no slot, and a
     /// size that overflows or cannot be had, naming the values.
     pub fn new(slots: usize, slot_bytes: usize) -> Result<Arc<HostArena>, ExpertError> {
+        Self::allocate(slots, slot_bytes, None)
+    }
+
+    pub(super) fn allocate(
+        slots: usize,
+        slot_bytes: usize,
+        claim: Option<Claim>,
+    ) -> Result<Arc<HostArena>, ExpertError> {
         if slot_bytes == 0 || !(slot_bytes as u64).is_multiple_of(HOST_ALIGNMENT) {
             return Err(ExpertError::SlotNotPaged {
                 bytes: slot_bytes,
@@ -72,6 +82,7 @@ impl HostArena {
             slot_bytes,
             leases: (0..slots).map(|_| AtomicI32::new(0)).collect(),
             pinned: None,
+            _claim: claim,
         }))
     }
 
@@ -114,6 +125,7 @@ impl HostArena {
             slot_bytes,
             leases: (0..slots).map(|_| AtomicI32::new(0)).collect(),
             pinned: Some(buffer),
+            _claim: None,
         }))
     }
 

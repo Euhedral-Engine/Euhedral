@@ -98,3 +98,13 @@ fn a_routing_naming_more_experts_than_the_plan_holds_is_refused() {
     assert!(small.publish(&routing).is_err());
     assert_eq!(small.active(), 0);
 }
+
+#[test]
+fn a_block_can_be_reused_after_its_live_quantum_releases_it() {
+    let plan = BlockPlan::new(8);
+    assert!(plan.claim_quantum());
+    assert!(!plan.claim_quantum());
+    plan.release_quantum();
+    assert!(plan.claim_quantum());
+    plan.release_quantum();
+}

@@ -22,13 +22,15 @@ See [Docker deployment](DEPLOYMENT.md) for both formats and the cutover checks.
 | `host.native-cache` | the user's cache directory | Where the jar unpacks its native files (the CUDA library, llguidance, the CUDA runtime and NVRTC, kernel sources and CUDA headers), in a subdirectory named by their content hash: `$XDG_CACHE_HOME/euhedral`, else `~/.cache/euhedral`; `%LOCALAPPDATA%\euhedral` on Windows. Servers started together share one copy. The directory is per user (keep it `0700`): give each user their own, or leave the default. The Rust server has no jar to unpack: it loads the CUDA library from `lib/` under this directory when it is set, else from `lib/` beside the executable. |
 | `host.cpus` | every available processor | Processor IDs or ranges for the engine's worker threads, for example `2-5,8`; Euhedral pins one worker per selected core. |
 | `model.qwen4-int8-output-head` | `off` | Path to the INT8 output-head companion for the supported Qwen4-35B-A3B NVFP4 artifact. Produce it with `quantization export-int8-head --artifact MODEL.edrl --out HEAD.int8`. The server checks the companion against the Qwen4 source head descriptor before admitting it. Set `off` and restart to restore the artifact's BF16 head. Use ordinary inference with speculative decoding disabled. |
+| `model.qwen4-compact-expert-bank` | `off` | Path to the lossless Qwen4 expert-bank companion for ordinary FP8 KV runs. Use a companion produced from the same EDRL artifact you serve. See [Lossless expert companion](flash-next/FLASH_NEXT_EXPERTS.md#lossless-expert-companion). |
 | `model.name` | required | The name clients send as `model`. |
 | `sampling.temperature` | 1.0 | Temperature for a request that sets none; 0 is greedy decoding. |
 | `sampling.top-k` | 20 | Top-k for a request that sets none (the OpenAI APIs have no field for it); 0 keeps every token. |
 | `sampling.top-p` | 0.95 | Top-p for a request that sets none, above 0 and at most 1. |
 | `context.max-tokens` | 32768 | The longest prompt plus completion. The engine keeps device memory for that much KV cache and holds weights in pinned host memory when both do not fit. At most the model's 262144 positions. |
-| `prefix-cache.size` | 4GiB | Pinned host memory for the prefix cache ([PREFIX_CACHE.md](PREFIX_CACHE.md)); 0 turns it off. |
-| `prefix-cache.checkpoint-tokens` | 2048 | Prompt tokens between stored checkpoints, a multiple of 512. |
+| `prefix-cache.flash` | off | Set to `single-tenant` to share one prompt checkpoint within a Qwen4 MoE server. Use only when all users may share prompt history. |
+| `prefix-cache.size` | 4GiB | Pinned host memory for the dense prefix cache or the Flash device checkpoint cap. 0 disables the dense cache and conflicts with explicit Flash sharing. |
+| `prefix-cache.checkpoint-tokens` | 2048 | Prompt tokens between dense checkpoints, a multiple of 512. Flash uses the natural prefill width. |
 | `prefix-cache.copy-piece-bytes` | 16MiB | The most bytes one prefix-cache copy moves at a time. Only the Rust engine reads it. |
 | `context.kv-cache-format` | the artifact's (`nvfp4`) | The attention cache format: `nvfp4` (144 bytes per head row), `fp8` (272 bytes: H256-rotated E4M3 codes with a power-of-two scale per 16 values) or `bf16` (512 bytes, the keys and values as computed). `auto` is `nvfp4` for a quantized model. Flash-Next accepts `auto`, `nvfp4`, and `fp8`. The engine sizes the context's device memory by it ([ATTENTION_DECODE.md](kernels/ATTENTION_DECODE.md#cache-formats)). |
 | `speculation.mode` | `artifact` | `artifact` drafts with the drafter the artifact carries (DFlash2 when it holds one, else MTP); `mtp` and `dflash2` choose that drafter on an artifact that holds both, and the load is refused, naming the setting, the value and the file, when the artifact lacks the one chosen (with `mtp` the DFlash2 objects are not loaded); `none` loads no draft layer, draft head or draft state and never drafts. Only the Rust engine reads it (`quantize reference` and `quantize score` set `none`). |
@@ -123,7 +125,8 @@ when `XDG_CACHE_HOME` is unset. Use an absolute, user-owned cache directory with
 access. The `euhedral` directory and its cache subdirectories must be private (mode `0700`).
 If storage is unavailable or an entry is damaged, startup compiles from the installed sources.
 Changes to the sources, headers, compiler, options or GPU target select fresh entries.
-You can delete `flash-kernels` while the engine is stopped to reclaim space.
+You can delete `flash-kernels` while the engine is stopped to reclaim space. A Flash start with the compact expert
+companion uses the cache for both ordinary and compact modules.
 
 Before anything loads, the server reads and validates the settings file and unpacks its native files into the native cache, then checks the files
 the settings name (the artifact, and the tokenizer it carries), the NVIDIA driver and a GPU it drives. It reports every
@@ -256,10 +259,10 @@ Only greedy, unconstrained requests speculate ([MTP_SPECULATIVE.md](speculation/
 | `euhedral_prefix_restored_tokens_total` | counter | Prompt tokens restored instead of prefilled |
 | `euhedral_prefix_restores_total`, `euhedral_prefix_restore_seconds_total` | counter | Restores and the time they took |
 | `euhedral_prefix_captures_total`, `euhedral_prefix_capture_seconds_total` | counter | Checkpoints stored and the time they took |
-| `euhedral_prefix_skipped_total`, `euhedral_prefix_failed_total` | counter | Checkpoints not stored for lack of room, and those whose copies failed |
+| `euhedral_prefix_skipped_total`, `euhedral_prefix_failed_total` | counter | Skipped checkpoint opportunities and failed copies |
 | `euhedral_prefix_evictions_total` | counter | Checkpoints evicted |
 | `euhedral_prefix_nodes` | gauge | Checkpoints held |
-| `euhedral_prefix_used_bytes`, `euhedral_prefix_capacity_bytes` | gauge | Pinned arena bytes in use, and its size |
+| `euhedral_prefix_used_bytes`, `euhedral_prefix_capacity_bytes` | gauge | Checkpoint storage in use and its capacity |
 
 Absent when the cache is off ([PREFIX_CACHE.md](PREFIX_CACHE.md)).
 
@@ -267,7 +270,7 @@ Absent when the cache is off ([PREFIX_CACHE.md](PREFIX_CACHE.md)).
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `euhedral_engine_info{model,artifact,speculative_depth}` | gauge | 1; the served model ID, the artifact (`q3`, `q3-compressed`, `nvfp4`, `nvfp4-compressed`) and its draft depth |
+| `euhedral_engine_info{artifact,family,model,speculation,speculative_depth}` | gauge | 1. `artifact` is the artifact file name or `unknown`, and `model` is the served model ID. `family` is `dense`, `flash-next`, `qwen4-moe`, or `unknown`. `speculation` is `none`, `mtp`, or `dflash2`. `speculative_depth` is the number of drafted tokens per verification, or `0` when drafting is disabled. |
 | `euhedral_engine_context_tokens` | gauge | Longest prompt plus completion |
 | `euhedral_engine_workers` | gauge | Worker CPUs |
 | `euhedral_engine_device_allocated_bytes` | gauge | Device memory the engine allocated: weights, KV cache, sequence state, workspaces |

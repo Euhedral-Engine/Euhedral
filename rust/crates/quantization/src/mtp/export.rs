@@ -4,22 +4,23 @@
 //! values in the drafter's parameter order after the file's header) or, without one, from the checkpoint's MTP weights.
 //! The base's own MTP objects and their companions are left out; the base's tokenizer is carried.
 //!
-//! The new objects are written to `<out>.mtp-payloads` first, in the order the converter writes them, and the artifact
+//! The new objects are written in a private directory beside the output, in the order the converter writes them, and the artifact
 //! is then written by [`assemble::write`](crate::assemble::write), which copies each payload from its source and
 //! renames the finished file, so a run that stops leaves no output. The payload file is removed whatever the outcome.
 //!
 //! [`export`] runs on the calling thread, which waits for each call as the startup of `train-drafter` does: it is for
 //! a binary's main thread, never a frame.
 
-use std::io::{Error as IoError, ErrorKind};
+use std::io::Error as IoError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_inference_edrl::{ModelMetadata, TensorDataType, TensorEntry, WeightFormat, WeightLayout};
+use euhedral_inference_edrl::{ModelMetadata, TensorDataType, TensorEntry, WeightFormat, WeightLayout, WriteClaim};
 use euhedral_inference_runtime::Handoff;
 use euhedral_inference_runtime::HostRuntime;
 use euhedral_io::{AsyncIo, OwnedFile};
+use tempfile::tempdir_in;
 use thiserror::Error;
 
 use super::layout::{
@@ -27,7 +28,7 @@ use super::layout::{
     POST_ATTENTION_NORM, PROJECTIONS, QUERY_KEY_GATE_VALUE, QUERY_NORM,
 };
 use super::nvfp4::{self, Nvfp4Error};
-use crate::assemble::{ArtifactFile, AssembleError, Piece, View, write};
+use crate::assemble::{ArtifactFile, AssembleError, Piece, View, write_claimed};
 use crate::checkpoint::objects::{Config, Qwen38Objects};
 use crate::checkpoint::safetensors::Safetensors;
 use crate::checkpoint::writer::{DEFAULT_BUFFER_BYTES, bytes_source, write_file};
@@ -367,13 +368,6 @@ fn view(
     })
 }
 
-/// The name of the file the new objects are written to before the artifact: beside `out`.
-fn payloads_path(out: &Path) -> PathBuf {
-    let mut name = out.file_name().unwrap_or_default().to_owned();
-    name.push(".mtp-payloads");
-    out.with_file_name(name)
-}
-
 /// Writes the artifact `settings` describe, copying in buffers of at most `copy_buffer_bytes`. Waits for each call, and
 /// returns once `settings.out` is complete under its name, or has failed and left neither it nor the payload file.
 pub fn export(
@@ -382,6 +376,10 @@ pub fn export(
     host: &Arc<HostRuntime>,
     copy_buffer_bytes: usize,
 ) -> Result<(), ExportError> {
+    if copy_buffer_bytes == 0 {
+        return Err(AssembleError::invalid("the copy buffer must be at least one byte").into());
+    }
+    let claim = WriteClaim::take(&settings.out).map_err(AssembleError::from)?;
     let base = call(|done| ArtifactFile::open(io, &settings.artifact, true, done))?;
     // Refused before any work: the artifact the writer would refuse after it.
     if base.tokenizer().is_none() {
@@ -413,7 +411,14 @@ pub fn export(
         }
         None => build(&shapes, &Values::Checkpoint(&objects))?,
     };
-    let payloads = payloads_path(&settings.out);
+    claim.revalidate(&settings.out).map_err(AssembleError::from)?;
+    let parent = settings
+        .out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let scratch = tempdir_in(parent)?;
+    let payloads = scratch.path().join("mtp-payloads");
     let size = built.bytes.len() as u64;
     call(|done| {
         write_file(
@@ -425,12 +430,25 @@ pub fn export(
             done,
         )
     })?;
-    let written = assemble(settings, io, host, copy_buffer_bytes, &base, built.entries, &payloads);
-    let removed = then_call_unlink(io, &payloads);
+    let written = assemble(
+        settings,
+        io,
+        host,
+        copy_buffer_bytes,
+        &base,
+        built.entries,
+        &payloads,
+        claim,
+    );
+    let removed = scratch.close().map_err(ExportError::from);
     written.and(removed)
 }
 
 /// Writes the artifact from the payload file, which is then closed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the output claim and the prepared inputs move into the writer"
+)]
 fn assemble(
     settings: &Settings,
     io: &Arc<AsyncIo>,
@@ -439,28 +457,11 @@ fn assemble(
     base: &ArtifactFile,
     entries: Vec<TensorEntry>,
     payloads: &Path,
+    claim: WriteClaim,
 ) -> Result<(), ExportError> {
     let file = Arc::new(call(|done| {
         open_read(io, payloads, Next::new(move |opened| done(opened)))
     })?);
     let composite = view(base, base.metadata().clone(), entries, (&file, payloads))?;
-    call(|done| write(io, host, &composite, &settings.out, copy_buffer_bytes, done))
-}
-
-/// Removes `path` (a file that is not there is removed already), waiting for it.
-fn then_call_unlink(io: &Arc<AsyncIo>, path: &Path) -> Result<(), ExportError> {
-    let cell = Handoff::new();
-    let sender = Arc::clone(&cell);
-    io.unlink(
-        path,
-        Box::new(move |result| {
-            sender.send(match result {
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-                other => other.map_err(ExportError::from),
-            });
-            idle()
-        }),
-    )
-    .map_err(|refused| ExportError::from(refused.into_error()))?;
-    wait(&cell)
+    call(|done| write_claimed(io, host, &composite, &settings.out, copy_buffer_bytes, claim, done))
 }

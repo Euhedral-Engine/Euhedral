@@ -167,7 +167,10 @@ dev-dependency of the server crate turns it on for its tests; the `sources` test
 default feature set or a normal dependency). The manifest names the digests of the kernel sources, of the compile options
 (flags, headers and include layout of every module), of `cuda/include` and of the NVRTC library, the compiler version and
 the target; the loader refuses a set that differs in any of them, or lacks a module, with an error naming both values.
-The shipped engine always compiles at start. Two one-time proofs ran on the RTX 5090 and were then deleted, so that no
+Production starts compile from the installed sources. The standard Flash startup on Linux x86-64 can reuse checked
+compiled modules from a manifested installation, as described in [Starting](../docs/OPERATIONS.md#starting). Flash startup
+with a compact expert companion uses the same cache for ordinary modules and caches its two architecture-specific
+modules under their own keys. Two one-time proofs ran on the RTX 5090 and were then deleted, so that no
 test of a card group compiles the catalog: the images hold the kernels the product compiles (every kernel's name, local
 memory, parameters and shared-memory limit were equal), and an engine on the 27B NVFP4 artifact generated the same 128
 greedy tokens with images and with compiled kernels, started in 21.4 s with images and 130.0 s compiling (peak 16.8 GB

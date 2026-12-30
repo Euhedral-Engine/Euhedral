@@ -3,7 +3,7 @@
     reason = "test fixtures: isolated installed files and private cache directories"
 )]
 
-use std::fs::{Permissions, create_dir, read, remove_file, set_permissions, write};
+use std::fs::{Permissions, create_dir, create_dir_all, read, remove_file, set_permissions, write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 use tempfile::tempdir;
@@ -18,9 +18,12 @@ fn product(root: &Path) -> KernelSources {
     let compiler = root.join("nvrtc");
     create_dir(&share).unwrap();
     create_dir(&include).unwrap();
+    create_dir_all(share.join("qwen4/compact")).unwrap();
     for file in [
         share.join("kernels.cu"),
         share.join("kernel.cuh"),
+        share.join("qwen4/compact/prefill.cu"),
+        share.join("qwen4/compact/decode.cu"),
         include.join("cuda.h"),
         compiler.clone(),
         root.join(BUILTINS),
@@ -37,8 +40,14 @@ fn a_stale_manifest_cannot_hide_changes_to_installed_inputs() {
     let root = tempdir().unwrap();
     let sources = product(root.path());
     let original = namespace(&sources, ModuleSet::Flash).unwrap();
+    assert_eq!(
+        namespace(&sources, ModuleSet::FlashCompact).as_deref(),
+        Some(original.as_str())
+    );
     for file in [
         "share/kernels.cu",
+        "share/qwen4/compact/prefill.cu",
+        "share/qwen4/compact/decode.cu",
         "share/kernel.cuh",
         "include/cuda.h",
         "nvrtc",
@@ -47,6 +56,11 @@ fn a_stale_manifest_cannot_hide_changes_to_installed_inputs() {
         let path = root.path().join(file);
         write(&path, b"modified").unwrap();
         assert_ne!(namespace(&sources, ModuleSet::Flash).unwrap(), original, "{file}");
+        assert_ne!(
+            namespace(&sources, ModuleSet::FlashCompact).unwrap(),
+            original,
+            "{file}"
+        );
         write(&path, b"original").unwrap();
         assert_eq!(namespace(&sources, ModuleSet::Flash).unwrap(), original);
     }
@@ -68,6 +82,10 @@ fn only_manifested_flash_compilation_without_an_explicit_cache_selects_automatic
         },
     );
     assert!(namespace(&sources, ModuleSet::Flash).is_some());
+    assert_eq!(
+        namespace(&sources, ModuleSet::Flash),
+        namespace(&sources, ModuleSet::FlashCompact)
+    );
     assert!(namespace(&sources, ModuleSet::Complete).is_none());
     assert!(namespace(&sources.clone().with_images(images), ModuleSet::Flash).is_none());
     assert!(

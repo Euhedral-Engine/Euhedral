@@ -246,6 +246,7 @@ fn a_quantum_whose_staging_does_not_fit_the_layer_fails_the_expert_stage_before_
     ));
     assert_eq!(host.word(0), 0);
     assert!(host.log.lines().is_empty());
+    assert_eq!(log.lines(), ["close 0xa000"]);
 }
 
 #[cfg(test)]

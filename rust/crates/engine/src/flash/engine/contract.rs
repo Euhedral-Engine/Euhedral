@@ -23,6 +23,7 @@ struct Fake {
     refuse: bool,
     external_retired: bool,
     dropped: Arc<AtomicBool>,
+    prefix_scopes: Option<Arc<Mutex<Vec<Arc<()>>>>>,
 }
 
 impl Stepper for Fake {
@@ -43,6 +44,13 @@ impl Stepper for Fake {
     }
 
     fn discard(&mut self) {}
+
+    fn checkpoint(&mut self, scope: &Arc<()>, _prompt: &[u32], restore: bool) -> Result<Option<u64>, String> {
+        if restore && let Some(scopes) = &self.prefix_scopes {
+            scopes.lock().unwrap().push(Arc::clone(scope));
+        }
+        Ok(None)
+    }
 
     fn drain_external_at_shutdown(&mut self) -> bool {
         self.external_retired
@@ -86,6 +94,7 @@ fn engine_with_external_retirement(
         refuse,
         external_retired,
         dropped: Arc::clone(&dropped),
+        prefix_scopes: None,
     };
     (FlashEngine::over(stepper, limits, &queue, spawn), dropped, queue)
 }
@@ -147,3 +156,6 @@ mod nudge;
 
 #[path = "../../../tests/unit/flash/close.rs"]
 mod close;
+
+#[path = "../../../tests/unit/flash/prefix_admission.rs"]
+mod prefix_admission;

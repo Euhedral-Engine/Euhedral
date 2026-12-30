@@ -58,8 +58,8 @@ impl<Q: MoeHost> Stage<Q> for MoeFetch {
             return true;
         };
         let gate = gate.hold();
-        // The gate is shared with the arrival, which spends it, and with this call, which spends it when the source
-        // refuses the request and so never calls the arrival.
+        // Graph runs share this stage. Each fetch needs its own gate until either its arrival or a synchronous refusal
+        // claims it. The arrival owns its run's plan and slot through that handoff.
         let held: Arc<Handoff<Gate>> = Handoff::new();
         held.send(gate);
         let arrival = {

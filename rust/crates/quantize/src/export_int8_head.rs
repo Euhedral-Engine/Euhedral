@@ -8,7 +8,7 @@ use crate::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, Outcome};
 
 pub(crate) const FLAGS: &str = "--artifact ARTIFACT --out PACK";
 
-fn paths(args: &[String]) -> Result<(PathBuf, PathBuf), String> {
+pub(crate) fn paths(args: &[String]) -> Result<(PathBuf, PathBuf), String> {
     let (mut artifact, mut out) = (None, None);
     let mut words = args.iter().map(String::as_str);
     while let Some(word) = words.next() {

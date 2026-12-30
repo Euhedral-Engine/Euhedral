@@ -45,6 +45,7 @@ use euhedral_inference_cuda::{
     CudaError, CudaLibrary, DeviceBuffer, DevicePtr, KernelOps, LaneOps, PinnedPool, SubmitMode,
 };
 use euhedral_inference_edrl::{LayerType, ModelMetadata, TensorDataType, WeightFormat, WeightLayout};
+use euhedral_inference_engine::quantum::encode_input_record;
 use euhedral_inference_engine::stages::attention::{AttentionCausal, KvAppend, KvSource, QkNormRope};
 use euhedral_inference_engine::stages::elementwise::{ResidualAdd, Swiglu};
 use euhedral_inference_engine::stages::embed::Embed;
@@ -2313,6 +2314,20 @@ fn the_cache_stages_wait_for_the_reservation_that_allocated_the_pages() {
     let Some(rig) = rig() else { return };
     let config = config(vec![LayerType::GatedDeltaNet, LayerType::FullAttention]);
     let workspace = rig.workspace(&config, 8, 8, &[]);
+    let start = 0;
+    put(&workspace, BufferSlot::TokenIds, 0, &encode_input_record(&[0], start));
+    put(
+        &workspace,
+        BufferSlot::AttentionQkNormalized,
+        0,
+        &bf16_bytes(&[0.5; ATTENTION_ROW]),
+    );
+    put(
+        &workspace,
+        BufferSlot::ValueZProjected,
+        0,
+        &bf16_bytes(&[-0.5; ATTENTION_ROW]),
+    );
     let sequence = rig.sequence(&config, 1, KvFormat::Nvfp4, 256).0;
     // The marker of the submission that reserved the page (here, one that follows the reservation).
     let marker = rig.ops(|_| Ok::<(), CudaError>(()));
@@ -2321,7 +2336,7 @@ fn the_cache_stages_wait_for_the_reservation_that_allocated_the_pages() {
         DenseQuantum::new(
             QuantumKind::Decode,
             1,
-            InputRecordRef::new(0),
+            InputRecordRef::new(start),
             Arc::clone(&workspace),
             SequenceRefs::new(Arc::clone(&sequence.device)).with_kv(view),
             SubmitMode::default(),

@@ -474,11 +474,21 @@ fn build_product(
     let lib = prefix.join("lib");
     for name in redist::runtime_files(product.host_os, &manifest.cuda_version) {
         let from = inputs.runtime.join(&name);
-        fs::copy(&from, lib.join(&name))
-            .map_err(|error| format!("cannot copy {} to {}: {error}", from.display(), lib.display()))?;
+        install_runtime_file(&from, &lib, &name)?;
     }
     copy_files(&inputs.include, &prefix.join("cuda/include"))?;
     fs::write(prefix.join(HASHES), file_hashes(prefix)?).map_err(|error| format!("cannot write {HASHES}: {error}"))
+}
+
+/// Publishes a complete runtime library, preserving the previous entry on failure.
+fn install_runtime_file(source: &Path, library: &Path, name: &str) -> Result<(), String> {
+    let target = library.join(name);
+    let staging =
+        tempfile::tempdir_in(library).map_err(|error| format!("cannot stage {}: {error}", target.display()))?;
+    let staged_file = staging.path().join(name);
+    fs::copy(source, &staged_file)
+        .map_err(|error| format!("cannot stage {} for {}: {error}", source.display(), target.display()))?;
+    fs::rename(&staged_file, &target).map_err(|error| format!("cannot replace {}: {error}", target.display()))
 }
 
 /// Copies the regular files below `from` to the same relative paths below `to`.

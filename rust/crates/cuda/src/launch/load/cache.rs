@@ -181,7 +181,10 @@ fn effective_uid() -> Option<u32> {
 }
 
 fn namespace(sources: &KernelSources, selection: ModuleSet) -> Option<String> {
-    if !matches!(selection, ModuleSet::Flash) || sources.images.is_some() || sources.cache_dir.is_some() {
+    if !matches!(selection, ModuleSet::Flash | ModuleSet::FlashCompact)
+        || sources.images.is_some()
+        || sources.cache_dir.is_some()
+    {
         return None;
     }
     let manifest = sources.manifest?;

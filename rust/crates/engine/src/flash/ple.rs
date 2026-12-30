@@ -25,6 +25,7 @@ use euhedral_inference_cuda::{DevicePtr, KernelOps, PinnedPool, PooledPinned};
 
 pub use self::file_shard::FileShard;
 use self::ngram::GatherReads;
+pub(super) use self::ngram::gather_bounds;
 pub use self::ngram::{
     GatherDone, MemoryShard, NgramEncoding, NgramIds, NgramRows, PARTS, PartSlots, PublishError, RowRead, ShardBytes,
     part_count, part_range,

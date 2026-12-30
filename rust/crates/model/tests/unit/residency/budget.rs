@@ -165,3 +165,61 @@ fn a_weights_limit_equal_to_the_headroom_or_with_no_known_headroom_is_admitted()
     assert_eq!(refuse_weights_limit_against(host(16 * GIB), 0), Ok(()));
     assert_eq!(refuse_weights_limit_against(None, 200 * GIB), Ok(()));
 }
+
+#[test]
+fn flash_rechecks_both_limits_after_the_machine_loses_headroom() {
+    let probe = |available, stated, weights| HostBudget::flash_from_probe(host(available), stated, weights, Auto::Auto);
+    let initial = 20 * GIB;
+    let fresh = initial - GIB / 2;
+    for (stated, weights, setting) in [
+        (Some(initial), None, HOST_LIMIT),
+        (None, Some(initial), HOST_WEIGHTS_LIMIT),
+    ] {
+        assert!(probe(initial, stated, weights).is_ok());
+        let refusal = probe(fresh, stated, weights).unwrap_err();
+        assert!(
+            matches!(refusal, PlanError::HostLimitBeyondAvailable {setting: name, available, stated} if name == setting && available == fresh && stated == initial)
+        );
+    }
+    for stated in [None, Some(18 * GIB)] {
+        let budget = probe(fresh, stated, Some(17 * GIB)).unwrap();
+        assert_eq!(budget.pinnable_bytes, fresh - 4 * GIB);
+        assert_eq!(budget.resident_bytes, stated.unwrap_or(fresh - 4 * GIB));
+    }
+    let transport = probe(fresh, Some(0), Some(GIB)).unwrap();
+    assert_eq!(
+        (transport.pinnable_bytes, transport.resident_bytes),
+        (GIB, fresh - 4 * GIB)
+    );
+}
+
+#[test]
+fn dense_and_flash_rechecks_use_the_current_headroom_for_both_stated_limits() {
+    let probe = |available, stated, weights| HostBudget::dense_from_probe(host(available), stated, weights, Auto::Auto);
+    let initial = 20 * GIB;
+    let fresh = initial - GIB / 2;
+    for (stated, weights, setting) in [
+        (Some(initial), None, HOST_LIMIT),
+        (None, Some(initial), HOST_WEIGHTS_LIMIT),
+        (Some(GIB), Some(initial), HOST_WEIGHTS_LIMIT),
+    ] {
+        assert_eq!(probe(initial, stated, weights), Ok(Some(initial)));
+        assert_eq!(
+            probe(fresh, stated, weights),
+            Err(PlanError::HostLimitBeyondAvailable {
+                setting,
+                available: fresh,
+                stated: initial
+            })
+        );
+        assert!(HostBudget::flash_from_probe(host(initial), stated, weights, Auto::Auto).is_ok());
+        assert!(HostBudget::flash_from_probe(host(fresh), stated, weights, Auto::Auto).is_err());
+    }
+    assert_eq!(probe(initial, None, None), Ok(Some(initial - 4 * GIB)));
+    assert_eq!(probe(fresh, None, None), Ok(Some(fresh - 4 * GIB)));
+    assert_eq!(probe(fresh, Some(fresh), None), Ok(Some(fresh)));
+    assert_eq!(probe(fresh, None, Some(fresh)), Ok(Some(fresh)));
+    assert_eq!(probe(fresh, Some(fresh), Some(GIB)), Ok(Some(GIB)));
+    assert_eq!(probe(fresh, Some(0), Some(fresh)), Ok(Some(fresh)));
+    assert_eq!(HostBudget::dense_from_probe(None, None, None, Auto::Auto), Ok(None));
+}

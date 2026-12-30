@@ -8,19 +8,24 @@
 
 use std::fmt::{self, Debug, Formatter};
 use std::mem;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
 use euhedral_inference_edrl::ModelFamily;
+use euhedral_inference_model::residency::flash::FlashPlan;
+#[cfg(feature = "test-oracles")]
+use euhedral_inference_runtime::Handoff;
 
 use super::engine::FlashEngine;
+use super::prefix_geometry::Counters;
 use super::start::family_name;
 use super::startup::FlashModel;
 use crate::error::EngineError;
 use crate::generation::{AdmissionError, CancelHandle, GenerationRequest, Speculation};
+use crate::prefix::PrefixCacheStats;
 use crate::runtime::{Closing, RuntimeOwner};
 
 const MIB: u64 = 1 << 20;
@@ -30,6 +35,14 @@ const MIB: u64 = 1 << 20;
 pub struct FlashRuntime {
     model: FlashModel,
     engine: FlashEngine,
+    prefix_lifetime: Option<Arc<Counters>>,
+}
+
+/// Authority issued to one trusted Flash server for its current model.
+#[derive(Clone, Debug)]
+pub struct TrustedFlashPrefix {
+    epoch: Weak<Counters>,
+    pub(super) server: Arc<()>,
 }
 
 impl Debug for FlashRuntime {
@@ -42,13 +55,30 @@ impl FlashRuntime {
     /// The runtime over a ready `model`, and the `owner` back for its shutdown: allocates the sequence and logs the
     /// startup summary. When the sequence cannot be allocated the model is shut down here (its memory freed) and the
     /// refusal returned.
-    pub fn over(model: FlashModel, owner: RuntimeOwner) -> Result<(FlashRuntime, RuntimeOwner), EngineError> {
-        match FlashEngine::new(&model) {
+    pub fn over(mut model: FlashModel, owner: RuntimeOwner) -> Result<(FlashRuntime, RuntimeOwner), EngineError> {
+        let checkpoint = model
+            .prompt_checkpoint
+            .take()
+            .map(|plan| plan.allocate(&model.core().library))
+            .transpose();
+        let mut prefix_lifetime = None;
+        let engine = checkpoint.and_then(|checkpoint| {
+            prefix_lifetime = checkpoint.as_ref().map(|slot| Arc::clone(&slot.counters));
+            FlashEngine::with_checkpoint(&model, checkpoint)
+        });
+        match engine {
             Ok(engine) => {
                 for line in summary(&model) {
                     log::info!("{line}");
                 }
-                Ok((FlashRuntime { model, engine }, owner))
+                Ok((
+                    FlashRuntime {
+                        model,
+                        engine,
+                        prefix_lifetime,
+                    },
+                    owner,
+                ))
             }
             Err(error) => {
                 model.shutdown(owner, true);
@@ -63,6 +93,55 @@ impl FlashRuntime {
             return Err(AdmissionError::SpeculationUnavailable);
         }
         self.engine.generate(request, cancel)
+    }
+
+    /// Issues a distinct authority for each server created over this runtime when its operator enabled sharing.
+    pub fn trusted_prefix_scope(&self) -> Option<TrustedFlashPrefix> {
+        self.prefix_lifetime.as_ref().map(|epoch| TrustedFlashPrefix {
+            epoch: Arc::downgrade(epoch),
+            server: Arc::new(()),
+        })
+    }
+
+    /// Starts a request on behalf of a server that holds live prefix authority for this runtime.
+    pub fn generate_with_prefix(
+        &self,
+        request: GenerationRequest,
+        cancel: CancelHandle,
+        scope: &TrustedFlashPrefix,
+    ) -> Result<(), AdmissionError> {
+        if self.model.has_int8_head() && request.speculation != Speculation::Off {
+            return Err(AdmissionError::SpeculationUnavailable);
+        }
+        let allowed = self
+            .prefix_lifetime
+            .as_ref()
+            .is_some_and(|epoch| scope.epoch.ptr_eq(&Arc::downgrade(epoch)));
+        self.engine
+            .generate_scoped(request, cancel, allowed.then(|| Arc::clone(&scope.server)))
+    }
+
+    /// Bounded checkpoint state and counters, present when trusted Flash sharing is enabled.
+    pub fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
+        self.prefix_lifetime.as_ref().map(|counters| counters.snapshot())
+    }
+
+    /// Refuses the next ordinary preparation after it has reserved its cache rows, for a device proof.
+    #[cfg(feature = "test-oracles")]
+    #[doc(hidden)]
+    pub fn test_refuse_next_preparation(&self) -> Option<Arc<Handoff<bool>>> {
+        self.engine.refuse_next_preparation()
+    }
+
+    /// The captured source and restored destination tail slots, after confirmed retirement.
+    #[cfg(feature = "test-oracles")]
+    #[doc(hidden)]
+    pub fn test_checkpoint_tail_slots(&self) -> Option<(u32, u32)> {
+        let observed = self.prefix_lifetime.as_ref()?;
+        Some((
+            observed.captured_tail.load(Ordering::Acquire).checked_sub(1)?,
+            observed.restored_tail.load(Ordering::Acquire).checked_sub(1)?,
+        ))
     }
 
     /// The served artifact family.
@@ -142,7 +221,7 @@ impl FlashRuntime {
         runtime.engine.stop(closing.left());
         let bytes = runtime.allocated_device_bytes();
         let (runtime, owner) = sole(runtime, owner, closing, bytes)?;
-        let FlashRuntime { model, engine } = runtime;
+        let FlashRuntime { model, engine, .. } = runtime;
         model.shutdown_model(owner, |bound| engine.close_for_model(bound), closing, original_window)
     }
 }
@@ -176,18 +255,35 @@ fn flash_family(model: &FlashModel) -> ModelFamily {
 
 /// The startup summary: the family, the context, and where the plan puts the model.
 fn summary(model: &FlashModel) -> Vec<String> {
-    let device = &model.plan.device;
-    let host = &model.plan.host;
+    let [device, host] = placement_summary(
+        &model.plan,
+        model.compact_bank().is_some(),
+        model.admitted_pinned,
+        model.admitted_pageable(),
+    );
     vec![
         format!("Model family: {}", family_name(flash_family(model))),
+        device,
+        host,
+    ]
+}
+
+pub(super) fn placement_summary(plan: &FlashPlan, compact: bool, pinned: u64, pageable: u64) -> [String; 2] {
+    let (bank, slots) = if compact {
+        ("compact", plan.expert_cache.total_experts)
+    } else {
+        ("native", plan.expert_cache.slot_count as u64)
+    };
+    [
         format!(
-            "Context {} tokens x 1 sequence: {} MiB free on the GPU at the plan, {} MiB of experts cached on the \
-             device in {} slots, {} MiB of pinned host memory",
-            model.plan.max_context_tokens,
-            device.free / MIB,
-            device.expert_cache / MIB,
-            model.plan.expert_cache.slot_count,
-            host.pinned() / MIB,
+            "Context {} tokens x 1 sequence: {} MiB free on the GPU at the plan, {} MiB of {bank} experts on the device in {slots} slots",
+            plan.max_context_tokens,
+            plan.device.free / MIB,
+            plan.device.expert_cache / MIB,
+        ),
+        format!(
+            "Host admission: {pinned} pinned bytes, {pageable} pageable bytes, including {} bytes in {} demand cache slots",
+            plan.host.expert_ram, plan.host.expert_ram_slots,
         ),
     ]
 }

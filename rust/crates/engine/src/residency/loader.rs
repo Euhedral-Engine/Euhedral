@@ -35,6 +35,7 @@ use euhedral_graph::{LaneId, Marker, Timeline};
 use euhedral_inference_cuda::{ArenaRange, DeviceBuffer, DevicePtr, HostWeightsArena, PooledPinned};
 use euhedral_inference_edrl::{WeightFormat, WeightLayout};
 use euhedral_io::{IoDoneOwned, OwnedFile};
+use euhedral_memory::Claim;
 
 use crate::error::EngineError;
 use crate::frames::{Kind, Task, transition};
@@ -368,6 +369,15 @@ pub struct LoadOutcome {
     /// The host arena, when the plan holds weights there; every byte of it is written on success.
     pub host: Option<Arc<HostWeightsArena>>,
     pub result: Result<LoadStats, EngineError>,
+    pub(crate) claims: Option<UploadClaims>,
+}
+
+/// Ownership of the destination and pinned loans while an admitted compact upload is in flight.
+#[derive(Debug)]
+pub(crate) struct UploadClaims {
+    pub arena: Claim,
+    pub ring: Claim,
+    pub host: Option<Claim>,
 }
 
 type Done = Box<dyn FnOnce(LoadOutcome) + Send + Sync>;
@@ -386,8 +396,11 @@ struct Shared {
     host: Option<Arc<HostWeightsArena>>,
     failed: AtomicBool,
     error: OnceLock<EngineError>,
+    abandoned: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     completed_pieces: AtomicUsize,
-    upload_unconfirmed: AtomicBool,
+    unconfirmed_copy_bytes: AtomicU64,
+    lost_reads: LostReads,
+    claims: Option<UploadClaims>,
     uploaded: AtomicU64,
     read_in_place: AtomicU64,
     started: Instant,
@@ -456,17 +469,83 @@ impl Drop for Shared {
                 pinned_growth: self.core.pool.allocated_bytes().saturating_sub(self.pinned_at_start),
             }),
         };
-        let arena = if self.upload_unconfirmed.load(Ordering::Acquire) {
-            mem::forget(arena);
-            None
-        } else {
-            Some(arena)
-        };
+        let (arena, claims) = retire_upload_storage(
+            arena,
+            self.claims.take(),
+            self.unconfirmed_copy_bytes.load(Ordering::Acquire),
+            &self.lost_reads,
+            &self.core.teardown.retained_upload_pinned_bytes,
+            |arena| {
+                self.core
+                    .teardown
+                    .device_bytes
+                    .fetch_add(arena.bytes() as u64, Ordering::Release);
+            },
+        );
         done(LoadOutcome {
             arena,
             host: self.host.take(),
+            claims,
             result,
         });
+    }
+}
+
+/// A lost read leaves its buffer with the OS. Loans are separate allocations, whereas
+/// all ranges of the host weights share one arena.
+#[derive(Default)]
+struct LostReads {
+    staging_bytes: AtomicU64,
+    host: AtomicBool,
+}
+
+impl LostReads {
+    fn retain(&self, target: Target, capacity: u64) {
+        match target {
+            Target::Device { .. } => {
+                self.staging_bytes.fetch_add(capacity, Ordering::Release);
+            }
+            Target::Host { .. } => self.host.store(true, Ordering::Release),
+        }
+    }
+}
+
+fn retire_upload_storage<T>(
+    arena: T,
+    claims: Option<UploadClaims>,
+    copy_bytes: u64,
+    lost: &LostReads,
+    retained_pinned: &AtomicU64,
+    retain: impl FnOnce(&T),
+) -> (Option<T>, Option<UploadClaims>) {
+    let unconfirmed = copy_bytes != 0;
+    let staging = lost.staging_bytes.load(Ordering::Acquire) + copy_bytes;
+    let host = lost.host.load(Ordering::Acquire);
+    if !unconfirmed && staging == 0 && !host {
+        return (Some(arena), claims);
+    }
+    if let Some(claims) = claims {
+        let mut bytes = staging;
+        if host && let Some(claim) = claims.host {
+            bytes += claim.bytes();
+            mem::forget(claim);
+        }
+        if staging != 0 {
+            let mut ring = claims.ring;
+            ring.shrink(ring.bytes().saturating_sub(staging));
+            mem::forget(ring);
+        }
+        if unconfirmed {
+            retain(&arena);
+            mem::forget(claims.arena);
+        }
+        retained_pinned.fetch_add(bytes, Ordering::Release);
+    }
+    if unconfirmed {
+        mem::forget(arena);
+        (None, None)
+    } else {
+        (Some(arena), None)
     }
 }
 
@@ -512,6 +591,59 @@ pub(crate) fn start(
     arena: DeviceBuffer,
     host: Option<Arc<HostWeightsArena>>,
     loans: Vec<PooledPinned>,
+    claims: Option<UploadClaims>,
+    done: impl FnOnce(LoadOutcome) + Send + Sync + 'static,
+) {
+    start_inner(
+        core, files, file_of, names, pieces, chains, arena, host, loans, claims, None, done,
+    );
+}
+
+/// Starts an upload which stops issuing reads when its owner abandons the result.
+#[allow(clippy::too_many_arguments, reason = "startup upload state moves between frames")]
+pub(crate) fn start_cancellable(
+    core: &Arc<Core>,
+    files: Arc<[Arc<OwnedFile>]>,
+    file_of: Arc<[usize]>,
+    names: Arc<[String]>,
+    pieces: Vec<Piece>,
+    chains: usize,
+    arena: DeviceBuffer,
+    host: Option<Arc<HostWeightsArena>>,
+    loans: Vec<PooledPinned>,
+    claims: Option<UploadClaims>,
+    abandoned: Arc<dyn Fn() -> bool + Send + Sync>,
+    done: impl FnOnce(LoadOutcome) + Send + Sync + 'static,
+) {
+    start_inner(
+        core,
+        files,
+        file_of,
+        names,
+        pieces,
+        chains,
+        arena,
+        host,
+        loans,
+        claims,
+        Some(abandoned),
+        done,
+    );
+}
+
+#[allow(clippy::too_many_arguments, reason = "startup upload state moves between frames")]
+fn start_inner(
+    core: &Arc<Core>,
+    files: Arc<[Arc<OwnedFile>]>,
+    file_of: Arc<[usize]>,
+    names: Arc<[String]>,
+    pieces: Vec<Piece>,
+    chains: usize,
+    arena: DeviceBuffer,
+    host: Option<Arc<HostWeightsArena>>,
+    loans: Vec<PooledPinned>,
+    claims: Option<UploadClaims>,
+    abandoned: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     done: impl FnOnce(LoadOutcome) + Send + Sync + 'static,
 ) {
     let p2e2 = p2e2_validations(&pieces);
@@ -525,8 +657,11 @@ pub(crate) fn start(
         chains,
         failed: AtomicBool::new(false),
         error: OnceLock::new(),
+        abandoned,
         completed_pieces: AtomicUsize::new(0),
-        upload_unconfirmed: AtomicBool::new(false),
+        unconfirmed_copy_bytes: AtomicU64::new(0),
+        lost_reads: LostReads::default(),
+        claims,
         uploaded: AtomicU64::new(0),
         read_in_place: AtomicU64::new(0),
         started: Instant::now(),
@@ -536,7 +671,13 @@ pub(crate) fn start(
         pieces: pieces.into(),
         p2e2,
     });
-    let mut loans = loans.into_iter();
+    let mut loans = loans.into_iter().map(|loan| {
+        if shared.claims.is_some() {
+            loan.with_startup_owner()
+        } else {
+            loan
+        }
+    });
     for chain in 0..chains {
         let (Some(first), Some(second)) = (loans.next(), loans.next()) else {
             shared.fail(EngineError::Runtime(
@@ -573,6 +714,10 @@ fn issue(shared: Arc<Shared>, chain: usize, index: usize, mut loan: PooledPinned
     if index >= shared.pieces.len() || shared.has_failed() {
         return;
     }
+    if shared.abandoned.as_ref().is_some_and(|cancelled| cancelled()) {
+        shared.fail(EngineError::Runtime("the upload was abandoned".to_owned()));
+        return;
+    }
     let piece = shared.pieces[index];
     if let Target::Host { arena_offset } = piece.target {
         return issue_in_place(shared, chain, index, arena_offset, loan);
@@ -582,7 +727,11 @@ fn issue(shared: Arc<Shared>, chain: usize, index: usize, mut loan: PooledPinned
     }
     let raw = raw_file(shared.file(&piece));
     let next = Arc::clone(&shared);
+    let capacity = loan.capacity() as u64;
     let then = Box::new(move |done: IoDoneOwned<PooledPinned>| -> FrameBox {
+        if done.buf.is_none() {
+            next.lost_reads.retain(piece.target, capacity);
+        }
         transition(
             Kind::UploadRead,
             chain,
@@ -621,6 +770,9 @@ fn issue_in_place(shared: Arc<Shared>, chain: usize, index: usize, arena_offset:
     let raw = raw_file(shared.file(&piece));
     let next = Arc::clone(&shared);
     let then = Box::new(move |done: IoDoneOwned<ArenaRange>| -> FrameBox {
+        if done.buf.is_none() {
+            next.lost_reads.retain(piece.target, 0);
+        }
         transition(
             Kind::UploadRead,
             chain,
@@ -798,7 +950,9 @@ fn copy_frame(shared: Arc<Shared>, chain: usize, index: usize, loan: PooledPinne
 }
 
 fn quarantine_upload(shared: &Shared, loan: PooledPinned) {
-    shared.upload_unconfirmed.store(true, Ordering::Release);
+    shared
+        .unconfirmed_copy_bytes
+        .fetch_add(loan.capacity() as u64, Ordering::Release);
     mem::forget(loan);
 }
 

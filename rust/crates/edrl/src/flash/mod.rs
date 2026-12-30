@@ -2,6 +2,7 @@
 //! and the inventory the configuration implies.
 
 pub(crate) mod artifact;
+pub(crate) mod compact;
 pub(crate) mod config;
 pub(crate) mod header;
 pub(crate) mod inventory;

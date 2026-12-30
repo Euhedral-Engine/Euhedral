@@ -66,6 +66,21 @@ static const char* const kernels[] = {
     "euhedral_q4_bank_pack_down",
     "euhedral_q4_bank_down_mma",
     "euhedral_q4_bank_down_scalar",
+    "euhedral_q4_head_int8",
+    "euhedral_q4_fused_weight_ordered_combine_bf16",
+    "euhedral_q4_compact_prefill_bind",
+    "euhedral_q4_compact_prefill_restore",
+    "euhedral_q4_compact_prefill_finish",
+    "euhedral_q4_compact_prefill_gate_mma",
+    "euhedral_q4_compact_prefill_gate_scalar",
+    "euhedral_q4_compact_prefill_down_mma",
+    "euhedral_q4_compact_prefill_down_scalar",
+    "euhedral_q4_compact_prefill_guard",
+    "euhedral_q4_compact_decode_bind",
+    "euhedral_q4_compact_decode_restore",
+    "euhedral_q4_compact_decode_finish",
+    "euhedral_q4_compact_decode_gate",
+    "euhedral_q4_compact_decode_down",
 };
 
 #define KERNEL_COUNT ((int)(sizeof(kernels) / sizeof(kernels[0])))

@@ -30,6 +30,7 @@ fn a_dropped_run_offers_no_removal_and_says_its_output_was_left() {
     let mut end = RunEnd {
         io: Arc::clone(host.io()),
         part: None,
+        temporary: None,
         cut: false,
         claim: None,
         completion: Some(Completion {
@@ -62,8 +63,9 @@ fn armed_job(
     let mut end = RunEnd {
         io: Arc::clone(host.io()),
         part: None,
+        temporary: Some(WriteClaim::take(part).unwrap()),
         cut: false,
-        claim: None,
+        claim: Some(WriteClaim::take(&part.with_extension("")).unwrap()),
         completion: Some(Completion {
             done: Some(Box::new(move |result| sender.send(result).unwrap())),
         }),
@@ -237,6 +239,7 @@ fn a_run_dropped_after_the_cut_reports_the_cut() {
     let end = RunEnd {
         io: AsyncIo::open().unwrap(),
         part: None,
+        temporary: None,
         cut: true,
         claim: None,
         completion: Some(Completion {
@@ -250,4 +253,46 @@ fn a_run_dropped_after_the_cut_reports_the_cut() {
         "{result:?}"
     );
     host.close_gracefully(Instant::now() + Duration::from_secs(60));
+}
+
+#[cfg(unix)]
+#[test]
+fn packaging_holds_the_destination_until_temporary_cleanup_finishes() {
+    use euhedral_inference_edrl::{ArtifactGuard, GuardError};
+
+    let host = started();
+    let io = AsyncIo::open().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("out.edrl");
+    let part = directory.path().join("out.edrl.part");
+    fs::write(&out, b"original").unwrap();
+    fs::write(&part, b"partial").unwrap();
+    let (mut job, receiver) = armed_job(&host, Arc::clone(&io), &part);
+    job.end.io = Arc::clone(&io);
+    job.end.remove_then_fail(PackageError::Lost);
+    assert!(matches!(ArtifactGuard::hold(&out), Err(GuardError::Held { .. })));
+    DefaultExecutor::new().run(pull_completion(&io));
+    assert!(matches!(receiver.try_recv(), Ok(Err(PackageError::Lost))));
+    ArtifactGuard::hold(&out).expect("the destination is available once cleanup reports");
+    assert_eq!(fs::read(out).unwrap(), b"original");
+    assert!(!part.exists());
+    io.complete();
+    host.close_gracefully(Instant::now() + Duration::from_secs(60));
+}
+
+#[test]
+fn failed_packaging_leaves_a_displaced_temporary_name_intact() {
+    let host = started();
+    let directory = tempfile::tempdir().unwrap();
+    let part = directory.path().join("out.edrl.part");
+    let displaced = directory.path().join("displaced");
+    fs::write(&part, b"writer").unwrap();
+    let (mut job, receiver) = armed_job(&host, Arc::clone(host.io()), &part);
+    fs::rename(&part, &displaced).unwrap();
+    fs::write(&part, b"other").unwrap();
+    job.end.remove_then_fail(PackageError::Lost);
+    assert!(matches!(receiver.try_recv(), Ok(Err(PackageError::Guard(_)))));
+    host.close_gracefully(Instant::now() + Duration::from_secs(60));
+    assert_eq!(fs::read(&part).unwrap(), b"other");
+    assert_eq!(fs::read(displaced).unwrap(), b"writer");
 }
