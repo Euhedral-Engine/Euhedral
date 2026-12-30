@@ -763,3 +763,17 @@ fn assembly_refuses_to_publish_over_a_served_file_installed_during_writing() {
     driven.finish();
     fixture.world.finish();
 }
+
+#[cfg(windows)]
+#[test]
+fn the_writer_replaces_an_existing_unserved_artifact_on_windows() {
+    let fixture = Fixture::new();
+    let sources = fixture.open(&fixture.two()).unwrap();
+    let composite = view(&sources, &allocation(&[]), None).unwrap();
+    let out = fixture.put("existing.edrl", &TinyArtifact::new(3, true));
+    let previous = fs::read(&out).unwrap();
+    fixture.write(&composite, &out, 1 << 20).unwrap();
+    assert_ne!(fs::read(&out).unwrap(), previous);
+    ArtifactGuard::hold(&out).expect("the new artifact can be served");
+    fixture.world.finish();
+}

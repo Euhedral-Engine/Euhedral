@@ -239,6 +239,15 @@ impl WriteClaim {
         }
         Ok(())
     }
+
+    /// Checks the claimed destination immediately before replacement. Windows releases the identity handle so
+    /// the platform can replace the destination. Unix retains its exclusive inode lock until publication ends.
+    pub fn prepare_replace(&mut self, target: &Path) -> Result<(), GuardError> {
+        self.revalidate(target)?;
+        #[cfg(windows)]
+        drop(self._file.take());
+        Ok(())
+    }
 }
 
 fn lock_error(target: &Path, source: io::Error) -> GuardError {

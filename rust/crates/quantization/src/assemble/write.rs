@@ -481,8 +481,8 @@ impl Writing {
     }
 
     /// Renames the finished `.part` file to its final name.
-    fn rename(self) {
-        if let Err(error) = self.claim.revalidate(&self.target) {
+    fn rename(mut self) {
+        if let Err(error) = self.claim.prepare_replace(&self.target) {
             return self.fail(error.into());
         }
         let io = Arc::clone(&self.io);
