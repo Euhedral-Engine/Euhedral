@@ -73,6 +73,19 @@ fn linear_entries_map_to_their_named_kernels() {
         (60, "euhedral_q4_bank_down_scalar"),
         (61, "euhedral_q4_head_int8"),
         (62, "euhedral_q4_fused_weight_ordered_combine_bf16"),
+        (63, "euhedral_q4_compact_prefill_bind"),
+        (64, "euhedral_q4_compact_prefill_restore"),
+        (65, "euhedral_q4_compact_prefill_finish"),
+        (66, "euhedral_q4_compact_prefill_gate_mma"),
+        (67, "euhedral_q4_compact_prefill_gate_scalar"),
+        (68, "euhedral_q4_compact_prefill_down_mma"),
+        (69, "euhedral_q4_compact_prefill_down_scalar"),
+        (70, "euhedral_q4_compact_prefill_guard"),
+        (71, "euhedral_q4_compact_decode_bind"),
+        (72, "euhedral_q4_compact_decode_restore"),
+        (73, "euhedral_q4_compact_decode_finish"),
+        (74, "euhedral_q4_compact_decode_gate"),
+        (75, "euhedral_q4_compact_decode_down"),
     ] {
         let (result, launches) = plan_qwen4(index);
         assert_eq!(result, Ok(()));

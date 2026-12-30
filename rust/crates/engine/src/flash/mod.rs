@@ -25,6 +25,8 @@ macro_rules! eager {
 pub mod assembly;
 pub mod block;
 pub mod chunks;
+mod compact_boot;
+mod compact_route;
 pub mod device;
 pub mod draft;
 pub mod embed;

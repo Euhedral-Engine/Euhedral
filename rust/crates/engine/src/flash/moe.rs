@@ -11,6 +11,7 @@
 
 mod bank;
 pub mod block;
+pub(super) mod compact_waves;
 pub mod expert;
 pub mod fetch;
 pub mod group;

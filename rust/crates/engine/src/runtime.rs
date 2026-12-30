@@ -1639,13 +1639,18 @@ fn build_flash_with(
     close_timeout: Option<Duration>,
     build: CoreBuilder,
 ) -> Result<Arc<Core>, EngineError> {
+    let modules = if settings.qwen4_compact_expert_bank.is_some() {
+        ModuleSet::FlashCompact
+    } else {
+        ModuleSet::Flash
+    };
     build(
         settings,
         library_path,
         close_timeout,
         &Composite::default(),
         None,
-        ModuleSet::Flash,
+        modules,
     )
 }
 
@@ -1670,7 +1675,12 @@ fn build_core(
     let started = Instant::now();
     // First, before the engine's own opens of the artifact: it holds every file it serves for its life, and each later
     // open of one is checked against the hold (`admit_held`).
-    let guards = hold_artifacts(&settings.model.artifact, composite)?;
+    let mut guards = hold_artifacts(&settings.model.artifact, composite)?;
+    if matches!(modules, ModuleSet::FlashCompact)
+        && let Some(companion) = &settings.qwen4_compact_expert_bank
+    {
+        guards.push(ArtifactGuard::hold(companion)?);
+    }
     // Before anything is opened: a stated count the passes cannot hold is refused.
     check_stated_sequences(&settings.batching)?;
     let host_budget = HostBudget::probe(

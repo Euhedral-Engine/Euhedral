@@ -505,6 +505,13 @@ fn leaves() -> Vec<Leaf> {
             s.qwen4_int8_output_head = (t != "off").then(|| PathBuf::from(t));
             Ok(())
         }),
+        fixed("model.qwen4-compact-expert-bank", |s, t| {
+            if t.is_empty() {
+                return Err("must be a path or off".into());
+            }
+            s.qwen4_compact_expert_bank = (t != "off").then(|| PathBuf::from(t));
+            Ok(())
+        }),
         fixed("sampling.temperature", |s, t| {
             assign!(s.sampling.temperature, temperature(t))
         }),

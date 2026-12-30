@@ -263,6 +263,17 @@ impl FlashPlan {
         {
             return 0;
         }
+        self.grow_resident_prefill(config, max_chunk_tokens, held_device_bytes, host_charge)
+    }
+
+    /// Grows the workspace after the caller has placed a complete alternate expert bank.
+    pub fn grow_resident_prefill(
+        &mut self,
+        config: &FlashModelConfig,
+        max_chunk_tokens: u64,
+        held_device_bytes: u64,
+        host_charge: impl Fn(u64) -> Option<u64>,
+    ) -> u64 {
         let limit = max_chunk_tokens.min(self.max_context_tokens as u64);
         let largest = limit / PAGE_TOKENS * PAGE_TOKENS;
         let available = self.device.slack.saturating_sub(held_device_bytes);

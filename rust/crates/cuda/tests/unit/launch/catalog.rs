@@ -242,13 +242,30 @@ fn the_qwen4_table_entries_are_the_native_table_in_order() {
         "bank_down_scalar",
         "head_int8",
         "fused_weight_ordered_combine_bf16",
+        "compact_prefill_bind",
+        "compact_prefill_restore",
+        "compact_prefill_finish",
+        "compact_prefill_gate_mma",
+        "compact_prefill_gate_scalar",
+        "compact_prefill_down_mma",
+        "compact_prefill_down_scalar",
+        "compact_prefill_guard",
+        "compact_decode_bind",
+        "compact_decode_restore",
+        "compact_decode_finish",
+        "compact_decode_gate",
+        "compact_decode_down",
     ];
     let table: Vec<String> = qwen4_table().iter().map(|kernel| kernel.name.to_string()).collect();
     let expected: Vec<String> = names.iter().map(|name| format!("euhedral_q4_{name}")).collect();
     assert_eq!(table, expected);
     for kernel in qwen4_table() {
         assert_eq!(kernel.family, Family::Qwen4Table);
-        let expected_module = if kernel.name.starts_with("euhedral_q4_calibrated_mma_")
+        let expected_module = if kernel.name.starts_with("euhedral_q4_compact_prefill_") {
+            Module::Qwen4CompactPrefill
+        } else if kernel.name.starts_with("euhedral_q4_compact_decode_") {
+            Module::Qwen4CompactDecode
+        } else if kernel.name.starts_with("euhedral_q4_calibrated_mma_")
             || kernel.name == "euhedral_q4_indexed_mma_gate_up"
             || kernel.name.starts_with("euhedral_q4_bank_")
         {
@@ -272,7 +289,13 @@ fn only_the_native_modules_are_architecture_specific() {
         .collect();
     assert_eq!(
         specific,
-        BTreeSet::from(["trellis_fp8/kernels.cu", "nvfp4_native/kernels.cu", "q3_mx/kernels.cu"])
+        BTreeSet::from([
+            "trellis_fp8/kernels.cu",
+            "nvfp4_native/kernels.cu",
+            "q3_mx/kernels.cu",
+            "qwen4/compact/prefill.cu",
+            "qwen4/compact/decode.cu"
+        ])
     );
 }
 

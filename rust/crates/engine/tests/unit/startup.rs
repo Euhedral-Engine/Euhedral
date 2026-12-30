@@ -23,14 +23,11 @@ fn held_then_replaced() -> (tempfile::TempDir, PathBuf, Vec<ArtifactGuard>) {
 
 #[cfg(unix)]
 #[test]
-fn an_index_open_that_found_another_file_is_refused_by_path_and_the_held_one_is_admitted() {
+fn a_replaced_file_is_refused_before_the_index_read() {
     let (_directory, path, guards) = held_then_replaced();
-    let (refusal, _file) = admitted(&guards, &path, OwnedFile::from(File::open(&path).unwrap()));
-    let refusal = refusal.unwrap_err();
-    assert!(matches!(refusal, GuardError::Replaced { .. }));
-    assert!(refusal.to_string().contains(&path.display().to_string()));
-    let held = guards[0].path().to_path_buf();
-    assert_eq!(held, path);
+    let error = size_opened(&guards, &path, File::open(&path).map(OwnedFile::from)).unwrap_err();
+    assert!(error.to_string().contains(&path.display().to_string()));
+    assert!(error.to_string().contains("not the file the engine holds"));
 }
 
 #[cfg(unix)]
@@ -49,8 +46,8 @@ fn a_disk_tier_open_of_the_held_file_is_admitted() {
     fs::write(&path, b"held").unwrap();
     let guards = vec![ArtifactGuard::hold(&path).unwrap()];
     assert_eq!(open_artifact(&guards, &path).unwrap().len(), 4);
-    let (admitted, _file) = admitted(&guards, &path, OwnedFile::from(File::open(&path).unwrap()));
-    admitted.unwrap();
+    let (_, bytes) = size_opened(&guards, &path, File::open(&path).map(OwnedFile::from)).unwrap();
+    assert_eq!(bytes, 4);
 }
 
 #[test]

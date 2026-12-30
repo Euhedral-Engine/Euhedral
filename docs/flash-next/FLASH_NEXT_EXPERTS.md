@@ -184,3 +184,17 @@ Tuning notes (one-wave launches, cold weights; us for 10 experts x 1 pair / 64 e
   BF16 fragments. Native FP4 MMA is not used: it needs FP4 activations, which would make a pair's result depend on the
   quantization and break the contract above.
 - Only `row-split-k128-v1` plain NVFP4 experts are supported (no SD4 scale tables).
+
+
+## Lossless expert companion
+
+Build an optional companion from a compatible Qwen4 EDRL with
+`quantization export-compact-experts --artifact model.edrl --out experts.bank`. Create the output on a filesystem
+with space for the complete expert bank. The converter publishes the file when every scale plane has reproduced its
+native bytes. The companion preserves native weight codes and scales and stores the scale bytes in a tile dictionary
+with individual literal values.
+
+Set `model.qwen4-compact-expert-bank` to the companion path for an ordinary FP8 KV run. Startup compares its expert
+directory with the already admitted EDRL index and holds both files during use. When the device cannot hold the native
+bank and the compact bank and its workspace fit, the compact bank fills the device before the model becomes ready.
+A device with room for the native bank uses the existing native path. Set the option to `off` to use native placement.

@@ -386,6 +386,7 @@ struct Shared {
     host: Option<Arc<HostWeightsArena>>,
     failed: AtomicBool,
     error: OnceLock<EngineError>,
+    abandoned: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     completed_pieces: AtomicUsize,
     upload_unconfirmed: AtomicBool,
     uploaded: AtomicU64,
@@ -514,6 +515,55 @@ pub(crate) fn start(
     loans: Vec<PooledPinned>,
     done: impl FnOnce(LoadOutcome) + Send + Sync + 'static,
 ) {
+    start_inner(
+        core, files, file_of, names, pieces, chains, arena, host, loans, None, done,
+    );
+}
+
+/// Starts an upload which stops issuing reads when its owner abandons the result.
+#[allow(clippy::too_many_arguments, reason = "startup upload state moves between frames")]
+pub(crate) fn start_cancellable(
+    core: &Arc<Core>,
+    files: Arc<[Arc<OwnedFile>]>,
+    file_of: Arc<[usize]>,
+    names: Arc<[String]>,
+    pieces: Vec<Piece>,
+    chains: usize,
+    arena: DeviceBuffer,
+    host: Option<Arc<HostWeightsArena>>,
+    loans: Vec<PooledPinned>,
+    abandoned: Arc<dyn Fn() -> bool + Send + Sync>,
+    done: impl FnOnce(LoadOutcome) + Send + Sync + 'static,
+) {
+    start_inner(
+        core,
+        files,
+        file_of,
+        names,
+        pieces,
+        chains,
+        arena,
+        host,
+        loans,
+        Some(abandoned),
+        done,
+    );
+}
+
+#[allow(clippy::too_many_arguments, reason = "startup upload state moves between frames")]
+fn start_inner(
+    core: &Arc<Core>,
+    files: Arc<[Arc<OwnedFile>]>,
+    file_of: Arc<[usize]>,
+    names: Arc<[String]>,
+    pieces: Vec<Piece>,
+    chains: usize,
+    arena: DeviceBuffer,
+    host: Option<Arc<HostWeightsArena>>,
+    loans: Vec<PooledPinned>,
+    abandoned: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    done: impl FnOnce(LoadOutcome) + Send + Sync + 'static,
+) {
     let p2e2 = p2e2_validations(&pieces);
     let shared = Arc::new(Shared {
         core: Arc::clone(core),
@@ -525,6 +575,7 @@ pub(crate) fn start(
         chains,
         failed: AtomicBool::new(false),
         error: OnceLock::new(),
+        abandoned,
         completed_pieces: AtomicUsize::new(0),
         upload_unconfirmed: AtomicBool::new(false),
         uploaded: AtomicU64::new(0),
@@ -571,6 +622,10 @@ pub(crate) fn start(
 /// no piece left (or the load has failed).
 fn issue(shared: Arc<Shared>, chain: usize, index: usize, mut loan: PooledPinned) {
     if index >= shared.pieces.len() || shared.has_failed() {
+        return;
+    }
+    if shared.abandoned.as_ref().is_some_and(|cancelled| cancelled()) {
+        shared.fail(EngineError::Runtime("the upload was abandoned".to_owned()));
         return;
     }
     let piece = shared.pieces[index];
