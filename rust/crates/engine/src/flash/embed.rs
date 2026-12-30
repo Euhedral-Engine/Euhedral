@@ -1,12 +1,12 @@
 //! The embedding of a quantum's tokens over the residual streams (`Stages.Embed`): the table lookup into one row of
 //! `hidden` values per token, then the repeat of each row into every stream.
 
-use euhedral_graph::StageError;
+use euhedral_graph::{Marker, StageError};
 use euhedral_inference_cuda::{DevicePtr, KernelOps};
 
 use super::{FlashError, ops};
 use crate::flash::quantum::FlashQuantum;
-use crate::stages::{Launch, fatal};
+use crate::stages::{Launch, StageQuantum, fatal, launch_u32};
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{FlashRegions, ScratchSizes, StreamShape};
 use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
@@ -66,25 +66,46 @@ impl EmbedStreams {
     }
 }
 
-impl Launch<FlashQuantum> for EmbedStreams {
-    fn idle(&self, quantum: &FlashQuantum) -> bool {
-        quantum.rows == 0
+/// Input preparation the embedding borrows from its quantum.
+trait EmbedInput: StageQuantum {
+    fn rows(&self) -> usize;
+    fn ids(&self) -> DevicePtr;
+    fn preparation(&self) -> Option<Marker>;
+}
+
+impl EmbedInput for FlashQuantum {
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn ids(&self) -> DevicePtr {
+        self.slot(BufferSlot::TokenIds)
+    }
+
+    fn preparation(&self) -> Option<Marker> {
+        self.prepared
+    }
+}
+
+impl<Q: EmbedInput> Launch<Q> for EmbedStreams {
+    fn idle(&self, quantum: &Q) -> bool {
+        quantum.rows() == 0
     }
 
     /// The owner's marker covers the cache reservation and the quantum's input record. Blocks follow this stage.
-    fn waits(&self, quantum: &FlashQuantum) -> Vec<euhedral_graph::Marker> {
-        quantum.prepared.into_iter().collect()
+    fn waits(&self, quantum: &Q) -> Vec<Marker> {
+        quantum.preparation().into_iter().collect()
     }
 
-    fn launch(&self, quantum: &FlashQuantum, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
-        let rows = quantum.rows_u32()?;
+    fn launch(&self, quantum: &Q, kernels: &mut dyn KernelOps) -> Result<(), StageError> {
+        let rows = launch_u32(quantum.rows(), "the Flash embedding rows")?;
         if rows > self.regions.capacity_rows() {
             return Err(fatal(format!(
                 "a quantum of {rows} rows exceeds the {} rows the flash regions hold",
                 self.regions.capacity_rows()
             )));
         }
-        let ops = self.ops(quantum.slot(BufferSlot::TokenIds), rows).map_err(fatal)?;
+        let ops = self.ops(quantum.ids(), rows).map_err(fatal)?;
         queue_all(&ops, kernels).map_err(fatal)
     }
 }
@@ -93,3 +114,7 @@ eager!(EmbedStreams);
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/preparation_wait.rs"]
+mod preparation_wait;

@@ -98,10 +98,64 @@ fn the_server_serves_the_flash_next_artifact_with_the_same_greedy_tokens_every_t
     host.shutdown(Duration::from_secs(120)).expect("the engine stops");
 }
 
+use crate::backend::{
+    Backend, BackendError, EncodedPrompt, Generation, GenerationConfig, GenerationResult, OutputSpec, TextListener,
+};
+
+type RelayReceipt = (usize, usize, Result<GenerationResult, BackendError>);
+
+struct RelayWitness {
+    generation: Arc<dyn Generation>,
+    done: Arc<Handoff<RelayReceipt>>,
+    first_cached: Option<usize>,
+    quanta: usize,
+    cancel_after_prefill: bool,
+}
+
+impl TextListener for RelayWitness {
+    fn text(&mut self, _text: &str) {}
+
+    fn prefilled(&mut self) {
+        self.quanta += 1;
+        self.first_cached
+            .get_or_insert_with(|| self.generation.cached_prompt_tokens());
+        if self.cancel_after_prefill {
+            self.generation.cancel();
+        }
+    }
+
+    fn finished(&mut self, result: Result<GenerationResult, BackendError>) {
+        self.done.send((self.first_cached.unwrap_or(0), self.quanta, result));
+    }
+}
+
+fn relay_run(backend: &EngineBackend, prompt: &[u32], cancel_after_prefill: bool) -> (usize, usize, GenerationResult) {
+    let generation = backend
+        .open_generation(GenerationConfig::greedy(0), OutputSpec::text())
+        .unwrap();
+    let done = Handoff::new();
+    let witness = RelayWitness {
+        generation: Arc::clone(&generation),
+        done: Arc::clone(&done),
+        first_cached: None,
+        quanta: 0,
+        cancel_after_prefill,
+    };
+    generation.generate(
+        EncodedPrompt {
+            text: String::new(),
+            token_ids: prompt.to_vec(),
+        },
+        2,
+        Box::new(witness),
+    );
+    let (live, quanta, result) = done.wait(GENERATION).expect("the relay never finished");
+    (live, quanta, result.expect("the relay produced a result"))
+}
+
 #[test]
 #[ignore = "needs a GPU, the native library and the Qwen4 MoE artifact"]
 fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
-    use euhedral_inference_engine::generation::FinishReason;
     use euhedral_inference_settings::{KvFormat, SpeculationMode};
 
     let Some(library) = test_support::require_property("euhedral.cuda.library") else {
@@ -110,6 +164,13 @@ fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
     let Some(artifact) = test_support::require_property("euhedral.qwen4.artifact") else {
         return;
     };
+    let intent = test_support::test_setting("euhedral.qwen4.prefix.proof-width");
+    let (width, setting, prompt_rows) = match intent.as_deref() {
+        None | Some("4096") => (4096, Auto::Value(4096), 4098),
+        Some("259") => (259, Auto::Value(259), 522),
+        Some("auto-7936") => (7936, Auto::Auto, 7953),
+        Some(other) => panic!("unexpected Qwen4 prefix proof width {other}"),
+    };
 
     let mut settings = Settings::with_model(ModelSettings {
         artifact: PathBuf::from(artifact),
@@ -117,7 +178,7 @@ fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
     });
     settings.context.max_tokens = 8192;
     settings.context.kv_cache_format = Auto::Value(KvFormat::Fp8);
-    settings.batching.prefill_chunk_tokens = Auto::Value(4096);
+    settings.batching.prefill_chunk_tokens = setting;
     settings.memory.gpu_limit = Auto::Value(ByteSize::gib(28));
     settings.memory.host_limit = Auto::Value(ByteSize::gib(12));
     settings.speculation.mode = SpeculationMode::None;
@@ -131,49 +192,81 @@ fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
     let Held::Flash { runtime, .. } = &host.held else {
         panic!("expected the Qwen4 engine");
     };
-    let trusted = Arc::clone(&host.backend.engine);
-    let server = |prefix_scope| FlashServing {
-        runtime: Arc::downgrade(runtime),
-        prefix_scope,
-        artifact: None,
-        context_length: runtime.context_tokens(),
-        vocabulary_size: runtime.vocabulary_size(),
+    let trusted = host.backend();
+    let server = |prefix_scope| {
+        let engine = Arc::new(FlashServing {
+            runtime: Arc::downgrade(runtime),
+            prefix_scope,
+            artifact: None,
+            context_length: runtime.context_tokens(),
+            vocabulary_size: runtime.vocabulary_size(),
+        });
+        EngineBackend::new(
+            engine,
+            Arc::clone(&trusted.codec),
+            Arc::clone(&trusted.sink),
+            "second-server".into(),
+        )
+        .unwrap()
     };
     let ordinary = server(None);
     let other = server(runtime.trusted_prefix_scope());
-    let prompt: Vec<u32> = PROMPT.into_iter().cycle().take(4098).collect();
+    let prompt: Vec<u32> = PROMPT.into_iter().cycle().take(prompt_rows).collect();
 
-    let (expected, cold) = run(&ordinary, &prompt, 2, &[]);
-    assert_eq!(cold.reason, FinishReason::Length);
-    assert_eq!(cold.cached_prompt_tokens, 0);
-    assert_eq!(expected.len(), 2);
+    let (live, cold_quanta, expected) = relay_run(&ordinary, &prompt, false);
+    assert_eq!(live, 0);
+    assert_eq!(expected.cached_prompt_tokens, 0);
+    assert!(!expected.token_ids.is_empty());
 
-    let (captured, cold) = run(trusted.as_ref(), &prompt, 2, &[]);
+    let (live, _, captured) = relay_run(&trusted, &prompt, false);
     assert_eq!(captured, expected);
-    assert_eq!(cold.cached_prompt_tokens, 0);
-    let (restored, hit) = run(trusted.as_ref(), &prompt, 2, &[]);
-    assert_eq!(restored, expected);
-    assert_eq!(hit.cached_prompt_tokens, 4096);
+    assert_eq!(live, 0);
+    let (live, hit_quanta, restored) = relay_run(&trusted, &prompt, false);
+    assert_eq!(restored.token_ids, expected.token_ids);
+    assert_eq!(live, width);
+    assert_eq!(restored.cached_prompt_tokens, width);
+    assert_eq!(cold_quanta, hit_quanta + 1);
+    if width == 259 {
+        assert_eq!(
+            cold_quanta, 3,
+            "the prompt crosses the next page and indexer block after restore"
+        );
+    }
 
     let mut different_suffix = prompt.clone();
-    different_suffix[4096] = 846;
-    let (suffix_expected, cold) = run(&ordinary, &different_suffix, 2, &[]);
-    assert_eq!(cold.cached_prompt_tokens, 0);
-    let (suffix_restored, hit) = run(trusted.as_ref(), &different_suffix, 2, &[]);
-    assert_eq!(suffix_restored, suffix_expected);
-    assert_eq!(hit.cached_prompt_tokens, 4096);
+    different_suffix[width] = if prompt[width] == 846 { 3710 } else { 846 };
+    let (live, _, suffix_expected) = relay_run(&ordinary, &different_suffix, false);
+    assert_eq!(live, 0);
+    assert_eq!(suffix_expected.cached_prompt_tokens, 0);
+    let (live, _, suffix_restored) = relay_run(&trusted, &different_suffix, false);
+    assert_eq!(suffix_restored.token_ids, suffix_expected.token_ids);
+    assert_eq!(live, width);
+    assert_eq!(suffix_restored.cached_prompt_tokens, width);
 
-    let (isolated, miss) = run(&other, &prompt, 2, &[]);
+    // The odd-tail path cancels during an unscored suffix chunk after the confirmed restore.
+    let cancelled = usize::from(width == 259);
+    if cancelled != 0 {
+        let (live, _, result) = relay_run(&trusted, &different_suffix, true);
+        assert!(result.token_ids.is_empty());
+        assert_eq!(live, width);
+        assert_eq!(result.cached_prompt_tokens, width);
+    }
+
+    let (live, _, isolated) = relay_run(&other, &prompt, false);
     assert_eq!(isolated, expected);
-    assert_eq!(miss.cached_prompt_tokens, 0);
-    let (replaced, miss) = run(trusted.as_ref(), &prompt, 2, &[]);
+    assert_eq!(live, 0);
+    let (live, _, replaced) = relay_run(&trusted, &prompt, false);
     assert_eq!(replaced, expected);
-    assert_eq!(miss.cached_prompt_tokens, 0);
+    assert_eq!(live, 0);
 
-    let report = trusted.report().prefix_cache.expect("sharing publishes its counters");
-    assert_eq!(report.lookups, 5);
-    assert_eq!(report.hits, 2);
-    assert_eq!(report.restored_tokens, 8192);
+    let report = trusted
+        .engine
+        .report()
+        .prefix_cache
+        .expect("sharing publishes its counters");
+    assert_eq!(report.lookups, (5 + cancelled) as u64);
+    assert_eq!(report.hits, (2 + cancelled) as u64);
+    assert_eq!(report.restored_tokens, (width * (2 + cancelled)) as u64);
     assert_eq!(report.captures, 3);
     assert_eq!(report.evictions, 2);
     assert_eq!(report.nodes, 1);

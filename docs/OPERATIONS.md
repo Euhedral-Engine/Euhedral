@@ -258,10 +258,10 @@ Only greedy, unconstrained requests speculate ([MTP_SPECULATIVE.md](speculation/
 | `euhedral_prefix_restored_tokens_total` | counter | Prompt tokens restored instead of prefilled |
 | `euhedral_prefix_restores_total`, `euhedral_prefix_restore_seconds_total` | counter | Restores and the time they took |
 | `euhedral_prefix_captures_total`, `euhedral_prefix_capture_seconds_total` | counter | Checkpoints stored and the time they took |
-| `euhedral_prefix_skipped_total`, `euhedral_prefix_failed_total` | counter | Checkpoints not stored for lack of room, and those whose copies failed |
+| `euhedral_prefix_skipped_total`, `euhedral_prefix_failed_total` | counter | Skipped checkpoint opportunities and failed copies |
 | `euhedral_prefix_evictions_total` | counter | Checkpoints evicted |
 | `euhedral_prefix_nodes` | gauge | Checkpoints held |
-| `euhedral_prefix_used_bytes`, `euhedral_prefix_capacity_bytes` | gauge | Pinned arena bytes in use, and its size |
+| `euhedral_prefix_used_bytes`, `euhedral_prefix_capacity_bytes` | gauge | Checkpoint storage in use and its capacity |
 
 Absent when the cache is off ([PREFIX_CACHE.md](PREFIX_CACHE.md)).
 
