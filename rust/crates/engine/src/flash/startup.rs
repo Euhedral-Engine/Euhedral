@@ -1314,28 +1314,21 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
                 let resident = host.resident_bytes.saturating_sub(plan.host.resident() + route_host);
                 let limit = stated_wide.unwrap_or(MAX_INDEXED_PREFILL_CHUNK_TOKENS);
                 let checkpoint = CheckpointRoom::for_auto(&core.settings, &plan, budget, stated_chunk);
-                let kv_format = plan.kv_format;
-                plan.grow_prefill_with(&dimensions, limit, route_device, |rows, device| {
-                    let (pinned, total) = host_workspace(config, rows, context)?;
-                    if stated_wide.is_some_and(|stated| stated != rows) || pinned > pinnable || total > resident {
-                        return None;
-                    }
-                    if let Some(room) = &checkpoint {
-                        room.fit(
-                            config,
-                            context,
-                            kv_format,
-                            rows,
-                            device,
-                            LocationBytes {
-                                device: route_device,
-                                host: route_host + ring_bytes + total.max(base_host),
-                            },
-                        )?;
-                    }
-                    Some(total)
-                })
-                .unwrap_or(0)
+                grow_native_prefill(
+                    &mut plan,
+                    config,
+                    &dimensions,
+                    limit,
+                    route_device,
+                    checkpoint,
+                    |rows| {
+                        let (pinned, total) = host_workspace(config, rows, context)?;
+                        if stated_wide.is_some_and(|stated| stated != rows) || pinned > pinnable || total > resident {
+                            return None;
+                        }
+                        Some((total, route_host + ring_bytes + total.max(base_host)))
+                    },
+                )
             } else {
                 0
             };
@@ -1360,17 +1353,15 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             };
             let (geometry, mut charged) = checkpoint_geometry(core, config, &plan, budget, extra)?;
             if let Some(bank) = &mut static_plan {
-                let available = budget
-                    .resident_bytes
-                    .saturating_sub(plan.host.resident() + charged.host);
                 let runtime = plan
                     .device
                     .runtime_reserve
                     .saturating_sub(core.settings.memory.gpu_reserve.bytes());
-                let layers = Layers::admit(
-                    &config.text.layer_types,
+                let layers = replay_after_checkpoint(
+                    config,
                     runtime,
-                    available,
+                    budget.resident_bytes.saturating_sub(plan.host.resident()),
+                    charged.host,
                     core.library.exact_numerics(),
                     core.settings.kernels.graphs.captures_per_view,
                 );
@@ -1474,6 +1465,54 @@ impl CheckpointRoom {
         .ok()?;
         Some(())
     }
+}
+
+fn replay_after_checkpoint(
+    config: &FlashConfig,
+    runtime: u64,
+    resident_room: u64,
+    charged_host: u64,
+    exact: bool,
+    captures_per_view: u32,
+) -> Layers {
+    Layers::admit(
+        &config.text.layer_types,
+        runtime,
+        resident_room.saturating_sub(charged_host),
+        exact,
+        captures_per_view,
+    )
+}
+
+fn grow_native_prefill(
+    plan: &mut FlashPlan,
+    config: &FlashConfig,
+    dimensions: &FlashModelConfig,
+    limit: u64,
+    route_device: u64,
+    checkpoint: Option<CheckpointRoom>,
+    host_charge: impl Fn(u64) -> Option<(u64, u64)>,
+) -> u64 {
+    let context = plan.max_context_tokens;
+    let kv_format = plan.kv_format;
+    plan.grow_prefill_with(dimensions, limit, route_device, |rows, device| {
+        let (workspace, host) = host_charge(rows)?;
+        if let Some(room) = &checkpoint {
+            room.fit(
+                config,
+                context,
+                kv_format,
+                rows,
+                device,
+                LocationBytes {
+                    device: route_device,
+                    host,
+                },
+            )?;
+        }
+        Some(workspace)
+    })
+    .unwrap_or(0)
 }
 
 fn grow_compact_prefill(
