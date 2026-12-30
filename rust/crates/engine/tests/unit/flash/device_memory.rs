@@ -1,4 +1,5 @@
 use euhedral_inference_edrl::tiny_flash::{TinyFlash, tiny_config};
+use euhedral_inference_model::flash::buffers::ALIGNMENT;
 use euhedral_inference_model::flash_config::FlashModelConfig;
 use euhedral_inference_model::residency::{
     budget::HostBudget,
@@ -102,7 +103,7 @@ fn the_plan_admits_the_entire_blueprint_workspace_and_verifier_checkpoint() {
         let actual_rows = blueprint.capacity_rows();
         let regions = FlashRegions::over(device, actual_rows, blueprint.streams(), blueprint.scratch()).unwrap();
         let extent = regions.expansion.get() - device.get() + blueprint.scratch().expansion;
-        let region_bytes = extent.next_multiple_of(euhedral_inference_model::flash::buffers::ALIGNMENT);
+        let region_bytes = extent.next_multiple_of(ALIGNMENT);
         assert_eq!(region_bytes, blueprint.region_bytes());
         let carrier = carrier_config(config.text.vocab_size as usize);
         let workspace = Workspace::allocation_bytes(
@@ -122,12 +123,53 @@ fn the_plan_admits_the_entire_blueprint_workspace_and_verifier_checkpoint() {
             8,
         ];
         let required: u64 = extents.iter().sum();
-        assert!(check_allocation("state and workspaces", &extents, required).is_ok());
-        assert!(check_allocation("state and workspaces", &extents, required - 1).is_err());
-    }
+        let verifier = Checkpoint::bytes(&spec, config.gdn.num_value_heads) + 16;
+        let independently_sized_kv = 2 * 128 * 256 * 272 + 16 * 255;
+        let mut exact = plan.device;
+        exact.workspace = required;
+        exact.gdn_state = 0;
+        exact.indexer = 0;
+        exact.kv = independently_sized_kv;
+        let admit = |budget, verifier| {
+            admit_sequence(
+                config,
+                &spec,
+                &blueprint,
+                workspace,
+                budget,
+                KvFormat::Fp8,
+                Some(verifier),
+            )
+        };
+        let admitted = admit(&exact, verifier).unwrap();
+        assert_eq!(admitted.region_bytes, region_bytes);
+        assert_eq!(admitted.attention_layers, 1);
+        assert_eq!(admitted.kv_width, 256);
 
-    let verifier = [Checkpoint::bytes(&spec, config.gdn.num_value_heads), 16];
-    let required: u64 = verifier.iter().sum();
-    assert!(check_allocation("verification state and prefix restore", &verifier, required).is_ok());
-    assert!(check_allocation("verification state and prefix restore", &verifier, required - 1).is_err());
+        let mut short_workspace = exact;
+        short_workspace.workspace -= 1;
+        assert!(
+            admit(&short_workspace, verifier)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("state and workspaces")
+        );
+        let mut short_kv = exact;
+        short_kv.kv -= 1;
+        assert!(
+            admit(&short_kv, verifier)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("KV pages and tables")
+        );
+        assert!(
+            admit(&exact, verifier - 1)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("verification state and prefix restore")
+        );
+    }
 }

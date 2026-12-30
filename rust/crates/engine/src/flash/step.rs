@@ -547,3 +547,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../../tests/unit/flash/step_verifier.rs"]
 mod verifier_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/compact_buckets.rs"]
+mod compact_buckets_tests;

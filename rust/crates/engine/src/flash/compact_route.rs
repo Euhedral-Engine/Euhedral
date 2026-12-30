@@ -107,109 +107,15 @@ impl Bank {
         wave: Wave,
         first: bool,
     ) -> Result<(), CudaError> {
-        let mma = r.tiles.offset(16 * u64::from(wave.mma.0)).get();
-        let scalar = r.tiles.offset(16 * u64::from(wave.scalar.0)).get();
-        let resolved = self.control(RESOLVED_OFFSET);
-        let bind = KernelArguments::new()
-            .int64(self.control(0))
-            .int64(self.control(TABLE_LENGTHS))
-            .int64(self.control(PROOF_OFFSET))
-            .int64(self.body.addr())
-            .int64(self.pool_bytes[0])
-            .int64(self.pool_bytes[0])
-            .int64(self.body.addr() + self.pool_bytes[0])
-            .int64(self.pool_bytes[1])
-            .int64(self.scales())
-            .int64(SCALE_BYTES)
-            .int64(wave.keys)
-            .int32(wave.count)
-            .int64(mma)
-            .int32(wave.mma.1)
-            .int64(scalar)
-            .int32(wave.scalar.1)
-            .int32(r.pair_count)
-            .int32(u32::from(first))
-            .int64(resolved)
-            .int64(self.views())
-            .int64(self.status())
-            .int64(r.terminal.get())
-            .int32(r.layer);
-        self.launch(kernels, Qwen4Kernel::CompactPrefillBind, [1, 1, 1], 32, bind)?;
-        let unpack = prefill_restore_arguments(resolved, wave.count, self.status());
-        for blocks in [128, 64] {
-            self.launch(
-                kernels,
-                Qwen4Kernel::CompactPrefillRestore,
-                [blocks, wave.count, 1],
-                128,
-                unpack,
-            )?;
-        }
-        let seal = KernelArguments::new().int64(self.status()).int64(r.terminal.get());
-        self.launch(kernels, Qwen4Kernel::CompactPrefillFinish, [1, 1, 1], 1, seal)?;
-        let ranges = [(mma, wave.mma.1, 32, 1), (scalar, wave.scalar.1, 4, 8)];
-        for (index, (tiles, count, width, depth)) in ranges.into_iter().enumerate() {
-            if count == 0 {
-                continue;
-            }
-            let gate = KernelArguments::new()
-                .int64(r.packed.get())
-                .int64(r.scratch.get())
-                .int64(self.views())
-                .int64(tiles)
-                .int64(r.output.get())
-                .int64(r.pairs.get())
-                .int32(r.rows)
-                .int32(r.gate)
-                .int64(self.status());
-            self.launch(
-                kernels,
-                [
-                    Qwen4Kernel::CompactPrefillGateMma,
-                    Qwen4Kernel::CompactPrefillGateScalar,
-                ][index],
-                [512 / width, count, depth],
-                128,
-                gate,
-            )?;
-        }
-        for (tiles, count, _, _) in ranges {
-            if count == 0 {
-                continue;
-            }
-            let pack = KernelArguments::new()
-                .int64(r.scratch.get())
-                .int64(tiles)
-                .int32(r.down)
-                .int64(self.status());
-            self.launch(kernels, Qwen4Kernel::BankPackDown, [16, count, 1], 128, pack)?;
-        }
-        for (index, (tiles, count, width, depth)) in ranges.into_iter().enumerate() {
-            if count == 0 {
-                continue;
-            }
-            let down = KernelArguments::new()
-                .int64(r.packed.get())
-                .int64(r.scratch.get())
-                .int64(self.views())
-                .int64(tiles)
-                .int64(r.output.get())
-                .int64(r.pairs.get())
-                .int32(r.rows)
-                .int32(r.down)
-                .int64(self.status());
-            self.launch(
-                kernels,
-                [
-                    Qwen4Kernel::CompactPrefillDownMma,
-                    Qwen4Kernel::CompactPrefillDownScalar,
-                ][index],
-                [2048 / width, count, depth],
-                128,
-                down,
-            )?;
-        }
-        Ok(())
+        let storage = WaveStorage {
+            body: self.body.addr(),
+            pool_bytes: self.pool_bytes,
+            control: self.control.addr(),
+            scales: self.scales(),
+        };
+        storage.submit(r, wave, first, |kernel, grid, block, args| {
+            self.launch(kernels, kernel, grid, block, args)
+        })
     }
 
     pub(super) fn guard_output(&self, kernels: &mut dyn KernelOps, r: PrefillRoute) -> Result<(), CudaError> {
@@ -299,12 +205,122 @@ impl ExpertSource for RefuseFetch {
     }
 }
 
-fn prefill_restore_arguments(resolved: u64, count: u32, status: u64) -> KernelArguments {
-    KernelArguments::new()
-        .int64(resolved)
-        .int32(count)
-        .int64(status)
-        .int64(status + 4)
+struct WaveStorage {
+    body: u64,
+    pool_bytes: [u64; 2],
+    control: u64,
+    scales: u64,
+}
+
+impl WaveStorage {
+    fn submit(
+        &self,
+        r: PrefillRoute,
+        wave: Wave,
+        first: bool,
+        mut submit: impl FnMut(Qwen4Kernel, [u32; 3], u32, KernelArguments) -> Result<(), CudaError>,
+    ) -> Result<(), CudaError> {
+        let mma = r.tiles.offset(16 * u64::from(wave.mma.0)).get();
+        let scalar = r.tiles.offset(16 * u64::from(wave.scalar.0)).get();
+        let resolved = self.control + RESOLVED_OFFSET;
+        let status = self.control + STATUS_OFFSET;
+        let bind = KernelArguments::new()
+            .int64(self.control)
+            .int64(self.control + TABLE_LENGTHS)
+            .int64(self.control + PROOF_OFFSET)
+            .int64(self.body)
+            .int64(self.pool_bytes[0])
+            .int64(self.pool_bytes[0])
+            .int64(self.body + self.pool_bytes[0])
+            .int64(self.pool_bytes[1])
+            .int64(self.scales)
+            .int64(SCALE_BYTES)
+            .int64(wave.keys)
+            .int32(wave.count)
+            .int64(mma)
+            .int32(wave.mma.1)
+            .int64(scalar)
+            .int32(wave.scalar.1)
+            .int32(r.pair_count)
+            .int32(u32::from(first))
+            .int64(resolved)
+            .int64(self.control + VIEW_OFFSET)
+            .int64(status)
+            .int64(r.terminal.get())
+            .int32(r.layer);
+        submit(Qwen4Kernel::CompactPrefillBind, [1, 1, 1], 32, bind)?;
+        let unpack = KernelArguments::new()
+            .int64(resolved)
+            .int32(wave.count)
+            .int64(status)
+            .int64(status + 4);
+        for blocks in [128, 64] {
+            submit(Qwen4Kernel::CompactPrefillRestore, [blocks, wave.count, 1], 128, unpack)?;
+        }
+        let seal = KernelArguments::new().int64(status).int64(r.terminal.get());
+        submit(Qwen4Kernel::CompactPrefillFinish, [1, 1, 1], 1, seal)?;
+        let ranges = [(mma, wave.mma.1, 32, 1), (scalar, wave.scalar.1, 4, 8)];
+        for (index, (tiles, count, width, depth)) in ranges.into_iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let gate = KernelArguments::new()
+                .int64(r.packed.get())
+                .int64(r.scratch.get())
+                .int64(self.control + VIEW_OFFSET)
+                .int64(tiles)
+                .int64(r.output.get())
+                .int64(r.pairs.get())
+                .int32(r.rows)
+                .int32(r.gate)
+                .int64(status);
+            submit(
+                [
+                    Qwen4Kernel::CompactPrefillGateMma,
+                    Qwen4Kernel::CompactPrefillGateScalar,
+                ][index],
+                [512 / width, count, depth],
+                128,
+                gate,
+            )?;
+        }
+        for (tiles, count, _, _) in ranges {
+            if count == 0 {
+                continue;
+            }
+            let pack = KernelArguments::new()
+                .int64(r.scratch.get())
+                .int64(tiles)
+                .int32(r.down)
+                .int64(status);
+            submit(Qwen4Kernel::BankPackDown, [16, count, 1], 128, pack)?;
+        }
+        for (index, (tiles, count, width, depth)) in ranges.into_iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let down = KernelArguments::new()
+                .int64(r.packed.get())
+                .int64(r.scratch.get())
+                .int64(self.control + VIEW_OFFSET)
+                .int64(tiles)
+                .int64(r.output.get())
+                .int64(r.pairs.get())
+                .int32(r.rows)
+                .int32(r.down)
+                .int64(status);
+            submit(
+                [
+                    Qwen4Kernel::CompactPrefillDownMma,
+                    Qwen4Kernel::CompactPrefillDownScalar,
+                ][index],
+                [2048 / width, count, depth],
+                128,
+                down,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

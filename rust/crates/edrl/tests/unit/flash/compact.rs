@@ -128,3 +128,111 @@ fn unrepresentable_body_and_extent_fields_are_refused() {
             .contains("record 0 has an invalid scale plane length")
     );
 }
+
+#[test]
+fn public_encoding_round_trips_interleaved_short_and_long_expert_records() {
+    use crate::flash::header::{ARCHITECTURE_QWEN4_MOE, FlashHeader};
+    use crate::flash::tables::encode_flash_tables;
+    use crate::tiny_flash::{TOKENIZER, TinyFlash, tiny_config};
+    use crate::{FlashLayerType, Qwen4MoeStorage, TokenizerSection};
+
+    let mut config = tiny_config();
+    config.text.hidden_size = 2048;
+    config.text.num_layers = BANKS as u32;
+    config.text.layer_types = (0..BANKS)
+        .map(|layer| {
+            if layer % 4 == 3 {
+                FlashLayerType::SparseAttention
+            } else {
+                FlashLayerType::GatedDeltaNet
+            }
+        })
+        .collect();
+    config.attention.full_attention_interval = 4;
+    config.moe.num_experts = EXPERTS as u32;
+    config.moe.experts_per_token = 8;
+    config.moe.intermediate_size = 512;
+    config.mtp.layer_types = vec![FlashLayerType::SparseAttention];
+    config.qwen4_moe = Some(Qwen4MoeStorage {
+        source_revision: "0123456789abcdef0123456789abcdef01234567".into(),
+        draft_bf16: true,
+        activation_scale_bits: vec![[1.0f32.to_bits(); 2]; BANKS],
+        ple_scale_bits: 1.0f32.to_bits(),
+    });
+
+    // Only the real format's header, metadata, table and tokenizer are needed for index admission.
+    let mut fixture = TinyFlash::new(config);
+    let mut offset = fixture.banks[0].records()[0].offset.next_multiple_of(ALIGNMENT);
+    for bank in &mut fixture.banks {
+        let records = bank
+            .records()
+            .iter()
+            .map(|record| {
+                let result = ExpertRecord {
+                    offset,
+                    bytes: NATIVE_BYTES,
+                    crc32: record.crc32,
+                };
+                offset += NATIVE_BYTES;
+                result
+            })
+            .collect();
+        *bank = ExpertBank::new(
+            bank.name(),
+            bank.group(),
+            bank.layer(),
+            bank.projections().to_vec(),
+            records,
+        )
+        .unwrap();
+    }
+    fixture.content_end = offset;
+    let metadata = fixture.metadata.encode().unwrap();
+    let tables = encode_flash_tables(&fixture.tensors, &fixture.banks).unwrap();
+    let mut header = FlashHeader::new(
+        metadata.len() as u64,
+        tables.len() as u64,
+        fixture.data_offset,
+        fixture.content_end,
+    )
+    .unwrap()
+    .encode();
+    header[8..12].copy_from_slice(&ARCHITECTURE_QWEN4_MOE.to_be_bytes());
+    let artifact = FlashArtifact::parse(
+        FlashHeader::parse(&header).unwrap(),
+        &metadata,
+        &tables,
+        Some(TokenizerSection::from_texts(&TOKENIZER).unwrap()),
+    )
+    .unwrap();
+
+    let lengths: Vec<_> = (0..RECORDS)
+        .map(|key| {
+            if key & 1 == 0 {
+                [68_000, 34_000]
+            } else {
+                [90_000, 36_000]
+            }
+        })
+        .collect();
+    let (mut bytes, encoded) = CompactExpertIndex::encode(&artifact, &lengths).unwrap();
+    let pools = STRIDES.map(|stride| stride * (RECORDS as u64 / 2));
+    let total = CompactExpertIndex::INDEX_BYTES as u64 + pools.iter().sum::<u64>();
+    let reparsed = CompactExpertIndex::parse(&bytes, total, &artifact).unwrap();
+    assert_eq!(reparsed.records(), encoded.records());
+    assert_eq!(reparsed.pool_bytes(), pools);
+    for (key, record) in reparsed.records().iter().enumerate() {
+        let pool = key & 1;
+        let local = (key / 2) as u64 * STRIDES[pool];
+        assert_eq!(record.offset, local + if pool == 1 { pools[0] } else { 0 });
+        assert_eq!([record.gate_up_scale_bytes, record.down_scale_bytes], lengths[key]);
+    }
+
+    write_u64(&mut bytes, HEADER_BYTES + DIRECTORY_BYTES, pools[0] - ALIGNMENT);
+    assert!(
+        CompactExpertIndex::parse(&bytes, total, &artifact)
+            .unwrap_err()
+            .to_string()
+            .contains("record 1 has a gap, overlap")
+    );
+}

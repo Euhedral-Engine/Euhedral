@@ -26,7 +26,9 @@ use euhedral_data_structures::queues::{Multi, Producer};
 use euhedral_gpu::Gpu;
 use euhedral_graph::{LaneId, Marker, QuantumOutcome};
 use euhedral_inference_cuda::{DeviceBuffer, PooledPinned, SubmitMode};
+use euhedral_inference_edrl::FlashConfig;
 use euhedral_inference_runtime::Handoff;
+use euhedral_inference_settings::KvFormat;
 
 use super::FlashError;
 use super::assembly::{Blueprint, Ingredients, StaticStages, ngram_ids, sequence_spec};
@@ -53,8 +55,9 @@ use crate::stages::{Outcome, conclude};
 use euhedral_inference_model::config::ModelConfig;
 use euhedral_inference_model::flash::buffers::FlashRegions;
 use euhedral_inference_model::flash::seq_state::LayerSizes;
-use euhedral_inference_model::flash::seq_state::{SequenceLayout, SequenceState};
+use euhedral_inference_model::flash::seq_state::{SequenceLayout, SequenceSpec, SequenceState};
 use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
+use euhedral_inference_model::residency::flash::DeviceBytes;
 use euhedral_inference_model::residency::layout::flash_kv_device_bytes;
 use euhedral_inference_model::state::kv::{KvCache, KvRetained};
 use euhedral_inference_model::workspace::Workspace;
@@ -416,6 +419,52 @@ fn check_allocation(what: &str, extents: &[u64], available: u64) -> Result<(), F
     Ok(())
 }
 
+struct SequencePlacement {
+    region_bytes: u64,
+    attention_layers: usize,
+    kv_width: u64,
+}
+
+fn admit_sequence(
+    config: &FlashConfig,
+    spec: &SequenceSpec,
+    blueprint: &Blueprint,
+    workspace: u64,
+    plan: &DeviceBytes,
+    kv_format: KvFormat,
+    verifier_bytes: Option<u64>,
+) -> Result<SequencePlacement, FlashError> {
+    let region_bytes = blueprint.region_bytes();
+    let logits = u64::from(config.text.vocab_size) * 2;
+    let selection = size_of::<u64>() as u64;
+    let attention_layers = spec
+        .layers
+        .iter()
+        .filter(|layer| matches!(layer, LayerSizes::Attention))
+        .count();
+    let kv_width = u64::from(config.attention.num_kv_heads) * u64::from(config.attention.head_dim);
+    let kv = flash_kv_device_bytes(attention_layers as u64, kv_width, u64::from(spec.max_tokens), kv_format)
+        .ok_or_else(|| FlashError::refused(OP, "the complete KV cache extent overflows"))?;
+    check_allocation("KV pages and tables", &[kv], plan.kv)?;
+    check_allocation(
+        "state and workspaces",
+        &[spec.bytes(), region_bytes, workspace, logits, selection],
+        plan.workspace + plan.gdn_state + plan.indexer,
+    )?;
+    if let Some(bytes) = verifier_bytes {
+        check_allocation(
+            "verification state and prefix restore",
+            &[Checkpoint::bytes(spec, config.gdn.num_value_heads), 2 * selection],
+            bytes,
+        )?;
+    }
+    Ok(SequencePlacement {
+        region_bytes,
+        attention_layers,
+        kv_width,
+    })
+}
+
 impl DeviceStepper {
     /// Allocates the sequence's device memory over `model` and builds the graphs of every bucket. The retirement of each
     /// quantum is posted to `address`. Returns the stepper and the limits its owner admits requests by.
@@ -487,40 +536,20 @@ impl DeviceStepper {
             rows: u64::from(max_rows),
             logits_rows: 1,
         };
-        let region_bytes = blueprint.region_bytes();
         let workspace = Workspace::allocation_bytes(&carrier, workspace_rows, &[], 1);
-        let logits_bytes = u64::from(config.text.vocab_size) * 2;
-        let selection_bytes = size_of::<u64>() as u64;
-        let attention_layers = spec
-            .layers
-            .iter()
-            .filter(|layer| matches!(layer, LayerSizes::Attention))
-            .count();
-        let kv_width = u64::from(config.attention.num_kv_heads) * u64::from(config.attention.head_dim);
-        let kv = flash_kv_device_bytes(
-            attention_layers as u64,
+        let SequencePlacement {
+            region_bytes,
+            attention_layers,
             kv_width,
-            u64::from(max_tokens),
+        } = admit_sequence(
+            config,
+            &spec,
+            &blueprint,
+            workspace,
+            &model.plan.device,
             model.plan.kv_format,
-        )
-        .ok_or_else(|| FlashError::refused(OP, "the complete KV cache extent overflows"))?;
-        let plan = &model.plan.device;
-        check_allocation("KV pages and tables", &[kv], plan.kv)?;
-        check_allocation(
-            "state and workspaces",
-            &[spec.bytes(), region_bytes, workspace, logits_bytes, selection_bytes],
-            plan.workspace + plan.gdn_state + plan.indexer,
+            verification.as_ref().map(|seat| seat.bytes),
         )?;
-        if let Some(verification) = &verification {
-            check_allocation(
-                "verification state and prefix restore",
-                &[
-                    Checkpoint::bytes(&spec, config.gdn.num_value_heads),
-                    2 * selection_bytes,
-                ],
-                verification.bytes,
-            )?;
-        }
         let state_buffer = DeviceBuffer::alloc(library, spec.bytes() as usize).map_err(refuse("the state"))?;
         let layout = SequenceLayout::over(&spec, state_buffer.ptr())?;
         let regions_buffer = DeviceBuffer::alloc(library, region_bytes as usize).map_err(refuse("the regions"))?;

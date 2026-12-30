@@ -1156,7 +1156,7 @@ fn compact_plan(
 
 fn publish_compact(mut boot: Boot, planned: Planned) {
     let (Some(compact), Some(reservation), Some(ring)) =
-        (boot.compact.take(), boot.reservation.take(), boot.compact_ring.take())
+        (boot.compact.take(), boot.reservation.take(), boot.compact_ring)
     else {
         return boot.fail(EngineError::Runtime(
             "the compact startup has no admitted owner".to_owned(),
@@ -1431,6 +1431,16 @@ struct Memory {
     claims: Vec<Claim>,
 }
 
+fn fixed_upload_ring(
+    compact: Option<Ring>,
+    parallelism: u32,
+    pool_bytes: u64,
+    host_pinned_bytes: u64,
+    lanes: usize,
+) -> Ring {
+    compact.unwrap_or_else(|| Ring::sized(parallelism, pool_bytes, host_pinned_bytes, lanes))
+}
+
 /// Step 4: allocates, each after its claim: a claim larger than the plan's fails here, naming its consumer.
 fn allocate(boot: Boot, planned: Planned) {
     boot.stage(
@@ -1438,15 +1448,19 @@ fn allocate(boot: Boot, planned: Planned) {
         |boot, planned| {
             let core = Arc::clone(&boot.core);
             let compact = boot.compact_bank.is_some();
-            let reservation = boot.reservation()?;
-            let Planned { plan, layout, .. } = planned;
-            let ring = Ring::sized(
+            let ring = fixed_upload_ring(
+                boot.compact_ring.take(),
                 core.settings.host.task_parallelism,
                 core.pool_bytes,
                 core.host_pinned_bytes.unwrap_or(u64::MAX),
                 core.transfer_lanes(),
             );
+            let reservation = boot.reservation()?;
+            let Planned { plan, layout, .. } = planned;
             let mut claims = vec![reservation.claim(Consumer::Weights, layout.device_bytes())?];
+            if compact {
+                claims.push(reservation.claim(Consumer::HostWeights, ring.pinned_bytes())?);
+            }
             let arena = DeviceBuffer::alloc(&core.library, sized(layout.device_bytes(), "the weight arena")?)?;
             let host = match layout.host_bytes() {
                 0 => None,
@@ -2006,3 +2020,7 @@ fn ngram_tables(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/flash/startup_open.rs"]
+mod startup_open_tests;
