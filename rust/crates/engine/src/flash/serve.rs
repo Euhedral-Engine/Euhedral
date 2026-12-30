@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_inference_cuda::{CudaLibrary, PinnedPool};
 use euhedral_inference_edrl::ModelFamily;
+#[cfg(feature = "test-oracles")]
+use euhedral_inference_runtime::Handoff;
 
 use super::engine::FlashEngine;
 use super::prefix_geometry::Counters;
@@ -121,6 +123,24 @@ impl FlashRuntime {
     /// Bounded checkpoint state and counters, present when trusted Flash sharing is enabled.
     pub fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
         self.prefix_lifetime.as_ref().map(|counters| counters.snapshot())
+    }
+
+    /// Refuses the next ordinary preparation after it has reserved its cache rows, for a device proof.
+    #[cfg(feature = "test-oracles")]
+    #[doc(hidden)]
+    pub fn test_refuse_next_preparation(&self) -> Option<Arc<Handoff<bool>>> {
+        self.engine.refuse_next_preparation()
+    }
+
+    /// The captured source and restored destination tail slots, after confirmed retirement.
+    #[cfg(feature = "test-oracles")]
+    #[doc(hidden)]
+    pub fn test_checkpoint_tail_slots(&self) -> Option<(u32, u32)> {
+        let observed = self.prefix_lifetime.as_ref()?;
+        Some((
+            observed.captured_tail.load(Ordering::Acquire).checked_sub(1)?,
+            observed.restored_tail.load(Ordering::Acquire).checked_sub(1)?,
+        ))
     }
 
     /// The served artifact family.

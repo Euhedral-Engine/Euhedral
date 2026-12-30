@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use euhedral_data_structures::queues::MpscQueue;
+#[cfg(feature = "test-oracles")]
+use euhedral_inference_runtime::Handoff;
 
 use super::FlashError;
 use super::device::{DeviceStepper, OwnerAddress};
@@ -81,6 +83,14 @@ impl FlashEngine {
             mailbox,
             _address: address,
         })
+    }
+    #[cfg(feature = "test-oracles")]
+    pub(super) fn refuse_next_preparation(&self) -> Option<Arc<Handoff<bool>>> {
+        self.mailbox
+            .try_with(FlashOwner::refuse_next_preparation)
+            .ok()
+            .flatten()
+            .flatten()
     }
 }
 

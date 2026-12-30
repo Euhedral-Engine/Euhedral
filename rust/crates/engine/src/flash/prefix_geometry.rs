@@ -1,4 +1,6 @@
 use std::mem::size_of;
+#[cfg(feature = "test-oracles")]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -6,7 +8,7 @@ use euhedral_inference_cuda::launch::qsa_ops::BLOCK_TOKENS;
 use euhedral_inference_cuda::{CudaLibrary, DeviceBuffer, DevicePtr, KernelOps};
 use euhedral_inference_model::flash::buffers::ALIGNMENT;
 use euhedral_inference_model::flash::qsa_state::{QsaBuffers, TAIL_SLOTS};
-use euhedral_inference_model::flash::seq_state::{LayerSizes, LayerState, SequenceSpec, SequenceState};
+use euhedral_inference_model::flash::seq_state::{LayerSizes, LayerState, SequenceLayout, SequenceSpec, SequenceState};
 use euhedral_inference_model::residency::accounting::PlanReservation;
 use euhedral_inference_model::residency::consumers::Consumer;
 use euhedral_inference_model::residency::layout::{PAGE_TOKENS, head_row_bytes};
@@ -122,14 +124,33 @@ impl Geometry {
         restore: bool,
         lane: &mut dyn KernelOps,
     ) -> Result<(), String> {
+        self.transfer(
+            |span| {
+                span.address(state.layout(), tail_slot, state.kv_plane_bytes(), |layer, page| {
+                    state.resident_kv_page(layer, page)
+                })
+            },
+            packed,
+            restore,
+            |destination, source, bytes| {
+                lane.copy_device_to_device(destination, source, bytes)
+                    .map_err(|error| error.to_string())
+            },
+        )
+    }
+
+    fn transfer(
+        &self,
+        mut address: impl FnMut(&Span) -> Option<DevicePtr>,
+        packed: DevicePtr,
+        restore: bool,
+        mut copy: impl FnMut(DevicePtr, DevicePtr, u64) -> Result<(), String>,
+    ) -> Result<(), String> {
         for span in &self.spans {
-            let live = span
-                .address(state, tail_slot)
-                .ok_or_else(|| format!("missing Flash checkpoint region {:?}", span.region))?;
+            let live = address(span).ok_or_else(|| format!("missing Flash checkpoint region {:?}", span.region))?;
             let packed = packed.offset(span.offset);
             let (destination, source) = if restore { (live, packed) } else { (packed, live) };
-            lane.copy_device_to_device(destination, source, span.bytes)
-                .map_err(|error| error.to_string())?;
+            copy(destination, source, span.bytes)?;
         }
         Ok(())
     }
@@ -154,8 +175,13 @@ impl Geometry {
 }
 
 impl Span {
-    fn address(&self, state: &SequenceState, tail_slot: u32) -> Option<DevicePtr> {
-        let layout = state.layout();
+    fn address(
+        &self,
+        layout: &SequenceLayout,
+        tail_slot: u32,
+        plane_bytes: u64,
+        page_of: impl Fn(usize, usize) -> Option<DevicePtr>,
+    ) -> Option<DevicePtr> {
         let address = match self.region {
             Region::Ple => layout.ple_history(),
             Region::GdnHistory(layer) => {
@@ -184,8 +210,8 @@ impl Span {
                     .tails
                     .offset(u64::from(tail_slot) * QsaBuffers::TAIL_BYTES)
             }
-            Region::Key(layer, page) => state.resident_kv_page(layer, page)?,
-            Region::Value(layer, page) => state.resident_kv_page(layer, page)?.offset(state.kv_plane_bytes()),
+            Region::Key(layer, page) => page_of(layer, page)?,
+            Region::Value(layer, page) => page_of(layer, page)?.offset(plane_bytes),
         };
         (!address.is_null()).then_some(address)
     }
@@ -305,6 +331,10 @@ pub(super) struct Counters {
     pub(super) restored_tokens: AtomicU64,
     pub(super) capture_nanos: AtomicU64,
     pub(super) restore_nanos: AtomicU64,
+    #[cfg(feature = "test-oracles")]
+    pub(super) captured_tail: AtomicU32,
+    #[cfg(feature = "test-oracles")]
+    pub(super) restored_tail: AtomicU32,
 }
 
 impl Counters {

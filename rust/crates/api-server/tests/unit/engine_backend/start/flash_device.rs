@@ -129,7 +129,7 @@ impl TextListener for RelayWitness {
     }
 }
 
-fn relay_run(backend: &EngineBackend, prompt: &[u32], cancel_after_prefill: bool) -> (usize, usize, GenerationResult) {
+fn relay_result(backend: &EngineBackend, prompt: &[u32], cancel_after_prefill: bool) -> RelayReceipt {
     let generation = backend
         .open_generation(GenerationConfig::greedy(0), OutputSpec::text())
         .unwrap();
@@ -149,7 +149,11 @@ fn relay_run(backend: &EngineBackend, prompt: &[u32], cancel_after_prefill: bool
         2,
         Box::new(witness),
     );
-    let (live, quanta, result) = done.wait(GENERATION).expect("the relay never finished");
+    done.wait(GENERATION).expect("the relay never finished")
+}
+
+fn relay_run(backend: &EngineBackend, prompt: &[u32], cancel_after_prefill: bool) -> (usize, usize, GenerationResult) {
+    let (live, quanta, result) = relay_result(backend, prompt, cancel_after_prefill);
     (live, quanta, result.expect("the relay produced a result"))
 }
 
@@ -158,13 +162,16 @@ fn relay_run(backend: &EngineBackend, prompt: &[u32], cancel_after_prefill: bool
 fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
     use euhedral_inference_settings::{KvFormat, SpeculationMode};
 
-    let Some(library) = test_support::require_property("euhedral.cuda.library") else {
-        return;
-    };
-    let Some(artifact) = test_support::require_property("euhedral.qwen4.artifact") else {
-        return;
-    };
     let intent = test_support::test_setting("euhedral.qwen4.prefix.proof-width");
+    let library = test_support::require_property("euhedral.cuda.library");
+    let artifact = test_support::require_property("euhedral.qwen4.artifact");
+    let (Some(library), Some(artifact)) = (library, artifact) else {
+        assert!(
+            intent.is_none(),
+            "a requested Flash prefix proof requires the CUDA library and Qwen4 artifact"
+        );
+        return;
+    };
     let (width, setting, prompt_rows) = match intent.as_deref() {
         None | Some("4096") => (4096, Auto::Value(4096), 4098),
         Some("259") => (259, Auto::Value(259), 522),
@@ -221,6 +228,17 @@ fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
     let (live, _, captured) = relay_run(&trusted, &prompt, false);
     assert_eq!(captured, expected);
     assert_eq!(live, 0);
+
+    // Fail after the ordinary owner lane has reserved real KV rows, and wait for its marked preparation to retire.
+    let retired = runtime
+        .test_refuse_next_preparation()
+        .expect("an idle Flash owner accepts the preparation probe");
+    let (live, quanta, failed) = relay_result(&ordinary, &prompt, false);
+    assert_eq!(live, 0);
+    assert_eq!(quanta, 0);
+    assert!(matches!(failed, Err(BackendError::Failed(reason)) if reason.contains("refused after reserving")));
+    assert_eq!(retired.wait(GENERATION), Ok(true));
+
     let (live, hit_quanta, restored) = relay_run(&trusted, &prompt, false);
     assert_eq!(restored.token_ids, expected.token_ids);
     assert_eq!(live, width);
@@ -231,6 +249,11 @@ fn the_qwen4_server_restores_only_its_confirmed_prompt_checkpoint() {
             cold_quanta, 3,
             "the prompt crosses the next page and indexer block after restore"
         );
+        let tails = runtime
+            .test_checkpoint_tail_slots()
+            .expect("confirmed device tail addresses");
+        assert_eq!(tails, (1, 1));
+        println!("confirmed raw QSA slots: capture {}, restore {}", tails.0, tails.1);
     }
 
     let mut different_suffix = prompt.clone();

@@ -631,6 +631,16 @@ impl<S: Stepper> FlashOwner<S> {
     }
 }
 
+#[cfg(feature = "test-oracles")]
+impl FlashOwner<super::device::DeviceStepper> {
+    pub(super) fn refuse_next_preparation(&mut self) -> Option<Arc<Handoff<bool>>> {
+        if !self.idle() {
+            return None;
+        }
+        self.stepper.refuse_next_preparation()
+    }
+}
+
 /// Selects from the retired quantum's host row, then commits the token to the constraint.
 fn select_on_host<S: Stepper>(stepper: &S, run: &mut Run) -> Result<u32, String> {
     let bytes = stepper

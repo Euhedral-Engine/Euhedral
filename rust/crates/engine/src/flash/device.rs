@@ -384,6 +384,8 @@ struct PromptCopy {
     began: Instant,
     scope: Arc<()>,
     retained: Unsettled<KvRetained>,
+    #[cfg(feature = "test-oracles")]
+    tail_slot: u32,
 }
 
 /// One sequence's device memory, graphs and quantum builder.
@@ -409,6 +411,8 @@ pub struct DeviceStepper {
     verifier: Option<Verifier>,
     prompt_copies: Option<PromptCopies>,
     needs_reset: bool,
+    #[cfg(feature = "test-oracles")]
+    refuse_preparation: Option<Arc<Handoff<bool>>>,
     failed_preparation: Option<Unsettled<PreparedHold>>,
     failed_repair: Option<Unsettled<InFlight>>,
     // Freed after the graphs and the state that address them.
@@ -680,6 +684,8 @@ impl DeviceStepper {
             verifier,
             prompt_copies,
             needs_reset: false,
+            #[cfg(feature = "test-oracles")]
+            refuse_preparation: None,
             failed_preparation: None,
             failed_repair: None,
             _logits: logits,
@@ -712,6 +718,16 @@ impl DeviceStepper {
         offer.accepted_as_current(&accepted);
         self.needs_reset = false;
         Ok(accepted)
+    }
+
+    #[cfg(feature = "test-oracles")]
+    pub(super) fn refuse_next_preparation(&mut self) -> Option<Arc<Handoff<bool>>> {
+        if self.refuse_preparation.is_some() {
+            return None;
+        }
+        let retired = Handoff::new();
+        self.refuse_preparation = Some(Arc::clone(&retired));
+        Some(retired)
     }
 
     /// Builds the quantum of `step` for the request `cancel` ends, and starts it. The owner lane's one submission
@@ -771,6 +787,8 @@ impl DeviceStepper {
         let (workspace, config) = (&self.workspace, &self.config);
         let verifies = verification.is_some();
         let (selection, readback) = (&self.selection, &self.readback);
+        #[cfg(feature = "test-oracles")]
+        let refused = self.refuse_preparation.take();
         let mut prepared = None;
         let mut entered = false;
         let submit = core.lane_table().submit_ops(core.owner_lane(), false, |lane| {
@@ -793,6 +811,10 @@ impl DeviceStepper {
                 let placement = state
                     .begin_chunk(rows, lane, &core.pool, &mut retained)
                     .map_err(|error| error.to_string())?;
+                #[cfg(feature = "test-oracles")]
+                if refused.is_some() {
+                    return Err("the preparation proof refused after reserving the cache rows".into());
+                }
                 let mode = SubmitMode {
                     pdl: false,
                     row_exact: false,
@@ -852,6 +874,10 @@ impl DeviceStepper {
         let (result, marker) = match submit {
             Ok(submitted) => submitted,
             Err(error) => {
+                #[cfg(feature = "test-oracles")]
+                if let Some(refused) = refused {
+                    refused.send(false);
+                }
                 self.failed_preparation = Unsettled::after_submit_error(
                     entered,
                     || self.fence_after_owner_error(),
@@ -865,6 +891,21 @@ impl DeviceStepper {
                 return Err(format!("preparing the quantum: {error}"));
             }
         };
+        #[cfg(feature = "test-oracles")]
+        if let Some(refused) = refused {
+            let tasks = Arc::clone(&core.tasks);
+            let check = Arc::clone(&tasks);
+            tasks.after(
+                marker,
+                transition(
+                    Kind::FlashPrefixRepair,
+                    0,
+                    (),
+                    move |()| check.confirmed(marker),
+                    move |(), confirmed| refused.send(confirmed == Some(true)),
+                ),
+            );
+        }
         let mut quantum = match (result, prepared) {
             (Ok(()), Some(quantum)) => quantum,
             (result, prepared) => {
@@ -1433,6 +1474,8 @@ impl Stepper for DeviceStepper {
         let began = Instant::now();
         let mut retained = KvRetained::default();
         let mut entered = false;
+        #[cfg(feature = "test-oracles")]
+        let mut tail_slot = 0;
         let submitted = catch_unwind(AssertUnwindSafe(|| {
             core.lane_table().submit_ops(core.owner_lane(), false, |lane| {
                 entered = true;
@@ -1448,6 +1491,10 @@ impl Stepper for DeviceStepper {
                     } else {
                         state.committed_tail_slot()
                     };
+                    #[cfg(feature = "test-oracles")]
+                    {
+                        tail_slot = slot_index;
+                    }
                     slot.queue(state, slot_index, restore, lane)
                 })();
                 Ok::<_, Infallible>(result)
@@ -1482,6 +1529,8 @@ impl Stepper for DeviceStepper {
             began,
             scope: Arc::clone(scope),
             retained: Unsettled::new(Some(marker), retained),
+            #[cfg(feature = "test-oracles")]
+            tail_slot,
         });
         let address = Arc::clone(&copies.address);
         let inbox = copies.inbox.clone();
@@ -1538,6 +1587,8 @@ impl Stepper for DeviceStepper {
         if copy.restore {
             let rows = self.state.commit(&slot.context).map_err(|error| error.to_string())?;
             self.needs_reset = false;
+            #[cfg(feature = "test-oracles")]
+            slot.counters.restored_tail.store(copy.tail_slot + 1, Ordering::Release);
             slot.counters.hits.fetch_add(1, Ordering::Relaxed);
             slot.counters.restore_nanos.fetch_add(elapsed, Ordering::Relaxed);
             slot.counters
@@ -1546,6 +1597,8 @@ impl Stepper for DeviceStepper {
             Ok(rows)
         } else {
             slot.key.publish(&copy.scope);
+            #[cfg(feature = "test-oracles")]
+            slot.counters.captured_tail.store(copy.tail_slot + 1, Ordering::Release);
             slot.counters.live.store(true, Ordering::Relaxed);
             slot.counters.captures.fetch_add(1, Ordering::Relaxed);
             slot.counters.capture_nanos.fetch_add(elapsed, Ordering::Relaxed);
