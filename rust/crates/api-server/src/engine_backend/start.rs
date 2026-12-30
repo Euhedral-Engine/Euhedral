@@ -452,6 +452,11 @@ pub fn begin_start_with_images(
             "the INT8 output head requires the supported Qwen4 artifact".into(),
         ));
     }
+    if settings.qwen4_compact_expert_bank.is_some() && family != ModelFamily::Qwen4MoeV3 {
+        return Err(StartError::Setup(
+            "the compact expert companion requires the supported Qwen4 artifact".into(),
+        ));
+    }
     let section =
         read_artifact_section(&settings.model.artifact).map_err(|error| StartError::Tokenizer(error.to_string()))?;
     let tokenizer = tokenizer_for_family(family, &section)?;

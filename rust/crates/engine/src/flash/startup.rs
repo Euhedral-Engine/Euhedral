@@ -26,13 +26,15 @@ use euhedral_core::frames::FrameBox;
 use euhedral_inference_cuda::launch::flash_kernels::Qwen4Kernel;
 use euhedral_inference_cuda::{DeviceBuffer, DevicePtr, HostWeightsArena, PinnedBuffer, PinnedPool, PooledPinned};
 use euhedral_inference_edrl::{
-    DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig, FlashHeader, ModelFamily, ReadPlan,
-    TokenizerFooter, TokenizerSection, content_end, shard_name,
+    ArtifactGuard, DETECT_BYTES, FLASH_HEADER_BYTES, FOOTER_BYTES, FlashArtifact, FlashConfig, FlashHeader,
+    ModelFamily, ReadPlan, TokenizerFooter, TokenizerSection, content_end, shard_name,
 };
 use euhedral_inference_settings::{KvFormat, Qwen4ExpertRouting, Settings};
 use euhedral_io::{AsyncIo, OpenSpec, OwnedFile};
 use euhedral_memory::{Claim, SlotArena, TierPool};
 
+use super::compact_boot::{self, Bound, DEVICE_AUX_BYTES, PINNED_DIRECTORY_BYTES};
+use super::compact_route::{Bank as CompactBank, MAX_PREFILL_ROWS};
 use super::engine::CloseRefusal;
 use super::load::{FixedLayout, FixedWeights, Home, PadJob, layer_prefix, pad_launches, padding};
 use super::moe::routing::DescriptorLayout;
@@ -44,7 +46,7 @@ use super::static_bank::{StaticBankPlan, StaticChoice, UPLOAD_BYTES};
 use super::step::{Buckets, MAX_INDEXED_PREFILL_CHUNK_TOKENS, indexed_prefill_kernels, indexed_prefill_shape};
 use super::{FlashError, head_sidecar};
 use crate::error::EngineError;
-use crate::frames::{Kind, transition};
+use crate::frames::{Kind, Task, transition};
 use crate::residency::expert_cache::{
     CacheConfig, CacheError, CopyLane, DeviceSlots, ExpertCache, Frames, RuntimeLanes,
 };
@@ -63,7 +65,7 @@ use euhedral_inference_model::residency::budget::DiskReadPiece;
 use euhedral_inference_model::residency::budget::{BudgetSource, HostBudget};
 use euhedral_inference_model::residency::consumers::Consumer;
 use euhedral_inference_model::residency::flash::{
-    ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash_with_head,
+    ExpertStoreMode, FlashMode, FlashPlan, FlashPlanInputs, NgramMode, plan_flash_with_compact, plan_flash_with_head,
 };
 use euhedral_inference_model::workspace_layout::input_record_bytes;
 use euhedral_inference_runtime::{Handoff, raw_file};
@@ -107,7 +109,7 @@ impl PaddedDown {
 /// declaration order: the cache, whose slots and staging the others back, goes first.
 struct Held {
     static_bank: Option<PublishedBank>,
-    compact_bank: Option<Arc<super::compact_route::Bank>>,
+    compact_bank: Option<Arc<CompactBank>>,
     cache: Option<Arc<ExpertCache>>,
     expert_memory: Option<DeviceBuffer>,
     pad: Option<DeviceBuffer>,
@@ -151,7 +153,7 @@ impl FlashModel {
         self.held.static_bank.as_ref().map(PublishedBank::view)
     }
 
-    pub(super) fn compact_bank(&self) -> Option<Arc<super::compact_route::Bank>> {
+    pub(super) fn compact_bank(&self) -> Option<Arc<CompactBank>> {
         self.held.compact_bank.clone()
     }
 
@@ -471,8 +473,9 @@ struct Boot {
     reservation: Option<PlanReservation>,
     head_sidecar: Option<head_sidecar::HeadSidecar>,
     head_file: Option<OwnedFile>,
-    compact: Option<super::compact_boot::Bound>,
-    compact_bank: Option<Arc<super::compact_route::Bank>>,
+    compact: Option<Bound>,
+    compact_ring: Option<Ring>,
+    compact_bank: Option<Arc<CompactBank>>,
     ple_lookahead: Option<Arc<super::ple::prepared::Allowance>>,
 }
 
@@ -537,6 +540,7 @@ fn begin(core: Arc<Core>, ready: FlashReady, kv_format: KvFormat, head_sidecar: 
         head_sidecar,
         head_file: None,
         compact: None,
+        compact_ring: None,
         compact_bank: None,
         ple_lookahead: None,
     };
@@ -642,36 +646,58 @@ fn open(boot: Boot) {
     let core = Arc::clone(&boot.core);
     let path = core.settings.model.artifact.clone();
     let named = path.clone();
-    let then = Box::new(move |opened: io::Result<OwnedFile>| -> FrameBox {
-        transition(
-            Kind::Startup,
-            0,
-            (boot, path, Some(opened)),
-            |(boot, path, opened)| {
-                opened.take().map(|opened| {
-                    let (file, length) = startup::size_opened(&boot.core.guards, path, opened)?;
-                    let probe = ReadPlan::probe_flash(length).map_err(|error| EngineError::artifact(path, error))?;
-                    let ranges = probe
-                        .reads()
-                        .iter()
-                        .zip(["header", "footer"])
-                        .map(|(planned, what)| (planned.range.clone(), what))
-                        .collect();
-                    Ok((file, length, ranges))
-                })
-            },
-            move |(boot, path, _), opened| match opened.flatten() {
-                Some(Ok((file, length, ranges))) => index(boot, path, file, length, ranges),
-                Some(Err(error)) => boot.fail(error),
-                None => boot.fail(EngineError::Runtime(format!(
-                    "opening {} did not finish",
-                    path.display()
-                ))),
+    let then = Box::new(move |opened| {
+        continue_open(
+            boot,
+            path,
+            opened,
+            |boot| &boot.core.guards,
+            |boot, path, result| match result {
+                Ok((file, length, ranges)) => index(boot, path, file, length, ranges),
+                Err(error) => boot.fail(error),
             },
         )
         .into_box()
     });
     let _ = core.io.open_path(&named, OpenSpec::default(), then);
+}
+
+type Probed = (Arc<OwnedFile>, u64, Vec<(Range<u64>, &'static str)>);
+
+fn continue_open<T: Send + 'static>(
+    state: T,
+    path: PathBuf,
+    opened: io::Result<OwnedFile>,
+    guards: impl Fn(&T) -> &[ArtifactGuard] + Send + 'static,
+    next: impl FnOnce(T, PathBuf, Result<Probed, EngineError>) + Send + 'static,
+) -> Task {
+    transition(
+        Kind::Startup,
+        0,
+        (state, path, Some(opened)),
+        move |(state, path, opened)| {
+            opened.take().map(|opened| {
+                let (file, length) = startup::size_opened(guards(state), path, opened)?;
+                let probe = ReadPlan::probe_flash(length).map_err(|error| EngineError::artifact(path, error))?;
+                let ranges = probe
+                    .reads()
+                    .iter()
+                    .zip(["header", "footer"])
+                    .map(|(planned, what)| (planned.range.clone(), what))
+                    .collect();
+                Ok((file, length, ranges))
+            })
+        },
+        move |(state, path, _), opened| {
+            let result = opened.flatten().unwrap_or_else(|| {
+                Err(EngineError::Runtime(format!(
+                    "opening {} did not finish",
+                    path.display()
+                )))
+            });
+            next(state, path, result);
+        },
+    )
 }
 
 /// Starts the index reads for the admitted Flash artifact.
@@ -708,6 +734,11 @@ fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Ve
             if boot.head_sidecar.is_some() && family != ModelFamily::Qwen4MoeV3 {
                 return Err(EngineError::Runtime(
                     "the INT8 output head requires the supported Qwen4 artifact".into(),
+                ));
+            }
+            if boot.core.settings.qwen4_compact_expert_bank.is_some() && family != ModelFamily::Qwen4MoeV3 {
+                return Err(EngineError::Runtime(
+                    "the compact expert companion requires the supported Qwen4 artifact".into(),
                 ));
             }
             let header_bytes: [u8; FLASH_HEADER_BYTES] = header_bytes
@@ -752,7 +783,7 @@ fn locate(boot: Boot, path: PathBuf, file: Arc<OwnedFile>, length: u64, read: Ve
                         };
                         if let Some(path) = boot.core.settings.qwen4_compact_expert_bank.clone() {
                             let core = Arc::clone(&boot.core);
-                            super::compact_boot::open(
+                            compact_boot::open(
                                 &core,
                                 path,
                                 Arc::clone(&opened.artifact),
@@ -875,27 +906,48 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             }
             let stated_chunk = core.settings.batching.prefill_chunk_tokens.into_value().map(u64::from);
             let base_chunk = stated_chunk.map(|rows| rows.min(LARGEST_PREFILL_CHUNK_TOKENS));
-            let mut plan = plan_flash_with_head(
+            let inputs = FlashPlanInputs {
+                kv_format: boot.kv_format,
+                device_free,
+                host: core.host_budget,
+                max_context_tokens: core.settings.context.max_tokens as usize,
+                mode: FlashMode::TEXT,
+            };
+            let int8 = boot.head_sidecar.is_some();
+            let native = plan_flash_with_head(
                 &dimensions,
                 tables.tensors(),
                 tables.banks(),
                 &core.settings.memory,
-                FlashPlanInputs {
-                    kv_format: boot.kv_format,
-                    device_free,
-                    host: core.host_budget,
-                    max_context_tokens: core.settings.context.max_tokens as usize,
-                    mode: FlashMode::TEXT,
-                },
+                inputs,
                 base_chunk,
-                boot.head_sidecar.is_some(),
-            )?;
-            let compact =
-                plan.expert_cache.slot_count as u64 != plan.expert_cache.total_experts && boot.compact.is_some();
-            if !compact {
+                int8,
+            );
+            let native_complete = native.as_ref().is_ok_and(|plan| {
+                plan.expert_cache.slot_count as u64 == plan.expert_cache.total_experts
+                    && refuse_unserved(plan, &core.host_budget).is_ok()
+            });
+            let mut plan = if let Some(bound) = boot.compact.as_ref().filter(|_| !native_complete) {
+                let auxiliary = DEVICE_AUX_BYTES;
+                let mut plan = plan_flash_with_compact(
+                    &dimensions,
+                    tables.tensors(),
+                    tables.banks(),
+                    &core.settings.memory,
+                    inputs,
+                    LARGEST_PREFILL_CHUNK_TOKENS,
+                    int8,
+                    bound.body_bytes() + auxiliary,
+                )?;
+                plan.device.expert_cache -= auxiliary;
+                plan.device.slack += auxiliary;
+                plan
+            } else {
                 boot.compact = None;
-            }
-            refuse_unserved(&plan, &core.host_budget)?;
+                let plan = native?;
+                refuse_unserved(&plan, &core.host_budget)?;
+                plan
+            };
             let layout =
                 FixedLayout::with_head(&plan, tables.tensors(), boot.head_sidecar.is_some()).map_err(flash_failed)?;
             if boot.head_sidecar.is_some() && !core.qwen4_kernel_resolved(Qwen4Kernel::HeadInt8) {
@@ -907,22 +959,21 @@ fn plan(boot: Boot, opened: Opened, device_free: u64) {
             let streaming = &core.settings.memory.weight_streaming;
             let piece =
                 DiskReadPiece::from_setting(core.settings.memory.disk_read_piece).map_err(EngineError::Runtime)?;
-            if let Some(bound) = &boot.compact {
-                let host = compact_plan(
-                    core,
-                    opened.artifact.config(),
-                    &dimensions,
-                    &mut plan,
-                    stated_chunk,
-                    bound,
-                )?;
-                let reservation = core
-                    .account
-                    .admit_flash_with(&plan, super::compact_boot::DEVICE_AUX_BYTES, host)?;
+            check_ngram(opened.artifact.config(), |name| layout.home(name))?;
+            if boot.compact.is_some() {
+                let (host, ring) = compact_plan(core, opened.artifact.config(), &dimensions, &mut plan, stated_chunk)?;
+                boot.compact_ring = Some(ring);
+                let reservation = core.account.admit_flash_with(&plan, DEVICE_AUX_BYTES, host)?;
+                let admitted = reservation.admitted();
+                log::info!(
+                    "compact bank admitted: {} bytes on the device, {} bytes of host memory, {} prefill rows",
+                    admitted.device,
+                    admitted.host,
+                    plan.prefill_chunk_tokens,
+                );
                 return Ok((dimensions, plan, layout, experts, piece, reservation, None));
             }
             check_cache(&plan, &experts, streaming.read_split, streaming.concurrent_reads)?;
-            check_ngram(opened.artifact.config(), |name| layout.home(name))?;
             let routing = StaticBankPlan::choose(
                 streaming.qwen4_expert_routing,
                 core.static_route_supported(),
@@ -1032,11 +1083,10 @@ fn compact_plan(
     dimensions: &FlashModelConfig,
     plan: &mut FlashPlan,
     stated: Option<u64>,
-    bound: &super::compact_boot::Bound,
-) -> Result<u64, EngineError> {
+) -> Result<(u64, Ring), EngineError> {
     let refuse = |reason: &str| EngineError::Runtime(format!("the compact expert companion {reason}"));
-    let max = u64::from(super::compact_route::MAX_PREFILL_ROWS);
-    if stated.is_some_and(|width| width > max)
+    let max = u64::from(MAX_PREFILL_ROWS);
+    if stated.is_some_and(|width| !(LARGEST_PREFILL_CHUNK_TOKENS..=max).contains(&width))
         || plan.kv_format != KvFormat::Fp8
         || core.library.exact_numerics()
         || !indexed_prefill_shape(config)
@@ -1049,25 +1099,8 @@ fn compact_plan(
             "requires FP8 KV, ordinary numerics and the supported compact CUDA kernels and width",
         ));
     }
-    let bytes = bound.body_bytes();
-    let auxiliary = super::compact_boot::DEVICE_AUX_BYTES;
-    let base = plan.device.planned() - plan.device.expert_cache;
-    plan.device.slack = plan
-        .device
-        .free
-        .checked_sub(base)
-        .and_then(|left| left.checked_sub(bytes))
-        .ok_or_else(|| refuse("does not fit the device placement"))?;
-    if plan.device.slack < auxiliary {
-        return Err(refuse("does not fit with the compact workspace"));
-    }
-    plan.device.expert_cache = bytes;
-    plan.expert_cache.slot_count = 0;
-    plan.expert_staging.slots = 0;
-    plan.expert_staging.slot_bytes = 0;
-    plan.host.expert_staging_pinned = 0;
-    plan.host.expert_file = 0;
-    let pinned_directory = super::compact_boot::PINNED_DIRECTORY_BYTES;
+    let auxiliary = DEVICE_AUX_BYTES;
+    let pinned_directory = PINNED_DIRECTORY_BYTES;
     let pinned = core
         .host_budget
         .pinnable_bytes
@@ -1078,6 +1111,25 @@ fn compact_plan(
         .resident_bytes
         .checked_sub(plan.host.resident() + pinned_directory)
         .ok_or_else(|| refuse("does not fit the host placement"))?;
+    let (base_pinned, base_host) = prefill_host_workspace(config, LARGEST_PREFILL_CHUNK_TOKENS)
+        .ok_or_else(|| refuse("has an invalid host workspace extent"))?;
+    let ring_budget = pinned
+        .checked_sub(base_pinned)
+        .zip(resident.checked_sub(base_host))
+        .map(|(pinned, resident)| pinned.min(resident))
+        .ok_or_else(|| refuse("does not fit the base host workspace"))?;
+    let ring = Ring::sized(
+        core.settings.host.task_parallelism,
+        core.pool_bytes,
+        ring_budget.min(core.host_pinned_bytes.unwrap_or(u64::MAX)),
+        core.transfer_lanes(),
+    );
+    let ring_bytes = ring.pinned_bytes();
+    if ring_bytes > ring_budget || ring_bytes > core.pool_bytes {
+        return Err(refuse("does not fit the pinned upload ring"));
+    }
+    let pinned = pinned - ring_bytes;
+    let resident = resident - ring_bytes;
     let host_charge = |rows| {
         let (pin, total) = prefill_host_workspace(config, rows)?;
         (pin <= pinned && total <= resident).then_some(total)
@@ -1086,26 +1138,33 @@ fn compact_plan(
     if stated.is_some_and(|width| width != plan.prefill_chunk_tokens) {
         return Err(refuse("does not admit the stated prefill width"));
     }
+    let rows = u32::try_from(plan.prefill_chunk_tokens).map_err(|_| refuse("has an invalid prefill width"))?;
+    Buckets::for_graph(
+        rows,
+        config,
+        true,
+        Nvfp4Device::new(&core.library).supports_native(),
+        core.library.exact_numerics(),
+        |kernel| core.qwen4_kernel_resolved(kernel),
+    )
+    .and_then(Buckets::compact_prompts)
+    .map_err(|error| refuse(&format!("cannot serve a {rows}-row prefill: {error}")))?;
     let host =
         host_charge(plan.prefill_chunk_tokens).ok_or_else(|| refuse("does not fit the prefill host workspace"))?;
-    Ok(host + pinned_directory)
+    Ok((host + pinned_directory + ring_bytes, ring))
 }
 
 fn publish_compact(mut boot: Boot, planned: Planned) {
-    let (Some(compact), Some(reservation)) = (boot.compact.take(), boot.reservation.take()) else {
+    let (Some(compact), Some(reservation), Some(ring)) =
+        (boot.compact.take(), boot.reservation.take(), boot.compact_ring.take())
+    else {
         return boot.fail(EngineError::Runtime(
             "the compact startup has no admitted owner".to_owned(),
         ));
     };
     let core = Arc::clone(&boot.core);
-    let ring = Ring::sized(
-        core.settings.host.task_parallelism,
-        core.pool_bytes,
-        core.host_pinned_bytes.unwrap_or(u64::MAX),
-        core.transfer_lanes(),
-    );
     let ready = boot.ready.clone();
-    super::compact_boot::publish(
+    compact_boot::publish(
         core,
         compact,
         reservation,

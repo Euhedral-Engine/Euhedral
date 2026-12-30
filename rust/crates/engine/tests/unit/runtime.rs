@@ -523,3 +523,19 @@ fn flash_build_requests_only_flash_source_modules() {
 
 #[path = "runtime/failed_startup_release.rs"]
 mod failed_startup_release;
+
+#[test]
+fn the_dense_public_entry_refuses_a_qwen4_companion_before_loading_cuda() {
+    let mut settings = Settings::with_model(Default::default());
+    settings.qwen4_compact_expert_bank = Some("unused-companion.bank".into());
+    let (owner, startup) = EngineRuntime::start(&settings, Path::new("unused-native-library"));
+    let Err(error) = startup.wait(HANG).expect("dense startup never reported its refusal") else {
+        panic!("a dense runtime accepted the Qwen4-only companion");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("compact expert companion requires the Qwen4 Flash engine")
+    );
+    drop(owner);
+}

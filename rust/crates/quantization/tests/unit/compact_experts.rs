@@ -63,3 +63,18 @@ fn an_existing_destination_is_refused_before_the_source_is_decoded() {
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(&destination).unwrap(), b"already here");
 }
+
+#[test]
+fn a_destination_created_during_conversion_survives_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("claimed-late.bank");
+    let mut pending = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+    let partial = pending.path().to_owned();
+    pending.write_all(b"completed companion").unwrap();
+
+    std::fs::write(&destination, b"created during conversion").unwrap();
+    let failure = publish(pending, &destination).unwrap_err();
+    assert_eq!(failure.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&destination).unwrap(), b"created during conversion");
+    assert!(!partial.exists());
+}

@@ -21,6 +21,7 @@ pub use crate::launch::table::Table;
 /// The arguments of one launch: each a 64-bit word and the byte size (4 or 8) the kernel declares for it. The words
 /// are the catalog's [`Arguments`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use = "kernel arguments must be bound to the launch"]
 pub struct KernelArguments(Arguments);
 
 impl KernelArguments {

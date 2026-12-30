@@ -300,6 +300,8 @@ pub enum LoadError {
 pub enum ModuleSet {
     /// The complete catalog, subject to device architecture support.
     Complete,
+    /// The dense engine skips compact Qwen4 expert modules.
+    Dense,
     /// The Flash engine skips Trellis, grouped Q3/Q4/Q5, and drafter modules.
     Flash,
     /// Flash with the architecture-specific compact expert modules.
@@ -745,7 +747,8 @@ fn module_gate(module: Module, modules: ModuleSet, architecture_target: bool) ->
     {
         return Some(Unavailable::ExcludedModule);
     }
-    if matches!(modules, ModuleSet::Flash) && matches!(module, Module::Qwen4CompactPrefill | Module::Qwen4CompactDecode)
+    if matches!(modules, ModuleSet::Dense | ModuleSet::Flash)
+        && matches!(module, Module::Qwen4CompactPrefill | Module::Qwen4CompactDecode)
     {
         return Some(Unavailable::ExcludedModule);
     }

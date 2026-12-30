@@ -822,3 +822,34 @@ fn bf16_draft_experts_stay_deferred_with_the_same_target_expert_geometry_in_text
         assert_eq!(storage_of(&loaded, name), Some(StorageClass::Deferred));
     }
 }
+
+#[test]
+fn the_compact_placement_only_uses_host_memory_for_fixed_weights() {
+    let tensors = immovable();
+    let settings = memory(0);
+    let mut bounds = inputs(8 * GIB, 4096);
+    let compact_bytes = 150 * MIB;
+    bounds.host = HostBudget::stated(10 * MIB);
+    assert!(plan_flash(&config(), &tensors, &banks(), &settings, bounds).is_err());
+    for host in [10 * MIB, 64 * GIB] {
+        bounds.host = HostBudget::stated(host);
+        let plan = plan_flash_with_compact(
+            &config(),
+            &tensors,
+            &banks(),
+            &settings,
+            bounds,
+            4096,
+            false,
+            compact_bytes,
+        )
+        .unwrap();
+        assert_eq!(plan.device.expert_cache, compact_bytes);
+        assert_eq!(plan.expert_cache.slot_count, 0);
+        assert_eq!(plan.expert_store, ExpertStoreMode::FileBacked);
+        assert_eq!(plan.expert_staging.bytes(), 0);
+        assert_eq!(plan.host.expert_ram, 0);
+        assert_eq!(plan.host.expert_file, 0);
+        assert_eq!(plan.ngram, NgramMode::MappedFile);
+    }
+}

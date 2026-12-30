@@ -6,21 +6,25 @@
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Arc;
 
-use euhedral_inference_cuda::DevicePtr;
+use euhedral_inference_cuda::{CudaError, DevicePtr, KernelOps};
+
+use super::block::BlockPlan;
+use super::compact_waves;
 use smallvec::smallvec;
 
 use super::ops::{self, ExpertGeometry, ExpertItems, ROUTER_MAX_EXPERTS, ROUTER_MAX_TOP_K};
 use super::routing::DescriptorLayout;
 use super::source::ExpertSource;
 use crate::flash::FlashError;
+use crate::flash::compact_route::{Bank, DecodeRoute, MAX_PREFILL_ROWS, PrefillRoute};
 use crate::flash::load::FixedLinear;
 use crate::flash::ops::{Bf16Rows, linear_bf16_for_rows};
-use crate::flash::static_bank::BankView;
+use crate::flash::static_bank::{BankView, UPLOAD_BYTES};
 use crate::flash::step::{MAX_INDEXED_PREFILL_CHUNK_TOKENS, MIDDLE_BUCKET};
 use euhedral_inference_cuda::shapes::Launch;
 use euhedral_inference_model::flash::buffers::Weight;
 use euhedral_inference_model::flash::buffers::{Carver, FlashRegions, ScratchSizes};
-use euhedral_inference_model::flash::sequence::{Op, OpList};
+use euhedral_inference_model::flash::sequence::{Op, OpList, queue_all};
 use euhedral_inference_model::formats::flash_nvfp4::Nvfp4Device;
 
 /// The rows from which the shared expert's down projection reads the activations padded to a multiple of 256 values:
@@ -787,7 +791,7 @@ impl MoeLayer {
     pub(super) fn bank_ops(
         &self,
         bank: BankView,
-        plan: &super::block::BlockPlan,
+        plan: &BlockPlan,
         rows: u32,
         fused_weight_combine: bool,
     ) -> Result<OpList<'static>, FlashError> {
@@ -945,20 +949,20 @@ impl MoeLayer {
     pub(super) fn compact_prefill_ops(
         &self,
         native: BankView,
-        compact: &crate::flash::compact_route::Bank,
-        plan: &super::block::BlockPlan,
+        compact: &Bank,
+        plan: &BlockPlan,
         rows: u32,
-        kernels: &mut dyn euhedral_inference_cuda::KernelOps,
+        kernels: &mut dyn KernelOps,
     ) -> Result<(), FlashError> {
         if rows == 0
-            || rows > crate::flash::compact_route::MAX_PREFILL_ROWS
+            || rows > MAX_PREFILL_ROWS
             || rows != plan.rows()
             || rows > self.shape.layout.max_rows()
             || !self.device.supports_native()
         {
             return Err(FlashError::refused(LAYER, "compact prefill scope changed"));
         }
-        let waves = super::compact_waves::plan(rows, plan.active(), plan.pairs(), |i| {
+        let waves = compact_waves::plan(rows, plan.active(), plan.pairs(), |i| {
             let key = plan.expert(i)?;
             let (first, rows) = plan.expert_pairs(i)?;
             Some((key, first, rows))
@@ -970,15 +974,13 @@ impl MoeLayer {
         let scratch = &self.scratch;
         let layout = self.shape.layout;
         let [gate, down] = calibrated.scale_bits;
-        let route = crate::flash::compact_route::PrefillRoute {
+        let route = PrefillRoute {
             tiles: scratch.descriptor.offset(layout.items_offset() as u64),
             pairs: scratch.descriptor.offset(layout.pairs_offset() as u64),
             packed: scratch.gathered,
             scratch: scratch.calibrated,
             output: scratch.experts,
-            terminal: native
-                .table
-                .offset(crate::flash::static_bank::UPLOAD_BYTES as u64 + 4 * u64::from(self.index())),
+            terminal: native.table.offset(UPLOAD_BYTES as u64 + 4 * u64::from(self.index())),
             layer: self.index(),
             rows,
             pair_count: plan.pairs(),
@@ -986,19 +988,19 @@ impl MoeLayer {
             down,
         };
         let finish = self.indexed_finish_ops(rows, plan.pairs())?;
-        let refuse = |error: euhedral_inference_cuda::CudaError| FlashError::refused(LAYER, error.to_string());
+        let refuse = |error: CudaError| FlashError::refused(LAYER, error.to_string());
         for (index, wave) in waves.as_slice().iter().copied().enumerate() {
             compact.wave(kernels, route, wave, index == 0).map_err(refuse)?;
         }
         compact.guard_output(kernels, route).map_err(refuse)?;
-        euhedral_inference_model::flash::sequence::queue_all(&finish, kernels).map_err(refuse)?;
+        queue_all(&finish, kernels).map_err(refuse)?;
         Ok(())
     }
     pub(super) fn compact_static_ops(
         &self,
         route: BankView,
-        compact: &crate::flash::compact_route::Bank,
-        kernels: &mut dyn euhedral_inference_cuda::KernelOps,
+        compact: &Bank,
+        kernels: &mut dyn KernelOps,
     ) -> Result<(), FlashError> {
         let ordinary = self.static_ops(route)?;
         let [_, gather, pack_gate, _, pack_down, _, weight] = ordinary.as_slice() else {
@@ -1009,15 +1011,13 @@ impl MoeLayer {
         };
         let (ids, weights) = self.router_outputs();
         let scratch = &self.scratch;
-        let terminal = route
-            .table
-            .offset(crate::flash::static_bank::UPLOAD_BYTES as u64 + 4 * u64::from(self.index()));
+        let terminal = route.table.offset(UPLOAD_BYTES as u64 + 4 * u64::from(self.index()));
         let [gate, down] = calibrated.scale_bits;
-        let refused = |error: euhedral_inference_cuda::CudaError| FlashError::refused(LAYER, error.to_string());
+        let refused = |error: CudaError| FlashError::refused(LAYER, error.to_string());
         compact
             .prepare(
                 kernels,
-                crate::flash::compact_route::DecodeRoute {
+                DecodeRoute {
                     layer: self.index(),
                     ids,
                     weights,

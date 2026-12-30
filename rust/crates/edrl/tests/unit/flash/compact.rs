@@ -105,3 +105,26 @@ fn a_companion_cannot_overlap_two_experts_or_extend_beyond_the_file() {
     let error = CompactExpertIndex::parse_banks(&index, file_bytes - 1, source_bytes, &banks).unwrap_err();
     assert!(error.to_string().contains("header does not match"));
 }
+
+#[test]
+fn unrepresentable_body_and_extent_fields_are_refused() {
+    let (index, file_bytes, source_bytes, banks) = fixture();
+    let descriptor = HEADER_BYTES + RECORDS * DIRECTORY_BYTES;
+    let mut huge_body = index.clone();
+    write_u64(&mut huge_body, 24, u64::MAX);
+    assert!(CompactExpertIndex::parse_banks(&huge_body, file_bytes, source_bytes, &banks).is_err());
+
+    let mut huge_offset = index.clone();
+    write_u64(&mut huge_offset, HEADER_BYTES, u64::MAX & !(ALIGNMENT - 1));
+    let refusal = CompactExpertIndex::parse_banks(&huge_offset, file_bytes, source_bytes, &banks).unwrap_err();
+    assert!(refusal.to_string().contains("record 0 has a gap, overlap"));
+
+    let mut huge_plane = index;
+    write_u32(&mut huge_plane, descriptor, u32::MAX);
+    let refusal = CompactExpertIndex::parse_banks(&huge_plane, file_bytes, source_bytes, &banks).unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("record 0 has an invalid scale plane length")
+    );
+}

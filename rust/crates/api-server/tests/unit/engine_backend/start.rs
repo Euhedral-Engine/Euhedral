@@ -267,3 +267,18 @@ fn a_flash_engine_whose_runtime_is_gone_refuses_requests_and_reports_nothing() {
     assert_eq!(engine.speculation(), Speculation::Off);
     assert_eq!(engine.report(), EngineReport::default());
 }
+
+#[test]
+fn the_server_refuses_a_compact_companion_for_a_dense_artifact_before_device_start() {
+    let dense = artifact_with(&head(2, 0));
+    let mut settings = Settings::with_model(ModelSettings {
+        artifact: dense.path().to_owned(),
+        name: "dense".to_owned(),
+    });
+    settings.qwen4_compact_expert_bank = Some("unused-companion.bank".into());
+    let result = begin_start(&settings, Path::new("unused-native-library"), None);
+    let Err(StartError::Setup(message)) = result else {
+        panic!("expected artifact family refusal before device startup");
+    };
+    assert!(message.contains("compact expert companion requires the supported Qwen4 artifact"));
+}

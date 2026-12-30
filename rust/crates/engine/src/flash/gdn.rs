@@ -136,7 +136,6 @@ impl GdnShape {
         }
     }
 
-    /// The bytes of the scratch of `rows` rows.
     /// The linears of the layer as `(in_features, out_features)`.
     fn linear_shapes(&self) -> [(u32, u32); 3] {
         [
@@ -155,6 +154,7 @@ impl GdnShape {
             .unwrap_or(0)
     }
 
+    /// The bytes of the scratch of `rows` rows.
     pub fn scratch_bytes(&self, rows: u32) -> u64 {
         let mut carver = Carver::new(DevicePtr::NULL);
         self.carve(&mut carver, rows);
