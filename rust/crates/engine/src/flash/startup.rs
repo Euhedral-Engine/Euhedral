@@ -14,6 +14,7 @@
 //! refused before the device is touched, naming the object.
 
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::mem::{self, ManuallyDrop};
 use std::ops::Range;
@@ -435,6 +436,25 @@ fn counted(result: &Result<(), EngineError>, device_bytes: &AtomicU64, allocated
 /// anything was allocated, when the artifact or the plan is what failed). Keep the owner until the engine is done:
 /// [`FlashModel::shutdown`] takes it.
 pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration>) -> (RuntimeOwner, FlashReady) {
+    start_with_artifact(settings, library, close_timeout, None)
+}
+
+/// Starts a Flash model whose tokenizer was read from `opened`. The engine admits only that file.
+pub fn start_over_artifact(
+    settings: &Settings,
+    library: &Path,
+    close_timeout: Option<Duration>,
+    opened: &File,
+) -> (RuntimeOwner, FlashReady) {
+    start_with_artifact(settings, library, close_timeout, Some(opened))
+}
+
+fn start_with_artifact(
+    settings: &Settings,
+    library: &Path,
+    close_timeout: Option<Duration>,
+    opened: Option<&File>,
+) -> (RuntimeOwner, FlashReady) {
     let ready: FlashReady = Handoff::new();
     // The settings are refused before the runtime is built: nothing is opened or allocated for a start that cannot serve them.
     let kv_format = match check_settings(settings) {
@@ -456,7 +476,7 @@ pub fn start(settings: &Settings, library: &Path, close_timeout: Option<Duration
             return (RuntimeOwner::idle(), ready);
         }
     };
-    match build_flash(settings, library, close_timeout) {
+    match build_flash(settings, library, close_timeout, opened) {
         Ok(core) => {
             let owner = RuntimeOwner::over(Arc::clone(&core.teardown));
             begin(core, Arc::clone(&ready), kv_format, sidecar);

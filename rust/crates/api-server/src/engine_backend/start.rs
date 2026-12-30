@@ -14,16 +14,16 @@ use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_inference_api_protocol::output_grammar::{end_ids, token_bytes};
 use euhedral_inference_api_protocol::template::{CONTROL_TOKENS, check_template_source};
 use euhedral_inference_edrl::{ArtifactGuard, DETECT_BYTES};
+use euhedral_inference_engine::KernelImages;
 use euhedral_inference_engine::error::EngineError;
 use euhedral_inference_engine::flash::serve::{FlashRuntime, TrustedFlashPrefix};
 use euhedral_inference_engine::flash::start::{ModelFamily, family_name, family_of};
-use euhedral_inference_engine::flash::startup::{FlashModel, FlashReady, start as start_flash};
+use euhedral_inference_engine::flash::startup::{FlashModel, FlashReady, start_over_artifact as start_flash};
 use euhedral_inference_engine::generation::{
     AdmissionError, CancelHandle, GenerationRequest as EngineRequest, Speculation,
 };
 use euhedral_inference_engine::prefix::PrefixCacheStats;
 use euhedral_inference_engine::runtime::{EngineRuntime, ReadyHandoff, RuntimeOwner};
-use euhedral_inference_engine::{Composite, KernelImages};
 use euhedral_inference_settings::{Settings, variable_name};
 use euhedral_inference_tokenizer::{
     TokenStream, Tokenizer, TokenizerSection, chat_template, read_artifact_section_from,
@@ -505,20 +505,14 @@ pub fn begin_start_with_images(
     let tokenizer = tokenizer_for_family(family, &section)?;
     let pending = match family {
         ModelFamily::DenseV2 => {
-            let (owner, ready) = EngineRuntime::start_composite_with_images(
-                settings,
-                library,
-                close_timeout,
-                Composite::default(),
-                images,
-            );
+            let (owner, ready) = EngineRuntime::start_over_artifact(settings, library, close_timeout, &file, images);
             Pending::Dense(DensePending {
                 owner: Some(owner),
                 ready,
             })
         }
         ModelFamily::FlashNextV3 | ModelFamily::Qwen4MoeV3 => {
-            let (owner, ready) = start_flash(settings, library, close_timeout);
+            let (owner, ready) = start_flash(settings, library, close_timeout, &file);
             Pending::Flash(FlashPending {
                 owner: Some(owner),
                 ready,

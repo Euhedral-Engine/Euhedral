@@ -496,7 +496,9 @@ fn dense_start_requests_all_source_modules() {
         None,
         Composite::default(),
         None,
-        |_, _, _, _, images, modules| {
+        None,
+        |_, _, _, _, images, modules, opened| {
+            assert!(opened.is_none());
             assert!(images.is_none());
             assert!(matches!(modules, ModuleSet::Complete));
             Err(EngineError::Runtime("build observed".into()))
@@ -511,7 +513,9 @@ fn flash_build_requests_only_flash_source_modules() {
         &host_settings(),
         Path::new("unused"),
         None,
-        |_, _, _, composite, images, modules| {
+        None,
+        |_, _, _, composite, images, modules, opened| {
+            assert!(opened.is_none());
             assert!(composite.is_empty());
             assert!(images.is_none());
             assert!(matches!(modules, ModuleSet::Flash));

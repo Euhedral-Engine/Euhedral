@@ -343,3 +343,40 @@ fn flash_prefix_sharing_checks_the_model_family_and_capacity_before_startup() {
         assert!(matches!(start(&settings), Err(StartError::Tokenizer(_))));
     }
 }
+
+#[cfg(unix)]
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the test replaces the path after opening its guarded fixture"
+)]
+fn both_engine_starts_use_the_file_that_supplied_the_tokenizer() {
+    use std::fs::rename;
+
+    use euhedral_inference_edrl::GuardError;
+
+    for (version, architecture) in [(2, 0), (3, 2)] {
+        let artifact = artifact_with(&head(version, architecture));
+        let replacement = artifact_with(&head(version, architecture));
+        let (_guard, file) = open_start_artifact(artifact.as_ref()).unwrap();
+        rename(&replacement, &artifact).unwrap();
+        let settings = Settings::with_model(ModelSettings {
+            artifact: artifact.to_path_buf(),
+            name: "held-start".into(),
+        });
+        let library = Path::new("unused-native-library");
+        if architecture == 0 {
+            let (_, ready) = EngineRuntime::start_over_artifact(&settings, library, None, &file, None);
+            assert!(matches!(
+                ready.take(),
+                Some(Err(EngineError::Guard(GuardError::Replaced { .. })))
+            ));
+        } else {
+            let (_, ready) = start_flash(&settings, library, None, &file);
+            assert!(matches!(
+                ready.take(),
+                Some(Err(EngineError::Guard(GuardError::Replaced { .. })))
+            ));
+        }
+    }
+}
